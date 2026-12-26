@@ -1,0 +1,9 @@
+.lake/
+.melpomene/
+build/
+*.o
+*.a
+*.dSYM/
+__pycache__/
+*.pyc
+.DS_Store
