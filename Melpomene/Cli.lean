@@ -161,12 +161,26 @@ private def parseOwnedPrefixes (p : Parsed) (cfg : Config) : List String :=
   | some s => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
   | none   => cfg.ownedPrefixes
 
-private def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option String)) :
-    String × String × String :=
+private def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := false) : String :=
+  let base? := match benchId?, runtime? with
+    | some b, some rt => some s!"{b}@{rt}"
+    | some b, none    => some b
+    | none, some rt   => some rt
+    | none, none      => none
+  match base?, isJit with
+  | some s, true  => s!" [{s}, jit]"
+  | some s, false => s!" [{s}]"
+  | none, true    => " [jit]"
+  | none, false   => ""
+
+private def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option String))
+    (runtime? : Option String := none) (isJit : Bool := false) : String × String × String :=
   match gitMeta? with
-  | none => (verb, "baseline", "candidate")
+  | none =>
+    let tag := formatTargetTag none runtime? isJit
+    (s!"{verb}{tag}", "baseline", "candidate")
   | some (pair, benchId?) =>
-    let bTag := match benchId? with | some b => s!" [{b}]" | none => ""
+    let bTag := formatTargetTag benchId? runtime? isJit
     (s!"{verb} {pair.baseLabel} vs {pair.candLabel}{bTag}",
      s!"baseline ({pair.baseLabel})",
      s!"candidate ({pair.candLabel})")
@@ -186,19 +200,20 @@ private def parseBlockParams (p : Parsed) (cfg : Config) : Except String (Nat ×
     throw s!"--min-win-blocks ({minWin}) cannot exceed --blocks ({uMax})"
   return (uMax, minWin)
 
-private def parseExplicitCmdPair (p : Parsed) (hasAllFlag : Bool := false) :
+private def parseExplicitCmdPair (p : Parsed) (hasCompareFlags : Bool := false) :
     Except String (Option (Array String × Array String)) := do
   let cmdB? := p.flag? "cmd-base" |>.map (·.as! String)
   let cmdC? := p.flag? "cmd-cand" |>.map (·.as! String)
   if cmdB?.isNone && cmdC?.isNone then return none
-  let allMode := hasAllFlag && p.hasFlag "all"
+  let allMode := hasCompareFlags && p.hasFlag "all"
+  let noVerify := hasCompareFlags && p.hasFlag "no-verify"
   let hasGitFlags :=
-    p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "bench" ||
+    p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "bench" || p.hasFlag "runtime" ||
     p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build" ||
-    p.hasFlag "no-share-caches" || allMode
+    p.hasFlag "no-share-caches" || allMode || noVerify
   if hasGitFlags then
-    let flagList := if hasAllFlag then "--base, --cand, --bench, --all, --cmd, --input, --no-build, --no-share-caches"
-                    else "--base, --cand, --bench, --cmd, --input, --no-build, --no-share-caches"
+    let flagList := if hasCompareFlags then "--base, --cand, --bench, --runtime, --all, --cmd, --input, --no-build, --no-share-caches, --no-verify"
+                    else "--base, --cand, --bench, --runtime, --cmd, --input, --no-build, --no-share-caches"
     throw s!"--cmd-base/--cmd-cand cannot be combined with git-ref flags ({flagList})"
   let (some cmdB, some cmdC) := (cmdB?, cmdC?)
     | throw "--cmd-base and --cmd-cand must be provided together"
@@ -208,27 +223,77 @@ private def parseExplicitCmdPair (p : Parsed) (hasAllFlag : Bool := false) :
     throw "--cmd-base and --cmd-cand must be non-empty commands"
   return some (argvB, argvC)
 
-private def resolveTemplateArgv (cmdTemplate : String) (scales : List String)
-    (inputFlag? : Option String) (allowLastScale : Bool) : Except String (Array String) := do
+private def parseRuntimeFlag (p : Parsed) : Option String :=
+  p.flag? "runtime" |>.map fun f => (f.as! String).trimAscii.toString
+
+/-- Resolve a runtime identifier (e.g. `"cpython3.15"`, `"python3.15"`, `"pypy3"`, or
+    `".venv/bin/python"`) to an executable. Bare names are verified in `PATH` and absolute paths
+    via `isExecutable` up front so missing runtimes fail closed before creating worktrees; relative
+    paths containing `'/'` are preserved so each worktree executes its own local binary/venv. -/
+def resolveRuntimeExe (rt : String) : IO (Except String String) := do
+  let trimmed := rt.trimAscii.toString
+  if trimmed.isEmpty then return .error "runtime cannot be empty"
+  if trimmed.contains '/' then
+    if trimmed.startsWith "/" then
+      if !(← isExecutable trimmed) then
+        return .error s!"runtime '{trimmed}' is not an executable file"
+    return .ok trimmed
+  if let some bin ← findInPath trimmed then return .ok bin
+  if trimmed.startsWith "cpython" then
+    let suffix := (trimmed.drop 7).toString
+    let candidates := if suffix.isEmpty then ["python3", "python"] else ["python" ++ suffix]
+    for cand in candidates do
+      if let some bin ← findInPath cand then return .ok bin
+    let tried := String.intercalate "' or '" candidates
+    return .error s!"runtime '{trimmed}' (resolved as '{tried}') not found in PATH"
+  return .error s!"runtime '{trimmed}' not found in PATH"
+
+/-- Validate `{runtime}` placeholder presence before resolving the runtime executable so
+    misplaced `--runtime` flags report a placeholder error rather than a `PATH` lookup error. -/
+private def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Option String)
+    (explicitRuntime : Bool) (label : String := "benchmark") :
+    IO (Except String (Array String × Option String × Option String)) := do
+  let hasRuntime := rawTokens.any (·.contains "{runtime}")
+  if hasRuntime then
+    match runtimeName? with
+    | none =>
+      return .error s!"{label} command contains '\{runtime}' but neither --runtime nor runtimes is set"
+    | some rt =>
+      let trimmed := rt.trimAscii.toString
+      match ← resolveRuntimeExe trimmed with
+      | .error e => return .error e
+      | .ok exe  => return .ok (rawTokens.map (·.replace "{runtime}" exe), some trimmed, some exe)
+  else
+    if explicitRuntime then
+      return .error s!"--runtime was specified but {label} command does not contain '\{runtime}'"
+    return .ok (rawTokens, none, none)
+
+private def resolveTemplateArgvIO (cmdTemplate : String) (scales : List String)
+    (inputFlag? : Option String) (allowLastScale : Bool)
+    (runtimeName? : Option String) (explicitRuntime : Bool) :
+    IO (Except String (Array String × Option String × Option String)) := do
   let rawTokens := splitArgv cmdTemplate
-  let hasPlaceholder := rawTokens.any (·.contains "{input}")
+  let (rtTokens, resolvedRt?, resolvedExe?) ← match ← resolveRuntimeInTokens rawTokens runtimeName? explicitRuntime with
+    | .ok x    => pure x
+    | .error e => return .error e
+  let hasPlaceholder := rtTokens.any (·.contains "{input}")
   let argv ←
     if hasPlaceholder then
       let val? := inputFlag?.orElse fun _ => if allowLastScale then scales.getLast? else none
       match val? with
-      | some v => pure (rawTokens.map (·.replace "{input}" v))
+      | some v => pure (rtTokens.map (·.replace "{input}" v))
       | none =>
         if allowLastScale then
-          throw "benchmark command contains '{input}' but neither --input nor scales is set"
+          return .error "benchmark command contains '{input}' but neither --input nor scales is set"
         else
-          throw "--cmd contains '{input}' but --input was not set"
+          return .error "--cmd contains '{input}' but --input was not set"
     else
       if inputFlag?.isSome then
-        throw "--input was specified but benchmark command does not contain '{input}'"
-      pure rawTokens
+        return .error "--input was specified but benchmark command does not contain '{input}'"
+      pure rtTokens
   if !hasValidExe argv then
-    throw "benchmark command must be non-empty"
-  return argv
+    return .error "benchmark command must be non-empty"
+  return .ok (argv, resolvedRt?, resolvedExe?)
 
 private def runDoctor (p : Parsed) : IO UInt32 := do
   let jsonMode := isJsonMode p
@@ -295,6 +360,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let cmdFlag? := p.flag? "cmd" |>.map (·.as! String)
   let benchFlag? := p.flag? "bench" |>.map (·.as! String)
   let inputFlag? := p.flag? "input" |>.map (·.as! String)
+  let runtimeFlag? := parseRuntimeFlag p
   let repsFlag? := p.flag? "reps" |>.map (·.as! Nat)
   if cmdFlag?.isSome && benchFlag?.isSome then
     IO.eprintln "error: --cmd and --bench cannot be combined"
@@ -303,11 +369,11 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     IO.eprintln "error: --reps must be at least 1"
     return 1
   -- Only fall back to `melpomene.toml` default benchmark when not inspecting an offline `--profile`.
-  let cmdArgv ← match cmdFlag? with
+  let (cmdArgv, diagBenchId?, diagRuntime?) ← match cmdFlag? with
     | some c =>
-      match resolveTemplateArgv c [] inputFlag? false with
-      | .ok a    => pure a
-      | .error e => IO.eprintln s!"error: {e}"; return 1
+      match ← resolveTemplateArgvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome with
+      | .ok (a, rt?, _) => pure (a, none, rt?)
+      | .error e        => IO.eprintln s!"error: {e}"; return 1
     | none =>
       let benchOpt? ← match benchFlag? with
         | some bid =>
@@ -320,11 +386,15 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         if inputFlag?.isSome then
           IO.eprintln "error: --input requires --cmd or a benchmark with '{input}'"
           return 1
-        pure #[]
+        if runtimeFlag?.isSome then
+          IO.eprintln "error: --runtime requires --cmd or a benchmark with '{runtime}'"
+          return 1
+        pure (#[], none, none)
       | some b =>
-        match resolveTemplateArgv b.command b.scales inputFlag? true with
-        | .ok a    => pure a
-        | .error e => IO.eprintln s!"error: {e}"; return 1
+        let chosenRt? := runtimeFlag?.orElse fun _ => b.runtimes.head?
+        match ← resolveTemplateArgvIO b.command b.scales inputFlag? true chosenRt? runtimeFlag?.isSome with
+        | .ok (a, rt?, _) => pure (a, some b.id, rt?)
+        | .error e        => IO.eprintln s!"error: {e}"; return 1
   let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg) (← resolveCwdReal?).toList
   if !hasValidExe cmdArgv && profilePath?.isNone then
     IO.eprintln s!"error: diagnose requires --cmd <command>, --profile <file>, or a [[benchmarks]] entry in {cfgLabelFor p}"
@@ -424,11 +494,13 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       ("off_cpu_wait_ns", bd.offCpuWaitNs), ("peak_mem_bytes", peakMem),
       ("owned_targets", Json.arr targetsJson), ("external_ns", extCost), ("total_profile_ns", totCost)
     ]
+    if let some bid := diagBenchId? then fields := fields ++ [("benchmark_id", Json.str bid)]
+    if let some rt := diagRuntime? then fields := fields ++ [("runtime", Json.str rt)]
     if !extPathsJson.isEmpty then fields := fields ++ [("external_hot_paths", Json.arr extPathsJson)]
     if let some note := profileNote? then fields := fields ++ [("profile_note", Json.str note)]
     IO.println <| (Json.mkObj fields).pretty
   else
-    IO.println "Melpomene Diagnose"
+    IO.println s!"Melpomene Diagnose{formatTargetTag diagBenchId? diagRuntime?}"
     if bd.wallNs > 0 then
       IO.println s!"  Wall: {fmtMs bd.wallNs} (user {fmtMs bd.userNs}, sys {fmtMs bd.sysNs}, off-CPU >= {fmtMs bd.offCpuWaitNs}) | Peak RSS: {peakMem / 1024} KiB"
     if let some note := profileNote? then
@@ -479,14 +551,16 @@ private def loadCompareConfig (cfgOpt : Option String) : IO (Except String (Conf
         if localCfg.language != "unknown" then return .ok (localCfg, ".", "melpomene.toml", false)
         else return wrap "." "melpomene.toml" true (← loadConfig none repoRoot)
 
-private def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String)) : List (String × Json) :=
-  match gitMeta? with
-  | none => []
-  | some (pair, benchId?) =>
-    [("base_ref", Json.str pair.baseRef), ("cand_ref", Json.str pair.candRef)] ++
-    (match pair.baseSha? with | some s => [("base_sha", Json.str s)] | none => []) ++
-    (match pair.candSha? with | some s => [("cand_sha", Json.str s)] | none => []) ++
-    (match benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
+private def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String))
+    (runtime? : Option String := none) : List (String × Json) :=
+  let base := match gitMeta? with
+    | none => []
+    | some (pair, benchId?) =>
+      [("base_ref", Json.str pair.baseRef), ("cand_ref", Json.str pair.candRef)] ++
+      (match pair.baseSha? with | some s => [("base_sha", Json.str s)] | none => []) ++
+      (match pair.candSha? with | some s => [("cand_sha", Json.str s)] | none => []) ++
+      (match benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
+  base ++ (match runtime? with | some rt => [("runtime", Json.str rt)] | none => [])
 
 private def checkStdoutParity (resB resC : ExecResult) : Except String Unit :=
   if !resB.stdoutTruncated && !resC.stdoutTruncated && resB.stdoutBytes == resC.stdoutBytes then
@@ -515,10 +589,43 @@ private def runRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Ar
     if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
     return .ok (b, c)
 
-private def isVenvEntrypoint (argv : Array String) : Bool :=
+private def isKnownPythonTool (argv : Array String) : Bool :=
   match argv[0]? with
-  | some exe => exe.startsWith ".venv/bin/" || exe.contains "/.venv/bin/"
-  | none     => false
+  | none => false
+  | some exe =>
+    let base := ((System.FilePath.mk exe).fileName.getD exe).toLower
+    base == "pytest" || base == "pyright" || base == "mypy" || base == "virtue" ||
+    base == "tox" || base == "nox" || base == "ruff" || base == "flake8" ||
+    base == "coverage" || base == "trial" || base == "hypothesis"
+
+private def isVenvEntrypointIn (argv : Array String) (cwdDir : String) : IO Bool := do
+  match argv[0]? with
+  | none => return false
+  | some exe =>
+    if exe.startsWith ".venv/bin/" || exe.contains "/.venv/bin/" ||
+       exe.startsWith "venv/bin/" || exe.contains "/venv/bin/" then
+      return true
+    if exe.contains '/' then
+      let exePath : System.FilePath :=
+        if exe.startsWith "/" then ⟨exe⟩ else System.FilePath.mk cwdDir / exe
+      if let some venvRoot := exePath.parent.bind (·.parent) then
+        if ← (venvRoot / "pyvenv.cfg").pathExists then return true
+    return false
+
+private def dirHasPythonManifest (dir : String) : IO Bool := do
+  let p : System.FilePath := ⟨dir⟩
+  if ← (p / "pyproject.toml").pathExists then return true
+  (p / "setup.py").pathExists
+
+/-- True when `argv` or the repo worktree needs `PYTHONPATH` worktree isolation to prevent
+    editable installs in a shared `.venv` from importing the live working tree instead of `rootDir`. -/
+private def needsPythonWorktreeEnv (cfg : Config) (argv : Array String)
+    (rootDir cwdDir : String) : IO Bool := do
+  if cfg.language == "python" || isPythonCommand argv || isKnownPythonTool argv then return true
+  if ← isVenvEntrypointIn argv cwdDir then return true
+  if ← dirHasPythonManifest rootDir then return true
+  if cwdDir != rootDir then return ← dirHasPythonManifest cwdDir
+  return false
 
 private def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
     (gitMeta? : Option (GitRefPair × Option String)) :
@@ -526,8 +633,9 @@ private def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
   match gitMeta? with
   | none => return (#[], #[])
   | some (pair, _) =>
-    if cfg.language == "python" || isPythonCommand argvB || isPythonCommand argvC ||
-       isVenvEntrypoint argvB || isVenvEntrypoint argvC then
+    let needB ← needsPythonWorktreeEnv cfg argvB pair.baseRoot pair.baseCwd
+    let needC ← needsPythonWorktreeEnv cfg argvC pair.candRoot pair.candCwd
+    if needB || needC then
       return (← pythonWorktreeEnv pair.baseRoot pair.baseCwd,
               ← pythonWorktreeEnv pair.candRoot pair.candCwd)
     return (#[], #[])
@@ -555,6 +663,137 @@ private def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Op
     if !hasValidExe bArgv then throw s!"invalid empty build_cmd '{bCmd}'"
     return some bArgv
 
+private structure CompareCell where
+  benchId?    : Option String
+  runtime?    : Option String
+  runtimeExe? : Option String
+  argv        : Array String
+  isJit       : Bool
+
+private structure ResolvedVerifyGate where
+  name      : String
+  runtime?  : Option String
+  command   : String
+  argv      : Array String
+  timeoutMs : Nat
+
+private structure VerifyOutcome where
+  name     : String
+  runtime? : Option String
+  command  : String
+  passed   : Bool
+  wallNs   : Nat
+  error?   : Option String
+
+private def verifyOutcomeToJson (v : VerifyOutcome) : Json :=
+  let base : List (String × Json) := [
+    ("name", Json.str v.name), ("command", Json.str v.command),
+    ("passed", Json.bool v.passed), ("wall_ns", toJson v.wallNs)
+  ]
+  Json.mkObj (base ++
+    (match v.runtime? with | some rt => [("runtime", Json.str rt)] | none => []) ++
+    (match v.error? with | some e => [("error", Json.str e)] | none => []))
+
+private def checkVerifyExePreflight (gateName : String) (argv : Array String) : IO (Except String Unit) := do
+  if !hasValidExe argv then
+    return .error s!"verify gate '{gateName}': command must be non-empty"
+  let exe := argv[0]!
+  if !exe.contains '/' then
+    if (← findInPath exe).isNone then
+      return .error s!"verify gate '{gateName}': executable '{exe}' not found in PATH"
+  else if exe.startsWith "/" then
+    if !(← isExecutable exe) then
+      return .error s!"verify gate '{gateName}': executable '{exe}' is not an executable file"
+  return .ok ()
+
+/-- Expand and pre-validate `[[verify]]` gates before creating git worktrees. Gates containing
+    `{runtime}` expand once per distinct active runtime across `cells`. -/
+private def expandVerifyGates (cfg : Config) (cells : Array CompareCell) :
+    IO (Except String (Array ResolvedVerifyGate)) := do
+  let mut activeRts : Array (String × String) := #[]
+  for cell in cells do
+    if let (some rt, some exe) := (cell.runtime?, cell.runtimeExe?) then
+      if !activeRts.any (·.1 == rt) then
+        activeRts := activeRts.push (rt, exe)
+  let mut gates : Array ResolvedVerifyGate := Array.mkEmpty cfg.verify.length
+  for v in cfg.verify do
+    let vName := v.name.getD v.command
+    let timeoutMs := (v.timeoutSeconds.getD 300) * 1000
+    let rawToks := splitArgv v.command
+    if rawToks.any (·.contains "{runtime}") then
+      if activeRts.isEmpty then
+        return .error s!"[[verify]] entry '{vName}' contains '\{runtime}' but no active runtime is configured for this comparison"
+      for (rt, exe) in activeRts do
+        let expandedCmd := v.command.replace "{runtime}" rt
+        let gName := match v.name with | some n => s!"{n}@{rt}" | none => expandedCmd
+        let argv := rawToks.map (·.replace "{runtime}" exe)
+        if let .error e := ← checkVerifyExePreflight gName argv then return .error e
+        gates := gates.push {
+          name := gName, runtime? := some rt,
+          command := expandedCmd, argv, timeoutMs
+        }
+    else
+      if let .error e := ← checkVerifyExePreflight vName rawToks then return .error e
+      gates := gates.push {
+        name := vName, runtime? := none, command := v.command, argv := rawToks, timeoutMs
+      }
+  return .ok gates
+
+/-- Execute pre-expanded `[[verify]]` gates against the candidate working directory, preserving
+    Python worktree isolation (`PYTHONPATH`) when needed. Returns all gate outcomes and the name
+    of the first failing gate (if any). -/
+private def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : GitRefPair) :
+    IO (Array VerifyOutcome × Option String) := do
+  let mut outcomes : Array VerifyOutcome := Array.mkEmpty gates.size
+  let mut firstFailed? : Option String := none
+  let mut cachedPyEnv? : Option (Array (String × String)) := none
+  for g in gates do
+    let needPy ← needsPythonWorktreeEnv cfg g.argv pair.candRoot pair.candCwd
+    let env ←
+      if needPy then
+        match cachedPyEnv? with
+        | some e => pure e
+        | none =>
+          let e ← pythonWorktreeEnv pair.candRoot pair.candCwd
+          cachedPyEnv? := some e
+          pure e
+      else pure #[]
+    let res ← execTimed g.argv pair.candCwd g.timeoutMs env
+    let err? := if res.succeeded then none else some res.errSummary
+    outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, command := g.command,
+                                passed := res.succeeded, wallNs := res.wallNs, error? := err? }
+    if !res.succeeded && firstFailed?.isNone then
+      firstFailed? := some g.name
+  return (outcomes, firstFailed?)
+
+private def printVerifyOutcomes (outcomes : Array VerifyOutcome) : IO Unit := do
+  for v in outcomes do
+    if v.passed then
+      IO.println s!"  Verify [{v.name}]: PASS ({fmtMs v.wallNs})"
+    else
+      let eStr := v.error?.getD "failed"
+      IO.println s!"  Verify [{v.name}]: FAIL ({fmtMs v.wallNs}) {eStr}"
+
+private def expandBenchmarkCells (b : BenchmarkSpec) (inputFlag? runtimeFlag? : Option String) :
+    IO (Except String (Array CompareCell)) := do
+  let rtList : List (Option String) :=
+    match runtimeFlag? with
+    | some rt => [some rt]
+    | none    => if b.runtimes.isEmpty then [none] else b.runtimes.map some
+  let mut cells : Array CompareCell := Array.mkEmpty rtList.length
+  for rt? in rtList do
+    match ← resolveTemplateArgvIO b.command b.scales inputFlag? true rt? runtimeFlag?.isSome with
+    | .ok (argv, resolvedRt?, resolvedExe?) =>
+      let jitHint := resolvedRt?.orElse fun _ => argv[0]?
+      cells := cells.push {
+        benchId? := some b.id, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
+        argv, isJit := b.isJitFor jitHint
+      }
+    | .error e =>
+      let label := match rt? with | some rt => s!"{b.id}@{rt}" | none => b.id
+      return .error s!"benchmark '{label}': {e}"
+  return .ok cells
+
 private structure CompareOutcome where
   verdict          : Verdict
   blocksUsed       : Nat
@@ -565,7 +804,10 @@ private structure CompareOutcome where
   memDeltaBps      : Int
   reason?          : Option String
   headerPrefix     : String
-  jsonObj          : Json
+  jsonFields       : List (String × Json)
+
+private def CompareOutcome.jsonObj (o : CompareOutcome) : Json :=
+  Json.mkObj o.jsonFields
 
 private def printCompareOutcome (o : CompareOutcome) : IO Unit := do
   match o.verdict with
@@ -578,39 +820,59 @@ private def printCompareOutcome (o : CompareOutcome) : IO Unit := do
     IO.println s!"  Speedup: {fmtBps o.speedupBps} | Peak RSS: {o.basePeakMemBytes / 1024} KiB -> {o.candPeakMemBytes / 1024} KiB ({fmtBps o.memDeltaBps})"
 
 private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd : String) :
-    Except String (Option String × Array String) := do
-  let (benchId?, cmdTemplate, scales) ←
-    match p.flag? "cmd" |>.map (·.as! String) with
-    | some c => pure (none, c, ([] : List String))
-    | none =>
-      match p.flag? "bench" |>.map (·.as! String) with
-      | some bid =>
-        let b ← findBenchmark cfg cfgLabel bid
-        pure (some b.id, b.command, b.scales)
-      | none =>
-        match cfg.benchmarks.head? with
-        | some b => pure (some b.id, b.command, b.scales)
-        | none =>
-          throw s!"{subcmd} requires --cmd-base/--cmd-cand, --cmd <cmd>, or a [[benchmarks]] entry in {cfgLabel}"
+    IO (Except String CompareCell) := do
   let inputFlag? := p.flag? "input" |>.map (·.as! String)
-  let argv ← resolveTemplateArgv cmdTemplate scales inputFlag? (benchId?.isSome)
-  return (benchId?, argv)
+  let runtimeFlag? := parseRuntimeFlag p
+  match p.flag? "cmd" |>.map (·.as! String) with
+  | some c =>
+    match ← resolveTemplateArgvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome with
+    | .error e => return .error e
+    | .ok (argv, resolvedRt?, resolvedExe?) =>
+      let jitHint := resolvedRt?.orElse fun _ => argv[0]?
+      return .ok {
+        benchId? := none, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
+        argv, isJit := runtimeLooksLikeJit (jitHint.getD "")
+      }
+  | none =>
+    let b? ← match p.flag? "bench" |>.map (·.as! String) with
+      | some bid =>
+        match findBenchmark cfg cfgLabel bid with
+        | .ok b    => pure (some b)
+        | .error e => return .error e
+      | none => pure cfg.benchmarks.head?
+    match b? with
+    | none => return .error s!"{subcmd} requires --cmd-base/--cmd-cand, --cmd <cmd>, or a [[benchmarks]] entry in {cfgLabel}"
+    | some b =>
+      let chosenRt? := runtimeFlag?.orElse fun _ => b.runtimes.head?
+      match ← resolveTemplateArgvIO b.command b.scales inputFlag? true chosenRt? runtimeFlag?.isSome with
+      | .error e => return .error e
+      | .ok (argv, resolvedRt?, resolvedExe?) =>
+        let jitHint := resolvedRt?.orElse fun _ => argv[0]?
+        return .ok {
+          benchId? := some b.id, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
+          argv, isJit := b.isJitFor jitHint
+        }
 
-private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
+private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
-    (gitMeta? : Option (GitRefPair × Option String)) (batchK : PosNat := PosNat.one) :
+    (gitMeta? : Option (GitRefPair × Option String)) (batchK : PosNat := PosNat.one)
+    (runtime? : Option String := none) (isJit : Bool := false) :
     IO (Except String CompareOutcome) := do
+  let (uMax, minWin) := effectiveBlockParams uMax0 minWin0 isJit
   let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
   let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.layoutFloorBps
-  let gitJsonFields := makeGitJsonFields gitMeta?
-  let (headerPrefix, baseTag, candTag) := makePairTags "Compare" gitMeta?
+  let gitJsonFields := makeGitJsonFields gitMeta? runtime?
+  let jitJsonFields : List (String × Json) :=
+    (if isJit then [("jit", Json.bool true), ("min_win_blocks", toJson minWin)] else []) ++
+    (if batchK.val > 1 then [("batch_k", toJson batchK.val)] else [])
+  let (headerPrefix, baseTag, candTag) := makePairTags "Compare" gitMeta? runtime? isJit
 
   let mkParityOutcome (reason : String) (blocksUsed : Nat) : CompareOutcome :=
     let fields := [("command", Json.str "compare"), ("verdict", Json.str Verdict.parityMismatch.name),
-                   ("blocks_used", toJson blocksUsed), ("reason", Json.str reason)] ++ gitJsonFields
+                   ("blocks_used", toJson blocksUsed), ("reason", Json.str reason)] ++ gitJsonFields ++ jitJsonFields
     { verdict := .parityMismatch, blocksUsed, looksEvaluated := 0, speedupBps := 0,
       basePeakMemBytes := 0, candPeakMemBytes := 0, memDeltaBps := 0,
-      reason? := some reason, headerPrefix, jsonObj := Json.mkObj fields }
+      reason? := some reason, headerPrefix, jsonFields := fields }
 
   let plans := (buildLookPlan uMax minWin (batchK := batchK)).toArray
   let mut lookIdx : Nat := 0
@@ -622,12 +884,22 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
   let mut candMems : Array Nat := Array.mkEmpty uMax
 
   let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta?
-  -- Discard one randomized warmup pair so both refs start with symmetric warm caches/Gatekeeper checks.
-  let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC with
+  -- Discard randomized warmup pair(s) so OS page cache, .pyc bytecode cache, Gatekeeper, and CPU
+  -- boost state stabilize symmetrically. Cross-invocation JIT variance is guarded by `minWin >= 32`;
+  -- extra process-level warmup pairs run only on fast (< 500 ms) workloads since in-process JIT
+  -- code caches do not persist across fresh OS processes.
+  let (warmB0, warmC0) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC with
     | .ok pair => pure pair
     | .error e => return .error e
-  if let .error reason := checkStdoutParity warmB warmC then
+  if let .error reason := checkStdoutParity warmB0 warmC0 then
     return .ok (mkParityOutcome reason 0)
+  if isJit && max warmB0.wallNs warmC0.wallNs < 500000000 then
+    for _ in [0:2] do
+      let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC with
+        | .ok pair => pure pair
+        | .error e => return .error e
+      if let .error reason := checkStdoutParity warmB warmC then
+        return .ok (mkParityOutcome reason 0)
 
   for _ in [0:uMax] do
     let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag "" envB envC with
@@ -677,18 +949,18 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
     ("drift_blocked", dec0.driftBlocked),
     ("base_peak_mem_bytes", medBMem), ("cand_peak_mem_bytes", medCMem), ("mem_delta_bps", memDeltaBps)
   ]
-  let fields := baseFields ++ gitJsonFields ++
+  let fields := baseFields ++ gitJsonFields ++ jitJsonFields ++
     (match reasonOpt with | some r => [("reason", Json.str r)] | none => [])
   return .ok {
     verdict, blocksUsed := dec0.blocksUsed, looksEvaluated := dec0.looksEvaluated,
     speedupBps := dec0.speedupBps, basePeakMemBytes := medBMem, candPeakMemBytes := medCMem,
-    memDeltaBps, reason? := reasonOpt, headerPrefix, jsonObj := Json.mkObj fields
+    memDeltaBps, reason? := reasonOpt, headerPrefix, jsonFields := fields
   }
 
 private def runCompare (p : Parsed) : IO UInt32 := do
   let jsonMode := isJsonMode p
   let allMode := p.hasFlag "all"
-  match parseExplicitCmdPair p (hasAllFlag := true) with
+  match parseExplicitCmdPair p (hasCompareFlags := true) with
   | .error e => IO.eprintln s!"error: {e}"; return 1
   | .ok (some (argvB, argvC)) =>
     let cfg ← match ← loadCfgFor p with
@@ -697,7 +969,8 @@ private def runCompare (p : Parsed) : IO UInt32 := do
     let (uMax, minWin) ← match parseBlockParams p cfg with
       | .ok x    => pure x
       | .error e => IO.eprintln s!"error: {e}"; return 1
-    match ← runPairedCompare cfg p uMax minWin argvB "" argvC "" none with
+    let isJit := runtimeLooksLikeJit (argvB[0]?.getD "") || runtimeLooksLikeJit (argvC[0]?.getD "")
+    match ← runPairedCompare cfg p uMax minWin argvB "" argvC "" none (isJit := isJit) with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok o =>
       if jsonMode then IO.println o.jsonObj.pretty else printCompareOutcome o
@@ -710,47 +983,98 @@ private def runCompare (p : Parsed) : IO UInt32 := do
   let (uMax, minWin) ← match parseBlockParams p cfg with
     | .ok x    => pure x
     | .error e => IO.eprintln s!"error: {e}"; return 1
-  if allMode && (p.hasFlag "bench" || p.hasFlag "cmd" || p.hasFlag "input") then
-    IO.eprintln "error: --all cannot be combined with --bench, --cmd, or --input"
+  if allMode && (p.hasFlag "bench" || p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "runtime") then
+    IO.eprintln "error: --all cannot be combined with --bench, --cmd, --input, or --runtime"
     return 1
   if p.hasFlag "bench" && p.hasFlag "cmd" then
     IO.eprintln "error: --bench and --cmd cannot be combined"
     return 1
   let baseRef := (p.flag? "base" |>.map (·.as! String)).getD "HEAD"
   let candRef := (p.flag? "cand" |>.map (·.as! String)).getD worktreeRef
+  let shareCaches := cfg.shareCaches && !p.hasFlag "no-share-caches"
+  let runVerify := !p.hasFlag "no-verify" && !cfg.verify.isEmpty
   let buildArgv? ← match resolveBuildArgv cfg (p.hasFlag "no-build") with
     | .ok a    => pure a
     | .error e => IO.eprintln s!"error: {e}"; return 1
-  let shareCaches := cfg.shareCaches && !p.hasFlag "no-share-caches"
 
-  if allMode then
-    if cfg.benchmarks.isEmpty then
-      IO.eprintln s!"error: --all requires at least one [[benchmarks]] entry in {cfgLabel}"
-      return 1
-    let mut targets : Array (String × Array String) := Array.mkEmpty cfg.benchmarks.length
-    for b in cfg.benchmarks do
-      match resolveTemplateArgv b.command b.scales none true with
-      | .ok argv => targets := targets.push (b.id, argv)
-      | .error e => IO.eprintln s!"error: benchmark '{b.id}': {e}"; return 1
-    match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
-      if let .error e := ← buildGitPair buildArgv? pair buildAtRoot then
-        return .error e
-      let batchK : PosNat := ⟨max 1 targets.size, by omega⟩
-      let mut outcomes : Array CompareOutcome := Array.mkEmpty targets.size
-      for (bid, argv) in targets do
-        match ← runPairedCompare cfg p uMax minWin argv pair.baseCwd argv pair.candCwd (some (pair, some bid)) batchK with
+  -- Expand all benchmark × runtime cells and `[[verify]]` gates up front so config or missing-tool
+  -- errors fail closed before git worktree creation.
+  let (isSuite, cells) : Bool × Array CompareCell ←
+    if allMode then
+      if cfg.benchmarks.isEmpty then
+        IO.eprintln s!"error: --all requires at least one [[benchmarks]] entry in {cfgLabel}"
+        return 1
+      let mut allCells : Array CompareCell := #[]
+      for b in cfg.benchmarks do
+        match ← expandBenchmarkCells b none none with
+        | .ok cs   => allCells := allCells ++ cs
+        | .error e => IO.eprintln s!"error: {e}"; return 1
+      pure (true, allCells)
+    else
+      match p.flag? "cmd" |>.map (·.as! String) with
+      | some _ =>
+        match ← resolveSingleGitTarget p cfg cfgLabel "compare" with
+        | .ok c    => pure (false, #[c])
+        | .error e => IO.eprintln s!"error: {e}"; return 1
+      | none =>
+        let b ← match p.flag? "bench" |>.map (·.as! String) with
+          | some bid =>
+            match findBenchmark cfg cfgLabel bid with
+            | .ok x    => pure x
+            | .error e => IO.eprintln s!"error: {e}"; return 1
+          | none =>
+            match cfg.benchmarks.head? with
+            | some x => pure x
+            | none =>
+              IO.eprintln s!"error: compare requires --cmd-base/--cmd-cand, --cmd <cmd>, or a [[benchmarks]] entry in {cfgLabel}"
+              return 1
+        let inputFlag? := p.flag? "input" |>.map (·.as! String)
+        let runtimeFlag? := parseRuntimeFlag p
+        match ← expandBenchmarkCells b inputFlag? runtimeFlag? with
+        | .ok cs   => pure (cs.size > 1, cs)
+        | .error e => IO.eprintln s!"error: {e}"; return 1
+
+  let verifyGates ←
+    if runVerify then
+      match ← expandVerifyGates cfg cells with
+      | .ok gs   => pure gs
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    else pure #[]
+
+  match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
+    if let .error e := ← buildGitPair buildArgv? pair buildAtRoot then
+      return .error e
+    if isSuite then
+      let batchK : PosNat := ⟨max 1 cells.size, by omega⟩
+      let mut outcomes : Array CompareOutcome := Array.mkEmpty cells.size
+      for cell in cells do
+        match ← runPairedCompare cfg p uMax minWin cell.argv pair.baseCwd cell.argv pair.candCwd
+            (some (pair, cell.benchId?)) batchK cell.runtime? cell.isJit with
         | .ok o    => outcomes := outcomes.push o
-        | .error e => return .error s!"benchmark '{bid}': {e}"
-      let suiteVerdict := aggregateSuiteVerdict (outcomes.toList.map CompareOutcome.verdict)
+        | .error e =>
+          let label := match cell.benchId?, cell.runtime? with
+            | some b, some rt => s!"{b}@{rt}" | some b, none => b | _, _ => "benchmark"
+          return .error s!"benchmark '{label}': {e}"
+      let perfVerdict := aggregateSuiteVerdict (outcomes.toList.map CompareOutcome.verdict)
+      -- Skip `[[verify]]` when performance/parity already failed (exitCode != 0) to avoid spending
+      -- test time on already-rejected candidates.
+      let (verifyOutcomes, failedGate?) ←
+        if runVerify && perfVerdict.exitCode == 0 then runVerifyGates cfg verifyGates pair
+        else pure (#[], none)
+      let suiteVerdict := applyVerifyGate perfVerdict failedGate?
       let suiteReason? : Option String := match suiteVerdict with
         | .inconclusive r  => some r
         | .memRegression b => some s!"max peak RSS increased by {fmtBps b}"
         | .parityMismatch  => some "one or more benchmarks failed stdout parity"
+        | .verifyFailed g  => some s!"verification gate '{g}' failed"
         | _                => none
       if jsonMode then
         let extra : List (String × Json) :=
+          (if suiteVerdict != perfVerdict then [("perf_verdict", Json.str perfVerdict.name)] else []) ++
+          (if batchK.val > 1 then [("batch_k", toJson batchK.val)] else []) ++
           (match suiteVerdict with | .memRegression b => [("mem_delta_bps", toJson b)] | _ => []) ++
-          (match suiteReason? with | some r => [("reason", Json.str r)] | none => [])
+          (match suiteReason? with | some r => [("reason", Json.str r)] | none => []) ++
+          (if !verifyOutcomes.isEmpty then [("verify", Json.arr (verifyOutcomes.map verifyOutcomeToJson))] else [])
         let fields := [
           ("command", Json.str "compare"), ("suite", Json.bool true),
           ("verdict", Json.str suiteVerdict.name),
@@ -759,34 +1083,48 @@ private def runCompare (p : Parsed) : IO UInt32 := do
         IO.println <| (Json.mkObj fields).pretty
       else
         for o in outcomes do printCompareOutcome o
+        printVerifyOutcomes verifyOutcomes
         let reasonStr := match suiteReason? with | some r => s!" ({r})" | none => ""
-        IO.println s!"Suite Verdict ({outcomes.size} benchmarks): {suiteVerdict.name}{reasonStr}"
+        let cellWord := if outcomes.size == 1 then "cell" else "cells"
+        IO.println s!"Suite Verdict ({outcomes.size} {cellWord}): {suiteVerdict.name}{reasonStr}"
       return .ok suiteVerdict.exitCode
-    with
-    | .ok rc   => return rc
-    | .error e => IO.eprintln s!"error: {e}"; return 1
-
-  let (benchId?, benchArgv) ← match resolveSingleGitTarget p cfg cfgLabel "compare" with
-    | .ok x    => pure x
-    | .error e => IO.eprintln s!"error: {e}"; return 1
-  match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
-    if let .error e := ← buildGitPair buildArgv? pair buildAtRoot then
-      return .error e
-    match ← runPairedCompare cfg p uMax minWin benchArgv pair.baseCwd benchArgv pair.candCwd (some (pair, benchId?)) with
-    | .error e => return .error e
-    | .ok o =>
-      if jsonMode then IO.println o.jsonObj.pretty else printCompareOutcome o
-      return .ok o.verdict.exitCode
+    else
+      let some cell := cells[0]? | return .error "no benchmark cell to compare"
+      match ← runPairedCompare cfg p uMax minWin cell.argv pair.baseCwd cell.argv pair.candCwd
+          (some (pair, cell.benchId?)) PosNat.one cell.runtime? cell.isJit with
+      | .error e => return .error e
+      | .ok o =>
+        let (verifyOutcomes, failedGate?) ←
+          if runVerify && o.verdict.exitCode == 0 then runVerifyGates cfg verifyGates pair
+          else pure (#[], none)
+        let finalVerdict := applyVerifyGate o.verdict failedGate?
+        let finalReason? := match finalVerdict with
+          | .verifyFailed g => some s!"verification gate '{g}' failed"
+          | _               => o.reason?
+        if jsonMode then
+          let body := o.jsonFields.filter fun (k, _) => k != "command" && k != "verdict" && k != "reason"
+          let updatedFields :=
+            [("command", Json.str "compare"), ("verdict", Json.str finalVerdict.name)] ++
+            (if finalVerdict != o.verdict then [("perf_verdict", Json.str o.verdict.name)] else []) ++
+            body ++
+            (match finalReason? with | some r => [("reason", Json.str r)] | none => []) ++
+            (if !verifyOutcomes.isEmpty then [("verify", Json.arr (verifyOutcomes.map verifyOutcomeToJson))] else [])
+          IO.println <| (Json.mkObj updatedFields).pretty
+        else
+          printCompareOutcome { o with verdict := finalVerdict, reason? := finalReason? }
+          printVerifyOutcomes verifyOutcomes
+        return .ok finalVerdict.exitCode
   with
   | .ok rc   => return rc
   | .error e => IO.eprintln s!"error: {e}"; return 1
 
 private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt : ProfilerOpt)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
-    (gitMeta? : Option (GitRefPair × Option String)) : IO (Except String UInt32) := do
+    (gitMeta? : Option (GitRefPair × Option String)) (runtime? : Option String := none) :
+    IO (Except String UInt32) := do
   let jsonMode := isJsonMode p
-  let gitJsonFields := makeGitJsonFields gitMeta?
-  let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta?
+  let gitJsonFields := makeGitJsonFields gitMeta? runtime?
+  let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta? runtime?
   let ownedPrefixes := parseOwnedPrefixes p cfg
   let cwdReal? ← resolveCwdReal?
   let baseRoots := match gitMeta? with
@@ -912,19 +1250,20 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   if p.hasFlag "bench" && p.hasFlag "cmd" then
     IO.eprintln "error: --bench and --cmd cannot be combined"
     return 1
-  let (benchId?, benchArgv) ← match resolveSingleGitTarget p cfg cfgLabel "probe" with
+  let cell ← match ← resolveSingleGitTarget p cfg cfgLabel "probe" with
     | .ok x    => pure x
     | .error e => IO.eprintln s!"error: {e}"; return 1
   let baseRef := (p.flag? "base" |>.map (·.as! String)).getD "HEAD"
   let candRef := (p.flag? "cand" |>.map (·.as! String)).getD worktreeRef
+  let shareCaches := cfg.shareCaches && !p.hasFlag "no-share-caches"
   let buildArgv? ← match resolveBuildArgv cfg (p.hasFlag "no-build") with
     | .ok a    => pure a
     | .error e => IO.eprintln s!"error: {e}"; return 1
-  let shareCaches := cfg.shareCaches && !p.hasFlag "no-share-caches"
   match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
     if let .error e := ← buildGitPair buildArgv? pair buildAtRoot then
       return .error e
-    runPairedProbe cfg p reps profilerOpt benchArgv pair.baseCwd benchArgv pair.candCwd (some (pair, benchId?))
+    runPairedProbe cfg p reps profilerOpt cell.argv pair.baseCwd cell.argv pair.candCwd
+      (some (pair, cell.benchId?)) cell.runtime?
   with
   | .ok rc   => return rc
   | .error e => IO.eprintln s!"error: {e}"; return 1
@@ -956,25 +1295,33 @@ private def runScale (p : Parsed) : IO UInt32 := do
   let jsonMode := isJsonMode p
   let cmdFlag? := p.flag? "cmd" |>.map (·.as! String)
   let benchFlag? := p.flag? "bench" |>.map (·.as! String)
+  let runtimeFlag? := parseRuntimeFlag p
   if cmdFlag?.isSome && benchFlag?.isSome then
     IO.eprintln "error: --cmd and --bench cannot be combined"
     return 1
-  let (benchId?, cmd, defaultScales) ← match cmdFlag? with
-    | some c => pure (none, c, ([] : List String))
+  let (benchId?, cmd, defaultScales, defaultRts) ← match cmdFlag? with
+    | some c => pure (none, c, ([] : List String), ([] : List String))
     | none =>
       match benchFlag? with
       | some bid =>
         match findBenchmark cfg (cfgLabelFor p) bid with
-        | .ok b    => pure (some b.id, b.command, b.scales)
+        | .ok b    => pure (some b.id, b.command, b.scales, b.runtimes)
         | .error e => IO.eprintln s!"error: {e}"; return 1
       | none =>
         match cfg.benchmarks.head? with
-        | some b => pure (some b.id, b.command, b.scales)
-        | none   => pure (none, "", ([] : List String))
+        | some b => pure (some b.id, b.command, b.scales, b.runtimes)
+        | none   => pure (none, "", ([] : List String), ([] : List String))
   let scales : List String := match p.flag? "scales" |>.map (·.as! String) with
     | some (s : String) => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | none              => defaultScales
-  let rawToks := splitArgv cmd
+  let rawToks0 := splitArgv cmd
+  if !hasValidExe rawToks0 then
+    IO.eprintln "error: scale requires --cmd <template with {input}> (or --bench) and --scales n1,n2,n3,... (at least 3)"
+    return 1
+  let chosenRt? := runtimeFlag?.orElse fun _ => defaultRts.head?
+  let (rawToks, resolvedRt?, _) ← match ← resolveRuntimeInTokens rawToks0 chosenRt? runtimeFlag?.isSome "scale" with
+    | .ok x    => pure x
+    | .error e => IO.eprintln s!"error: {e}"; return 1
   if !hasValidExe rawToks || !rawToks.any (·.contains "{input}") || scales.length < 3 then
     IO.eprintln "error: scale requires --cmd <template with {input}> (or --bench) and --scales n1,n2,n3,... (at least 3)"
     return 1
@@ -1009,10 +1356,10 @@ private def runScale (p : Parsed) : IO UInt32 := do
       ("quad_share_bps", diag.quadShareBps), ("observations", Json.arr obsJson)
     ]
     if let some bid := benchId? then fields := fields ++ [("benchmark_id", Json.str bid)]
+    if let some rt := resolvedRt? then fields := fields ++ [("runtime", Json.str rt)]
     IO.println <| (Json.mkObj fields).pretty
   else
-    let tag := match benchId? with | some bid => s!" [{bid}]" | none => ""
-    IO.println s!"Scaling Diagnosis{tag}: {diag.cls.toString}"
+    IO.println s!"Scaling Diagnosis{formatTargetTag benchId? resolvedRt?}: {diag.cls.toString}"
     for (n, t) in pts do IO.println s!"  N={n}: {fmtMs t.floor.toNat}"
   return 0
 
@@ -1030,6 +1377,7 @@ private def diagnoseCmd : Cmd := `[Cli|
   FLAGS:
     cmd : String;            "Command to execute and profile."
     bench : String;          "Benchmark id from melpomene.toml (default: first entry)."
+    runtime : String;        "Runtime executable or alias to substitute for {runtime}."
     input : String;          "Value to substitute for {input} in benchmark command."
     reps : Nat;              "Timing repetitions (default: warmup + 3; pass 1 for single-shot)."
     profile : String;        "Offline profile file (.folded, .json, .json.gz, or perf script)."
@@ -1048,11 +1396,13 @@ private def compareCmd : Cmd := `[Cli|
     base : String;               "Baseline git ref (default: HEAD; use WORKTREE for live tree)."
     cand : String;               "Candidate git ref (default: WORKTREE)."
     bench : String;              "Benchmark id from melpomene.toml (default: first entry)."
-    all;                         "Compare every [[benchmarks]] entry from melpomene.toml."
+    runtime : String;            "Single runtime executable or alias to compare (overrides runtimes matrix)."
+    all;                         "Compare every [[benchmarks]] x runtimes cell from melpomene.toml."
     cmd : String;                "Benchmark command to run in both git refs (overrides melpomene.toml)."
     input : String;              "Value to substitute for {input} in benchmark command."
     "no-build";                  "Skip build_cmd in git-ref comparison mode."
     "no-share-caches";           "Disable sharing/cloning .lake/packages and .venv into temp worktrees."
+    "no-verify";                 "Skip [[verify]] post-compare gates."
     "cmd-base" : String;         "Explicit baseline command (bypasses git-ref mode)."
     "cmd-cand" : String;         "Explicit candidate command (bypasses git-ref mode)."
     blocks : Nat;                "Maximum number of paired blocks."
@@ -1071,6 +1421,7 @@ private def probeCmd : Cmd := `[Cli|
     base : String;           "Baseline git ref (default: HEAD; use WORKTREE for live tree)."
     cand : String;           "Candidate git ref (default: WORKTREE)."
     bench : String;          "Benchmark id from melpomene.toml (default: first entry)."
+    runtime : String;        "Runtime executable or alias to substitute for {runtime}."
     cmd : String;            "Benchmark command to run in both git refs (overrides melpomene.toml)."
     input : String;          "Value to substitute for {input} in benchmark command."
     "no-build";              "Skip build_cmd in git-ref mode."
@@ -1104,6 +1455,7 @@ private def scaleCmd : Cmd := `[Cli|
   FLAGS:
     cmd : String;          "Command template containing {input}."
     bench : String;        "Benchmark id from melpomene.toml (default: first entry)."
+    runtime : String;      "Runtime executable or alias to substitute for {runtime}."
     scales : String;       "Comma-separated natural-number input sizes (at least 3)."
     format : OutputFormat; "Output format (text or json)."
     json;                  "Shorthand for --format json."

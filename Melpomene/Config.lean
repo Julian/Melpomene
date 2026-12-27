@@ -5,10 +5,45 @@ namespace Melpomene.Config
 open Lean Lake.Toml
 
 structure BenchmarkSpec where
-  id      : String
-  command : String
-  scales  : List String := []
+  id       : String
+  command  : String
+  scales   : List String := []
+  runtimes : List String := []
+  jit      : Option Bool := none
   deriving Repr, BEq
+
+structure VerifySpec where
+  name           : Option String := none
+  command        : String
+  timeoutSeconds : Option Nat := none
+  deriving Repr, BEq
+
+/-- True when a runtime name/path refers to a JIT runtime (e.g. `pypy3`, `graalpy`, `node`,
+    `java`, `luajit`, `julia`, `rpylean`), requiring a higher minimum block count (`≥ 32`)
+    to stabilize across-invocation JIT variance. -/
+def runtimeLooksLikeJit (rt : String) : Bool :=
+  let trimmed := rt.trimAscii.toString
+  let base := ((System.FilePath.mk trimmed).fileName.getD trimmed).toLower
+  let hasVerOrExact (pfx : String) : Bool :=
+    base == pfx ||
+    (base.startsWith pfx &&
+      match (base.drop pfx.length).front? with
+      | some c => c.isDigit || c == '.' || c == '-'
+      | none   => false)
+  base.startsWith "pypy" || base.startsWith "graalpy" || base.startsWith "jython" ||
+  base == "nodejs" || hasVerOrExact "node" || base == "bun" || base == "deno" ||
+  hasVerOrExact "java" || hasVerOrExact "luajit" || hasVerOrExact "julia" ||
+  base.startsWith "rpylean"
+
+def BenchmarkSpec.isJitFor (b : BenchmarkSpec) (rt? : Option String := none) : Bool :=
+  match b.jit with
+  | some j => j
+  | none   =>
+    match rt? with
+    | some rt => runtimeLooksLikeJit rt
+    | none    =>
+      let exe := (b.command.trimAsciiStart.toString.splitOn " ").headD ""
+      runtimeLooksLikeJit exe
 
 structure Config where
   language       : String := "unknown"
@@ -16,6 +51,7 @@ structure Config where
   shareCaches    : Bool := true
   ownedPrefixes  : List String := []
   benchmarks     : List BenchmarkSpec := []
+  verify         : List VerifySpec := []
   ropeBps        : Nat := 100
   regBps         : Nat := 200
   layoutFloorBps : Nat := 0
@@ -100,19 +136,74 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       for v in xs do
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
-        let some id := tblGet bt "id" >>= asStr?
+        let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
+        let id := rawId.trimAscii.toString
+        if id.isEmpty then
+          return .error s!"{fileName}: [[benchmarks]] entry 'id' must be non-empty"
+        if benches.any (·.id == id) then
+          return .error s!"{fileName}: duplicate [[benchmarks]] id '{id}'"
         let some cmd := tblGet bt "command" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry '{id}' missing string 'command'"
+        if cmd.trimAscii.toString.isEmpty then
+          return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'command' must be non-empty"
         let scales := (tblGet bt "scales").map asScaleList |>.getD []
-        benches := benches.push { id, command := cmd, scales }
+        let runtimes ← match tblGet bt "runtimes" with
+          | none => pure ([] : List String)
+          | some (.array _ rxs) =>
+            let mut rts : Array String := Array.mkEmpty rxs.size
+            for rv in rxs do
+              let some rs := asStr? rv
+                | return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'runtimes' elements must be strings"
+              let trimmed := rs.trimAscii.toString
+              if trimmed.isEmpty then
+                return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'runtimes' cannot contain empty strings"
+              if rts.any (· == trimmed) then
+                return .error s!"{fileName}: [[benchmarks]] entry '{id}' has duplicate runtime '{trimmed}'"
+              rts := rts.push trimmed
+            pure rts.toList
+          | some _ =>
+            return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'runtimes' must be an array of strings"
+        if !runtimes.isEmpty && !cmd.contains "{runtime}" then
+          return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'runtimes' but 'command' does not contain '\{runtime}'"
+        let jit ← match tblGet bt "jit" with
+          | none                => pure none
+          | some (.boolean _ b) => pure (some b)
+          | some _              => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'jit' must be a boolean"
+        benches := benches.push { id, command := cmd, scales, runtimes, jit }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
+    let mut verifies : Array VerifySpec := #[]
+    match tblGet t "verify" with
+    | none => pure ()
+    | some (.array _ vxs) =>
+      for vv in vxs do
+        let some vt := asTable? vv
+          | return .error s!"{fileName}: each [[verify]] entry must be a table"
+        let some vcmd := tblGet vt "command" >>= asStr?
+          | return .error s!"{fileName}: [[verify]] entry missing string 'command'"
+        if vcmd.trimAscii.toString.isEmpty then
+          return .error s!"{fileName}: [[verify]] entry 'command' must be non-empty"
+        if vcmd.contains "{input}" then
+          return .error s!"{fileName}: [[verify]] entry 'command' cannot contain '\{input}'"
+        let vname ← match tblGet vt "name" with
+          | none => pure none
+          | some (.string _ s) => pure (if s.trimAscii.toString.isEmpty then none else some s.trimAscii.toString)
+          | some _ => return .error s!"{fileName}: [[verify]] entry 'name' must be a string"
+        let timeoutSeconds ← match tblGet vt "timeout_seconds" with
+          | none => pure none
+          | some (.integer _ n) =>
+            if n > 0 then pure (some n.toNat)
+            else return .error s!"{fileName}: [[verify]] entry 'timeout_seconds' must be a positive integer"
+          | some _ => return .error s!"{fileName}: [[verify]] entry 'timeout_seconds' must be a positive integer"
+        verifies := verifies.push { name := vname, command := vcmd, timeoutSeconds }
+    | some _ => return .error s!"{fileName}: 'verify' must be an array of tables"
     return .ok {
       language := defaultLang
       buildCmd
       shareCaches
       ownedPrefixes := owned
       benchmarks := benches.toList
+      verify := verifies.toList
       ropeBps, regBps, layoutFloorBps := floorBps, maxMemRegBps := maxMemBps, blocks
     }
 

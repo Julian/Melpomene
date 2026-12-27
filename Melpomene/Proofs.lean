@@ -383,29 +383,60 @@ theorem aggregateSuiteVerdict_parity_fail_closed (vs : List Verdict) (h : .parit
   unfold aggregateSuiteVerdict
   simp [hNe, hAny]
 
+theorem aggregateSuiteVerdict_verifyFailed_blocks_win (vs : List Verdict) (g : String)
+    (h : .verifyFailed g ∈ vs) :
+    aggregateSuiteVerdict vs = .parityMismatch ∨ ∃ g', aggregateSuiteVerdict vs = .verifyFailed g' := by
+  have hNe : vs.isEmpty = false := by cases vs with | nil => cases h | cons _ _ => rfl
+  unfold aggregateSuiteVerdict
+  by_cases hPar : vs.any (· == .parityMismatch) = true
+  · exact Or.inl (by simp [hNe, hPar])
+  · simp only [hNe, Bool.false_eq_true, ↓reduceIte, hPar]
+    split
+    · rename_i g' _; exact Or.inr ⟨g', rfl⟩
+    · rename_i hNotVf
+      exfalso
+      cases hF : vs.find? (fun v => match v with | .verifyFailed _ => true | _ => false) with
+      | none =>
+        have hBad := List.find?_eq_none.mp hF (.verifyFailed g) h
+        simp at hBad
+      | some w =>
+        have hBad := List.find?_some hF
+        cases w with
+        | verifyFailed g' => exact hNotVf g' hF
+        | _ => simp at hBad
+
 theorem aggregateSuiteVerdict_regression_blocks_win (vs : List Verdict) (h : .regression ∈ vs) :
-    aggregateSuiteVerdict vs = .regression ∨ aggregateSuiteVerdict vs = .parityMismatch := by
+    aggregateSuiteVerdict vs = .regression ∨
+    aggregateSuiteVerdict vs = .parityMismatch ∨
+    ∃ g, aggregateSuiteVerdict vs = .verifyFailed g := by
   have hNe : vs.isEmpty = false := by cases vs with | nil => cases h | cons _ _ => rfl
   have hReg : vs.any (· == .regression) = true :=
     List.any_eq_true.mpr ⟨.regression, h, rfl⟩
   unfold aggregateSuiteVerdict
   by_cases hPar : vs.any (· == .parityMismatch) = true
-  · exact Or.inr (by simp [hNe, hPar])
-  · exact Or.inl (by simp [hNe, hPar, hReg])
+  · exact Or.inr (Or.inl (by simp [hNe, hPar]))
+  · simp only [hNe, Bool.false_eq_true, ↓reduceIte, hPar]
+    split
+    · rename_i g _; exact Or.inr (Or.inr ⟨g, rfl⟩)
+    · exact Or.inl (by simp [hReg])
 
 theorem aggregateSuiteVerdict_memRegression_blocks_win (vs : List Verdict) (bps : Int)
     (h : .memRegression bps ∈ vs) :
     aggregateSuiteVerdict vs = .parityMismatch ∨
+    (∃ g, aggregateSuiteVerdict vs = .verifyFailed g) ∨
     aggregateSuiteVerdict vs = .regression ∨
     ∃ m, aggregateSuiteVerdict vs = .memRegression m ∧ bps ≤ m := by
   have hNe : vs.isEmpty = false := by cases vs with | nil => cases h | cons _ _ => rfl
   unfold aggregateSuiteVerdict
   by_cases hPar : vs.any (· == .parityMismatch) = true
   · exact Or.inl (by simp [hNe, hPar])
-  · by_cases hReg : vs.any (· == .regression) = true
-    · exact Or.inr (Or.inl (by simp [hNe, hPar, hReg]))
-    · rcases maxMemRegression?_mem_acc vs none bps h with ⟨m, hm, hle⟩
-      exact Or.inr (Or.inr ⟨m, by simp [hNe, hPar, hReg, hm], hle⟩)
+  · simp only [hNe, Bool.false_eq_true, ↓reduceIte, hPar]
+    split
+    · rename_i g _; exact Or.inr (Or.inl ⟨g, rfl⟩)
+    · by_cases hReg : vs.any (· == .regression) = true
+      · exact Or.inr (Or.inr (Or.inl (by simp [hReg])))
+      · rcases maxMemRegression?_mem_acc vs none bps h with ⟨m, hm, hle⟩
+        exact Or.inr (Or.inr (Or.inr ⟨m, by simp [hReg, hm], hle⟩))
 
 theorem aggregateSuiteVerdict_fail_closed_exitCode (vs : List Verdict) (v : Verdict)
     (hv : v ∈ vs) (hNz : v.exitCode ≠ 0) :
@@ -415,10 +446,12 @@ theorem aggregateSuiteVerdict_fail_closed_exitCode (vs : List Verdict) (v : Verd
     exact absurd rfl hNz
   | parityMismatch =>
     rw [aggregateSuiteVerdict_parity_fail_closed vs hv]; decide
+  | verifyFailed g =>
+    rcases aggregateSuiteVerdict_verifyFailed_blocks_win vs g hv with h | ⟨g', h⟩ <;> (rw [h]; simp [Verdict.exitCode])
   | regression =>
-    rcases aggregateSuiteVerdict_regression_blocks_win vs hv with h | h <;> (rw [h]; decide)
+    rcases aggregateSuiteVerdict_regression_blocks_win vs hv with h | h | ⟨g, h⟩ <;> (rw [h]; simp [Verdict.exitCode])
   | memRegression bps =>
-    rcases aggregateSuiteVerdict_memRegression_blocks_win vs bps hv with h | h | ⟨m, h, _⟩ <;> (rw [h]; simp [Verdict.exitCode])
+    rcases aggregateSuiteVerdict_memRegression_blocks_win vs bps hv with h | ⟨g, h⟩ | h | ⟨m, h, _⟩ <;> (rw [h]; simp [Verdict.exitCode])
 
 theorem aggregateSuiteVerdict_dominantWin_sound (vs : List Verdict)
     (h : aggregateSuiteVerdict vs = .dominantWin) :
@@ -430,49 +463,76 @@ theorem aggregateSuiteVerdict_dominantWin_sound (vs : List Verdict)
   by_cases hPar : vs.any (· == .parityMismatch) = true
   · simp [hPar] at h
   simp only [hPar, Bool.false_eq_true, ↓reduceIte] at h
-  by_cases hReg : vs.any (· == .regression) = true
-  · simp [hReg] at h
-  simp only [hReg, Bool.false_eq_true, ↓reduceIte] at h
-  cases hMem : maxMemRegression? vs with
-  | some bps => rw [hMem] at h; cases h
-  | none =>
-    rw [hMem] at h; dsimp only at h
-    split at h
-    · cases h
-    · rename_i hNotInc
-      have hInc : vs.find? (fun v => match v with | .inconclusive _ => true | _ => false) = none := by
-        cases hF : vs.find? (fun v => match v with | .inconclusive _ => true | _ => false) with
-        | none => rfl
-        | some w =>
-          have hBad := List.find?_some hF
-          cases w with
-          | inconclusive r => exact absurd hF (hNotInc r)
-          | _ => simp at hBad
-      by_cases hDom : vs.any (· == .dominantWin) = true
-      · have hDomMem : .dominantWin ∈ vs := by
-          rcases List.any_eq_true.mp hDom with ⟨w, hwMem, hwEq⟩
-          cases w with
-          | dominantWin => exact hwMem
-          | _ => cases hwEq
-        refine ⟨hDomMem, fun v hv => ?_⟩
-        cases v with
-        | dominantWin => exact Or.inl rfl
-        | provisionalWin => exact Or.inr (Or.inl rfl)
-        | equivalent => exact Or.inr (Or.inr rfl)
-        | parityMismatch =>
-          have : vs.any (· == .parityMismatch) = true := List.any_eq_true.mpr ⟨.parityMismatch, hv, rfl⟩
-          exact absurd this hPar
-        | regression =>
-          have : vs.any (· == .regression) = true := List.any_eq_true.mpr ⟨.regression, hv, rfl⟩
-          exact absurd this hReg
-        | memRegression bps =>
-          rcases maxMemRegression?_mem_acc vs none bps hv with ⟨m, hm, _⟩
-          rw [hMem] at hm; cases hm
-        | inconclusive r =>
-          have hNone := List.find?_eq_none.mp hInc (.inconclusive r) hv
-          simp at hNone
-      · simp only [hDom, Bool.false_eq_true, ↓reduceIte] at h
-        by_cases hProv : vs.any (· == .provisionalWin) = true <;> simp [hProv] at h
+  split at h
+  · cases h
+  · rename_i hNotVf
+    have hVfNone : vs.find? (fun v => match v with | .verifyFailed _ => true | _ => false) = none := by
+      cases hF : vs.find? (fun v => match v with | .verifyFailed _ => true | _ => false) with
+      | none => rfl
+      | some w =>
+        have hBad := List.find?_some hF
+        cases w with
+        | verifyFailed g => exact absurd hF (hNotVf g)
+        | _ => simp at hBad
+    by_cases hReg : vs.any (· == .regression) = true
+    · simp [hReg] at h
+    simp only [hReg, Bool.false_eq_true, ↓reduceIte] at h
+    cases hMem : maxMemRegression? vs with
+    | some bps => rw [hMem] at h; cases h
+    | none =>
+      rw [hMem] at h; dsimp only at h
+      split at h
+      · cases h
+      · rename_i hNotInc
+        have hInc : vs.find? (fun v => match v with | .inconclusive _ => true | _ => false) = none := by
+          cases hF : vs.find? (fun v => match v with | .inconclusive _ => true | _ => false) with
+          | none => rfl
+          | some w =>
+            have hBad := List.find?_some hF
+            cases w with
+            | inconclusive r => exact absurd hF (hNotInc r)
+            | _ => simp at hBad
+        by_cases hDom : vs.any (· == .dominantWin) = true
+        · have hDomMem : .dominantWin ∈ vs := by
+            rcases List.any_eq_true.mp hDom with ⟨w, hwMem, hwEq⟩
+            cases w with
+            | dominantWin => exact hwMem
+            | _ => cases hwEq
+          refine ⟨hDomMem, fun v hv => ?_⟩
+          cases v with
+          | dominantWin => exact Or.inl rfl
+          | provisionalWin => exact Or.inr (Or.inl rfl)
+          | equivalent => exact Or.inr (Or.inr rfl)
+          | parityMismatch =>
+            have : vs.any (· == .parityMismatch) = true := List.any_eq_true.mpr ⟨.parityMismatch, hv, rfl⟩
+            exact absurd this hPar
+          | verifyFailed g =>
+            have hNone := List.find?_eq_none.mp hVfNone (.verifyFailed g) hv
+            simp at hNone
+          | regression =>
+            have : vs.any (· == .regression) = true := List.any_eq_true.mpr ⟨.regression, hv, rfl⟩
+            exact absurd this hReg
+          | memRegression bps =>
+            rcases maxMemRegression?_mem_acc vs none bps hv with ⟨m, hm, _⟩
+            rw [hMem] at hm; cases hm
+          | inconclusive r =>
+            have hNone := List.find?_eq_none.mp hInc (.inconclusive r) hv
+            simp at hNone
+        · simp only [hDom, Bool.false_eq_true, ↓reduceIte] at h
+          by_cases hProv : vs.any (· == .provisionalWin) = true <;> simp [hProv] at h
+
+theorem applyVerifyGate_pass_preserves (v : Verdict) :
+    applyVerifyGate v none = v := rfl
+
+theorem applyVerifyGate_fail_blocks_win (v : Verdict) (gate : String) :
+    (applyVerifyGate v (some gate) = .parityMismatch ∨ applyVerifyGate v (some gate) = .verifyFailed gate) ∧
+    (applyVerifyGate v (some gate)).exitCode ≠ 0 := by
+  cases v <;> simp [applyVerifyGate, Verdict.exitCode]
+
+theorem effectiveBlockParams_sound (uMax minWin : Nat) (isJit : Bool) :
+    let (u, m) := effectiveBlockParams uMax minWin isJit
+    4 ≤ u ∧ uMax ≤ u ∧ minWin ≤ m ∧ m ≤ u ∧ (isJit = true → 32 ≤ m) := by
+  cases isJit <;> simp [effectiveBlockParams] <;> omega
 
 /-! ### 2. Owned-Code Attribution Conservation, Amdahl Ceilings & McKenney Diffs -/
 
@@ -1105,10 +1165,14 @@ run_cmd do
     ``rejectLowerTailExact_conservative_vs_studentT,
     ``aggregateSuiteVerdict_singleton,
     ``aggregateSuiteVerdict_parity_fail_closed,
+    ``aggregateSuiteVerdict_verifyFailed_blocks_win,
     ``aggregateSuiteVerdict_regression_blocks_win,
     ``aggregateSuiteVerdict_memRegression_blocks_win,
     ``aggregateSuiteVerdict_fail_closed_exitCode,
     ``aggregateSuiteVerdict_dominantWin_sound,
+    ``applyVerifyGate_pass_preserves,
+    ``applyVerifyGate_fail_blocks_win,
+    ``effectiveBlockParams_sound,
     ``deepestOwnedAncestor_is_owned,
     ``aggregateCctArr_eq_spec,
     ``computeOwnedAttribution_exact_conservation,

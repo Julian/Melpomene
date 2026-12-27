@@ -54,14 +54,17 @@ def ExecResult.succeeded (r : ExecResult) : Bool :=
   r.spawnErrno == 0 && !r.timedOut && r.exitCode == 0
 
 def ExecResult.errSummary (r : ExecResult) : String :=
+  let clip (s : String) (cap : Nat) : String :=
+    if s.length <= cap then s
+    else "...\n" ++ (s.drop (s.length - cap)).toString
+  let e := r.stderr.trimAscii.toString
+  let o := r.stdout.trimAscii.toString
   let out :=
-    let e := r.stderr.trimAscii.toString
-    if !e.isEmpty then e else r.stdout.trimAscii.toString
-  let clipped :=
-    if out.length <= 2000 then out
-    else "...\n" ++ (out.drop (out.length - 2000)).toString
+    if !e.isEmpty && !o.isEmpty then s!"{clip e 1000}\n[stdout]\n{clip o 1000}"
+    else if !e.isEmpty then clip e 2000
+    else clip o 2000
   let metaStr := s!"exit={r.exitCode}, errno={r.spawnErrno}, timedOut={r.timedOut}"
-  if clipped.isEmpty then s!"({metaStr})" else s!"({metaStr}): {clipped}"
+  if out.isEmpty then s!"({metaStr})" else s!"({metaStr}): {out}"
 
 private def decodeWire (w : ExecWire) : ExecResult :=
   let gi (i : Nat) : Int := w.ints[i]?.getD 0

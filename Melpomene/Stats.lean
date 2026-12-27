@@ -26,6 +26,7 @@ inductive Verdict where
   | inconclusive (reason : String)
   | parityMismatch
   | memRegression (deltaBps : Int)
+  | verifyFailed (gate : String)
   deriving Repr, BEq
 
 def Verdict.name : Verdict → String
@@ -36,12 +37,14 @@ def Verdict.name : Verdict → String
   | .inconclusive _  => "INCONCLUSIVE"
   | .parityMismatch  => "PARITY_MISMATCH"
   | .memRegression _ => "MEMORY_REGRESSION"
+  | .verifyFailed _  => "VERIFY_FAILED"
 
 def Verdict.exitCode : Verdict → UInt32
   | .dominantWin | .provisionalWin | .equivalent | .inconclusive _ => 0
   | .regression      => 3
   | .memRegression _ => 4
   | .parityMismatch  => 5
+  | .verifyFailed _  => 6
 
 def sumRat (xs : List Rat) : Rat := xs.foldl (· + ·) 0
 
@@ -343,20 +346,41 @@ def maxMemRegression? (vs : List Verdict) (acc : Option Int := none) : Option In
       | some cur => some (max cur bps)
     | _ => a) acc
 
-/-- Fail-closed suite verdict aggregation across multiple benchmarks:
-    `PARITY_MISMATCH > REGRESSION > MEMORY_REGRESSION > INCONCLUSIVE > DOMINANT_WIN > PROVISIONAL_WIN > EQUIVALENT`. -/
+/-- Fail-closed suite verdict aggregation across multiple benchmarks/runtimes:
+    `PARITY_MISMATCH > VERIFY_FAILED > REGRESSION > MEMORY_REGRESSION > INCONCLUSIVE > DOMINANT_WIN > PROVISIONAL_WIN > EQUIVALENT`. -/
 def aggregateSuiteVerdict (vs : List Verdict) : Verdict :=
   if vs.isEmpty then .inconclusive "empty_suite"
   else if vs.any (· == .parityMismatch) then .parityMismatch
-  else if vs.any (· == .regression) then .regression
-  else match maxMemRegression? vs with
-    | some maxBps => .memRegression maxBps
-    | none =>
-      match vs.find? (fun v => match v with | .inconclusive _ => true | _ => false) with
-      | some (.inconclusive r) => .inconclusive r
-      | _ =>
-        if vs.any (· == .dominantWin) then .dominantWin
-        else if vs.any (· == .provisionalWin) then .provisionalWin
-        else .equivalent
+  else match vs.find? (fun v => match v with | .verifyFailed _ => true | _ => false) with
+    | some (.verifyFailed g) => .verifyFailed g
+    | _ =>
+      if vs.any (· == .regression) then .regression
+      else match maxMemRegression? vs with
+        | some maxBps => .memRegression maxBps
+        | none =>
+          match vs.find? (fun v => match v with | .inconclusive _ => true | _ => false) with
+          | some (.inconclusive r) => .inconclusive r
+          | _ =>
+            if vs.any (· == .dominantWin) then .dominantWin
+            else if vs.any (· == .provisionalWin) then .provisionalWin
+            else .equivalent
+
+/-- Apply post-compare `[[verify]]` gate outcome to a performance verdict.
+    Any failed gate overrides wins/equivalence/inconclusive to `.verifyFailed` while keeping
+    `.parityMismatch` as the highest-priority correctness failure. -/
+def applyVerifyGate (perfVerdict : Verdict) (failedGate? : Option String) : Verdict :=
+  match failedGate? with
+  | none => perfVerdict
+  | some gate =>
+    match perfVerdict with
+    | .parityMismatch => .parityMismatch
+    | _               => .verifyFailed gate
+
+/-- Effective `(uMax, minWin)` block budget for a comparison cell: enforces `uMax ≥ max 4 minWin`
+    and raises `minWin` (and `uMax`) to at least `32` for JIT runtimes (e.g. PyPy). -/
+def effectiveBlockParams (uMax minWin : Nat) (isJit : Bool) : Nat × Nat :=
+  let minWin' := if isJit then max 32 minWin else minWin
+  let uMax' := max 4 (max uMax minWin')
+  (uMax', minWin')
 
 end Melpomene.Stats

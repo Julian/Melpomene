@@ -4,6 +4,7 @@ import Melpomene.Stats
 import Melpomene.Profile
 import Melpomene.Scaling
 import Melpomene.Git
+import Melpomene.Cli
 
 open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git
 
@@ -21,9 +22,13 @@ private def testExec : IO Unit := do
   let argv := expandArgv "./bin --file {input} --ok" "path with spaces.json"
   check "expandArgv preserves spaces in {input}" (argv == #["./bin", "--file", "path with spaces.json", "--ok"])
 
-  -- errSummary falls back to stdout when stderr is empty (e.g. lake build errors)
+  -- errSummary falls back to stdout when stderr is empty and keeps both when both are non-empty
   let rStdoutFail ← execTimed #["/bin/sh", "-c", "echo build_err_on_stdout; exit 1"]
-  check "errSummary falls back to stdout when stderr is empty" (rStdoutFail.errSummary.contains "build_err_on_stdout")
+  let rBothFail ← execTimed #["/bin/sh", "-c", "echo warn_on_stderr >&2; echo FAILED_test_case; exit 1"]
+  check "errSummary preserves stdout alone and preserves both stderr + stdout when both are non-empty"
+    (rStdoutFail.errSummary.contains "build_err_on_stdout" &&
+     rBothFail.errSummary.contains "warn_on_stderr" &&
+     rBothFail.errSummary.contains "FAILED_test_case")
 
   -- Lossy UTF-8 decoding + exact binary stdoutBytes preservation
   let rBin ← execTimed #["/usr/bin/printf", "ok\\000\\377end"]
@@ -211,6 +216,70 @@ private def testConfig : IO Unit := do
   | .error _ => check "non-boolean share_caches returns parse error" true
   | .ok _    => throw <| IO.userError "expected share_caches type error"
 
+  -- runtimes, jit, and [[verify]] parsing & validation
+  let rtToml :=
+    "[[benchmarks]]\n" ++
+    "id = \"suite\"\n" ++
+    "command = \"{runtime} bench.py --n {input}\"\n" ++
+    "scales = [10, 20]\n" ++
+    "runtimes = [\".venv/bin/python\", \"pypy3.12\"]\n" ++
+    "jit = true\n" ++
+    "[[verify]]\n" ++
+    "name = \"pytest\"\n" ++
+    "command = \"{runtime} -m pytest -q\"\n" ++
+    "timeout_seconds = 60\n" ++
+    "[[verify]]\n" ++
+    "command = \"pyright\"\n"
+  match ← parseTomlString rtToml with
+  | .ok cfg =>
+    let b? := cfg.benchmarks.head?
+    check "parseTomlString parses runtimes, jit, and [[verify]] (with {runtime} and timeout_seconds)" (
+      b?.map (·.runtimes) == some [".venv/bin/python", "pypy3.12"] &&
+      b?.bind (·.jit) == some true &&
+      cfg.verify == [{ name := some "pytest", command := "{runtime} -m pytest -q", timeoutSeconds := some 60 },
+                     { name := none, command := "pyright", timeoutSeconds := none }])
+  | .error e => throw <| IO.userError s!"runtimes/verify parse failed: {e}"
+  let badRuntimes := [
+    "[[benchmarks]]\nid = \"   \"\ncommand = \"./run\"\n",
+    "[[benchmarks]]\nid = \"dup\"\ncommand = \"./run\"\n[[benchmarks]]\nid = \"dup\"\ncommand = \"./run2\"\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"   \"\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"./run\"\nruntimes = [\"python3\"]\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"{runtime} run.py\"\nruntimes = [\"\"]\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"{runtime} run.py\"\nruntimes = [\"python3\", \"python3\"]\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"{runtime} run.py\"\nruntimes = [123]\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"{runtime} run.py\"\nruntimes = \"python3\"\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"./run\"\njit = \"yes\"\n",
+    "verify = \"pytest\"\n",
+    "[[verify]]\nname = \"missing_cmd\"\n",
+    "[[verify]]\ncommand = \"   \"\n",
+    "[[verify]]\ncommand = \"pytest {input}\"\n",
+    "[[verify]]\ncommand = \"pytest\"\ntimeout_seconds = 0\n",
+    "[[verify]]\ncommand = \"pytest\"\ntimeout_seconds = \"60\"\n",
+    "[[verify]]\nname = 42\ncommand = \"pytest\"\n"
+  ]
+  let mut badAllRejected := true
+  for t in badRuntimes do
+    match ← parseTomlString t with
+    | .error _ => pure ()
+    | .ok _    => badAllRejected := false
+  check "parseTomlString rejects malformed/duplicate benchmarks, runtimes, jit, and [[verify]] configs" badAllRejected
+
+  -- runtimeLooksLikeJit & BenchmarkSpec.isJitFor
+  let bAuto : BenchmarkSpec := { id := "a", command := "{runtime} bench.py" }
+  let bForceTrue : BenchmarkSpec := { id := "t", command := "{runtime} bench.py", jit := some true }
+  let bForceFalse : BenchmarkSpec := { id := "f", command := "{runtime} bench.py", jit := some false }
+  let bDirectPyPy : BenchmarkSpec := { id := "p", command := "/opt/pypy/bin/pypy3 bench.py" }
+  check "runtimeLooksLikeJit and BenchmarkSpec.isJitFor classify JIT runtimes (trimmed, versioned) and respect overrides" (
+    runtimeLooksLikeJit " pypy3.12 " && runtimeLooksLikeJit "/opt/bin/pypy3" &&
+    runtimeLooksLikeJit "graalpy" && runtimeLooksLikeJit "node" && runtimeLooksLikeJit "nodejs" &&
+    runtimeLooksLikeJit "node20" && runtimeLooksLikeJit "java" && runtimeLooksLikeJit "java21" &&
+    runtimeLooksLikeJit "luajit" && runtimeLooksLikeJit "julia-1.11" && runtimeLooksLikeJit "rpylean" &&
+    !runtimeLooksLikeJit "javac" && !runtimeLooksLikeJit "python3" && !runtimeLooksLikeJit ".venv/bin/python" &&
+    !runtimeLooksLikeJit "cpython3.15" && !runtimeLooksLikeJit "./bench" &&
+    bAuto.isJitFor (some " pypy3 ") && !bAuto.isJitFor (some "python3.15") &&
+    bForceTrue.isJitFor (some "python3.15") && !bForceFalse.isJitFor (some "pypy3") &&
+    bDirectPyPy.isJitFor none && !bAuto.isJitFor none)
+
 /-- Exact closed-form upper-tail CDF for Student-t with `df = 3`:
     `P(T_3 >= t) = 0.5 - ((t/√3)/(1 + t²/3) + atan(t/√3)) / π`. -/
 private def exactDf3UpperPVal (t : Float) : Float :=
@@ -266,8 +335,11 @@ private def testStats : IO Unit := do
   -- Fail-closed suite verdict aggregation & batchK FWER tightening
   check "aggregateSuiteVerdict empty suite -> inconclusive"
     (aggregateSuiteVerdict [] == .inconclusive "empty_suite")
-  check "aggregateSuiteVerdict parity > regression > memRegression > inconclusive > win > equiv" (
-    aggregateSuiteVerdict [.dominantWin, .regression, .parityMismatch] == .parityMismatch &&
+  check "aggregateSuiteVerdict parity > verifyFailed > regression > memRegression > inconclusive > win > equiv" (
+    (Verdict.verifyFailed "pytest").name == "VERIFY_FAILED" &&
+    (Verdict.verifyFailed "pytest").exitCode == 6 &&
+    aggregateSuiteVerdict [.dominantWin, .verifyFailed "pytest", .parityMismatch] == .parityMismatch &&
+    aggregateSuiteVerdict [.dominantWin, .regression, .verifyFailed "pytest"] == .verifyFailed "pytest" &&
     aggregateSuiteVerdict [.dominantWin, .memRegression 3000, .regression] == .regression &&
     aggregateSuiteVerdict [.inconclusive "drift", .memRegression 3000] == .memRegression 3000 &&
     aggregateSuiteVerdict [.dominantWin, .memRegression 2600, .memRegression 4100] == .memRegression 4100 &&
@@ -278,6 +350,22 @@ private def testStats : IO Unit := do
     aggregateSuiteVerdict [.equivalent, .dominantWin, .provisionalWin] == .dominantWin &&
     aggregateSuiteVerdict [.equivalent, .provisionalWin] == .provisionalWin &&
     aggregateSuiteVerdict [.equivalent, .equivalent] == .equivalent)
+  check "applyVerifyGate preserves verdict on pass and blocks wins on failure (while parityMismatch dominates)" (
+    applyVerifyGate .dominantWin none == .dominantWin &&
+    applyVerifyGate .equivalent none == .equivalent &&
+    applyVerifyGate .dominantWin (some "pytest") == .verifyFailed "pytest" &&
+    applyVerifyGate .provisionalWin (some "pytest") == .verifyFailed "pytest" &&
+    applyVerifyGate .equivalent (some "pytest") == .verifyFailed "pytest" &&
+    applyVerifyGate (.inconclusive "drift") (some "pytest") == .verifyFailed "pytest" &&
+    applyVerifyGate .regression (some "pytest") == .verifyFailed "pytest" &&
+    applyVerifyGate (.memRegression 3000) (some "pytest") == .verifyFailed "pytest" &&
+    applyVerifyGate .parityMismatch (some "pytest") == .parityMismatch)
+  check "effectiveBlockParams enforces uMax >= max 4 minWin and raises JIT floor to 32" (
+    effectiveBlockParams 16 8 false == (16, 8) &&
+    effectiveBlockParams 2 2 false == (4, 2) &&
+    effectiveBlockParams 8 16 false == (16, 16) &&
+    effectiveBlockParams 16 8 true == (32, 32) &&
+    effectiveBlockParams 64 48 true == (64, 48))
   let p1 := buildLookPlan 16 8 (batchK := PosNat.one)
   let p2 := buildLookPlan 16 8 (batchK := ⟨2, by omega⟩)
   check "buildLookPlan batchK > 1 halves alphaWin while preserving alphaReg" (
@@ -951,6 +1039,78 @@ private def testGit : IO Unit := do
       (badRef.toOption.isNone && flagRef.toOption.isNone && blobRef.toOption.isNone &&
        missingSub.toOption.isNone && (← countWorktrees) == 1)
 
+private def testCli : IO Unit := do
+  -- resolveRuntimeExe: relative paths preserved, bad absolute/empty/missing rejected, cpython alias works
+  let relRes ← Melpomene.Cli.resolveRuntimeExe ".venv/bin/python"
+  let badAbs ← Melpomene.Cli.resolveRuntimeExe "/nonexistent_mel_py_999"
+  let emptyRt ← Melpomene.Cli.resolveRuntimeExe "   "
+  let missingRt ← Melpomene.Cli.resolveRuntimeExe "no_such_mel_rt_999"
+  check "resolveRuntimeExe preserves relative paths and rejects empty/missing/non-executable runtimes" (
+    relRes.toOption == some ".venv/bin/python" &&
+    badAbs.toOption.isNone && emptyRt.toOption.isNone && missingRt.toOption.isNone)
+  if (← findInPath "python3").isSome then
+    let cpyRes ← Melpomene.Cli.resolveRuntimeExe "cpython"
+    check "resolveRuntimeExe maps bare 'cpython' alias to python3/python" cpyRes.toOption.isSome
+
+    -- End-to-end mixed-language (Cargo.toml + pyproject.toml) detached-worktree verify isolation,
+    -- {runtime} expansion in [[verify]], trimmed --runtime, VERIFY_FAILED exit 6, and --no-verify
+    IO.FS.withTempDir fun rawDir => do
+      let repoDir := (← IO.FS.realPath rawDir).toString
+      let runGit (args : Array String) : IO String := do
+        let r ← execTimed (#["git"] ++ args) repoDir 15000
+        if !r.succeeded then throw <| IO.userError s!"git {args} failed: {r.errSummary}"
+        return r.stdout.trimAscii.toString
+      let _ ← runGit #["init", "--template="]
+      let _ ← runGit #["config", "user.email", "test@mel.local"]
+      let _ ← runGit #["config", "user.name", "Mel Test"]
+      let _ ← runGit #["config", "commit.gpgsign", "false"]
+      let _ ← runGit #["config", "core.hooksPath", "/dev/null"]
+      IO.FS.writeFile ⟨s!"{repoDir}/Cargo.toml"⟩ "[package]\nname = \"mixed\"\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/pyproject.toml"⟩ "[project]\nname = \"mixed\"\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/mymod.py"⟩ "VAL = 'v1'\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/melpomene.toml"⟩ (
+        "build_cmd = false\n" ++
+        "[objectives]\n" ++
+        "rope_percent = 500\n" ++
+        "max_regression_percent = 500\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"py\"\n" ++
+        "command = \"{runtime} -c 'import mymod; print(len(mymod.VAL))'\"\n" ++
+        "runtimes = [\"cpython\", \"python3\"]\n" ++
+        "[[verify]]\n" ++
+        "name = \"check_v2\"\n" ++
+        "command = \"{runtime} -c 'import mymod; assert mymod.VAL == \\\"v2\\\"'\"\n" ++
+        "timeout_seconds = 30\n")
+      let _ ← runGit #["add", "."]
+      let _ ← runGit #["commit", "-m", "v1"]
+      let sha1 ← runGit #["rev-parse", "HEAD"]
+      IO.FS.writeFile ⟨s!"{repoDir}/mymod.py"⟩ "VAL = 'v2'\n"
+      let _ ← runGit #["add", "mymod.py"]
+      let _ ← runGit #["commit", "-m", "v2"]
+      let sha2 ← runGit #["rev-parse", "HEAD"]
+      -- Dirty live working tree (same output length, wrong value) so any PYTHONPATH leak fails verify
+      IO.FS.writeFile ⟨s!"{repoDir}/mymod.py"⟩ "VAL = 'v3'\n"
+      let cfgPath := s!"{repoDir}/melpomene.toml"
+      let rcDetached ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base", sha1, "--cand", sha2,
+        "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      let rcFailVerify ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
+        "--runtime", " python3 ", "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      let rcNoVerify ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
+        "--runtime", " python3 ", "--blocks", "4", "--min-win-blocks", "4", "--no-verify", "--json"
+      ]
+      let rcBadPlaceholder ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--cmd", "/bin/echo hi", "--runtime", "no_such_rt_999"
+      ]
+      let wtOut ← runGit #["worktree", "list", "--porcelain"]
+      let wtCount := (wtOut.splitOn "\n").filter (·.startsWith "worktree ") |>.length
+      check "CLI compare isolates detached mixed-repo [[verify]] PYTHONPATH, expands {runtime}, and exits 6 on VERIFY_FAILED"
+        (rcDetached == 0 && rcFailVerify == 6 && rcNoVerify == 0 && rcBadPlaceholder == 1 && wtCount == 1)
+
 def main : IO Unit := do
   testExec
   testConfig
@@ -958,4 +1118,5 @@ def main : IO Unit := do
   testProfile
   testScaling
   testGit
+  testCli
   IO.println "\nALL TESTS PASSED!"
