@@ -150,6 +150,32 @@ private def testStats : IO Unit := do
   check "50% skewed speedup -> DOMINANT_WIN" ((compareSamples b32 fastSkew 100 200 300 32).verdict == .dominantWin)
   check "50% skewed regression -> REGRESSION" ((compareSamples b32 slowSkew 100 200 300 32).verdict == .regression)
 
+  -- Fail-closed suite verdict aggregation & batchK FWER tightening
+  check "aggregateSuiteVerdict empty suite -> inconclusive"
+    (aggregateSuiteVerdict [] == .inconclusive "empty_suite")
+  check "aggregateSuiteVerdict parity > regression > memRegression > inconclusive > win > equiv" (
+    aggregateSuiteVerdict [.dominantWin, .regression, .parityMismatch] == .parityMismatch &&
+    aggregateSuiteVerdict [.dominantWin, .memRegression 3000, .regression] == .regression &&
+    aggregateSuiteVerdict [.inconclusive "drift", .memRegression 3000] == .memRegression 3000 &&
+    aggregateSuiteVerdict [.dominantWin, .memRegression 2600, .memRegression 4100] == .memRegression 4100 &&
+    aggregateSuiteVerdict [.memRegression (-500), .memRegression (-200)] == .memRegression (-200) &&
+    aggregateSuiteVerdict [.dominantWin, .inconclusive "underpowered"] == .inconclusive "underpowered" &&
+    aggregateSuiteVerdict [.provisionalWin, .inconclusive "drift"] == .inconclusive "drift" &&
+    aggregateSuiteVerdict [.equivalent, .inconclusive "drift"] == .inconclusive "drift" &&
+    aggregateSuiteVerdict [.equivalent, .dominantWin, .provisionalWin] == .dominantWin &&
+    aggregateSuiteVerdict [.equivalent, .provisionalWin] == .provisionalWin &&
+    aggregateSuiteVerdict [.equivalent, .equivalent] == .equivalent)
+  let p1 := buildLookPlan 16 8 (batchK := PosNat.one)
+  let p2 := buildLookPlan 16 8 (batchK := ⟨2, by omega⟩)
+  check "buildLookPlan batchK > 1 halves alphaWin while preserving alphaReg" (
+    match p1[0]?, p2[0]? with
+    | some l1, some l2 =>
+      l1.alphaReg == l2.alphaReg &&
+      match l1.alphaWin?, l2.alphaWin? with
+      | some a1, some a2 => a2 * 2 == a1
+      | _, _ => false
+    | _, _ => false)
+
 private def testProfile : IO Unit := do
   let folded := "main;app::parse;libc::malloc 60\nmain;app::parse;libc::memcpy 20\nmain;runtime_gc 20\n"
   let irScoped := importFoldedStacks folded 1000000 (makeOwnershipFn ["app::"])
@@ -161,6 +187,54 @@ private def testProfile : IO Unit := do
     match attr.ownedCosts[0]? with
     | some (sid, c) => (ir.symbols[sid]?.map Symbol.name == some "app::parse") && c == 80000000
     | none => false)
+
+  -- Hot call paths: root-to-leaf order, <root> sentinel omitted, descending sort, exact conservation
+  let hps := computeHotCallPaths ir
+  let hpSum := hps.foldl (fun acc p => acc + p.costNs) 0
+  let topFrames := (hps[0]?.map fun p => p.frames.map fun fid => (ir.symbols[fid]?.map Symbol.name).getD "").getD #[]
+  let topOwner := hps[0]?.bind (·.ownerSid) |>.bind fun sid => ir.symbols[sid]?.map Symbol.name
+  let scopedHps := computeHotCallPaths irScoped
+  let scopedExt := scopedHps.filter (·.ownerSid.isNone)
+  check "computeHotCallPaths conserves total cost, sorts descending, omits <root>, and attributes owner" (
+    hpSum == 100000000 && hps.size == 3 &&
+    (hps[0]?.map (·.costNs) == some 60000000) &&
+    topFrames == #["main", "app::parse", "libc::malloc"] &&
+    topOwner == some "app::parse" &&
+    scopedExt.size == 1 && (scopedExt[0]?.map (·.costNs) == some 20000000))
+
+  -- Hot call path edge cases: empty/zero-weight, root-weighted stack, owned symbolId=0, cyclic & non-topological CCTs
+  let emptyIr : ProfileIR := { symbols := #[], cctNodes := #[] }
+  let rootWeightedIr := importFoldedStacks "; 10\n" 1000000 defaultSymbolIsOwned
+  let rootHps := computeHotCallPaths rootWeightedIr
+  let ownedZeroIr : ProfileIR := {
+    symbols := #[{ symbolId := 0, name := "app::entry", isOwned := true },
+                 { symbolId := 1, name := "libc::free", isOwned := false }],
+    cctNodes := #[{ nodeId := 0, parentId := none, symbolId := 0, selfNs := 0 },
+                  { nodeId := 1, parentId := some 0, symbolId := 1, selfNs := 50 }]
+  }
+  let ownedZeroHps := computeHotCallPaths ownedZeroIr
+  let cyclicIr : ProfileIR := {
+    symbols := #[{ symbolId := 0, name := "a", isOwned := false },
+                 { symbolId := 1, name := "b", isOwned := false }],
+    cctNodes := #[{ nodeId := 0, parentId := some 1, symbolId := 0, selfNs := 0 },
+                  { nodeId := 1, parentId := some 0, symbolId := 1, selfNs := 25 }]
+  }
+  let nonTopoIr : ProfileIR := {
+    symbols := #[{ symbolId := 0, name := "app::leaf", isOwned := true },
+                 { symbolId := 1, name := "app::parent", isOwned := true }],
+    cctNodes := #[{ nodeId := 0, parentId := some 1, symbolId := 0, selfNs := 70 },
+                  { nodeId := 1, parentId := none, symbolId := 1, selfNs := 0 }]
+  }
+  let cyclicHps := computeHotCallPaths cyclicIr
+  let nonTopoHps := computeHotCallPaths nonTopoIr
+  check "computeHotCallPaths handles empty, root-weighted, owned symbolId=0, cyclic, and non-topological CCTs" (
+    (computeHotCallPaths emptyIr).isEmpty &&
+    rootHps.size == 1 && (rootHps[0]?.map (·.frames) == some #[0]) &&
+    ownedZeroHps.size == 1 &&
+    (ownedZeroHps[0]?.map (·.ownerSid) == some (some 0)) &&
+    (ownedZeroHps[0]?.map (·.frames) == some #[0, 1]) &&
+    cyclicHps.size == 1 && (cyclicHps[0]?.map (·.frames) == some #[0, 1]) &&
+    nonTopoHps.size == 1 && (nonTopoHps[0]?.map (·.frames) == some #[1, 0]))
 
   check "on-CPU Amdahl ceiling for 80% is 5x" (amdahlCeilingRat 100 80 == some 5)
   check "wall-time Amdahl ceiling for 80% of 30%-CPU app is <= 1.32x" (

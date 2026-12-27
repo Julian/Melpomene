@@ -118,7 +118,9 @@ def findInPath (cmd : String) : IO (Option String) := do
     if dir.isEmpty then continue
     let cand := (System.FilePath.mk dir / cmd).toString
     if ← isExecutable cand then
-      return some cand
+      if cand.startsWith "/" then return some cand
+      let abs ← try pure (← IO.FS.realPath ⟨cand⟩).toString catch _ => pure cand
+      return some abs
   return none
 
 end Melpomene.Exec

@@ -257,6 +257,141 @@ theorem rejectLowerTailExact_conservative_vs_studentT (xs : List Rat) (tCritSq :
     rw [h1, h2] at hSq
     exact Rat.le_trans hGe hSq
 
+private theorem maxMemRegression?_from_some (vs : List Verdict) (x : Int) :
+    ∃ m, maxMemRegression? vs (some x) = some m ∧ x ≤ m := by
+  induction vs generalizing x with
+  | nil => exact ⟨x, rfl, Int.le_refl x⟩
+  | cons hd tl ih =>
+    unfold maxMemRegression?; simp only [List.foldl_cons]
+    cases hd with
+    | memRegression bps =>
+      rcases ih (max x bps) with ⟨m, hm, hle⟩
+      exact ⟨m, hm, Int.le_trans (Int.le_max_left x bps) hle⟩
+    | _ => exact ih x
+
+private theorem maxMemRegression?_mem_acc (vs : List Verdict) (acc : Option Int) (bps : Int)
+    (h : .memRegression bps ∈ vs) :
+    ∃ m, maxMemRegression? vs acc = some m ∧ bps ≤ m := by
+  induction vs generalizing acc with
+  | nil => cases h
+  | cons hd tl ih =>
+    unfold maxMemRegression?; simp only [List.foldl_cons]
+    rcases List.mem_cons.mp h with rfl | hTl
+    · cases acc with
+      | none => exact maxMemRegression?_from_some tl bps
+      | some a =>
+        rcases maxMemRegression?_from_some tl (max a bps) with ⟨m, hm, hle⟩
+        exact ⟨m, hm, Int.le_trans (Int.le_max_right a bps) hle⟩
+    · cases hd with
+      | memRegression b0 =>
+        cases acc with
+        | none   => exact ih (some b0) hTl
+        | some a => exact ih (some (max a b0)) hTl
+      | _ => exact ih acc hTl
+
+theorem aggregateSuiteVerdict_singleton (v : Verdict) :
+    aggregateSuiteVerdict [v] = v := by
+  cases v <;> rfl
+
+theorem aggregateSuiteVerdict_parity_fail_closed (vs : List Verdict) (h : .parityMismatch ∈ vs) :
+    aggregateSuiteVerdict vs = .parityMismatch := by
+  have hNe : vs.isEmpty = false := by cases vs with | nil => cases h | cons _ _ => rfl
+  have hAny : vs.any (· == .parityMismatch) = true :=
+    List.any_eq_true.mpr ⟨.parityMismatch, h, rfl⟩
+  unfold aggregateSuiteVerdict
+  simp [hNe, hAny]
+
+theorem aggregateSuiteVerdict_regression_blocks_win (vs : List Verdict) (h : .regression ∈ vs) :
+    aggregateSuiteVerdict vs = .regression ∨ aggregateSuiteVerdict vs = .parityMismatch := by
+  have hNe : vs.isEmpty = false := by cases vs with | nil => cases h | cons _ _ => rfl
+  have hReg : vs.any (· == .regression) = true :=
+    List.any_eq_true.mpr ⟨.regression, h, rfl⟩
+  unfold aggregateSuiteVerdict
+  by_cases hPar : vs.any (· == .parityMismatch) = true
+  · exact Or.inr (by simp [hNe, hPar])
+  · exact Or.inl (by simp [hNe, hPar, hReg])
+
+theorem aggregateSuiteVerdict_memRegression_blocks_win (vs : List Verdict) (bps : Int)
+    (h : .memRegression bps ∈ vs) :
+    aggregateSuiteVerdict vs = .parityMismatch ∨
+    aggregateSuiteVerdict vs = .regression ∨
+    ∃ m, aggregateSuiteVerdict vs = .memRegression m ∧ bps ≤ m := by
+  have hNe : vs.isEmpty = false := by cases vs with | nil => cases h | cons _ _ => rfl
+  unfold aggregateSuiteVerdict
+  by_cases hPar : vs.any (· == .parityMismatch) = true
+  · exact Or.inl (by simp [hNe, hPar])
+  · by_cases hReg : vs.any (· == .regression) = true
+    · exact Or.inr (Or.inl (by simp [hNe, hPar, hReg]))
+    · rcases maxMemRegression?_mem_acc vs none bps h with ⟨m, hm, hle⟩
+      exact Or.inr (Or.inr ⟨m, by simp [hNe, hPar, hReg, hm], hle⟩)
+
+theorem aggregateSuiteVerdict_fail_closed_exitCode (vs : List Verdict) (v : Verdict)
+    (hv : v ∈ vs) (hNz : v.exitCode ≠ 0) :
+    (aggregateSuiteVerdict vs).exitCode ≠ 0 := by
+  cases v with
+  | dominantWin | provisionalWin | equivalent | inconclusive _ =>
+    exact absurd rfl hNz
+  | parityMismatch =>
+    rw [aggregateSuiteVerdict_parity_fail_closed vs hv]; decide
+  | regression =>
+    rcases aggregateSuiteVerdict_regression_blocks_win vs hv with h | h <;> (rw [h]; decide)
+  | memRegression bps =>
+    rcases aggregateSuiteVerdict_memRegression_blocks_win vs bps hv with h | h | ⟨m, h, _⟩ <;> (rw [h]; simp [Verdict.exitCode])
+
+theorem aggregateSuiteVerdict_dominantWin_sound (vs : List Verdict)
+    (h : aggregateSuiteVerdict vs = .dominantWin) :
+    .dominantWin ∈ vs ∧ ∀ v ∈ vs, v = .dominantWin ∨ v = .provisionalWin ∨ v = .equivalent := by
+  unfold aggregateSuiteVerdict at h
+  by_cases hEmpty : vs.isEmpty = true
+  · simp [hEmpty] at h
+  simp only [hEmpty, Bool.false_eq_true, ↓reduceIte] at h
+  by_cases hPar : vs.any (· == .parityMismatch) = true
+  · simp [hPar] at h
+  simp only [hPar, Bool.false_eq_true, ↓reduceIte] at h
+  by_cases hReg : vs.any (· == .regression) = true
+  · simp [hReg] at h
+  simp only [hReg, Bool.false_eq_true, ↓reduceIte] at h
+  cases hMem : maxMemRegression? vs with
+  | some bps => rw [hMem] at h; cases h
+  | none =>
+    rw [hMem] at h; dsimp only at h
+    split at h
+    · cases h
+    · rename_i hNotInc
+      have hInc : vs.find? (fun v => match v with | .inconclusive _ => true | _ => false) = none := by
+        cases hF : vs.find? (fun v => match v with | .inconclusive _ => true | _ => false) with
+        | none => rfl
+        | some w =>
+          have hBad := List.find?_some hF
+          cases w with
+          | inconclusive r => exact absurd hF (hNotInc r)
+          | _ => simp at hBad
+      by_cases hDom : vs.any (· == .dominantWin) = true
+      · have hDomMem : .dominantWin ∈ vs := by
+          rcases List.any_eq_true.mp hDom with ⟨w, hwMem, hwEq⟩
+          cases w with
+          | dominantWin => exact hwMem
+          | _ => cases hwEq
+        refine ⟨hDomMem, fun v hv => ?_⟩
+        cases v with
+        | dominantWin => exact Or.inl rfl
+        | provisionalWin => exact Or.inr (Or.inl rfl)
+        | equivalent => exact Or.inr (Or.inr rfl)
+        | parityMismatch =>
+          have : vs.any (· == .parityMismatch) = true := List.any_eq_true.mpr ⟨.parityMismatch, hv, rfl⟩
+          exact absurd this hPar
+        | regression =>
+          have : vs.any (· == .regression) = true := List.any_eq_true.mpr ⟨.regression, hv, rfl⟩
+          exact absurd this hReg
+        | memRegression bps =>
+          rcases maxMemRegression?_mem_acc vs none bps hv with ⟨m, hm, _⟩
+          rw [hMem] at hm; cases hm
+        | inconclusive r =>
+          have hNone := List.find?_eq_none.mp hInc (.inconclusive r) hv
+          simp at hNone
+      · simp only [hDom, Bool.false_eq_true, ↓reduceIte] at h
+        by_cases hProv : vs.any (· == .provisionalWin) = true <;> simp [hProv] at h
+
 /-! ### 2. Owned-Code Attribution Conservation, Amdahl Ceilings & McKenney Diffs -/
 
 theorem deepestOwnedAncestor_is_owned (ir : ProfileIR) (idx sid : Nat)
@@ -442,6 +577,263 @@ theorem computeOwnedAttribution_exact_conservation (ir : ProfileIR) :
     unfold arraySum; rw [← Array.foldl_toList]
   rw [hS]; omega
 
+private theorem listFoldl_selfNs_shift (l : List CctNode) (a : Nat) :
+    l.foldl (fun s nd => s + nd.selfNs) a = a + l.foldl (fun s nd => s + nd.selfNs) 0 := by
+  induction l generalizing a with
+  | nil => simp
+  | cons hd tl ih => simp only [List.foldl_cons, Nat.zero_add]; rw [ih (a + hd.selfNs), ih hd.selfNs, Nat.add_assoc]
+
+private theorem collectHotCallPathsLoop_sum (ir : ProfileIR) :
+    ∀ (k : Nat) (i : Nat) (acc : Array HotCallPath),
+      ir.cctNodes.size - i = k →
+      (collectHotCallPathsLoop ir i acc).foldl (fun s p => s + p.costNs) 0 =
+        acc.foldl (fun s p => s + p.costNs) 0 +
+        (ir.cctNodes.toList.drop i).foldl (fun s nd => s + nd.selfNs) 0 := by
+  intro k; induction k with
+  | zero =>
+    intro i acc hk
+    have hGe : ir.cctNodes.size ≤ i := by omega
+    have hNotLt : ¬ (i < ir.cctNodes.size) := by omega
+    unfold collectHotCallPathsLoop
+    simp only [hNotLt, ↓reduceDIte]
+    have hDrop : ir.cctNodes.toList.drop i = [] := List.drop_eq_nil_of_le (by simpa using hGe)
+    rw [hDrop]; simp
+  | succ k' ih =>
+    intro i acc hk
+    have hLt : i < ir.cctNodes.size := by omega
+    have hk' : ir.cctNodes.size - (i + 1) = k' := by omega
+    have hDrop : ir.cctNodes.toList.drop i = ir.cctNodes[i] :: ir.cctNodes.toList.drop (i + 1) := by
+      have hLtL : i < ir.cctNodes.toList.length := by simpa using hLt
+      rw [List.drop_eq_getElem_cons hLtL]; rfl
+    rw [hDrop, List.foldl_cons, Nat.zero_add, listFoldl_selfNs_shift]
+    unfold collectHotCallPathsLoop
+    simp only [hLt, ↓reduceDIte]
+    by_cases hZero : ir.cctNodes[i].selfNs = 0
+    · simp only [hZero, beq_self_eq_true, ↓reduceIte, Nat.zero_add]
+      exact ih (i + 1) acc hk'
+    · have hBeq : (ir.cctNodes[i].selfNs == 0) = false := beq_false_of_ne hZero
+      simp only [hBeq, Bool.false_eq_true, ↓reduceIte]
+      rw [ih (i + 1) _ hk']
+      simp only [← Array.foldl_toList, Array.toList_push, List.foldl_append, List.foldl_cons, List.foldl_nil]
+      omega
+
+theorem collectHotCallPaths_exact_conservation (ir : ProfileIR) :
+    (collectHotCallPaths ir).foldl (fun s p => s + p.costNs) 0 = totalSelfNs ir.cctNodes := by
+  unfold collectHotCallPaths totalSelfNs
+  have h := collectHotCallPathsLoop_sum ir ir.cctNodes.size 0 #[] (Nat.sub_zero _)
+  rw [h, ← Array.foldl_toList]; simp
+
+private theorem collectHotCallPathsLoop_owned (ir : ProfileIR) :
+    ∀ (k : Nat) (i : Nat) (acc : Array HotCallPath),
+      ir.cctNodes.size - i = k →
+      (∀ p ∈ acc.toList, ∀ sid, p.ownerSid = some sid → ∃ sym, ir.symbols[sid]? = some sym ∧ sym.isOwned = true) →
+      ∀ p ∈ (collectHotCallPathsLoop ir i acc).toList, ∀ sid, p.ownerSid = some sid →
+        ∃ sym, ir.symbols[sid]? = some sym ∧ sym.isOwned = true := by
+  intro k; induction k with
+  | zero =>
+    intro i acc hk hAcc
+    have hNotLt : ¬ (i < ir.cctNodes.size) := by omega
+    unfold collectHotCallPathsLoop; simp only [hNotLt, ↓reduceDIte]
+    exact hAcc
+  | succ k' ih =>
+    intro i acc hk hAcc
+    have hLt : i < ir.cctNodes.size := by omega
+    have hk' : ir.cctNodes.size - (i + 1) = k' := by omega
+    unfold collectHotCallPathsLoop; simp only [hLt, ↓reduceDIte]
+    by_cases hZero : ir.cctNodes[i].selfNs = 0
+    · simp only [hZero, beq_self_eq_true, ↓reduceIte]
+      exact ih (i + 1) acc hk' hAcc
+    · have hBeq : (ir.cctNodes[i].selfNs == 0) = false := beq_false_of_ne hZero
+      simp only [hBeq, Bool.false_eq_true, ↓reduceIte]
+      apply ih (i + 1) _ hk'
+      intro p hp sid hOwn
+      rw [Array.toList_push, List.mem_append, List.mem_singleton] at hp
+      rcases hp with hInAcc | rfl
+      · exact hAcc p hInAcc sid hOwn
+      · exact deepestOwnedAncestor_is_owned ir i sid hOwn
+
+theorem collectHotCallPaths_owner_is_owned (ir : ProfileIR) :
+    ∀ p ∈ (collectHotCallPaths ir).toList, ∀ sid, p.ownerSid = some sid →
+      ∃ sym, ir.symbols[sid]? = some sym ∧ sym.isOwned = true := by
+  unfold collectHotCallPaths
+  exact collectHotCallPathsLoop_owned ir ir.cctNodes.size 0 #[] (Nat.sub_zero _) (by simp)
+
+private theorem collectHotCallPathsLoop_cost_pos (ir : ProfileIR) :
+    ∀ (k : Nat) (i : Nat) (acc : Array HotCallPath),
+      ir.cctNodes.size - i = k →
+      (∀ p ∈ acc.toList, 0 < p.costNs) →
+      ∀ p ∈ (collectHotCallPathsLoop ir i acc).toList, 0 < p.costNs := by
+  intro k; induction k with
+  | zero =>
+    intro i acc hk hAcc
+    have hNotLt : ¬ (i < ir.cctNodes.size) := by omega
+    unfold collectHotCallPathsLoop; simp only [hNotLt, ↓reduceDIte]; exact hAcc
+  | succ k' ih =>
+    intro i acc hk hAcc
+    have hLt : i < ir.cctNodes.size := by omega
+    have hk' : ir.cctNodes.size - (i + 1) = k' := by omega
+    unfold collectHotCallPathsLoop; simp only [hLt, ↓reduceDIte]
+    by_cases hZero : ir.cctNodes[i].selfNs = 0
+    · simp only [hZero, beq_self_eq_true, ↓reduceIte]
+      exact ih (i + 1) acc hk' hAcc
+    · have hBeq : (ir.cctNodes[i].selfNs == 0) = false := beq_false_of_ne hZero
+      simp only [hBeq, Bool.false_eq_true, ↓reduceIte]
+      apply ih (i + 1) _ hk'
+      intro p hp
+      rw [Array.toList_push, List.mem_append, List.mem_singleton] at hp
+      rcases hp with hInAcc | rfl
+      · exact hAcc p hInAcc
+      · exact Nat.pos_of_ne_zero hZero
+
+theorem collectHotCallPaths_cost_pos (ir : ProfileIR) :
+    ∀ p ∈ (collectHotCallPaths ir).toList, 0 < p.costNs := by
+  unfold collectHotCallPaths
+  exact collectHotCallPathsLoop_cost_pos ir ir.cctNodes.size 0 #[] (Nat.sub_zero _) (by simp)
+
+private theorem cctNodePath_go_subset (ir : ProfileIR) (fuel : Nat) :
+    ∀ (cur : Nat) (vis acc : List Nat) (x : Nat),
+      x ∈ acc → x ∈ cctNodePath.go ir fuel cur vis acc := by
+  induction fuel with
+  | zero => intro _ _ _ _ hx; exact hx
+  | succ fuel' ih =>
+    intro cur vis acc x hx
+    unfold cctNodePath.go
+    cases hVis : vis.contains cur with
+    | true => simp only [↓reduceIte]; exact hx
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      cases hNd : ir.cctNodes[cur]? with
+      | none => exact hx
+      | some nd =>
+        simp only
+        have hx' (b : Bool) : x ∈ (if b = true then acc else nd.symbolId :: acc) := by
+          cases b <;> simp [hx]
+        cases nd.parentId with
+        | none => exact hx' _
+        | some p => exact ih p (cur :: vis) _ x (hx' _)
+
+private theorem exists_min_go (ir : ProfileIR) (cur sid : Nat) :
+    ∀ f, deepestOwnedAncestor.go ir f cur = some sid →
+      ∃ m ≤ f, deepestOwnedAncestor.go ir m cur = some sid ∧
+        ∀ g < m, deepestOwnedAncestor.go ir g cur ≠ some sid := by
+  intro f
+  induction f using Nat.strongRecOn with
+  | ind f ih =>
+    intro hf
+    by_cases hLess : ∃ g < f, deepestOwnedAncestor.go ir g cur = some sid
+    · rcases hLess with ⟨g, hgf, hg⟩
+      rcases ih g hgf hg with ⟨m, hmg, hm, hmin⟩
+      exact ⟨m, Nat.le_trans hmg (Nat.le_of_lt hgf), hm, hmin⟩
+    · exact ⟨f, Nat.le_refl f, hf, fun g hgf hEq => hLess ⟨g, hgf, hEq⟩⟩
+
+private theorem cctNodePath_go_contains_owner (ir : ProfileIR) (sid : Nat) :
+    ∀ (m fuel cur : Nat) (vis acc : List Nat),
+      deepestOwnedAncestor.go ir m cur = some sid →
+      (∀ g < m, deepestOwnedAncestor.go ir g cur ≠ some sid) →
+      m ≤ fuel →
+      (∀ v ∈ vis, ∀ g ≤ m, deepestOwnedAncestor.go ir g v ≠ some sid) →
+      sid ∈ cctNodePath.go ir fuel cur vis acc := by
+  intro m; induction m with
+  | zero => intro _ _ _ _ h0; simp [deepestOwnedAncestor.go] at h0
+  | succ m' ih =>
+    intro fuel cur vis acc hGo hMin hLe hVis
+    cases fuel with
+    | zero => omega
+    | succ fuel' =>
+      have hNotVis : vis.contains cur = false := by
+        cases hC : vis.contains cur with
+        | false => rfl
+        | true =>
+          have hMem : cur ∈ vis := List.contains_iff_mem.mp hC
+          exact absurd hGo (hVis cur hMem (m' + 1) (Nat.le_refl _))
+      unfold deepestOwnedAncestor.go at hGo
+      unfold cctNodePath.go
+      simp only [hNotVis, Bool.false_eq_true, ↓reduceIte]
+      cases hNd : ir.cctNodes[cur]? with
+      | none => simp [hNd] at hGo
+      | some nd =>
+        simp only [hNd] at hGo ⊢
+        cases hSym : ir.symbols[nd.symbolId]? with
+        | some sym =>
+          simp only [hSym] at hGo ⊢
+          by_cases hOwn : sym.isOwned = true
+          · simp only [hOwn, ↓reduceIte, Option.some.injEq] at hGo
+            subst hGo
+            simp only [hOwn, Bool.not_true, Bool.false_and, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+            cases nd.parentId with
+            | none => exact List.mem_cons_self
+            | some p => exact cctNodePath_go_subset ir fuel' p (cur :: vis) (nd.symbolId :: acc) nd.symbolId List.mem_cons_self
+          · have hOwnF : sym.isOwned = false := Bool.eq_false_iff.mpr hOwn
+            simp only [hOwnF, Bool.false_eq_true, ↓reduceIte] at hGo
+            cases hPar : nd.parentId with
+            | none => simp [hPar] at hGo
+            | some p =>
+              simp only [hPar] at hGo ⊢
+              apply ih fuel' p (cur :: vis) _ hGo
+              · intro g hg hPg
+                have hCur : deepestOwnedAncestor.go ir (g + 1) cur = some sid := by
+                  unfold deepestOwnedAncestor.go; simp [hNd, hSym, hOwnF, hPar, hPg]
+                exact hMin (g + 1) (by omega) hCur
+              · omega
+              · intro v hv g hg
+                rcases List.mem_cons.mp hv with rfl | hvOld
+                · exact hMin g (by omega)
+                · exact hVis v hvOld g (by omega)
+        | none =>
+          simp only [hSym] at hGo ⊢
+          cases hPar : nd.parentId with
+          | none => simp [hPar] at hGo
+          | some p =>
+            simp only [hPar] at hGo ⊢
+            apply ih fuel' p (cur :: vis) _ hGo
+            · intro g hg hPg
+              have hCur : deepestOwnedAncestor.go ir (g + 1) cur = some sid := by
+                unfold deepestOwnedAncestor.go; simp [hNd, hSym, hPar, hPg]
+              exact hMin (g + 1) (by omega) hCur
+            · omega
+            · intro v hv g hg
+              rcases List.mem_cons.mp hv with rfl | hvOld
+              · exact hMin g (by omega)
+              · exact hVis v hvOld g (by omega)
+
+private theorem collectHotCallPathsLoop_owner_in_frames (ir : ProfileIR) :
+    ∀ (k : Nat) (i : Nat) (acc : Array HotCallPath),
+      ir.cctNodes.size - i = k →
+      (∀ p ∈ acc.toList, ∀ sid, p.ownerSid = some sid → sid ∈ p.frames.toList) →
+      ∀ p ∈ (collectHotCallPathsLoop ir i acc).toList, ∀ sid, p.ownerSid = some sid →
+        sid ∈ p.frames.toList := by
+  intro k; induction k with
+  | zero =>
+    intro i acc hk hAcc
+    have hNotLt : ¬ (i < ir.cctNodes.size) := by omega
+    unfold collectHotCallPathsLoop; simp only [hNotLt, ↓reduceDIte]; exact hAcc
+  | succ k' ih =>
+    intro i acc hk hAcc
+    have hLt : i < ir.cctNodes.size := by omega
+    have hk' : ir.cctNodes.size - (i + 1) = k' := by omega
+    unfold collectHotCallPathsLoop; simp only [hLt, ↓reduceDIte]
+    by_cases hZero : ir.cctNodes[i].selfNs = 0
+    · simp only [hZero, beq_self_eq_true, ↓reduceIte]
+      exact ih (i + 1) acc hk' hAcc
+    · have hBeq : (ir.cctNodes[i].selfNs == 0) = false := beq_false_of_ne hZero
+      simp only [hBeq, Bool.false_eq_true, ↓reduceIte]
+      apply ih (i + 1) _ hk'
+      intro p hp sid hOwn
+      rw [Array.toList_push, List.mem_append, List.mem_singleton] at hp
+      rcases hp with hInAcc | rfl
+      · exact hAcc p hInAcc sid hOwn
+      · unfold cctNodePath
+        unfold deepestOwnedAncestor at hOwn
+        rcases exists_min_go ir i sid (i + 1) hOwn with ⟨m, hmLe, hmGo, hmMin⟩
+        exact cctNodePath_go_contains_owner ir sid m ir.cctNodes.size i [] [] hmGo hmMin (by omega) (by simp)
+
+/-- Pre-sort hot-path invariant: every attributed `ownerSid` appears in its reconstructed `frames`. -/
+theorem collectHotCallPaths_owner_in_frames (ir : ProfileIR) :
+    ∀ p ∈ (collectHotCallPaths ir).toList, ∀ sid, p.ownerSid = some sid →
+      sid ∈ p.frames.toList := by
+  unfold collectHotCallPaths
+  exact collectHotCallPathsLoop_owner_in_frames ir ir.cctNodes.size 0 #[] (Nat.sub_zero _) (by simp)
+
 private theorem mkRat_antitone_den {t d1 d2 : Nat} (hd2 : 0 < d2) (hle : d2 ≤ d1) :
     mkRat t d1 ≤ mkRat t d2 := by
   have hd1Pos : (0 : Rat) < (d1 : Rat) := Rat.natCast_pos.mpr (Nat.lt_of_lt_of_le hd2 hle)
@@ -582,9 +974,19 @@ run_cmd do
     ``guardedRejectLower_sound,
     ``johnsonLowerMean_ge_meanRat,
     ``rejectLowerTailExact_conservative_vs_studentT,
+    ``aggregateSuiteVerdict_singleton,
+    ``aggregateSuiteVerdict_parity_fail_closed,
+    ``aggregateSuiteVerdict_regression_blocks_win,
+    ``aggregateSuiteVerdict_memRegression_blocks_win,
+    ``aggregateSuiteVerdict_fail_closed_exitCode,
+    ``aggregateSuiteVerdict_dominantWin_sound,
     ``deepestOwnedAncestor_is_owned,
     ``aggregateCctArr_eq_spec,
     ``computeOwnedAttribution_exact_conservation,
+    ``collectHotCallPaths_exact_conservation,
+    ``collectHotCallPaths_owner_is_owned,
+    ``collectHotCallPaths_cost_pos,
+    ``collectHotCallPaths_owner_in_frames,
     ``amdahl_speedup_upper_bound,
     ``wallTime_amdahl_le_onCpu_amdahl,
     ``mckenney_sum_conservation,

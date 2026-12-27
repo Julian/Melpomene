@@ -267,12 +267,13 @@ structure LookPlan where
   deriving Repr, Inhabited
 
 /-- Pair each look `u` with its regression/TOST budget `alphaReg` and (when `u ≥ minWin`) its
-    full non-wasted speedup budget `alphaWin?`. -/
-def buildLookPlan (uMax minWin : Nat) (alpha : Rat := mkRat 1 20) : List LookPlan :=
+    full non-wasted speedup budget `alphaWin?` (Bonferroni-divided by `batchK` for suites). -/
+def buildLookPlan (uMax minWin : Nat) (alpha : Rat := mkRat 1 20)
+    (batchK : PosNat := PosNat.one) : List LookPlan :=
   let allLooks := buildAllLooks uMax
   let regSpends := kimDeMetsSchedule alpha PosNat.one allLooks uMax
   let winLooks := buildWinLooks uMax minWin
-  let winSpends := kimDeMetsSchedule alpha PosNat.one winLooks uMax
+  let winSpends := kimDeMetsSchedule alpha batchK winLooks uMax
   let winMap := winLooks.zip winSpends
   (allLooks.zip regSpends).map fun (u, aReg) =>
     let aWin? := if u >= minWin then (winMap.find? (fun p => p.1 == u)).map Prod.snd else none
@@ -352,5 +353,30 @@ def compareSamples
                speedupBps := ev.speedupBps, rhoCorr := ev.rhoCorr,
                dfEff := ev.dfEff, driftBlocked := ev.driftBlocked }
   return finalizeDecision lastEv evaluated minWinBlocks
+
+def maxMemRegression? (vs : List Verdict) (acc : Option Int := none) : Option Int :=
+  vs.foldl (fun a v =>
+    match v with
+    | .memRegression bps =>
+      match a with
+      | none     => some bps
+      | some cur => some (max cur bps)
+    | _ => a) acc
+
+/-- Fail-closed suite verdict aggregation across multiple benchmarks:
+    `PARITY_MISMATCH > REGRESSION > MEMORY_REGRESSION > INCONCLUSIVE > DOMINANT_WIN > PROVISIONAL_WIN > EQUIVALENT`. -/
+def aggregateSuiteVerdict (vs : List Verdict) : Verdict :=
+  if vs.isEmpty then .inconclusive "empty_suite"
+  else if vs.any (· == .parityMismatch) then .parityMismatch
+  else if vs.any (· == .regression) then .regression
+  else match maxMemRegression? vs with
+    | some maxBps => .memRegression maxBps
+    | none =>
+      match vs.find? (fun v => match v with | .inconclusive _ => true | _ => false) with
+      | some (.inconclusive r) => .inconclusive r
+      | _ =>
+        if vs.any (· == .dominantWin) then .dominantWin
+        else if vs.any (· == .provisionalWin) then .provisionalWin
+        else .equivalent
 
 end Melpomene.Stats

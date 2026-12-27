@@ -155,6 +155,60 @@ def computeOwnedAttribution (ir : ProfileIR) : OwnedAttribution :=
   let tot := buckets.foldl (· + ·) ext
   { ownedCosts := nonZero, externalCost := ext, totalCost := tot }
 
+structure HotCallPath where
+  ownerSid : Option Nat
+  frames   : Array Nat
+  costNs   : Nat
+  deriving Repr, BEq
+
+/-- Reconstruct root-to-node symbol IDs for `nodeIdx`, omitting a leading synthetic `<root>`
+    sentinel when child frames exist and breaking immediately on any cycle. -/
+def cctNodePath (ir : ProfileIR) (nodeIdx : Nat) : Array Nat :=
+  let rec go (fuel cur : Nat) (visited acc : List Nat) : List Nat :=
+    match fuel with
+    | 0 => acc
+    | fuel' + 1 =>
+      if visited.contains cur then acc
+      else
+        match ir.cctNodes[cur]? with
+        | none => acc
+        | some nd =>
+          let isSyntheticRoot :=
+            nd.parentId.isNone &&
+            match ir.symbols[nd.symbolId]? with
+            | some s => !s.isOwned && s.name == "<root>"
+            | none   => false
+          let acc' :=
+            if isSyntheticRoot && !acc.isEmpty then acc
+            else nd.symbolId :: acc
+          match nd.parentId with
+          | none   => acc'
+          | some p => go fuel' p (cur :: visited) acc'
+  (go ir.cctNodes.size nodeIdx [] []).toArray
+
+/-- Collect non-zero-weight CCT nodes as `(ownerSid, frames, costNs)` entries in index order. -/
+def collectHotCallPathsLoop (ir : ProfileIR) (i : Nat) (acc : Array HotCallPath) : Array HotCallPath :=
+  if h : i < ir.cctNodes.size then
+    let nd := ir.cctNodes[i]
+    if nd.selfNs == 0 then
+      collectHotCallPathsLoop ir (i + 1) acc
+    else
+      let entry : HotCallPath := {
+        ownerSid := deepestOwnedAncestor ir i
+        frames   := cctNodePath ir i
+        costNs   := nd.selfNs
+      }
+      collectHotCallPathsLoop ir (i + 1) (acc.push entry)
+  else acc
+termination_by ir.cctNodes.size - i
+
+def collectHotCallPaths (ir : ProfileIR) : Array HotCallPath :=
+  collectHotCallPathsLoop ir 0 #[]
+
+/-- All non-zero-weight call paths sorted descending by `costNs`. -/
+def computeHotCallPaths (ir : ProfileIR) : Array HotCallPath :=
+  (collectHotCallPaths ir).qsort (fun a b => a.costNs > b.costNs)
+
 inductive AmdahlCeiling where
   | bound (r : Rat)
   | unbounded
@@ -922,18 +976,19 @@ inductive LiveCaptureResult where
   | failed (err : String)
 
 private def captureWithSamply (samplyBin : String) (cmdArgv : Array String)
-    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) : IO LiveCaptureResult := do
+    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) (cwd : String := "") : IO LiveCaptureResult := do
   try
     IO.FS.withTempDir fun tmpDir => do
-      let profPath := (tmpDir / "profile.json.gz").toString
+      let tmpAbs ← IO.FS.realPath tmpDir
+      let profPath := (tmpAbs / "profile.json.gz").toString
       let argv1 := #[samplyBin, "record", "--save-only", "--unstable-presymbolicate", "-o", profPath, "--"] ++ cmdArgv
-      let r1 ← execTimed argv1 "" timeoutMs
+      let r1 ← execTimed argv1 cwd timeoutMs
       let mut usedPresym := true
       let r ←
         if r1.spawnErrno == 0 && !r1.timedOut && r1.exitCode != 0 &&
            r1.stderr.contains "unstable-presymbolicate" then
           usedPresym := false
-          execTimed (#[samplyBin, "record", "--save-only", "-o", profPath, "--"] ++ cmdArgv) "" timeoutMs
+          execTimed (#[samplyBin, "record", "--save-only", "-o", profPath, "--"] ++ cmdArgv) cwd timeoutMs
         else pure r1
       if !r.succeeded then
         return .failed s!"samply capture failed {r.errSummary}"
@@ -949,12 +1004,13 @@ private def captureWithSamply (samplyBin : String) (cmdArgv : Array String)
     return .failed s!"samply workspace error: {e}"
 
 private def captureWithPerf (perfBin : String) (cmdArgv : Array String)
-    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) : IO LiveCaptureResult := do
+    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) (cwd : String := "") : IO LiveCaptureResult := do
   try
     IO.FS.withTempDir fun tmpDir => do
-      let perfData := (tmpDir / "perf.data").toString
-      let scriptOut := (tmpDir / "perf.script").toString
-      let r ← execTimed (#[perfBin, "record", "-F", "999", "-g", "-o", perfData, "--"] ++ cmdArgv) "" timeoutMs
+      let tmpAbs ← IO.FS.realPath tmpDir
+      let perfData := (tmpAbs / "perf.data").toString
+      let scriptOut := (tmpAbs / "perf.script").toString
+      let r ← execTimed (#[perfBin, "record", "-F", "999", "-g", "-o", perfData, "--"] ++ cmdArgv) cwd timeoutMs
       if !r.succeeded then
         return .failed s!"perf record failed {r.errSummary}"
       let scr ← execTimedToFile #[perfBin, "script", "-i", perfData, "-F", "comm,pid,time,period,event,ip,sym,dso"] scriptOut "" timeoutMs
@@ -967,18 +1023,26 @@ private def captureWithPerf (perfBin : String) (cmdArgv : Array String)
     return .failed s!"perf workspace error: {e}"
 
 private def captureWithXctrace (xctraceBin : String) (cmdArgv : Array String)
-    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) : IO LiveCaptureResult := do
+    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) (cwd : String := "") : IO LiveCaptureResult := do
   -- Fail fast on older Xcode (< 26) or CLT-only macOS where `xctrace show` is absent.
   let probe ← execTimed #[xctraceBin, "help", "show"] "" 10000
   if !probe.succeeded then
     return .failed "xctrace 'show' is unavailable (requires Xcode 26+; install samply or upgrade Xcode)"
   try
     IO.FS.withTempDir fun tmpDir => do
-      let tracePath := (tmpDir / "profile.trace").toString
-      let jsonPath := (tmpDir / "calltree.json").toString
+      let tmpAbs ← IO.FS.realPath tmpDir
+      let tracePath := (tmpAbs / "profile.trace").toString
+      let jsonPath := (tmpAbs / "calltree.json").toString
+      -- Resolve relative path executables against an absolute base directory so Instruments XPC
+      -- launches the exact binary without double-prepending a relative `cwd`.
+      let launchArgv ←
+        if !cmdArgv.isEmpty && cmdArgv[0]!.contains '/' && !cmdArgv[0]!.startsWith "/" then do
+          let baseDir ← if cwd.isEmpty then IO.currentDir else IO.FS.realPath ⟨cwd⟩
+          pure (cmdArgv.set! 0 (baseDir / cmdArgv[0]!).toString)
+        else pure cmdArgv
       let recArgv := #[xctraceBin, "record", "--template", "Time Profiler", "--no-prompt",
-                       "--output", tracePath, "--launch", "--"] ++ cmdArgv
-      let r ← execTimed recArgv "" timeoutMs
+                       "--output", tracePath, "--launch", "--"] ++ launchArgv
+      let r ← execTimed recArgv cwd timeoutMs
       if !r.succeeded then
         return .failed s!"xctrace record failed {r.errSummary}"
       if !(← System.FilePath.pathExists ⟨tracePath⟩) then
@@ -1006,36 +1070,36 @@ private def captureWithXctrace (xctraceBin : String) (cmdArgv : Array String)
     callers still receive wall-time and RSS diagnostics. -/
 def captureLiveProfile (cmdArgv : Array String)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
-    (backend : String := "auto") (timeoutMs : Nat := 120000) : IO LiveCaptureResult := do
+    (backend : String := "auto") (timeoutMs : Nat := 120000) (cwd : String := "") : IO LiveCaptureResult := do
   if cmdArgv.isEmpty then
     return .failed "cannot profile empty command"
   match backend with
   | "samply" =>
     match ← findInPath "samply" with
-    | some bin => captureWithSamply bin cmdArgv isOwnedFn timeoutMs
+    | some bin => captureWithSamply bin cmdArgv isOwnedFn timeoutMs cwd
     | none     => return .failed "profiler 'samply' not found in PATH"
   | "perf" =>
     match ← findInPath "perf" with
-    | some bin => captureWithPerf bin cmdArgv isOwnedFn timeoutMs
+    | some bin => captureWithPerf bin cmdArgv isOwnedFn timeoutMs cwd
     | none     => return .failed "profiler 'perf' not found in PATH"
   | "xctrace" =>
     match ← findInPath "xctrace" with
-    | some bin => captureWithXctrace bin cmdArgv isOwnedFn timeoutMs
+    | some bin => captureWithXctrace bin cmdArgv isOwnedFn timeoutMs cwd
     | none     => return .failed "profiler 'xctrace' not found in PATH"
   | "auto" =>
     let mut errs : Array String := #[]
     if let some bin ← findInPath "samply" then
-      match ← captureWithSamply bin cmdArgv isOwnedFn timeoutMs with
+      match ← captureWithSamply bin cmdArgv isOwnedFn timeoutMs cwd with
       | .captured p ir n => return .captured p ir n
       | .failed err      => errs := errs.push err
       | .unavailable r   => errs := errs.push r
     if let some bin ← findInPath "perf" then
-      match ← captureWithPerf bin cmdArgv isOwnedFn timeoutMs with
+      match ← captureWithPerf bin cmdArgv isOwnedFn timeoutMs cwd with
       | .captured p ir n => return .captured p ir n
       | .failed err      => errs := errs.push err
       | .unavailable r   => errs := errs.push r
     if let some bin ← findInPath "xctrace" then
-      match ← captureWithXctrace bin cmdArgv isOwnedFn timeoutMs with
+      match ← captureWithXctrace bin cmdArgv isOwnedFn timeoutMs cwd with
       | .captured p ir n => return .captured p ir n
       | .failed err      => errs := errs.push err
       | .unavailable r   => errs := errs.push r
