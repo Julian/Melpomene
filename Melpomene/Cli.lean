@@ -15,9 +15,11 @@ open Lean Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melp
 
 private def pad2 (n : Nat) : String := if n < 10 then s!"0{n}" else toString n
 
+private def fmtFixed2 (hundredths : Nat) : String :=
+  s!"{hundredths / 100}.{pad2 (hundredths % 100)}"
+
 private def fmtMs (ns : Nat) : String :=
-  let ms100 := ns / 10000
-  s!"{ms100 / 100}.{pad2 (ms100 % 100)} ms"
+  s!"{fmtFixed2 (ns / 10000)} ms"
 
 private def fmtSignedMs (ns : Int) : String :=
   let sign := if ns < 0 then "-" else "+"
@@ -25,13 +27,10 @@ private def fmtSignedMs (ns : Int) : String :=
 
 private def fmtBps (bps : Int) : String :=
   let sign := if bps < 0 then "-" else "+"
-  let a := bps.natAbs
-  s!"{sign}{a / 100}.{pad2 (a % 100)}%"
+  s!"{sign}{fmtFixed2 bps.natAbs}%"
 
 private def fmtCeil : AmdahlCeiling → String
-  | .bound r =>
-    let x100 := (r * 100).ceil.toNat
-    s!"<= {x100 / 100}.{pad2 (x100 % 100)}x"
+  | .bound r => s!"<= {fmtFixed2 (r * 100).ceil.toNat}x"
   | .unbounded => "unbounded (100%)"
   | .unavailable reason => s!"n/a ({reason})"
 
@@ -55,17 +54,6 @@ instance : ParseableType OutputFormat where
     | "text" => some .text
     | "json" => some .json
     | _      => none
-
-private inductive ProfilerOpt where
-  | auto | samply | perf | xctrace | none
-  deriving BEq, Inhabited
-
-private def ProfilerOpt.asStr : ProfilerOpt → String
-  | .auto    => "auto"
-  | .samply  => "samply"
-  | .perf    => "perf"
-  | .xctrace => "xctrace"
-  | .none    => "none"
 
 instance : ParseableType ProfilerOpt where
   name := "auto|samply|perf|xctrace|none"
@@ -182,6 +170,42 @@ private def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Optio
      s!"baseline ({pair.baseLabel})",
      s!"candidate ({pair.candLabel})")
 
+private def findBenchmark (cfg : Config) (cfgLabel bid : String) : Except String BenchmarkSpec :=
+  match cfg.benchmarks.find? (·.id == bid) with
+  | some b => .ok b
+  | none =>
+    let avail := String.intercalate ", " (cfg.benchmarks.map (·.id))
+    .error s!"benchmark '{bid}' not found in {cfgLabel} (available: {if avail.isEmpty then "none" else avail})"
+
+private def parseBlockParams (p : Parsed) (cfg : Config) : Except String (Nat × Nat) := do
+  let blocks := (p.flag? "blocks" |>.map (·.as! Nat)).getD cfg.blocks
+  let uMax := max 4 blocks
+  let minWin := (p.flag? "min-win-blocks" |>.map (·.as! Nat)).getD (min uMax 32)
+  if minWin > uMax then
+    throw s!"--min-win-blocks ({minWin}) cannot exceed --blocks ({uMax})"
+  return (uMax, minWin)
+
+private def parseExplicitCmdPair (p : Parsed) (hasAllFlag : Bool := false) :
+    Except String (Option (Array String × Array String)) := do
+  let cmdB? := p.flag? "cmd-base" |>.map (·.as! String)
+  let cmdC? := p.flag? "cmd-cand" |>.map (·.as! String)
+  if cmdB?.isNone && cmdC?.isNone then return none
+  let allMode := hasAllFlag && p.hasFlag "all"
+  let hasGitFlags :=
+    p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "bench" ||
+    p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build" || allMode
+  if hasGitFlags then
+    let flagList := if hasAllFlag then "--base, --cand, --bench, --all, --cmd, --input, --no-build"
+                    else "--base, --cand, --bench, --cmd, --input, --no-build"
+    throw s!"--cmd-base/--cmd-cand cannot be combined with git-ref flags ({flagList})"
+  let (some cmdB, some cmdC) := (cmdB?, cmdC?)
+    | throw "--cmd-base and --cmd-cand must be provided together"
+  let argvB := splitArgv cmdB
+  let argvC := splitArgv cmdC
+  if !hasValidExe argvB || !hasValidExe argvC then
+    throw "--cmd-base and --cmd-cand must be non-empty commands"
+  return some (argvB, argvC)
+
 private def resolveTemplateArgv (cmdTemplate : String) (scales : List String)
     (inputFlag? : Option String) (allowLastScale : Bool) : Except String (Array String) := do
   let rawTokens := splitArgv cmdTemplate
@@ -235,7 +259,7 @@ private def runDoctor (p : Parsed) : IO UInt32 := do
   else
     IO.println s!"Melpomene Doctor ({os} {arch})"
     IO.println s!"  Tools: {String.intercalate ", " found.toList}"
-    IO.println s!"  Compute noise floor: median {fmtMs med}, IQR {iqrBps / 100}.{pad2 (iqrBps % 100)}%"
+    IO.println s!"  Compute noise floor: median {fmtMs med}, IQR {fmtFixed2 iqrBps}%"
   return 0
 
 private def runDiagnose (p : Parsed) : IO UInt32 := do
@@ -272,12 +296,9 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     | none =>
       let benchOpt? ← match benchFlag? with
         | some bid =>
-          match cfg.benchmarks.find? (·.id == bid) with
-          | some b => pure (some b)
-          | none =>
-            let avail := String.intercalate ", " (cfg.benchmarks.map (·.id))
-            IO.eprintln s!"error: benchmark '{bid}' not found in {cfgLabelFor p} (available: {if avail.isEmpty then "none" else avail})"
-            return 1
+          match findBenchmark cfg (cfgLabelFor p) bid with
+          | .ok b    => pure (some b)
+          | .error e => IO.eprintln s!"error: {e}"; return 1
         | none => pure (if profilePath?.isNone then cfg.benchmarks.head? else none)
       match benchOpt? with
       | none =>
@@ -290,7 +311,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         | .ok a    => pure a
         | .error e => IO.eprintln s!"error: {e}"; return 1
   let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg)
-  if (cmdArgv.isEmpty || cmdArgv[0]!.isEmpty) && profilePath?.isNone then
+  if !hasValidExe cmdArgv && profilePath?.isNone then
     IO.eprintln s!"error: diagnose requires --cmd <command>, --profile <file>, or a [[benchmarks]] entry in {cfgLabelFor p}"
     return 1
   let mut bd : WallTimeBreakdown := { wallNs := 0, userNs := 0, sysNs := 0, offCpuWaitNs := 0 }
@@ -349,8 +370,8 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     | .error e => IO.eprintln s!"error: {e}"; return 1
   | none =>
     if !cmdArgv.isEmpty && profilerOpt != .none then
-      match ← captureLiveProfile cmdArgv isOwned profilerOpt.asStr with
-      | .captured backend ir note? => prof? := some ir; profilerUsed := backend; profileNote? := note?
+      match ← captureLiveProfile cmdArgv isOwned profilerOpt with
+      | .captured backend ir note? => prof? := some ir; profilerUsed := backend.asStr; profileNote? := note?
       | .unavailable reason        => profileNote? := some reason
       | .failed err                => IO.eprintln s!"error: {err}"; return 1
   let cpuTotal := bd.userNs + bd.sysNs
@@ -403,15 +424,15 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         let onCpu := amdahlCeiling attr.totalCost cost
         let wallC := wallTimeAmdahlCeiling bd.wallNs cpuTotal attr.totalCost cost
         let pct := if attr.totalCost == 0 then 0 else (cost * 10000) / attr.totalCost
-        IO.println s!"    {fmtSymLoc ir.symbols[sid]? sid}: {pct / 100}.{pad2 (pct % 100)}% (wall {fmtCeil wallC}, on-CPU {fmtCeil onCpu})"
+        IO.println s!"    {fmtSymLoc ir.symbols[sid]? sid}: {fmtFixed2 pct}% (wall {fmtCeil wallC}, on-CPU {fmtCeil onCpu})"
         for hp in (pathsByOwner.getD sid #[]).extract 0 2 do
           let pPct := if attr.totalCost == 0 then 0 else (hp.costNs * 10000) / attr.totalCost
-          IO.println s!"      path ({pPct / 100}.{pad2 (pPct % 100)}%): {fmtHotPath ir hp.frames (some sid)}"
+          IO.println s!"      path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames (some sid)}"
       if attr.ownedCosts.isEmpty && !extPaths.isEmpty then
         IO.println "  Top External Call Paths (check owned_prefixes if unexpected):"
         for hp in extPaths.extract 0 3 do
           let pPct := if attr.totalCost == 0 then 0 else (hp.costNs * 10000) / attr.totalCost
-          IO.println s!"    path ({pPct / 100}.{pad2 (pPct % 100)}%): {fmtHotPath ir hp.frames none}"
+          IO.println s!"    path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames none}"
   return 0
 
 /-- Resolve `(config, projectAnchorDir, configLabel, buildAtRepoRoot)` for git-ref comparison:
@@ -420,39 +441,27 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       `<repoRoot>/melpomene.toml` anchored to `repoRoot`, or detect language/build at `repoRoot`
       while keeping command execution in CWD (`buildAtRepoRoot = true`). -/
 private def loadCompareConfig (cfgOpt : Option String) : IO (Except String (Config × String × String × Bool)) := do
+  let wrap (anchor label : String) (atRoot : Bool) (res : Except String Config) :=
+    res.map fun cfg => (cfg, anchor, label, atRoot)
   match cfgOpt with
   | some p =>
     let parentDir := (System.FilePath.mk p).parent.map (·.toString) |>.getD "."
-    let anchorDir ← match ← resolveRepo parentDir with
-      | .ok _    => pure parentDir
-      | .error _ => pure "."
-    match ← loadConfig (some p) anchorDir with
-    | .ok cfg  => return .ok (cfg, anchorDir, p, false)
-    | .error e => return .error e
+    let anchorDir ← match ← resolveRepo parentDir with | .ok _ => pure parentDir | .error _ => pure "."
+    return wrap anchorDir p false (← loadConfig (some p) anchorDir)
   | none =>
     if ← System.FilePath.pathExists ⟨"melpomene.toml"⟩ then
-      match ← loadConfig none "." with
-      | .ok cfg  => return .ok (cfg, ".", "melpomene.toml", false)
-      | .error e => return .error e
+      return wrap "." "melpomene.toml" false (← loadConfig none ".")
     match ← resolveRepo "." with
+    | .error _ => return wrap "." "melpomene.toml" false (← loadConfig none ".")
     | .ok (repoRoot, _) =>
       let rootCfg := System.FilePath.mk repoRoot / "melpomene.toml"
       if ← rootCfg.pathExists then
-        match ← loadConfig (some rootCfg.toString) repoRoot with
-        | .ok cfg  => return .ok (cfg, repoRoot, rootCfg.toString, false)
-        | .error e => return .error e
+        return wrap repoRoot rootCfg.toString false (← loadConfig (some rootCfg.toString) repoRoot)
       match ← loadConfig none "." with
       | .error e => return .error e
       | .ok localCfg =>
         if localCfg.language != "unknown" then return .ok (localCfg, ".", "melpomene.toml", false)
-        else
-          match ← loadConfig none repoRoot with
-          | .ok rootDefaults => return .ok (rootDefaults, ".", "melpomene.toml", true)
-          | .error e         => return .error e
-    | .error _ =>
-      match ← loadConfig none "." with
-      | .ok cfg  => return .ok (cfg, ".", "melpomene.toml", false)
-      | .error e => return .error e
+        else return wrap "." "melpomene.toml" true (← loadConfig none repoRoot)
 
 private def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String)) : List (String × Json) :=
   match gitMeta? with
@@ -471,22 +480,21 @@ private def checkStdoutParity (resB resC : ExecResult) : Except String Unit :=
   else
     .error "stdout differs between baseline and candidate"
 
-/-- Run one randomized, discarded warmup pair so both refs start with symmetric warm page caches
-    and macOS Gatekeeper verification (crucial when `HEAD` was freshly compiled in a worktree). -/
-private def runWarmupPair (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
-    (baseTag candTag : String) : IO (Except String (ExecResult × ExecResult)) := do
-  let warmFlip := (← IO.rand 0 1) == 1
-  if warmFlip then
+/-- Run baseline and candidate in randomized order, short-circuiting on failure. -/
+private def runRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
+    (baseTag candTag : String) (phase : String := "") : IO (Except String (ExecResult × ExecResult)) := do
+  let flip := (← IO.rand 0 1) == 1
+  if flip then
     let c ← execTimed argvC cwdC
-    if !c.succeeded then return .error s!"{candTag} command failed during warmup {c.errSummary}"
+    if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
     let b ← execTimed argvB cwdB
-    if !b.succeeded then return .error s!"{baseTag} command failed during warmup {b.errSummary}"
+    if !b.succeeded then return .error s!"{baseTag} command failed{phase} {b.errSummary}"
     return .ok (b, c)
   else
     let b ← execTimed argvB cwdB
-    if !b.succeeded then return .error s!"{baseTag} command failed during warmup {b.errSummary}"
+    if !b.succeeded then return .error s!"{baseTag} command failed{phase} {b.errSummary}"
     let c ← execTimed argvC cwdC
-    if !c.succeeded then return .error s!"{candTag} command failed during warmup {c.errSummary}"
+    if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
     return .ok (b, c)
 
 private def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool) :
@@ -542,11 +550,8 @@ private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd 
     | none =>
       match p.flag? "bench" |>.map (·.as! String) with
       | some bid =>
-        match cfg.benchmarks.find? (·.id == bid) with
-        | some b => pure (some b.id, b.command, b.scales)
-        | none =>
-          let avail := String.intercalate ", " (cfg.benchmarks.map (·.id))
-          throw s!"benchmark '{bid}' not found in {cfgLabel} (available: {if avail.isEmpty then "none" else avail})"
+        let b ← findBenchmark cfg cfgLabel bid
+        pure (some b.id, b.command, b.scales)
       | none =>
         match cfg.benchmarks.head? with
         | some b => pure (some b.id, b.command, b.scales)
@@ -575,41 +580,34 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
   let plans := (buildLookPlan uMax minWin (batchK := batchK)).toArray
   let mut lookIdx : Nat := 0
   let mut earlyDec? : Option CompareDecision := none
-  let mut lastEv : LookEval := {
-    blocksUsed := 0, speedupBps := 0, rhoCorr := 0, dfEff := none,
-    driftBlocked := false, speedCert := false, regCert := false, equivCert := false
-  }
-  let mut baseNs : List Nat := []
-  let mut candNs : List Nat := []
-  let mut baseMems : Array Nat := #[]
-  let mut candMems : Array Nat := #[]
+  let mut lastEv : LookEval := default
+  let mut baseNs : Array Nat := Array.mkEmpty uMax
+  let mut candNs : Array Nat := Array.mkEmpty uMax
+  let mut baseMems : Array Nat := Array.mkEmpty uMax
+  let mut candMems : Array Nat := Array.mkEmpty uMax
 
-  let (warmB, warmC) ← match ← runWarmupPair argvB cwdB argvC cwdC baseTag candTag with
+  -- Discard one randomized warmup pair so both refs start with symmetric warm caches/Gatekeeper checks.
+  let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" with
     | .ok pair => pure pair
     | .error e => return .error e
   if let .error reason := checkStdoutParity warmB warmC then
     return .ok (mkParityOutcome reason 0)
 
   for _ in [0:uMax] do
-    let flip := (← IO.rand 0 1) == 1
-    let (resB, resC) ←
-      if flip then do let c ← execTimed argvC cwdC; let b ← execTimed argvB cwdB; pure (b, c)
-      else do let b ← execTimed argvB cwdB; let c ← execTimed argvC cwdC; pure (b, c)
-    if !resB.succeeded then
-      return .error s!"{baseTag} command failed {resB.errSummary}"
-    if !resC.succeeded then
-      return .error s!"{candTag} command failed {resC.errSummary}"
+    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag with
+      | .ok pair => pure pair
+      | .error e => return .error e
     if let .error reason := checkStdoutParity resB resC then
-      return .ok (mkParityOutcome reason (baseNs.length + 1))
-    baseNs := baseNs ++ [resB.wallNs]
-    candNs := candNs ++ [resC.wallNs]
+      return .ok (mkParityOutcome reason (baseNs.size + 1))
+    baseNs := baseNs.push resB.wallNs
+    candNs := candNs.push resC.wallNs
     baseMems := baseMems.push resB.peakMemBytes
     candMems := candMems.push resC.peakMemBytes
 
     if lookIdx < plans.size then
       let plan := plans[lookIdx]!
-      if baseNs.length >= plan.u then
-        let ev := evalLook baseNs candNs plan ropeBps cfg.regBps
+      if baseNs.size >= plan.u then
+        let ev := evalLook baseNs.toList candNs.toList plan ropeBps cfg.regBps
         lastEv := ev
         lookIdx := lookIdx + 1
         if let some v := earlyStopVerdict ev minWin floorBps then
@@ -633,7 +631,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
     else dec0.verdict
   let reasonOpt : Option String := match verdict with
     | .inconclusive r  => some r
-    | .memRegression _ => some s!"peak RSS increased by {fmtBps memDeltaBps}"
+    | .memRegression d => some s!"peak RSS increased by {fmtBps d}"
     | _                => none
   let baseFields : List (String × Json) := [
     ("command", "compare"), ("verdict", verdict.name),
@@ -653,47 +651,29 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
 
 private def runCompare (p : Parsed) : IO UInt32 := do
   let jsonMode := isJsonMode p
-  let cmdB? := p.flag? "cmd-base" |>.map (·.as! String)
-  let cmdC? := p.flag? "cmd-cand" |>.map (·.as! String)
   let allMode := p.hasFlag "all"
-  let hasGitFlags :=
-    p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "bench" ||
-    p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build" || allMode
-  if cmdB?.isSome || cmdC?.isSome then
+  match parseExplicitCmdPair p (hasAllFlag := true) with
+  | .error e => IO.eprintln s!"error: {e}"; return 1
+  | .ok (some (argvB, argvC)) =>
     let cfg ← match ← loadCfgFor p with
       | .ok c    => pure c
       | .error e => IO.eprintln s!"error: {e}"; return 1
-    let blocks := (p.flag? "blocks" |>.map (·.as! Nat)).getD cfg.blocks
-    let uMax := max 4 blocks
-    let minWin := (p.flag? "min-win-blocks" |>.map (·.as! Nat)).getD (min uMax 32)
-    if minWin > uMax then
-      IO.eprintln s!"error: --min-win-blocks ({minWin}) cannot exceed --blocks ({uMax})"
-      return 1
-    if hasGitFlags then
-      IO.eprintln "error: --cmd-base/--cmd-cand cannot be combined with git-ref flags (--base, --cand, --bench, --all, --cmd, --input, --no-build)"
-      return 1
-    let (some cmdB, some cmdC) := (cmdB?, cmdC?)
-      | do IO.eprintln "error: --cmd-base and --cmd-cand must be provided together"; return 1
-    let argvB := splitArgv cmdB
-    let argvC := splitArgv cmdC
-    if !hasValidExe argvB || !hasValidExe argvC then
-      IO.eprintln "error: --cmd-base and --cmd-cand must be non-empty commands"
-      return 1
+    let (uMax, minWin) ← match parseBlockParams p cfg with
+      | .ok x    => pure x
+      | .error e => IO.eprintln s!"error: {e}"; return 1
     match ← runPairedCompare cfg p uMax minWin argvB "" argvC "" none with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok o =>
       if jsonMode then IO.println o.jsonObj.pretty else printCompareOutcome o
       return o.verdict.exitCode
+  | .ok none => pure ()
 
   let (cfg, anchorDir, cfgLabel, buildAtRoot) ← match ← loadCompareConfig (p.flag? "config" |>.map (·.as! String)) with
     | .ok x    => pure x
     | .error e => IO.eprintln s!"error: {e}"; return 1
-  let blocks := (p.flag? "blocks" |>.map (·.as! Nat)).getD cfg.blocks
-  let uMax := max 4 blocks
-  let minWin := (p.flag? "min-win-blocks" |>.map (·.as! Nat)).getD (min uMax 32)
-  if minWin > uMax then
-    IO.eprintln s!"error: --min-win-blocks ({minWin}) cannot exceed --blocks ({uMax})"
-    return 1
+  let (uMax, minWin) ← match parseBlockParams p cfg with
+    | .ok x    => pure x
+    | .error e => IO.eprintln s!"error: {e}"; return 1
   if allMode && (p.hasFlag "bench" || p.hasFlag "cmd" || p.hasFlag "input") then
     IO.eprintln "error: --all cannot be combined with --bench, --cmd, or --input"
     return 1
@@ -781,7 +761,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
       IO.println s!"{headerPrefix} — Verdict: PARITY_MISMATCH ({reason})"
     return Verdict.parityMismatch.exitCode
 
-  let (warmB, warmC) ← match ← runWarmupPair argvB cwdB argvC cwdC baseTag candTag with
+  let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" with
     | .ok pair => pure pair
     | .error e => return .error e
   if let .error reason := checkStdoutParity warmB warmC then
@@ -792,12 +772,9 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   let mut baseMems : Array Nat := Array.mkEmpty reps
   let mut candMems : Array Nat := Array.mkEmpty reps
   for _ in [0:reps] do
-    let flip := (← IO.rand 0 1) == 1
-    let (resB, resC) ←
-      if flip then do let c ← execTimed argvC cwdC; let b ← execTimed argvB cwdB; pure (b, c)
-      else do let b ← execTimed argvB cwdB; let c ← execTimed argvC cwdC; pure (b, c)
-    if !resB.succeeded then return .error s!"{baseTag} command failed {resB.errSummary}"
-    if !resC.succeeded then return .error s!"{candTag} command failed {resC.errSummary}"
+    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag with
+      | .ok pair => pure pair
+      | .error e => return .error e
     if let .error reason := checkStdoutParity resB resC then
       return .ok (← emitParityMismatch reason)
     baseWalls := baseWalls.push resB.wallNs
@@ -818,7 +795,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   let mut profileNote? : Option String := none
   let mut diffs? : Option (Array McKenneyEntry × Int) := none
   if profilerOpt != .none then
-    match ← captureLiveProfile argvB isOwned profilerOpt.asStr 120000 cwdB with
+    match ← captureLiveProfile argvB isOwned profilerOpt 120000 cwdB with
     | .unavailable reason => profileNote? := some reason
     | .failed err         => return .error s!"{baseTag} profile capture failed: {err}"
     | .captured pB irB nB =>
@@ -828,11 +805,11 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
       | .unavailable reason => profileNote? := some s!"{candTag} profile unavailable: {reason}"
       | .failed err =>
         if profilerOpt == .auto then
-          profileNote? := some s!"{candTag} profile capture skipped ({pB}): {err}"
+          profileNote? := some s!"{candTag} profile capture skipped ({pB.asStr}): {err}"
         else
           return .error s!"{candTag} profile capture failed: {err}"
       | .captured _ irC nC  =>
-        profilerUsed := pB
+        profilerUsed := pB.asStr
         let notes := [nB.map (s!"baseline: " ++ ·), nC.map (s!"candidate: " ++ ·)].filterMap id
         if !notes.isEmpty then profileNote? := some (String.intercalate "; " notes)
         diffs? := some (diffOwnedProfiles irB irC)
@@ -869,28 +846,16 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     IO.eprintln "error: --reps must be at least 1"
     return 1
   let profilerOpt := (p.flag? "profiler" |>.map (·.as! ProfilerOpt)).getD .auto
-  let cmdB? := p.flag? "cmd-base" |>.map (·.as! String)
-  let cmdC? := p.flag? "cmd-cand" |>.map (·.as! String)
-  let hasGitFlags :=
-    p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "bench" ||
-    p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build"
-  if cmdB?.isSome || cmdC?.isSome then
+  match parseExplicitCmdPair p with
+  | .error e => IO.eprintln s!"error: {e}"; return 1
+  | .ok (some (argvB, argvC)) =>
     let cfg ← match ← loadCfgFor p with
       | .ok c    => pure c
       | .error e => IO.eprintln s!"error: {e}"; return 1
-    if hasGitFlags then
-      IO.eprintln "error: --cmd-base/--cmd-cand cannot be combined with git-ref flags (--base, --cand, --bench, --cmd, --input, --no-build)"
-      return 1
-    let (some cmdB, some cmdC) := (cmdB?, cmdC?)
-      | do IO.eprintln "error: --cmd-base and --cmd-cand must be provided together"; return 1
-    let argvB := splitArgv cmdB
-    let argvC := splitArgv cmdC
-    if !hasValidExe argvB || !hasValidExe argvC then
-      IO.eprintln "error: --cmd-base and --cmd-cand must be non-empty commands"
-      return 1
     match ← runPairedProbe cfg p reps profilerOpt argvB "" argvC "" none with
     | .ok rc   => return rc
     | .error e => IO.eprintln s!"error: {e}"; return 1
+  | .ok none => pure ()
 
   let (cfg, anchorDir, cfgLabel, buildAtRoot) ← match ← loadCompareConfig (p.flag? "config" |>.map (·.as! String)) with
     | .ok x    => pure x
@@ -949,12 +914,9 @@ private def runScale (p : Parsed) : IO UInt32 := do
     | none =>
       match benchFlag? with
       | some bid =>
-        match cfg.benchmarks.find? (·.id == bid) with
-        | some b => pure (some b.id, b.command, b.scales)
-        | none =>
-          let avail := String.intercalate ", " (cfg.benchmarks.map (·.id))
-          IO.eprintln s!"error: benchmark '{bid}' not found in {cfgLabelFor p} (available: {if avail.isEmpty then "none" else avail})"
-          return 1
+        match findBenchmark cfg (cfgLabelFor p) bid with
+        | .ok b    => pure (some b.id, b.command, b.scales)
+        | .error e => IO.eprintln s!"error: {e}"; return 1
       | none =>
         match cfg.benchmarks.head? with
         | some b => pure (some b.id, b.command, b.scales)
@@ -976,11 +938,11 @@ private def runScale (p : Parsed) : IO UInt32 := do
     if !warmRes.succeeded then
       IO.eprintln s!"error: scale command failed during warmup at N={n0} {warmRes.errSummary}"
       return 1
-  let mut pts : List (Nat × Rat) := []
-  let mut obsJson : Array Json := #[]
+  let mut pts : Array (Nat × Rat) := Array.mkEmpty parsedScales.size
+  let mut obsJson : Array Json := Array.mkEmpty parsedScales.size
   for (n, s) in parsedScales do
     let argv := rawToks.map (·.replace "{input}" s)
-    let mut reps : Array Nat := #[]
+    let mut reps : Array Nat := Array.mkEmpty 3
     for _ in [0:3] do
       let res ← execTimed argv
       if !res.succeeded then
@@ -988,9 +950,9 @@ private def runScale (p : Parsed) : IO UInt32 := do
         return 1
       reps := reps.push res.wallNs
     let med := medianNat reps
-    pts := pts ++ [(n, (med : Rat))]
+    pts := pts.push (n, (med : Rat))
     obsJson := obsJson.push <| Json.mkObj [("n", n), ("wall_ns", med)]
-  let diag := classifyScaling pts
+  let diag := classifyScaling pts.toList
   if jsonMode then
     let mut fields : List (String × Json) := [
       ("command", "scale"), ("classification", diag.cls.toString),

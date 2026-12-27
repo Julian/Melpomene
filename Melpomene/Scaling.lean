@@ -79,23 +79,21 @@ structure ScalingDiagnosis where
   quadShareBps : Nat
   deriving Repr, BEq
 
-private def classifyThreePoints (ns cy : List Rat) (bLin b2 : Rat) : ScalingDiagnosis :=
+private def quadClass (quadShareBps : Nat) : ScalingClass :=
+  if quadShareBps >= 8000 then .superlinear quadShareBps else .mixedQuadratic quadShareBps
+
+private def classifyThreePoints (ns cy : List Rat) (bLin b2 : Rat) (quadShareBps : Nat) : ScalingDiagnosis :=
   match ns, cy with
   | [n1, n2, n3], [y1, y2, y3] =>
     let dy1 := y2 - y1; let dy2 := y3 - y2
     let dn1 := n2 - n1; let dn2 := n3 - n2
     if dn1 <= 0 || dn2 <= 0 || dy1 <= 0 || dy2 <= 0 then
-      { cls := if bLin > 0 && y3 > y1 then .linear else .flatOrNoise, quadShareBps := 0 }
+      { cls := if bLin > 0 then .linear else .flatOrNoise, quadShareBps := 0 }
     else
       let accel := (dy2 / dn2) / (dy1 / dn1)
-      let netGrowth := y3 - y1
-      let qShareBps : Nat :=
-        if netGrowth <= 0 || b2 <= 0 then 0
-        else min 10000 (max 0 (((b2 * (n3 * n3 - n1 * n1)) * 10000) / netGrowth).floor).toNat
-      if b2 > 0 && accel >= mkRat 8 5 && qShareBps >= 3500 then
-        { cls := if qShareBps >= 8000 then .superlinear qShareBps else .mixedQuadratic qShareBps,
-          quadShareBps := qShareBps }
-      else { cls := .linear, quadShareBps := qShareBps }
+      if b2 > 0 && accel >= mkRat 8 5 && quadShareBps >= 3500 then
+        { cls := quadClass quadShareBps, quadShareBps }
+      else { cls := .linear, quadShareBps }
   | _, _ => { cls := .insufficientData, quadShareBps := 0 }
 
 def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
@@ -114,20 +112,21 @@ def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
       let (_, b2, rssMix) := fitCentered2D (centerRat ns) (centerRat n2s) cy
       let netGrowth := cy.getLastD 0 - cy.headD 0
       if netGrowth <= 0 then { cls := .flatOrNoise, quadShareBps := 0 }
-      else if sortedPts.length == 3 then classifyThreePoints ns cy bLin b2
       else
         let nMin := ns.headD 0; let nMax := ns.getLastD 0
-        let qShareBps : Nat :=
+        let quadShareBps : Nat :=
           if b2 <= 0 then 0
           else min 10000 (max 0 (((b2 * (nMax * nMax - nMin * nMin)) * 10000) / netGrowth).floor).toNat
-        let bestSimpleRss := min rssLin rssLog
-        let cls :=
-          if b2 > 0 && rssMix * 4 <= bestSimpleRss && rssMix * 5 <= sst && qShareBps >= 3500 then
-            if qShareBps >= 8000 then .superlinear qShareBps else .mixedQuadratic qShareBps
-          else if min bestSimpleRss rssMix * 2 > sst then .flatOrNoise
-          else if bLog > 0 && rssLog * 4 < rssLin && rssLin * 100 > sst then .logLinear
-          else if bLin <= 0 && b2 <= 0 then .flatOrNoise
-          else .linear
-        { cls, quadShareBps := qShareBps }
+        if sortedPts.length == 3 then classifyThreePoints ns cy bLin b2 quadShareBps
+        else
+          let bestSimpleRss := min rssLin rssLog
+          let cls :=
+            if b2 > 0 && rssMix * 4 <= bestSimpleRss && rssMix * 5 <= sst && quadShareBps >= 3500 then
+              quadClass quadShareBps
+            else if min bestSimpleRss rssMix * 2 > sst then .flatOrNoise
+            else if bLog > 0 && rssLog * 4 < rssLin && rssLin * 100 > sst then .logLinear
+            else if bLin <= 0 && b2 <= 0 then .flatOrNoise
+            else .linear
+          { cls, quadShareBps }
 
 end Melpomene.Scaling

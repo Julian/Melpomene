@@ -16,23 +16,23 @@ Deterministic workloads over Melpomene's own core hot paths for dogfooding
 /-- Construct a synthetic CCT with `nChains` owned call sites each followed by a chain of
     `extDepth` external runtime/allocator frames, totaling `1 + nChains * (1 + extDepth)` nodes. -/
 private def buildDeepChainProfile (nChains extDepth : Nat) : ProfileIR := Id.run do
-  let mut syms : Array Symbol := #[{ symbolId := 0, name := "<root>", isOwned := false }]
-  let mut nodes : Array CctNode := #[{ nodeId := 0, parentId := none, symbolId := 0 }]
+  let mut syms : Array Symbol := #[{ name := "<root>", isOwned := false }]
+  let mut nodes : Array CctNode := #[{ parentId := none, symbolId := 0 }]
   let nOwned := 8
   for k in [0:nOwned] do
-    syms := syms.push { symbolId := syms.size, name := s!"app::stage_{k}", isOwned := true }
+    syms := syms.push { name := s!"app::stage_{k}", isOwned := true }
   let extStart := syms.size
   for d in [0:extDepth] do
-    syms := syms.push { symbolId := syms.size, name := s!"libc::frame_{d}", isOwned := false }
+    syms := syms.push { name := s!"libc::frame_{d}", isOwned := false }
   for c in [0:nChains] do
     let ownSid := 1 + (c % nOwned)
     let ownNodeId := nodes.size
-    nodes := nodes.push { nodeId := ownNodeId, parentId := some 0, symbolId := ownSid, selfNs := 0 }
+    nodes := nodes.push { parentId := some 0, symbolId := ownSid, selfNs := 0 }
     let mut parent := ownNodeId
     for d in [0:extDepth] do
       let nid := nodes.size
       let weight := if d + 1 == extDepth then 1000 + (c % 17) else 0
-      nodes := nodes.push { nodeId := nid, parentId := some parent, symbolId := extStart + d, selfNs := weight }
+      nodes := nodes.push { parentId := some parent, symbolId := extStart + d, selfNs := weight }
       parent := nid
   return { symbols := syms, cctNodes := nodes }
 

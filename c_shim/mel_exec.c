@@ -135,6 +135,31 @@ static void write_errno_and_exit(int fd, int e) {
     _exit(127);
 }
 
+static int check_exited(pid_t pid, int *exited, uint64_t *end_ns) {
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | WNOHANG);
+    if ((w == 0 && si.si_pid == pid) || (w < 0 && errno != EINTR)) {
+        *exited = 1;
+        *end_ns = mono_ns();
+        return 1;
+    }
+    return 0;
+}
+
+static int handle_timeout(pid_t pid, uint64_t start_ns, uint64_t timeout_ms,
+                          int64_t *timed_out, int *exited, uint64_t *end_ns) {
+    if (timeout_ms == 0 || *timed_out) return 0;
+    uint64_t now = mono_ns();
+    if (now < start_ns || (now - start_ns) / 1000000ull < timeout_ms) return 0;
+    /* Re-check exit status before declaring timeout to avoid racing a clean exit. */
+    if (check_exited(pid, exited, end_ns)) return 1;
+    *timed_out = 1;
+    (void)killpg(pid, SIGKILL);
+    (void)kill(pid, SIGKILL);
+    return 0;
+}
+
 LEAN_EXPORT lean_obj_res lean_mel_is_executable(b_lean_obj_arg path_str) {
     const char *p = lean_string_cstr(path_str);
     struct stat st;
@@ -239,18 +264,7 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         }
     }
     while (!exited) {
-        if (timeout_ms > 0 && !ints[1]) {
-            uint64_t now = mono_ns();
-            if (now >= start_ns && (now - start_ns) / 1000000ull >= timeout_ms) {
-                /* Re-check exit status before declaring timeout to avoid racing a clean exit. */
-                siginfo_t si; memset(&si, 0, sizeof(si));
-                int w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | WNOHANG);
-                if ((w == 0 && si.si_pid == pid) || (w < 0 && errno != EINTR)) {
-                    exited = 1; end_ns = mono_ns(); break;
-                }
-                ints[1] = 1; (void)killpg(pid, SIGKILL); (void)kill(pid, SIGKILL);
-            }
-        }
+        if (handle_timeout(pid, start_ns, timeout_ms, &ints[1], &exited, &end_ns)) break;
         if (kq >= 0) {
             struct kevent fired[4];
             struct timespec ts = {0, 10000000};
@@ -271,26 +285,12 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
             struct timespec sl = {0, 1000000};
             nanosleep(&sl, NULL);
         }
-        if (!exited) {
-            siginfo_t si; memset(&si, 0, sizeof(si));
-            int w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | WNOHANG);
-            if ((w == 0 && si.si_pid == pid) || (w < 0 && errno != EINTR)) { exited = 1; end_ns = mono_ns(); }
-        }
+        if (!exited) (void)check_exited(pid, &exited, &end_ns);
     }
     if (kq >= 0) close(kq);
 #else
     while (!exited) {
-        if (timeout_ms > 0 && !ints[1]) {
-            uint64_t now = mono_ns();
-            if (now >= start_ns && (now - start_ns) / 1000000ull >= timeout_ms) {
-                siginfo_t si; memset(&si, 0, sizeof(si));
-                int w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | WNOHANG);
-                if ((w == 0 && si.si_pid == pid) || (w < 0 && errno != EINTR)) {
-                    exited = 1; end_ns = mono_ns(); break;
-                }
-                ints[1] = 1; (void)killpg(pid, SIGKILL); (void)kill(pid, SIGKILL);
-            }
-        }
+        if (handle_timeout(pid, start_ns, timeout_ms, &ints[1], &exited, &end_ns)) break;
         struct pollfd pfds[2]; int nfds = 0;
         if (out_open) { pfds[nfds].fd = out_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (err_open) { pfds[nfds].fd = err_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
@@ -302,9 +302,7 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         } else {
             struct timespec sl = {0, 100000}; nanosleep(&sl, NULL);
         }
-        siginfo_t si; memset(&si, 0, sizeof(si));
-        int w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | WNOHANG);
-        if ((w == 0 && si.si_pid == pid) || (w < 0 && errno != EINTR)) { exited = 1; end_ns = mono_ns(); }
+        (void)check_exited(pid, &exited, &end_ns);
     }
 #endif
     drain_nb(out_p[0], &ob, &out_open);

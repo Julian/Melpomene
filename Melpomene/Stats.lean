@@ -176,8 +176,8 @@ def studentTUpperPVal (tObs : Float) (df : Nat) : Float :=
 /-- Exact conservative upper-tail Student-t quantile `t_{1 - alpha, df}` via bisection. -/
 def tCritFloat (alpha : Float) (df : Nat) : Float := Id.run do
   let dfUse := max 1 df
-  let a := if alpha <= 1.0e-12 then 1.0e-12 else if alpha >= 0.5 then 0.5 else alpha
-  if a >= 0.5 then return 0.0
+  if alpha >= 0.5 then return 0.0
+  let a := if alpha <= 1.0e-12 then 1.0e-12 else alpha
   let mut lo := 0.0
   let mut hi := 1.0
   for _ in [0:60] do
@@ -200,12 +200,6 @@ def johnsonLowerMean (xs : List Rat) (tCritSq seSq : Rat) : Rat :=
   if xs.length < 3 || g0 <= 0 || mu3 <= 0 || tCritSq < 0 || seSq < 0 then mu
   else mu + mu3 / (6 * g0 * (xs.length : Rat)) + (mu3 * (tCritSq * seSq)) / (3 * g0 * g0)
 
-/-- Conservative monotone skewness-adjusted mean for upper-tail test (`H₁: E[X] > 0`). -/
-def johnsonUpperMean (xs : List Rat) (tCritSq seSq : Rat) : Rat :=
-  let mu := meanRat xs; let g0 := sampleVarRat xs; let mu3 := thirdCentralMomentRat xs
-  if xs.length < 3 || g0 <= 0 || mu3 >= 0 || tCritSq < 0 || seSq < 0 then mu
-  else mu + mu3 / (6 * g0 * (xs.length : Rat)) + (mu3 * (tCritSq * seSq)) / (3 * g0 * g0)
-
 def rejectLowerTailExact (xs : List Rat) (tCritSq : Rat) : Bool :=
   if xs.length < 2 then false
   else
@@ -215,26 +209,16 @@ def rejectLowerTailExact (xs : List Rat) (tCritSq : Rat) : Bool :=
       let eff := johnsonLowerMean xs tCritSq seSq
       mu < 0 && eff < 0 && (eff * eff >= tCritSq * seSq)
 
-def rejectUpperTailExact (xs : List Rat) (tCritSq : Rat) : Bool :=
-  if xs.length < 2 then false
-  else
-    let mu := meanRat xs; let seSq := seEffSqRat xs
-    if seSq == 0 then mu > 0
-    else
-      let eff := johnsonUpperMean xs tCritSq seSq
-      mu > 0 && eff > 0 && (eff * eff >= tCritSq * seSq)
-
 def guardedRejectLower (xs : List Rat) (alpha : Rat) : Bool :=
   if alpha <= 0 || hasDifferentialDrift xs then false
   else match dfEffOpt xs with
     | none    => false
     | some df => rejectLowerTailExact xs (tCritSqRat alpha df)
 
+/-- Upper-tail test (`H₁: E[X] > 0`) via exact negation into `guardedRejectLower`,
+    inheriting all lower-tail skewness, drift, and effective-df guarantees. -/
 def guardedRejectUpper (xs : List Rat) (alpha : Rat) : Bool :=
-  if alpha <= 0 || hasDifferentialDrift xs then false
-  else match dfEffOpt xs with
-    | none    => false
-    | some df => rejectUpperTailExact xs (tCritSqRat alpha df)
+  guardedRejectLower (xs.map (- ·)) alpha
 
 structure CompareDecision where
   verdict        : Verdict
@@ -257,8 +241,7 @@ def buildAllLooks (uMax : Nat) : List Nat :=
 /-- Win-eligible look schedule (`u ≥ minWin`) so speedup α-budget is never wasted on unreachable looks. -/
 def buildWinLooks (uMax minWin : Nat) : List Nat :=
   let reach := (buildAllLooks uMax).filter (· >= minWin)
-  if reach.isEmpty then [uMax]
-  else if reach.getLastD 0 == uMax then reach else reach ++ [uMax]
+  if reach.isEmpty then [uMax] else reach
 
 structure LookPlan where
   u          : Nat
@@ -288,7 +271,7 @@ structure LookEval where
   speedCert    : Bool
   regCert      : Bool
   equivCert    : Bool
-  deriving Repr
+  deriving Repr, Inhabited
 
 def evalLook (base cand : List Nat) (plan : LookPlan) (ropeBps regBps : Nat) : LookEval :=
   let n := min base.length cand.length
@@ -340,10 +323,7 @@ def compareSamples
              looksEvaluated := 0, speedupBps := 0, rhoCorr := 0, dfEff := none, driftBlocked := false }
   let plans := buildLookPlan nTotal minWinBlocks alpha
   let mut evaluated : Nat := 0
-  let mut lastEv : LookEval := {
-    blocksUsed := 0, speedupBps := 0, rhoCorr := 0, dfEff := none,
-    driftBlocked := false, speedCert := false, regCert := false, equivCert := false
-  }
+  let mut lastEv : LookEval := default
   for plan in plans do
     let ev := evalLook (base.take plan.u) (cand.take plan.u) plan ropeBps regBps
     evaluated := evaluated + 1

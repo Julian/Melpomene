@@ -38,13 +38,36 @@ private theorem rat_neg_le_neg {a b : Rat} (h : a ≤ b) : -b ≤ -a := by
 private theorem rat_add_le_add {a b c d : Rat} (hab : a ≤ b) (hcd : c ≤ d) : a + c ≤ b + d :=
   Rat.le_trans (Rat.add_le_add_right.mpr hab) (Rat.add_le_add_left.mpr hcd)
 
+private theorem foldl_op_shift {α β : Type} (add : α → α → α) (zero : α) (f : β → α)
+    (hZeroL : ∀ x, add zero x = x) (hZeroR : ∀ x, add x zero = x)
+    (hAssoc : ∀ x y z, add (add x y) z = add x (add y z))
+    (l : List β) (acc : α) :
+    l.foldl (fun a b => add a (f b)) acc = add acc (l.foldl (fun a b => add a (f b)) zero) := by
+  induction l generalizing acc with
+  | nil => simp [hZeroR]
+  | cons h t ih => simp only [List.foldl_cons, hZeroL]; rw [ih (add acc (f h)), ih (f h), hAssoc]
+
+private theorem listFoldl_nat_shift {β : Type} (f : β → Nat) (l : List β) (a : Nat) :
+    l.foldl (fun acc x => acc + f x) a = a + l.foldl (fun acc x => acc + f x) 0 :=
+  foldl_op_shift (· + ·) 0 f Nat.zero_add Nat.add_zero Nat.add_assoc l a
+
+private theorem listFoldl_add_nat_shift (l : List Nat) (a : Nat) :
+    l.foldl (· + ·) a = a + l.foldl (· + ·) 0 :=
+  foldl_op_shift (· + ·) 0 id Nat.zero_add Nat.add_zero Nat.add_assoc l a
+
+private theorem listFoldl_add_int_shift (l : List Int) (a : Int) :
+    l.foldl (· + ·) a = a + l.foldl (· + ·) 0 :=
+  foldl_op_shift (· + ·) 0 id Int.zero_add Int.add_zero Int.add_assoc l a
+
+private theorem listFoldl_rat_shift (l : List Rat) (acc : Rat) :
+    l.foldl (· + ·) acc = acc + l.foldl (· + ·) 0 :=
+  foldl_op_shift (· + ·) 0 id Rat.zero_add Rat.add_zero Rat.add_assoc l acc
+
+private theorem rat_natCast_succ (k : Nat) : ((k + 1 : Nat) : Rat) = (k : Rat) + 1 := by
+  apply Rat.ext <;> simp [Rat.add_def', Rat.num_mkRat, Rat.den_mkRat]
+
 private theorem sumRat_cons (x : Rat) (xs : List Rat) : sumRat (x :: xs) = x + sumRat xs := by
-  unfold sumRat
-  have aux : ∀ (l : List Rat) (acc : Rat), l.foldl (· + ·) acc = acc + l.foldl (· + ·) 0 := by
-    intro l; induction l with
-    | nil => intro acc; simp [Rat.add_zero]
-    | cons h t ih => intro acc; simp only [List.foldl_cons, Rat.zero_add]; rw [ih (acc + h), ih h, Rat.add_assoc]
-  simp only [List.foldl_cons, Rat.zero_add]; exact aux xs x
+  unfold sumRat; simp only [List.foldl_cons, Rat.zero_add]; exact listFoldl_rat_shift xs x
 
 private theorem mkRat_nat_nonneg (a b : Nat) : (0 : Rat) ≤ mkRat a b := by
   by_cases hb : b = 0
@@ -164,10 +187,7 @@ private theorem sumRat_replicate (n : Nat) (c : Rat) : sumRat (List.replicate n 
   induction n with
   | zero => simp [sumRat]
   | succ k ih =>
-    rw [List.replicate_succ, sumRat_cons, ih]
-    have hCast : ((k + 1 : Nat) : Rat) = (k : Rat) + 1 := by
-      apply Rat.ext <;> simp [Rat.add_def', Rat.num_mkRat, Rat.den_mkRat]
-    rw [hCast]; grind
+    rw [List.replicate_succ, sumRat_cons, ih, rat_natCast_succ]; grind
 
 theorem kimDeMets_batch_fwer_bound {Event : Type} (P : SubAdditiveProb Event)
     (alpha : Rat) (batchK : PosNat) (candEvents : List Event)
@@ -209,6 +229,68 @@ theorem guardedRejectLower_sound (xs : List Rat) (alpha : Rat)
       cases hDf : dfEffOpt xs with
       | none => simp [hDf] at h
       | some df => exact ⟨hPos, rfl, df, rfl, dfEffOpt_ge_three xs df hDf⟩
+
+private theorem sumRat_map_neg (xs : List Rat) : sumRat (xs.map (- ·)) = -sumRat xs := by
+  induction xs with
+  | nil => simp [sumRat]
+  | cons h t ih => rw [List.map_cons, sumRat_cons, sumRat_cons, ih]; grind
+
+private theorem meanRat_map_neg (xs : List Rat) : meanRat (xs.map (- ·)) = -meanRat xs := by
+  unfold meanRat; cases xs with
+  | nil => simp
+  | cons h t => simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.length_map, sumRat_map_neg]; rw [Rat.div_def, Rat.div_def]; grind
+
+private theorem sampleVarRat_map_neg (xs : List Rat) : sampleVarRat (xs.map (- ·)) = sampleVarRat xs := by
+  unfold sampleVarRat; simp only [List.length_map, meanRat_map_neg]
+  split
+  · rfl
+  · have hFold : ∀ (l : List Rat) (mu acc : Rat),
+        (l.map (- ·)).foldl (fun a x => let d := x - (-mu); a + d * d) acc =
+        l.foldl (fun a x => let d := x - mu; a + d * d) acc := by
+      intro l; induction l with
+      | nil => intro _ _; rfl
+      | cons h t ih =>
+        intro mu acc; simp only [List.map_cons, List.foldl_cons]
+        have hEq : acc + (-h - -mu) * (-h - -mu) = acc + (h - mu) * (h - mu) := by grind
+        rw [hEq]; exact ih mu _
+    rw [hFold]
+
+private theorem lag1AutocovRat_map_neg (xs : List Rat) : lag1AutocovRat (xs.map (- ·)) = lag1AutocovRat xs := by
+  unfold lag1AutocovRat; simp only [List.length_map, meanRat_map_neg]
+  split
+  · rfl
+  · have hGo : ∀ (l : List Rat) (mu acc : Rat),
+        lag1AutocovRat.go (-mu) (l.map (- ·)) acc = lag1AutocovRat.go mu l acc := by
+      intro l; induction l with
+      | nil => intro _ _; rfl
+      | cons h t ih =>
+        intro mu acc
+        cases t with
+        | nil => rfl
+        | cons h2 t2 =>
+          simp only [List.map_cons, lag1AutocovRat.go]
+          have hEq : acc + (-h2 - -mu) * (-h - -mu) = acc + (h2 - mu) * (h - mu) := by grind
+          rw [hEq]
+          exact ih mu _
+    rw [hGo]
+
+private theorem marriottPopeRho_map_neg (xs : List Rat) :
+    marriottPopeRho (xs.map (- ·)) = marriottPopeRho xs := by
+  unfold marriottPopeRho; simp [sampleVarRat_map_neg, lag1AutocovRat_map_neg]
+
+private theorem hasDifferentialDrift_map_neg (xs : List Rat) :
+    hasDifferentialDrift (xs.map (- ·)) = hasDifferentialDrift xs := by
+  unfold hasDifferentialDrift; rw [marriottPopeRho_map_neg]
+
+private theorem dfEffOpt_map_neg (xs : List Rat) :
+    dfEffOpt (xs.map (- ·)) = dfEffOpt xs := by
+  unfold dfEffOpt; simp [marriottPopeRho_map_neg]
+
+theorem guardedRejectUpper_sound (xs : List Rat) (alpha : Rat)
+    (h : guardedRejectUpper xs alpha = true) :
+    0 < alpha ∧ hasDifferentialDrift xs = false ∧ ∃ df, dfEffOpt xs = some df ∧ 3 ≤ df := by
+  have hL := guardedRejectLower_sound (xs.map (- ·)) alpha h
+  rwa [hasDifferentialDrift_map_neg, dfEffOpt_map_neg] at hL
 
 theorem johnsonLowerMean_ge_meanRat (xs : List Rat) (tCritSq seSq : Rat) :
     meanRat xs ≤ johnsonLowerMean xs tCritSq seSq := by
@@ -422,11 +504,19 @@ theorem deepestOwnedAncestor_is_owned (ir : ProfileIR) (idx sid : Nat)
 
 private def arraySum (a : Array Nat) : Nat := a.foldl (· + ·) 0
 
-private theorem listFoldl_add_shift (l : List Nat) (a : Nat) :
-    l.foldl (· + ·) a = a + l.foldl (· + ·) 0 := by
-  induction l generalizing a with
-  | nil => simp
-  | cons h t ih => simp only [List.foldl_cons, Nat.zero_add]; rw [ih (a + h), ih h, Nat.add_assoc]
+/-- Reference list-based attribution specification for proving `aggregateCctArr_eq_spec`. -/
+def attributionAssignments (ir : ProfileIR) : List (Option Nat × Nat) :=
+  (List.range ir.cctNodes.size).map fun i =>
+    let cost := match ir.cctNodes[i]? with | some nd => nd.selfNs | none => 0
+    (deepestOwnedAncestor ir i, cost)
+
+def aggregateAssignmentsArr (nSyms : Nat) (assigns : List (Option Nat × Nat)) : Array Nat × Nat :=
+  assigns.foldl (fun (acc : Array Nat × Nat) (p : Option Nat × Nat) =>
+    match p.1 with
+    | some sid =>
+      if sid < acc.1.size then (addBucketArr acc.1 sid p.2, acc.2)
+      else (acc.1, acc.2 + p.2)
+    | none => (acc.1, acc.2 + p.2)) (Array.replicate nSyms 0, 0)
 
 private theorem listSum_set_add (l : List Nat) (i cost : Nat) (h : i < l.length) :
     (l.set i (l[i] + cost)).foldl (· + ·) 0 = l.foldl (· + ·) 0 + cost := by
@@ -436,11 +526,11 @@ private theorem listSum_set_add (l : List Nat) (i cost : Nat) (h : i < l.length)
     cases i with
     | zero =>
       simp only [List.set_cons_zero, List.getElem_cons_zero, List.foldl_cons, Nat.zero_add]
-      rw [listFoldl_add_shift tl (hd + cost), listFoldl_add_shift tl hd]; omega
+      rw [listFoldl_add_nat_shift tl (hd + cost), listFoldl_add_nat_shift tl hd]; omega
     | succ i' =>
       simp only [List.set_cons_succ, List.getElem_cons_succ, List.foldl_cons, Nat.zero_add]
       have h' : i' < tl.length := by simp at h; omega
-      rw [listFoldl_add_shift _ hd, listFoldl_add_shift tl hd, ih i' h']; omega
+      rw [listFoldl_add_nat_shift _ hd, listFoldl_add_nat_shift tl hd, ih i' h']; omega
 
 private theorem addBucketArr_sum (a : Array Nat) (sid cost : Nat) (h : sid < a.size) :
     arraySum (addBucketArr a sid cost) = arraySum a + cost := by
@@ -463,7 +553,7 @@ private theorem aggregateAssignmentsArr_sum (nSyms : Nat) (assigns : List (Optio
     | cons hd tl ih =>
       intro acc; rcases hd with ⟨b, c⟩
       simp only [List.foldl_cons, List.map_cons, Nat.zero_add]
-      rw [listFoldl_add_shift (tl.map Prod.snd) c]
+      rw [listFoldl_add_nat_shift (tl.map Prod.snd) c]
       cases b with
       | none => have h := ih (acc.1, acc.2 + c); dsimp only [step] at h ⊢; omega
       | some sid =>
@@ -538,7 +628,7 @@ theorem aggregateCctArr_eq_spec (ir : ProfileIR) :
     aggregateCctArr ir = aggregateAssignmentsArr ir.symbols.size (attributionAssignments ir) := by
   unfold aggregateCctArr aggregateAssignmentsArr attributionAssignments
   have h := aggregateCctLoop_eq_foldl ir ir.cctNodes.size 0 (Array.replicate ir.symbols.size 0) 0 (Nat.sub_zero _)
-  rw [h, List.range_eq_range']; rfl
+  rw [h, List.range_eq_range']
 
 theorem computeOwnedAttribution_exact_conservation (ir : ProfileIR) :
     (computeOwnedAttribution ir).totalCost = totalSelfNs ir.cctNodes := by
@@ -571,17 +661,11 @@ theorem computeOwnedAttribution_exact_conservation (ir : ProfileIR) :
   rw [hMapEq, hRange] at hAgg
   unfold computeOwnedAttribution; dsimp only
   rw [aggregateCctArr_eq_spec]
-  rw [← Array.foldl_toList, listFoldl_add_shift]
+  rw [← Array.foldl_toList, listFoldl_add_nat_shift]
   have hS : (aggregateAssignmentsArr ir.symbols.size (attributionAssignments ir)).1.toList.foldl (· + ·) 0 =
       arraySum (aggregateAssignmentsArr ir.symbols.size (attributionAssignments ir)).1 := by
     unfold arraySum; rw [← Array.foldl_toList]
   rw [hS]; omega
-
-private theorem listFoldl_selfNs_shift (l : List CctNode) (a : Nat) :
-    l.foldl (fun s nd => s + nd.selfNs) a = a + l.foldl (fun s nd => s + nd.selfNs) 0 := by
-  induction l generalizing a with
-  | nil => simp
-  | cons hd tl ih => simp only [List.foldl_cons, Nat.zero_add]; rw [ih (a + hd.selfNs), ih hd.selfNs, Nat.add_assoc]
 
 private theorem collectHotCallPathsLoop_sum (ir : ProfileIR) :
     ∀ (k : Nat) (i : Nat) (acc : Array HotCallPath),
@@ -605,7 +689,7 @@ private theorem collectHotCallPathsLoop_sum (ir : ProfileIR) :
     have hDrop : ir.cctNodes.toList.drop i = ir.cctNodes[i] :: ir.cctNodes.toList.drop (i + 1) := by
       have hLtL : i < ir.cctNodes.toList.length := by simpa using hLt
       rw [List.drop_eq_getElem_cons hLtL]; rfl
-    rw [hDrop, List.foldl_cons, Nat.zero_add, listFoldl_selfNs_shift]
+    rw [hDrop, List.foldl_cons, Nat.zero_add, listFoldl_nat_shift CctNode.selfNs]
     unfold collectHotCallPathsLoop
     simp only [hLt, ↓reduceDIte]
     by_cases hZero : ir.cctNodes[i].selfNs = 0
@@ -850,10 +934,10 @@ private theorem mkRat_antitone_den {t d1 d2 : Nat} (hd2 : 0 < d2) (hle : d2 ≤ 
 
 theorem amdahl_speedup_upper_bound (totalCost regionCost optRegionCost : Nat)
     (hTotal : 0 < totalCost) (hLt : regionCost < totalCost) :
-    ∃ ceiling, amdahlCeilingRat totalCost regionCost = some ceiling ∧
+    ∃ ceiling, amdahlCeiling totalCost regionCost = .bound ceiling ∧
       mkRat totalCost (totalCost - regionCost + optRegionCost) ≤ ceiling := by
   refine ⟨mkRat totalCost (totalCost - regionCost), ?_, mkRat_antitone_den (by omega) (Nat.le_add_right _ _)⟩
-  unfold amdahlCeilingRat
+  unfold amdahlCeiling
   have h1 : totalCost ≠ 0 := Nat.ne_of_gt hTotal
   have h2 : ¬ (regionCost ≥ totalCost) := by omega
   simp [h1, h2]
@@ -862,8 +946,8 @@ theorem wallTime_amdahl_le_onCpu_amdahl (wallNs cpuTotalNs sampleTotal regionOnC
     (hWall : 0 < wallNs) (hCpuPos : 0 < cpuTotalNs) (hCpuLe : cpuTotalNs ≤ wallNs)
     (hSamp : 0 < sampleTotal) (hRegLt : regionOnCpu < sampleTotal) :
     ∃ wallCeil onCpuCeil,
-      wallTimeAmdahlCeilingRat wallNs cpuTotalNs sampleTotal regionOnCpu = some wallCeil ∧
-      amdahlCeilingRat sampleTotal regionOnCpu = some onCpuCeil ∧
+      wallTimeAmdahlCeiling wallNs cpuTotalNs sampleTotal regionOnCpu = .bound wallCeil ∧
+      amdahlCeiling sampleTotal regionOnCpu = .bound onCpuCeil ∧
       wallCeil ≤ onCpuCeil := by
   have hWNe : wallNs ≠ 0 := Nat.ne_of_gt hWall
   have hSNe : sampleTotal ≠ 0 := Nat.ne_of_gt hSamp
@@ -875,8 +959,8 @@ theorem wallTime_amdahl_le_onCpu_amdahl (wallNs cpuTotalNs sampleTotal regionOnC
   have hNotReg : ¬ (regionOnCpu ≥ sampleTotal) := by omega
   refine ⟨mkRat (sampleTotal * wallNs) (sampleTotal * wallNs - regionOnCpu * cpuTotalNs),
           mkRat sampleTotal (sampleTotal - regionOnCpu), ?_, ?_, ?_⟩
-  · unfold wallTimeAmdahlCeilingRat; simp [hWNe, hSNe, hNotGt, hCNe, hNotSub]
-  · unfold amdahlCeilingRat; simp [hSNe, hNotReg]
+  · unfold wallTimeAmdahlCeiling; simp [hWNe, hSNe, hNotGt, hCNe, hNotSub]
+  · unfold amdahlCeiling; simp [hSNe, hNotReg]
   · have hDenLe : (sampleTotal - regionOnCpu) * wallNs ≤ sampleTotal * wallNs - regionOnCpu * cpuTotalNs := by
       rw [Nat.sub_mul]; have := Nat.mul_le_mul_left regionOnCpu hCpuLe; omega
     have hStep := mkRat_antitone_den (t := sampleTotal * wallNs) (Nat.mul_pos (by omega) hWall) hDenLe
@@ -891,27 +975,16 @@ theorem wallTime_amdahl_le_onCpu_amdahl (wallNs cpuTotalNs sampleTotal regionOnC
 theorem mckenney_sum_conservation (pairs : List (Nat × Nat)) :
     (pairs.map (fun (ca, cb) => mckenneyDelta ca cb)).foldl (· + ·) 0 =
     mckenneyDelta (pairs.foldl (fun a p => a + p.1) 0) (pairs.foldl (fun a p => a + p.2) 0) := by
-  have shI : ∀ (l : List Int) (a : Int), l.foldl (· + ·) a = a + l.foldl (· + ·) 0 := by
-    intro l; induction l with | nil => simp | cons h t ih => intro a; simp only [List.foldl_cons, Int.zero_add]; rw [ih (a + h), ih h, Int.add_assoc]
-  have sh1 : ∀ (l : List (Nat × Nat)) (a : Nat), l.foldl (fun x p => x + p.1) a = a + l.foldl (fun x p => x + p.1) 0 := by
-    intro l; induction l with | nil => simp | cons h t ih => intro a; simp only [List.foldl_cons, Nat.zero_add]; rw [ih (a + h.1), ih h.1, Nat.add_assoc]
-  have sh2 : ∀ (l : List (Nat × Nat)) (a : Nat), l.foldl (fun x p => x + p.2) a = a + l.foldl (fun x p => x + p.2) 0 := by
-    intro l; induction l with | nil => simp | cons h t ih => intro a; simp only [List.foldl_cons, Nat.zero_add]; rw [ih (a + h.2), ih h.2, Nat.add_assoc]
   induction pairs with
   | nil => simp [mckenneyDelta]
   | cons hd tl ih =>
     rcases hd with ⟨ca, cb⟩
     simp only [List.map_cons, List.foldl_cons, Int.zero_add, Nat.zero_add]
-    rw [shI _ (mckenneyDelta ca cb), ih, sh1 tl ca, sh2 tl cb]
+    rw [listFoldl_add_int_shift _ (mckenneyDelta ca cb),
+        ih, listFoldl_nat_shift Prod.fst tl ca, listFoldl_nat_shift Prod.snd tl cb]
     unfold mckenneyDelta; push_cast; grind
 
 /-! ### 3. Unconditional Scaling Classifier Additive-Offset Invariance (`T(N) + c₀`) -/
-
-private theorem foldl_add_rat_shift (l : List Rat) (acc : Rat) :
-    l.foldl (· + ·) acc = acc + l.foldl (· + ·) 0 := by
-  induction l generalizing acc with
-  | nil => simp [Rat.add_zero]
-  | cons h t ih => simp only [List.foldl_cons, Rat.zero_add]; rw [ih (acc + h), ih h, Rat.add_assoc]
 
 private theorem centerRat_shift_invariant (xs : List Rat) (c : Rat) :
     centerRat (xs.map (· + c)) = centerRat xs := by
@@ -920,10 +993,7 @@ private theorem centerRat_shift_invariant (xs : List Rat) (c : Rat) :
     | nil => simp [Rat.zero_mul, Rat.add_zero]
     | cons h t ih =>
       simp only [List.map_cons, List.foldl_cons, Rat.zero_add, List.length_cons]
-      rw [foldl_add_rat_shift (t.map (· + c)) (h + c), foldl_add_rat_shift t h, ih]
-      have hC : ((t.length + 1 : Nat) : Rat) = (t.length : Rat) + 1 := by
-        apply Rat.ext <;> simp [Rat.add_def', Rat.num_mkRat, Rat.den_mkRat]
-      rw [hC]; grind
+      rw [listFoldl_rat_shift (t.map (· + c)) (h + c), listFoldl_rat_shift t h, ih, rat_natCast_succ]; grind
   unfold centerRat; cases xs with
   | nil => simp
   | cons h t =>
@@ -972,6 +1042,7 @@ run_cmd do
     ``kimDeMets_batch_fwer_bound,
     ``dfEffOpt_ge_three,
     ``guardedRejectLower_sound,
+    ``guardedRejectUpper_sound,
     ``johnsonLowerMean_ge_meanRat,
     ``rejectLowerTailExact_conservative_vs_studentT,
     ``aggregateSuiteVerdict_singleton,

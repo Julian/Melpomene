@@ -39,15 +39,14 @@ private def testExec : IO Unit := do
   check "exec does not hang on grandchild holding stdout" (rGc.exitCode == 0 && !rGc.timedOut && rGc.wallNs < 1500000000)
 
   -- Relative cwd + relative executable (`./run.sh` inside `sub`)
-  let tmp := "/tmp/mel_test_rel_cwd"
-  let sub := s!"{tmp}/sub"
-  IO.FS.createDirAll ⟨sub⟩
-  let script := s!"{sub}/run.sh"
-  IO.FS.writeFile ⟨script⟩ "#!/bin/sh\necho rel_ok\n"
-  let _ ← execTimed #["/bin/chmod", "+x", script]
-  let rRel ← execTimed #["./run.sh"] sub 5000
-  let _ ← execTimed #["/bin/rm", "-rf", tmp]
-  check "exec relative executable in cwd" (rRel.exitCode == 0 && rRel.spawnErrno == 0 && rRel.stdout.trimAscii.toString == "rel_ok")
+  IO.FS.withTempDir fun tmp => do
+    let sub := (tmp / "sub").toString
+    IO.FS.createDirAll ⟨sub⟩
+    let script := s!"{sub}/run.sh"
+    IO.FS.writeFile ⟨script⟩ "#!/bin/sh\necho rel_ok\n"
+    let _ ← execTimed #["/bin/chmod", "+x", script]
+    let rRel ← execTimed #["./run.sh"] sub 5000
+    check "exec relative executable in cwd" (rRel.exitCode == 0 && rRel.spawnErrno == 0 && rRel.stdout.trimAscii.toString == "rel_ok")
 
   -- execTimedToFile streams > 4 MiB stdout directly to file without truncation
   IO.FS.withTempFile fun _h outPath => do
@@ -129,6 +128,12 @@ private def testStats : IO Unit := do
     (dfEffOpt [1, 2, 3, 4, 5, 6, 7, 8] == none)
   check "guardedRejectLower rejects alpha <= 0"
     (!guardedRejectLower (List.replicate 16 (-10 : Rat)) 0)
+  check "guardedRejectUpper handles alpha <= 0, constant pos/zero/neg, and drift-blocked series" (
+    !guardedRejectUpper (List.replicate 16 (10 : Rat)) 0 &&
+    guardedRejectUpper (List.replicate 16 (10 : Rat)) (mkRat 1 20) &&
+    !guardedRejectUpper (List.replicate 16 (0 : Rat)) (mkRat 1 20) &&
+    !guardedRejectUpper (List.replicate 16 (-10 : Rat)) (mkRat 1 20) &&
+    !guardedRejectUpper [1, 2, 3, 4, 5, 6, 7, 8] (mkRat 1 20))
 
   -- Sequential compareSamples verdicts
   let b32 := List.replicate 32 100000000
@@ -207,23 +212,23 @@ private def testProfile : IO Unit := do
   let rootWeightedIr := importFoldedStacks "; 10\n" 1000000 defaultSymbolIsOwned
   let rootHps := computeHotCallPaths rootWeightedIr
   let ownedZeroIr : ProfileIR := {
-    symbols := #[{ symbolId := 0, name := "app::entry", isOwned := true },
-                 { symbolId := 1, name := "libc::free", isOwned := false }],
-    cctNodes := #[{ nodeId := 0, parentId := none, symbolId := 0, selfNs := 0 },
-                  { nodeId := 1, parentId := some 0, symbolId := 1, selfNs := 50 }]
+    symbols := #[{ name := "app::entry", isOwned := true },
+                 { name := "libc::free", isOwned := false }],
+    cctNodes := #[{ parentId := none, symbolId := 0, selfNs := 0 },
+                  { parentId := some 0, symbolId := 1, selfNs := 50 }]
   }
   let ownedZeroHps := computeHotCallPaths ownedZeroIr
   let cyclicIr : ProfileIR := {
-    symbols := #[{ symbolId := 0, name := "a", isOwned := false },
-                 { symbolId := 1, name := "b", isOwned := false }],
-    cctNodes := #[{ nodeId := 0, parentId := some 1, symbolId := 0, selfNs := 0 },
-                  { nodeId := 1, parentId := some 0, symbolId := 1, selfNs := 25 }]
+    symbols := #[{ name := "a", isOwned := false },
+                 { name := "b", isOwned := false }],
+    cctNodes := #[{ parentId := some 1, symbolId := 0, selfNs := 0 },
+                  { parentId := some 0, symbolId := 1, selfNs := 25 }]
   }
   let nonTopoIr : ProfileIR := {
-    symbols := #[{ symbolId := 0, name := "app::leaf", isOwned := true },
-                 { symbolId := 1, name := "app::parent", isOwned := true }],
-    cctNodes := #[{ nodeId := 0, parentId := some 1, symbolId := 0, selfNs := 70 },
-                  { nodeId := 1, parentId := none, symbolId := 1, selfNs := 0 }]
+    symbols := #[{ name := "app::leaf", isOwned := true },
+                 { name := "app::parent", isOwned := true }],
+    cctNodes := #[{ parentId := some 1, symbolId := 0, selfNs := 70 },
+                  { parentId := none, symbolId := 1, selfNs := 0 }]
   }
   let cyclicHps := computeHotCallPaths cyclicIr
   let nonTopoHps := computeHotCallPaths nonTopoIr
@@ -236,9 +241,9 @@ private def testProfile : IO Unit := do
     cyclicHps.size == 1 && (cyclicHps[0]?.map (·.frames) == some #[0, 1]) &&
     nonTopoHps.size == 1 && (nonTopoHps[0]?.map (·.frames) == some #[1, 0]))
 
-  check "on-CPU Amdahl ceiling for 80% is 5x" (amdahlCeilingRat 100 80 == some 5)
+  check "on-CPU Amdahl ceiling for 80% is 5x" (amdahlCeiling 100 80 == .bound 5)
   check "wall-time Amdahl ceiling for 80% of 30%-CPU app is <= 1.32x" (
-    match wallTimeAmdahlCeilingRat 1000 300 100 80 with | some r => r <= mkRat 132 100 | none => false)
+    match wallTimeAmdahlCeiling 1000 300 100 80 with | .bound r => r <= mkRat 132 100 | _ => false)
   check "wall-time Amdahl returns unavailable on parallel multi-thread (cpu > wall)"
     (wallTimeAmdahlCeiling 1000 3000 100 33 == .unavailable "parallel workload")
   check "on-CPU Amdahl returns unbounded at 100% share"
@@ -246,16 +251,15 @@ private def testProfile : IO Unit := do
   match ← loadProfileFile "/tmp/mel_does_not_exist_999.folded" with
   | .error _ => check "loadProfileFile returns error on missing file (no uncaught exception)" true
   | .ok _    => throw <| IO.userError "expected missing file error"
-  let gzTmp := "/tmp/mel_test_profile.folded"
-  IO.FS.writeFile ⟨gzTmp⟩ folded
-  let _ ← execTimed #["gzip", "-f", gzTmp]
-  match ← loadProfileFile s!"{gzTmp}.gz" defaultSymbolIsOwned with
-  | .ok gzIr =>
-    let _ ← execTimed #["/bin/rm", "-f", s!"{gzTmp}.gz"]
-    check "loadProfileFile decompresses .gz profiles" ((computeOwnedAttribution gzIr).totalCost == 100000000)
-  | .error e =>
-    let _ ← execTimed #["/bin/rm", "-f", s!"{gzTmp}.gz"]
-    throw <| IO.userError s!"gzip profile failed: {e}"
+  IO.FS.withTempDir fun tmpDir => do
+    let gzTmp := (tmpDir / "profile.folded").toString
+    IO.FS.writeFile ⟨gzTmp⟩ folded
+    let _ ← execTimed #["gzip", "-f", gzTmp]
+    match ← loadProfileFile s!"{gzTmp}.gz" defaultSymbolIsOwned with
+    | .ok gzIr =>
+      check "loadProfileFile decompresses .gz profiles" ((computeOwnedAttribution gzIr).totalCost == 100000000)
+    | .error e =>
+      throw <| IO.userError s!"gzip profile failed: {e}"
 
   -- Firefox Profiler JSON with `;` in symbol name & SourceLoc
   let ff := "{\"meta\":{\"interval\":1.0},\"threads\":[{\"stringArray\":[\"main\",\"app::hot;v2\",\"malloc\",\"src/hot.rs\"],\"funcTable\":{\"name\":[0,1,2],\"fileName\":[null,3,null],\"lineNumber\":[null,42,null]},\"frameTable\":{\"func\":[0,1,2],\"line\":[null,42,null]},\"stackTable\":{\"frame\":[0,1,2],\"prefix\":[null,0,1]},\"samples\":{\"stack\":[2,1],\"weight\":[30,5]}}]}"
@@ -493,6 +497,9 @@ private def testProfile : IO Unit := do
     check "importXctraceShowJson rejects unknown unit and accepts Greek μs"
       ((match importXctraceShowJson badUnit with | .error _ => true | .ok _ => false) &&
        (match importXctraceShowJson greekUs with | .ok ir => totalSelfNs ir.cctNodes == 5000 | .error _ => false))
+  check "captureLiveProfile handles .none and empty command cleanly" (
+    (match ← captureLiveProfile #["/bin/echo", "x"] defaultSymbolIsOwned .none with | .unavailable _ => true | _ => false) &&
+    (match ← captureLiveProfile #[] defaultSymbolIsOwned .auto with | .failed _ => true | _ => false))
 
 private def testScaling : IO Unit := do
   let lin : List (Nat × Rat) := [(100, 1000), (200, 2000), (400, 4000), (600, 6000)]

@@ -88,7 +88,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     let floorBps := (objTbl >>= (tblGet · "layout_floor_percent") >>= asBps?).getD defaultFloorBps
     let maxMemBps := (objTbl >>= (tblGet · "max_memory_regression_pct") >>= asBps?).getD 2500
     let blocks := (objTbl >>= (tblGet · "blocks") >>= asNat?).getD 32
-    let mut benches : List BenchmarkSpec := []
+    let mut benches : Array BenchmarkSpec := #[]
     match tblGet t "benchmarks" with
     | none => pure ()
     | some (.array _ xs) =>
@@ -100,13 +100,13 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some cmd := tblGet bt "command" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry '{id}' missing string 'command'"
         let scales := (tblGet bt "scales").map asScaleList |>.getD []
-        benches := benches ++ [{ id, command := cmd, scales }]
+        benches := benches.push { id, command := cmd, scales }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     return .ok {
       language := defaultLang
       buildCmd
       ownedPrefixes := owned
-      benchmarks := benches
+      benchmarks := benches.toList
       ropeBps, regBps, layoutFloorBps := floorBps, maxMemRegBps := maxMemBps, blocks
     }
 

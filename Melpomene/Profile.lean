@@ -30,7 +30,6 @@ def WallTimeBreakdown.fromExec (r : ExecResult) : WallTimeBreakdown :=
     offCpuWaitNs := if r.wallNs > cpu then r.wallNs - cpu else 0 }
 
 structure Symbol where
-  symbolId : Nat
   name     : String
   file     : Option String := none
   line     : Option Nat := none
@@ -38,10 +37,8 @@ structure Symbol where
   deriving Repr, BEq
 
 structure CctNode where
-  nodeId   : Nat
   parentId : Option Nat
   symbolId : Nat
-  children : Array Nat := #[]
   selfNs   : Nat := 0
   deriving Repr, BEq, Inhabited
 
@@ -100,21 +97,8 @@ def deepestOwnedAncestor (ir : ProfileIR) (nodeIdx : Nat) : Option Nat :=
           match nd.parentId with | none => none | some p => go fuel' p
   go (nodeIdx + 1) nodeIdx
 
-def attributionAssignments (ir : ProfileIR) : List (Option Nat × Nat) :=
-  (List.range ir.cctNodes.size).map fun i =>
-    let cost := match ir.cctNodes[i]? with | some nd => nd.selfNs | none => 0
-    (deepestOwnedAncestor ir i, cost)
-
 def addBucketArr (buckets : Array Nat) (sid cost : Nat) : Array Nat :=
   if h : sid < buckets.size then buckets.set sid (buckets[sid] + cost) h else buckets
-
-def aggregateAssignmentsArr (nSyms : Nat) (assigns : List (Option Nat × Nat)) : Array Nat × Nat :=
-  assigns.foldl (fun (acc : Array Nat × Nat) (p : Option Nat × Nat) =>
-    match p.1 with
-    | some sid =>
-      if sid < acc.1.size then (addBucketArr acc.1 sid p.2, acc.2)
-      else (acc.1, acc.2 + p.2)
-    | none => (acc.1, acc.2 + p.2)) (Array.replicate nSyms 0, 0)
 
 /-- Single-pass zero-allocation owned-cost aggregation over `ir.cctNodes`, skipping zero-weight
     nodes without walking `deepestOwnedAncestor` or materializing an assignment list. -/
@@ -216,26 +200,13 @@ inductive AmdahlCeiling where
   deriving Repr, BEq
 
 /-- Exact on-CPU Amdahl ceiling `totalCost / (totalCost - regionCost)`. -/
-def amdahlCeilingRat (totalCost regionCost : Nat) : Option Rat :=
-  if totalCost == 0 || regionCost >= totalCost then none
-  else some (mkRat totalCost (totalCost - regionCost))
-
 def amdahlCeiling (totalCost regionCost : Nat) : AmdahlCeiling :=
   if totalCost == 0 then .unavailable "no samples"
   else if regionCost >= totalCost then .unbounded
   else .bound (mkRat totalCost (totalCost - regionCost))
 
-/-- Exact wall-time Amdahl ceiling when `cpuTotalNs ≤ wallNs`; returns `none` on parallel
+/-- Exact wall-time Amdahl ceiling when `cpuTotalNs ≤ wallNs`; returns `.unavailable` on parallel
     multi-thread runs (`cpuTotalNs > wallNs`) where on-CPU share does not bound wall time. -/
-def wallTimeAmdahlCeilingRat (wallNs cpuTotalNs sampleTotal regionOnCpu : Nat) : Option Rat :=
-  if wallNs == 0 || sampleTotal == 0 then amdahlCeilingRat sampleTotal regionOnCpu
-  else if cpuTotalNs > wallNs then none
-  else
-    let activeCpu := if cpuTotalNs == 0 then wallNs else cpuTotalNs
-    let num := sampleTotal * wallNs
-    let sub := regionOnCpu * activeCpu
-    if sub >= num then none else some (mkRat num (num - sub))
-
 def wallTimeAmdahlCeiling (wallNs cpuTotalNs sampleTotal regionOnCpu : Nat) : AmdahlCeiling :=
   if sampleTotal == 0 then .unavailable "no samples"
   else if wallNs == 0 then .unavailable "no wall-time measurement"
@@ -257,25 +228,25 @@ def mckenneyDelta (costA costB : Nat) : Int :=
   (costB : Int) - (costA : Int)
 
 def diffOwnedProfiles (irA irB : ProfileIR) : Array McKenneyEntry × Int := Id.run do
+  let toCostMap (ir : ProfileIR) (a : OwnedAttribution) : Std.HashMap String Nat := Id.run do
+    let mut m : Std.HashMap String Nat := {}
+    for (sid, c) in a.ownedCosts do
+      let nm := (ir.symbols[sid]?.map Symbol.name).getD s!"sym_{sid}"
+      m := m.insert nm (m.getD nm 0 + c)
+    if a.externalCost > 0 then
+      m := m.insert "<external>" (m.getD "<external>" 0 + a.externalCost)
+    return m
   let aA := computeOwnedAttribution irA
   let aB := computeOwnedAttribution irB
-  let mut mapA : Std.HashMap String Nat := {}
-  let mut mapB : Std.HashMap String Nat := {}
-  for (sid, c) in aA.ownedCosts do
-    let nm := (irA.symbols[sid]?.map Symbol.name).getD s!"sym_{sid}"
-    mapA := mapA.insert nm (mapA.getD nm 0 + c)
-  if aA.externalCost > 0 then mapA := mapA.insert "<external>" aA.externalCost
-  for (sid, c) in aB.ownedCosts do
-    let nm := (irB.symbols[sid]?.map Symbol.name).getD s!"sym_{sid}"
-    mapB := mapB.insert nm (mapB.getD nm 0 + c)
-  if aB.externalCost > 0 then mapB := mapB.insert "<external>" aB.externalCost
-  let mut seen : Std.HashMap String Unit := {}
-  let mut out : Array McKenneyEntry := #[]
-  for (nm, _) in mapA.toArray ++ mapB.toArray do
-    if seen.contains nm then continue
-    seen := seen.insert nm ()
-    let ca := mapA.getD nm 0; let cb := mapB.getD nm 0
+  let mapA := toCostMap irA aA
+  let mapB := toCostMap irB aB
+  let mut out : Array McKenneyEntry := Array.mkEmpty (mapA.size + mapB.size)
+  for (nm, ca) in mapA do
+    let cb := mapB.getD nm 0
     out := out.push { symbol := nm, costA := ca, costB := cb, delta := mckenneyDelta ca cb }
+  for (nm, cb) in mapB do
+    if !mapA.contains nm then
+      out := out.push { symbol := nm, costA := 0, costB := cb, delta := mckenneyDelta 0 cb }
   let sorted := out.qsort (fun x y => x.delta.natAbs > y.delta.natAbs)
   return (sorted, mckenneyDelta aA.totalCost aB.totalCost)
 
@@ -287,9 +258,9 @@ abbrev ResolvedFrame := String × Option String × Option Nat
 /-- Incremental CCT builder interning symbols by function identity `(name, sourceFile)` so
     multi-line DWARF samples within one function aggregate under a single attribution bucket. -/
 private structure CctBuilder where
-  symbols : Array Symbol := #[{ symbolId := 0, name := "<root>", isOwned := false }]
+  symbols : Array Symbol := #[{ name := "<root>", isOwned := false }]
   symMap  : Std.HashMap (String × Option String × Bool) Nat := {}
-  nodes   : Array CctNode := #[{ nodeId := 0, parentId := none, symbolId := 0 }]
+  nodes   : Array CctNode := #[{ parentId := none, symbolId := 0 }]
   edgeMap : Std.HashMap (Nat × Nat) Nat := {}
 
 private def CctBuilder.internSym (b : CctBuilder) (name : String)
@@ -306,7 +277,7 @@ private def CctBuilder.internSym (b : CctBuilder) (name : String)
     | _, _ => (b, id)
   | none =>
     let id := b.symbols.size
-    let sym : Symbol := { symbolId := id, name, file := cleanFile, line := lineOpt, isOwned }
+    let sym : Symbol := { name, file := cleanFile, line := lineOpt, isOwned }
     ({ b with symbols := b.symbols.push sym, symMap := b.symMap.insert key id }, id)
 
 private def CctBuilder.ensureChild (b : CctBuilder) (parentNodeId sid : Nat) : CctBuilder × Nat :=
@@ -314,8 +285,7 @@ private def CctBuilder.ensureChild (b : CctBuilder) (parentNodeId sid : Nat) : C
   | some nid => (b, nid)
   | none =>
     let nid := b.nodes.size
-    let nodes := (b.nodes.push { nodeId := nid, parentId := some parentNodeId, symbolId := sid }).modify
-      parentNodeId fun pnd => { pnd with children := pnd.children.push nid }
+    let nodes := b.nodes.push { parentId := some parentNodeId, symbolId := sid }
     ({ b with nodes, edgeMap := b.edgeMap.insert (parentNodeId, sid) nid }, nid)
 
 private def CctBuilder.addSelfNs (b : CctBuilder) (nodeId weightNs : Nat) : CctBuilder :=
@@ -407,6 +377,31 @@ private def jsonNumWeightSlowToNs (n : JsonNumber) (nsPerUnit : Float) : Nat :=
     else jsonNumWeightSlowToNs n nsPerUnit
   | _ => 0
 
+/-- Walk parent links from `startIdx` up to the nearest cached CCT node, breaking immediately on
+    cycles via `seenStamp`. Returns `(pendingRootToLeaf, baseCct, seenStamp')`. -/
+@[inline] private def collectUnmemoizedChain (parentOf : Nat → Option Nat)
+    (nodeCct : Array (Option Nat)) (seenStamp : Array Nat) (startIdx : Nat) :
+    List Nat × Nat × Array Nat := Id.run do
+  let n := min nodeCct.size seenStamp.size
+  let stamp := startIdx + 1
+  let mut stamps := seenStamp
+  let mut pending : List Nat := []
+  let mut cur? : Option Nat := some startIdx
+  let mut baseCct : Nat := 0
+  let mut fuel : Nat := min 4096 (n + 1)
+  while fuel > 0 do
+    fuel := fuel - 1
+    let some i := cur? | break
+    if i >= n then break
+    match nodeCct[i]! with
+    | some cached => baseCct := cached; break
+    | none =>
+      if stamps[i]! == stamp then break
+      stamps := stamps.set! i stamp
+      pending := i :: pending
+      cur? := parentOf i
+  return (pending, baseCct, stamps)
+
 /-- Normalize Breakpad / debug / code IDs by stripping dashes and lowercasing ASCII. -/
 private def normDebugId (s : String) : String :=
   String.ofList <| s.toList.filterMap fun c =>
@@ -424,7 +419,6 @@ structure SymsEntry where
 /-- Per-library RVA symbol table from a `.syms.json` sidecar (`entries` sorted by unique `rva` asc).
     `knownAddresses` maps exact RVAs to `some entry` or explicit negative `none` (`[rva, null]`). -/
 structure LibSyms where
-  debugName      : String
   debugIdNorm    : String
   codeIdNorm     : String
   entries        : Array SymsEntry
@@ -503,7 +497,7 @@ def parseSymsJson (text : String) : Except String SymsSidecar := do
           byRva := byRva.insert outer.rva outer
     let sorted := (byRva.toArray.map Prod.snd).qsort (fun a b => a.rva < b.rva)
     let libIdx := outLibs.size
-    outLibs := outLibs.push { debugName, debugIdNorm, codeIdNorm, entries := sorted, knownAddresses := known }
+    outLibs := outLibs.push { debugIdNorm, codeIdNorm, entries := sorted, knownAddresses := known }
     if !debugName.isEmpty && !debugIdNorm.isEmpty then
       byDebugKey := byDebugKey.insert (debugName, debugIdNorm) libIdx
     if !codeIdNorm.isEmpty then byCodeId := byCodeId.insert codeIdNorm libIdx
@@ -683,28 +677,12 @@ private def importFirefoxProfilerJsonValue (root : Json)
     -- Pass 2 (`O(stackTable)`): memoize `stackId -> cctNodeId` so each unique stack is inserted once.
     let mut stackCct : Array (Option Nat) := Array.replicate nStacks none
     let mut seenStamp : Array Nat := Array.replicate nStacks 0
-    let maxDepth := min 4096 (nStacks + 1)
     for stId in [0:nStacks] do
       let wNs := stackWeights[stId]!
       if wNs == 0 then continue
-      -- Collect unmemoized suffix from `stId` up to the nearest already-memoized ancestor,
-      -- breaking immediately on any cycle in `stackPrefixes`.
-      let stamp := stId + 1
-      let mut pending : List Nat := []
-      let mut cur? : Option Nat := some stId
-      let mut baseCct : Nat := 0
-      let mut fuel : Nat := maxDepth
-      while fuel > 0 do
-        fuel := fuel - 1
-        let some sid := cur? | break
-        if sid >= nStacks then break
-        match stackCct[sid]! with
-        | some cached => baseCct := cached; break
-        | none =>
-          if seenStamp[sid]! == stamp then break
-          seenStamp := seenStamp.set! sid stamp
-          pending := sid :: pending
-          cur? := stackPrefixes[sid]? >>= jNat?
+      let (pending, baseCct, stamps') :=
+        collectUnmemoizedChain (fun s => stackPrefixes[s]? >>= jNat?) stackCct seenStamp stId
+      seenStamp := stamps'
       let mut cctCur := baseCct
       for sid in pending do
         if let some fid := stackFrames[sid]? >>= jNat? then
@@ -895,26 +873,12 @@ private def importXctraceShowJsonValue (root : Json)
   let mut b : CctBuilder := {}
   let mut nodeCct : Array (Option Nat) := Array.replicate nNodes none
   let mut seenStamp : Array Nat := Array.replicate nNodes 0
-  let maxDepth := min 4096 (nNodes + 1)
   for idx in [0:nNodes] do
     let wNs := selfWeights[idx]!
     if wNs == 0 then continue
-    let stamp := idx + 1
-    let mut pending : List Nat := []
-    let mut cur? : Option Nat := some idx
-    let mut baseCct : Nat := 0
-    let mut fuel : Nat := maxDepth
-    while fuel > 0 do
-      fuel := fuel - 1
-      let some i := cur? | break
-      if i >= nNodes then break
-      match nodeCct[i]! with
-      | some cached => baseCct := cached; break
-      | none =>
-        if seenStamp[i]! == stamp then break
-        seenStamp := seenStamp.set! i stamp
-        pending := i :: pending
-        cur? := parents[i]!
+    let (pending, baseCct, stamps') :=
+      collectUnmemoizedChain (fun i => parents[i]!) nodeCct seenStamp idx
+    seenStamp := stamps'
     let mut cctCur := baseCct
     for i in pending do
       let (nm, fileOpt, lineOpt, hadDisasm) := parseXctraceNodeName names[i]!
@@ -1018,13 +982,27 @@ def loadProfileFile (path : String)
       return .ok (importPerfScript text 1000000 isOwnedFn)
     return .ok (importFoldedStacks text 1000000 isOwnedFn)
 
+inductive ProfilerOpt where
+  | auto | samply | perf | xctrace | none
+  deriving BEq, Inhabited
+
+def ProfilerOpt.asStr : ProfilerOpt → String
+  | .auto    => "auto"
+  | .samply  => "samply"
+  | .perf    => "perf"
+  | .xctrace => "xctrace"
+  | .none    => "none"
+
 inductive LiveCaptureResult where
-  | captured (profiler : String) (ir : ProfileIR) (note? : Option String := none)
+  | captured (profiler : ProfilerOpt) (ir : ProfileIR) (note? : Option String := none)
   | unavailable (reason : String)
   | failed (err : String)
 
-private def captureWithSamply (samplyBin : String) (cmdArgv : Array String)
-    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) (cwd : String := "") : IO LiveCaptureResult := do
+private abbrev LiveCaptureFn :=
+  String → Array String → (String → Option String → Bool) → Nat → String →
+    IO (Except String (ProfileIR × Option String))
+
+private def captureWithSamply : LiveCaptureFn := fun samplyBin cmdArgv isOwnedFn timeoutMs cwd => do
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
@@ -1039,20 +1017,19 @@ private def captureWithSamply (samplyBin : String) (cmdArgv : Array String)
           execTimed (#[samplyBin, "record", "--save-only", "-o", profPath, "--"] ++ cmdArgv) cwd timeoutMs
         else pure r1
       if !r.succeeded then
-        return .failed s!"samply capture failed {r.errSummary}"
+        return .error s!"samply capture failed {r.errSummary}"
       if !(← System.FilePath.pathExists ⟨profPath⟩) then
-        return .failed s!"samply exited cleanly but did not write '{profPath}'"
+        return .error s!"samply exited cleanly but did not write '{profPath}'"
       let note? :=
         if !usedPresym then some "samply lacks --unstable-presymbolicate; native frames may be unsymbolicated"
         else none
       match ← loadProfileFile profPath isOwnedFn with
-      | .ok ir   => return .captured "samply" ir note?
-      | .error e => return .failed s!"failed to load samply profile: {e}"
+      | .ok ir   => return .ok (ir, note?)
+      | .error e => return .error s!"failed to load samply profile: {e}"
   catch e =>
-    return .failed s!"samply workspace error: {e}"
+    return .error s!"samply workspace error: {e}"
 
-private def captureWithPerf (perfBin : String) (cmdArgv : Array String)
-    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) (cwd : String := "") : IO LiveCaptureResult := do
+private def captureWithPerf : LiveCaptureFn := fun perfBin cmdArgv isOwnedFn timeoutMs cwd => do
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
@@ -1060,22 +1037,21 @@ private def captureWithPerf (perfBin : String) (cmdArgv : Array String)
       let scriptOut := (tmpAbs / "perf.script").toString
       let r ← execTimed (#[perfBin, "record", "-F", "999", "-g", "-o", perfData, "--"] ++ cmdArgv) cwd timeoutMs
       if !r.succeeded then
-        return .failed s!"perf record failed {r.errSummary}"
+        return .error s!"perf record failed {r.errSummary}"
       let scr ← execTimedToFile #[perfBin, "script", "-i", perfData, "-F", "comm,pid,time,period,event,ip,sym,dso"] scriptOut "" timeoutMs
       if !scr.succeeded then
-        return .failed s!"perf script failed {scr.errSummary}"
+        return .error s!"perf script failed {scr.errSummary}"
       let raw ← try IO.FS.readBinFile ⟨scriptOut⟩
-        catch e => return .failed s!"failed to read perf script output: {e}"
-      return .captured "perf" (importPerfScript (String.fromUTF8Lossy raw) 1000000 isOwnedFn) none
+        catch e => return .error s!"failed to read perf script output: {e}"
+      return .ok (importPerfScript (String.fromUTF8Lossy raw) 1000000 isOwnedFn, none)
   catch e =>
-    return .failed s!"perf workspace error: {e}"
+    return .error s!"perf workspace error: {e}"
 
-private def captureWithXctrace (xctraceBin : String) (cmdArgv : Array String)
-    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) (cwd : String := "") : IO LiveCaptureResult := do
+private def captureWithXctrace : LiveCaptureFn := fun xctraceBin cmdArgv isOwnedFn timeoutMs cwd => do
   -- Fail fast on older Xcode (< 26) or CLT-only macOS where `xctrace show` is absent.
   let probe ← execTimed #[xctraceBin, "help", "show"] "" 10000
   if !probe.succeeded then
-    return .failed "xctrace 'show' is unavailable (requires Xcode 26+; install samply or upgrade Xcode)"
+    return .error "xctrace 'show' is unavailable (requires Xcode 26+; install samply or upgrade Xcode)"
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
@@ -1092,70 +1068,64 @@ private def captureWithXctrace (xctraceBin : String) (cmdArgv : Array String)
                        "--output", tracePath, "--launch", "--"] ++ launchArgv
       let r ← execTimed recArgv cwd timeoutMs
       if !r.succeeded then
-        return .failed s!"xctrace record failed {r.errSummary}"
+        return .error s!"xctrace record failed {r.errSummary}"
       if !(← System.FilePath.pathExists ⟨tracePath⟩) then
-        return .failed s!"xctrace exited cleanly but did not write '{tracePath}'"
+        return .error s!"xctrace exited cleanly but did not write '{tracePath}'"
       let showArgv := #[xctraceBin, "show", tracePath, "--track", "Time Profiler",
                         "--calltree", "Profile", "--include-source-info", "--format", "json"]
       let sh ← execTimedToFile showArgv jsonPath "" timeoutMs
       if !sh.succeeded then
-        return .failed s!"xctrace show failed {sh.errSummary}"
+        return .error s!"xctrace show failed {sh.errSummary}"
       let raw ← try IO.FS.readBinFile ⟨jsonPath⟩
-        catch e => return .failed s!"failed to read xctrace calltree JSON: {e}"
+        catch e => return .error s!"failed to read xctrace calltree JSON: {e}"
       match importXctraceShowJson (String.fromUTF8Lossy raw) isOwnedFn with
       | .ok ir =>
         let note? :=
           if totalSelfNs ir.cctNodes == 0 then
             some "xctrace captured 0 samples (command may have exited faster than the 1 ms sampling interval)"
           else none
-        return .captured "xctrace" ir note?
-      | .error e => return .failed s!"failed to parse xctrace calltree JSON: {e}"
+        return .ok (ir, note?)
+      | .error e => return .error s!"failed to parse xctrace calltree JSON: {e}"
   catch e =>
-    return .failed s!"xctrace workspace error: {e}"
+    return .error s!"xctrace workspace error: {e}"
 
-/-- Live-profile `cmdArgv` with `samply`, `perf`, or `xctrace` (`backend` in `{"auto", "samply", "perf", "xctrace"}`).
-    In `"auto"` mode, missing or permission-blocked profilers degrade to `.unavailable` so
+private def liveBackends : List (ProfilerOpt × LiveCaptureFn) := [
+  (.samply, captureWithSamply),
+  (.perf, captureWithPerf),
+  (.xctrace, captureWithXctrace)
+]
+
+/-- Live-profile `cmdArgv` with `samply`, `perf`, or `xctrace`.
+    In `.auto` mode, missing or permission-blocked profilers degrade to `.unavailable` so
     callers still receive wall-time and RSS diagnostics. -/
 def captureLiveProfile (cmdArgv : Array String)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
-    (backend : String := "auto") (timeoutMs : Nat := 120000) (cwd : String := "") : IO LiveCaptureResult := do
+    (backend : ProfilerOpt := .auto) (timeoutMs : Nat := 120000) (cwd : String := "") : IO LiveCaptureResult := do
   if cmdArgv.isEmpty then
     return .failed "cannot profile empty command"
+  let runOne (opt : ProfilerOpt) (fn : LiveCaptureFn) : IO LiveCaptureResult := do
+    let name := opt.asStr
+    match ← findInPath name with
+    | none => return .failed s!"profiler '{name}' not found in PATH"
+    | some bin =>
+      match ← fn bin cmdArgv isOwnedFn timeoutMs cwd with
+      | .ok (ir, note?) => return .captured opt ir note?
+      | .error err      => return .failed err
   match backend with
-  | "samply" =>
-    match ← findInPath "samply" with
-    | some bin => captureWithSamply bin cmdArgv isOwnedFn timeoutMs cwd
-    | none     => return .failed "profiler 'samply' not found in PATH"
-  | "perf" =>
-    match ← findInPath "perf" with
-    | some bin => captureWithPerf bin cmdArgv isOwnedFn timeoutMs cwd
-    | none     => return .failed "profiler 'perf' not found in PATH"
-  | "xctrace" =>
-    match ← findInPath "xctrace" with
-    | some bin => captureWithXctrace bin cmdArgv isOwnedFn timeoutMs cwd
-    | none     => return .failed "profiler 'xctrace' not found in PATH"
-  | "auto" =>
+  | .none    => return .unavailable "live profiling disabled"
+  | .samply  => runOne .samply captureWithSamply
+  | .perf    => runOne .perf captureWithPerf
+  | .xctrace => runOne .xctrace captureWithXctrace
+  | .auto =>
     let mut errs : Array String := #[]
-    if let some bin ← findInPath "samply" then
-      match ← captureWithSamply bin cmdArgv isOwnedFn timeoutMs cwd with
-      | .captured p ir n => return .captured p ir n
-      | .failed err      => errs := errs.push err
-      | .unavailable r   => errs := errs.push r
-    if let some bin ← findInPath "perf" then
-      match ← captureWithPerf bin cmdArgv isOwnedFn timeoutMs cwd with
-      | .captured p ir n => return .captured p ir n
-      | .failed err      => errs := errs.push err
-      | .unavailable r   => errs := errs.push r
-    if let some bin ← findInPath "xctrace" then
-      match ← captureWithXctrace bin cmdArgv isOwnedFn timeoutMs cwd with
-      | .captured p ir n => return .captured p ir n
-      | .failed err      => errs := errs.push err
-      | .unavailable r   => errs := errs.push r
+    for (opt, fn) in liveBackends do
+      if let some bin ← findInPath opt.asStr then
+        match ← fn bin cmdArgv isOwnedFn timeoutMs cwd with
+        | .ok (ir, note?) => return .captured opt ir note?
+        | .error err      => errs := errs.push err
     if !errs.isEmpty then
       let joined := String.intercalate "; " errs.toList
       return .unavailable s!"live capture skipped ({joined}; pass --profiler samply|perf|xctrace to fail hard or --profile <file>)"
     return .unavailable "neither 'samply', 'perf', nor 'xctrace' found in PATH; install samply or pass --profile <file>"
-  | other =>
-    return .failed s!"unknown profiler '{other}' (expected auto, samply, perf, xctrace, or none)"
 
 end Melpomene.Profile
