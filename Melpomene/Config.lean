@@ -10,12 +10,14 @@ structure BenchmarkSpec where
   scales   : List String := []
   runtimes : List String := []
   jit      : Option Bool := none
+  env      : List (String × String) := []
   deriving Repr, BEq
 
 structure VerifySpec where
   name           : Option String := none
   command        : String
   timeoutSeconds : Option Nat := none
+  env            : List (String × String) := []
   deriving Repr, BEq
 
 /-- True when a runtime name/path refers to a JIT runtime (e.g. `pypy3`, `graalpy`, `node`,
@@ -50,6 +52,8 @@ structure Config where
   buildCmd       : Option String := none
   shareCaches    : Bool := true
   ownedPrefixes  : List String := []
+  runtimeAliases : List (String × String) := []
+  env            : List (String × String) := []
   benchmarks     : List BenchmarkSpec := []
   verify         : List VerifySpec := []
   ropeBps        : Nat := 100
@@ -58,6 +62,9 @@ structure Config where
   maxMemRegBps   : Nat := 2500
   blocks         : Nat := 32
   deriving Repr, BEq
+
+def Config.lookupRuntimeAlias (cfg : Config) (name : String) : Option String :=
+  cfg.runtimeAliases.find? (·.1 == name) |>.map Prod.snd
 
 private def tblGet (t : Table) (k : String) : Option Value :=
   t.find? (Name.mkSimple k)
@@ -89,6 +96,37 @@ private def asScaleList (v : Value) : List String :=
 
 private def asTable? : Value → Option Table
   | .table _ t => some t | _ => none
+
+private def parseStringTable (fileName sectionName : String) (v : Value)
+    (allowEmptyVal : Bool := true) (isEnv : Bool := false) :
+    Except String (List (String × String)) := do
+  let some tbl := asTable? v
+    | throw s!"{fileName}: '{sectionName}' must be a table of strings"
+  let mut out : Array (String × String) := Array.mkEmpty tbl.items.size
+  for (rawKey, val) in tbl.items do
+    let keyStr ← match rawKey with
+      | .str .anonymous s => pure s
+      | _                 => throw s!"{fileName}: '{sectionName}' keys must be simple strings (quote keys containing dots)"
+    let k := keyStr.trimAscii.toString
+    if k.isEmpty then
+      throw s!"{fileName}: '{sectionName}' keys must be non-empty"
+    if k.contains '\x00' then
+      throw s!"{fileName}: '{sectionName}' key '{k}' cannot contain NUL"
+    if isEnv && k.contains '=' then
+      throw s!"{fileName}: '{sectionName}' key '{k}' cannot contain '='"
+    if out.any (·.1 == k) then
+      throw s!"{fileName}: '{sectionName}' has duplicate key '{k}'"
+    let s ← match val with
+      | .string _ str => pure str
+      | .table _ _    => throw s!"{fileName}: '{sectionName}.{k}' must be a string (quote keys containing dots)"
+      | _             => throw s!"{fileName}: '{sectionName}.{k}' must be a string"
+    if s.contains '\x00' then
+      throw s!"{fileName}: '{sectionName}.{k}' cannot contain NUL"
+    let storedVal := if allowEmptyVal then s else s.trimAscii.toString
+    if !allowEmptyVal && storedVal.isEmpty then
+      throw s!"{fileName}: '{sectionName}.{k}' must be a non-empty string"
+    out := out.push (k, storedVal)
+  return out.toList
 
 private def normDir (dir : String) : System.FilePath :=
   if dir.isEmpty then ⟨"."⟩ else ⟨dir⟩
@@ -123,6 +161,18 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       | some (.boolean _ b) => pure b
       | some _              => return .error s!"{fileName}: 'share_caches' must be a boolean"
     let owned := (tblGet t "owned_prefixes").map asStrList |>.getD []
+    let runtimeAliases ← match tblGet t "runtimes" with
+      | none => pure ([] : List (String × String))
+      | some rv =>
+        match parseStringTable fileName "runtimes" rv (allowEmptyVal := false) with
+        | .ok xs   => pure xs
+        | .error e => return .error e
+    let globalEnv ← match tblGet t "env" with
+      | none => pure ([] : List (String × String))
+      | some ev =>
+        match parseStringTable fileName "env" ev (allowEmptyVal := true) (isEnv := true) with
+        | .ok xs   => pure xs
+        | .error e => return .error e
     let objTbl := tblGet t "objectives" >>= asTable?
     let ropeBps := (objTbl >>= (tblGet · "rope_percent") >>= asBps?).getD 100
     let regBps := (objTbl >>= (tblGet · "max_regression_percent") >>= asBps?).getD 200
@@ -170,7 +220,13 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           | none                => pure none
           | some (.boolean _ b) => pure (some b)
           | some _              => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'jit' must be a boolean"
-        benches := benches.push { id, command := cmd, scales, runtimes, jit }
+        let bEnv ← match tblGet bt "env" with
+          | none => pure ([] : List (String × String))
+          | some ev =>
+            match parseStringTable fileName s!"benchmarks.{id}.env" ev (allowEmptyVal := true) (isEnv := true) with
+            | .ok xs   => pure xs
+            | .error e => return .error e
+        benches := benches.push { id, command := cmd, scales, runtimes, jit, env := bEnv }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     let mut verifies : Array VerifySpec := #[]
     match tblGet t "verify" with
@@ -195,13 +251,21 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             if n > 0 then pure (some n.toNat)
             else return .error s!"{fileName}: [[verify]] entry 'timeout_seconds' must be a positive integer"
           | some _ => return .error s!"{fileName}: [[verify]] entry 'timeout_seconds' must be a positive integer"
-        verifies := verifies.push { name := vname, command := vcmd, timeoutSeconds }
+        let vEnv ← match tblGet vt "env" with
+          | none => pure ([] : List (String × String))
+          | some ev =>
+            match parseStringTable fileName s!"verify.{vname.getD vcmd}.env" ev (allowEmptyVal := true) (isEnv := true) with
+            | .ok xs   => pure xs
+            | .error e => return .error e
+        verifies := verifies.push { name := vname, command := vcmd, timeoutSeconds, env := vEnv }
     | some _ => return .error s!"{fileName}: 'verify' must be an array of tables"
     return .ok {
       language := defaultLang
       buildCmd
       shareCaches
       ownedPrefixes := owned
+      runtimeAliases
+      env := globalEnv
       benchmarks := benches.toList
       verify := verifies.toList
       ropeBps, regBps, layoutFloorBps := floorBps, maxMemRegBps := maxMemBps, blocks

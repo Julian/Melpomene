@@ -1,7 +1,7 @@
 # Melpomene
 
-Melpemone (or `mel`) is a performance advisor and benchmark comparison CLI (`mel`) for optimizing programs.
-It measures a program against its benchmark suite and suggests how to optimize it.
+Melpomene (`mel`) is a performance advisor and benchmark comparison CLI for optimizing programs.
+It measures a program against its benchmark suite, profiles owned-code hotspots, and gates candidate changes statistically across runtimes and verification checks.
 
 ## Build
 
@@ -19,28 +19,36 @@ lake build MelpomeneProofs  # verifies formal proofs
 # Check environment, available profilers (samply, perf, xctrace), and noise floor
 mel doctor
 
-# Measure wall/CPU/off-CPU breakdown and owned-code hotspots (live or offline profile)
+# Measure wall/CPU/off-CPU breakdown, owned-code hotspots, and hot call paths
 mel diagnose --cmd "./my-app input.txt"
 mel diagnose --bench attrib
+mel diagnose --bench macro --runtime pypy
 mel diagnose --profile profile.json.gz --owned-prefix "my_crate::"
+
+# Fast iteration probe: wall/RSS delta + owned-code McKenney profile diff (HEAD vs WORKTREE)
+mel probe
+mel probe --bench macro --runtime cpython --reps 3
 
 # Paired A/B comparison (defaults to git HEAD vs WORKTREE using melpomene.toml)
 mel compare
+mel compare --all
+mel compare --bench macro --runtime pypy --no-verify
 mel compare --base main --cand HEAD --bench attrib
 mel compare --cmd-base "./old input" --cmd-cand "./new input" --blocks 32
 
-# Diff owned-code costs between two profiles
+# Diff owned-code costs between two offline profiles
 mel diff-profiles before.folded after.folded
 
 # Classify runtime scaling across >= 3 input sizes
+mel scale --bench attrib
 mel scale --cmd "./my-app {input}" --scales 1000,2000,4000,8000
 ```
 
 Every subcommand accepts `--json` (`--format json`) for machine-readable output.
 
-Offline profiles support folded stacks, `perf script`, `samply`/Firefox Profiler JSON (`.json`/`.json.gz` with optional `.syms.json` sidecar), and `xctrace show --format json`.
+Live profiling supports `samply`, Linux `perf`, macOS `xctrace`, and Python (`--profiler python` or auto-detected for Python commands). Offline profiles support folded stacks, `perf script`, `samply`/Firefox Profiler JSON (`.json`/`.json.gz` with optional `.syms.json` sidecar), and `xctrace show --format json`.
 
-`mel compare` checks stdout parity and peak-RSS regressions on every run, exiting `0` (win, equivalent, or inconclusive), `3` (`REGRESSION`), `4` (`MEMORY_REGRESSION`), or `5` (`PARITY_MISMATCH`).
+`mel compare` checks stdout parity, peak-RSS regressions, and (when perf and parity pass) configured `[[verify]]` gates, exiting `0` (win, equivalent, or inconclusive), `1` (CLI/config/execution error), `3` (`REGRESSION`), `4` (`MEMORY_REGRESSION`), `5` (`PARITY_MISMATCH`), or `6` (`VERIFY_FAILED`). Detached git worktrees isolate `HEAD`/ref commits, safely share compatible `.lake/packages`/`.venv` caches and local virtualenvs (disable with `--no-share-caches`), and populate local git submodules hermetically.
 
 ## Configuration
 
@@ -48,7 +56,15 @@ Offline profiles support folded stacks, `perf script`, `samply`/Firefox Profiler
 
 ```toml
 build_cmd = "cargo build --release"   # auto-detected for Lean, Rust, Go, Make; set false to disable
+share_caches = true                   # share matching .lake/packages / .venv into detached worktrees
 owned_prefixes = ["my_crate::"]
+
+[runtimes]
+cpython = ".nox/tests-3-15/bin/python"
+pypy    = ".nox/tests-pypy3-12/bin/python"
+
+[env]
+MY_DATA = "/path/to/fixtures"         # applied to build_cmd, benchmarks, and [[verify]]
 
 [objectives]
 rope_percent = 1.0
@@ -59,6 +75,15 @@ blocks = 32
 
 [[benchmarks]]
 id = "parse"
-command = "./target/release/my-app {input}"
+command = "{runtime} bench.py --n {input}"
 scales = ["1000", "2000", "4000", "8000"]
+runtimes = ["cpython", "pypy"]        # JIT runtimes (e.g. PyPy) automatically enforce >= 32 blocks
+# jit = true                          # optional explicit JIT override
+# env = { EXTRA = "1" }               # optional per-benchmark env overrides
+
+[[verify]]
+name = "tests"
+command = "{runtime} -m pytest -q"    # expands once per active runtime
+timeout_seconds = 180
+# env = { EXTRA = "1" }               # optional per-gate env overrides
 ```

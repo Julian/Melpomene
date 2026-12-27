@@ -254,7 +254,8 @@ private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix :
 /-- Build a `PYTHONPATH` override prepending `wtCwd` (and a PEP-517 `src/` directory without
     `__init__.py` when present, plus `wtRoot` when nested) ahead of site-packages so editable
     `.pth` files inside a shared `.venv` resolve imports from the target worktree. -/
-def pythonWorktreeEnv (wtRoot wtCwd : String) : IO (Array (String × String)) := do
+def pythonWorktreeEnv (wtRoot wtCwd : String) (basePyPath? : Option String := none) :
+    IO (Array (String × String)) := do
   let mut dirs : Array String := #[]
   let addBase (d : String) (acc : Array String) : IO (Array String) := do
     if d.isEmpty then return acc
@@ -270,7 +271,9 @@ def pythonWorktreeEnv (wtRoot wtCwd : String) : IO (Array (String × String)) :=
   if wtRoot != wtCwd then
     dirs ← addBase wtRoot dirs
   if dirs.isEmpty then return #[]
-  let existing := (← IO.getEnv "PYTHONPATH").getD ""
+  let existing ← match basePyPath? with
+    | some p => pure p
+    | none   => pure ((← IO.getEnv "PYTHONPATH").getD "")
   let parts := dirs.toList ++ (if existing.isEmpty then [] else [existing])
   return #[("PYTHONPATH", String.intercalate ":" parts)]
 

@@ -217,30 +217,51 @@ private def testConfig : IO Unit := do
   | .error _ => check "non-boolean share_caches returns parse error" true
   | .ok _    => throw <| IO.userError "expected share_caches type error"
 
-  -- runtimes, jit, and [[verify]] parsing & validation
+  -- [runtimes] aliases, [env]/benchmark/verify env, runtimes, jit, and [[verify]] parsing & validation
   let rtToml :=
+    "[runtimes]\n" ++
+    "cpython = \".nox/py315/bin/python\"\n" ++
+    "pypy = \".nox/pypy/bin/python\"\n" ++
+    "[env]\n" ++
+    "GLOBAL_FLAG = \"1\"\n" ++
     "[[benchmarks]]\n" ++
     "id = \"suite\"\n" ++
     "command = \"{runtime} bench.py --n {input}\"\n" ++
     "scales = [10, 20]\n" ++
-    "runtimes = [\".venv/bin/python\", \"pypy3.12\"]\n" ++
+    "runtimes = [\"cpython\", \"pypy\"]\n" ++
     "jit = true\n" ++
+    "env = { BENCH_VAR = \"yes\" }\n" ++
     "[[verify]]\n" ++
     "name = \"pytest\"\n" ++
     "command = \"{runtime} -m pytest -q\"\n" ++
     "timeout_seconds = 60\n" ++
+    "env = { VERIFY_VAR = \"ok\" }\n" ++
     "[[verify]]\n" ++
     "command = \"pyright\"\n"
   match ← parseTomlString rtToml with
   | .ok cfg =>
     let b? := cfg.benchmarks.head?
-    check "parseTomlString parses runtimes, jit, and [[verify]] (with {runtime} and timeout_seconds)" (
-      b?.map (·.runtimes) == some [".venv/bin/python", "pypy3.12"] &&
+    check "parseTomlString parses [runtimes], [env], runtimes, jit, and [[verify]] (with {runtime}, timeout_seconds, env)" (
+      cfg.runtimeAliases == [("cpython", ".nox/py315/bin/python"), ("pypy", ".nox/pypy/bin/python")] &&
+      cfg.lookupRuntimeAlias "pypy" == some ".nox/pypy/bin/python" &&
+      cfg.env == [("GLOBAL_FLAG", "1")] &&
+      b?.map (·.runtimes) == some ["cpython", "pypy"] &&
       b?.bind (·.jit) == some true &&
-      cfg.verify == [{ name := some "pytest", command := "{runtime} -m pytest -q", timeoutSeconds := some 60 },
-                     { name := none, command := "pyright", timeoutSeconds := none }])
+      b?.map (·.env) == some [("BENCH_VAR", "yes")] &&
+      cfg.verify == [{ name := some "pytest", command := "{runtime} -m pytest -q",
+                       timeoutSeconds := some 60, env := [("VERIFY_VAR", "ok")] },
+                     { name := none, command := "pyright", timeoutSeconds := none, env := [] }])
   | .error e => throw <| IO.userError s!"runtimes/verify parse failed: {e}"
   let badRuntimes := [
+    "[runtimes]\npypy = \"\"\n",
+    "[runtimes]\npypy = 123\n",
+    "[runtimes]\npypy = \"a\"\n\" pypy \" = \"b\"\n",
+    "[runtimes]\ncpython3.15 = \"python3.15\"\n",
+    "runtimes = \"bad\"\n",
+    "[env]\nBAD = 42\n",
+    "[env]\n\"A=B\" = \"1\"\n",
+    "[env]\nA = \"1\"\n\" A \" = \"2\"\n",
+    "env = [\"A=1\"]\n",
     "[[benchmarks]]\nid = \"   \"\ncommand = \"./run\"\n",
     "[[benchmarks]]\nid = \"dup\"\ncommand = \"./run\"\n[[benchmarks]]\nid = \"dup\"\ncommand = \"./run2\"\n",
     "[[benchmarks]]\nid = \"b\"\ncommand = \"   \"\n",
@@ -250,12 +271,14 @@ private def testConfig : IO Unit := do
     "[[benchmarks]]\nid = \"b\"\ncommand = \"{runtime} run.py\"\nruntimes = [123]\n",
     "[[benchmarks]]\nid = \"b\"\ncommand = \"{runtime} run.py\"\nruntimes = \"python3\"\n",
     "[[benchmarks]]\nid = \"b\"\ncommand = \"./run\"\njit = \"yes\"\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"./run\"\nenv = \"bad\"\n",
     "verify = \"pytest\"\n",
     "[[verify]]\nname = \"missing_cmd\"\n",
     "[[verify]]\ncommand = \"   \"\n",
     "[[verify]]\ncommand = \"pytest {input}\"\n",
     "[[verify]]\ncommand = \"pytest\"\ntimeout_seconds = 0\n",
     "[[verify]]\ncommand = \"pytest\"\ntimeout_seconds = \"60\"\n",
+    "[[verify]]\ncommand = \"pytest\"\nenv = { A = 1 }\n",
     "[[verify]]\nname = 42\ncommand = \"pytest\"\n"
   ]
   let mut badAllRejected := true
@@ -1227,7 +1250,7 @@ private def testGit : IO Unit := do
       let _ ← execTimed #["/bin/chmod", "0644", s!"{subDir}/ro.txt"]
 
 private def testCli : IO Unit := do
-  -- resolveRuntimeExe: relative paths preserved, bad absolute/empty/missing rejected, cpython alias works
+  -- resolveRuntimeExe & detectRuntimeIsJit: aliases, PEP 405 venv preservation, symlink/pyvenv.cfg JIT detection
   let relRes ← Melpomene.Cli.resolveRuntimeExe ".venv/bin/python"
   let badAbs ← Melpomene.Cli.resolveRuntimeExe "/nonexistent_mel_py_999"
   let emptyRt ← Melpomene.Cli.resolveRuntimeExe "   "
@@ -1235,6 +1258,50 @@ private def testCli : IO Unit := do
   check "resolveRuntimeExe preserves relative paths and rejects empty/missing/non-executable runtimes" (
     relRes.toOption == some ".venv/bin/python" &&
     badAbs.toOption.isNone && emptyRt.toOption.isNone && missingRt.toOption.isNone)
+
+  IO.FS.withTempDir fun rawDir => do
+    let d ← IO.FS.realPath rawDir
+    -- Fake PyPy target binary + symlinked venv `bin/python -> .../pypy3.12` (generic label `"myrt"`)
+    IO.FS.createDirAll (d / "opt" / "bin")
+    let pypyBin := (d / "opt" / "bin" / "pypy3.12").toString
+    IO.FS.writeFile ⟨pypyBin⟩ "#!/bin/sh\nexit 0\n"
+    let _ ← execTimed #["/bin/chmod", "+x", pypyBin]
+    IO.FS.createDirAll (d / "nox_pypy" / "bin")
+    IO.FS.writeFile (d / "nox_pypy" / "pyvenv.cfg") "home = /opt/bin\nimplementation = PyPy\n"
+    let _ ← execTimed #["ln", "-s", "--", pypyBin, (d / "nox_pypy" / "bin" / "python").toString]
+    -- Copied (non-symlink) PyPy venv detected via pyvenv.cfg, and CPython venv with misleading
+    -- `home = /Users/pypy_fan/...` + `implementation = CPython` (and even label `"pypy"`) detected as non-JIT
+    IO.FS.createDirAll (d / "copy_pypy" / "bin")
+    IO.FS.writeFile (d / "copy_pypy" / "pyvenv.cfg") "implementation = PyPy\n"
+    IO.FS.writeFile (d / "copy_pypy" / "bin" / "python") "#!/bin/sh\nexit 0\n"
+    let _ ← execTimed #["/bin/chmod", "+x", (d / "copy_pypy" / "bin" / "python").toString]
+    IO.FS.createDirAll (d / "cpy_venv" / "bin")
+    IO.FS.writeFile (d / "cpy_venv" / "pyvenv.cfg") "home = /Users/pypy_fan/miniconda/bin\nimplementation = CPython\n"
+    IO.FS.writeFile (d / "cpy_venv" / "bin" / "python") "#!/bin/sh\nexit 0\n"
+    let _ ← execTimed #["/bin/chmod", "+x", (d / "cpy_venv" / "bin" / "python").toString]
+    -- Non-venv relative binary must remain relative
+    IO.FS.createDirAll (d / "target")
+    IO.FS.writeFile (d / "target" / "app") "#!/bin/sh\nexit 0\n"
+    let _ ← execTimed #["/bin/chmod", "+x", (d / "target" / "app").toString]
+
+    let aliases := [("myrt", "nox_pypy/bin/python"), ("app", "target/app")]
+    let venvResolved ← Melpomene.Cli.resolveRuntimeExe "myrt" aliases
+    let appResolved ← Melpomene.Cli.resolveRuntimeExe "app" aliases
+    -- Symlinked PyPy venv (including `/./` in path), copied PyPy venv, CPython venv with misleading home/label, and bare PATH cmd
+    let symJit ← Melpomene.Cli.detectRuntimeIsJit none (some "myrt") (some "nox_pypy/bin/./python") d.toString
+    let copyJit ← Melpomene.Cli.detectRuntimeIsJit none (some "x") (some "copy_pypy/bin/python") d.toString
+    let cpyJit ← Melpomene.Cli.detectRuntimeIsJit none (some "pypy") (some "cpy_venv/bin/python") d.toString
+    let overrideFalse ← Melpomene.Cli.detectRuntimeIsJit (some false) (some "myrt") venvResolved.toOption d.toString
+    let overrideTrue ← Melpomene.Cli.detectRuntimeIsJit (some true) (some "x") (some "cpy_venv/bin/python") d.toString
+    let barePyJit ← Melpomene.Cli.detectRuntimeIsJit none none (some "python3") d.toString
+    -- pythonWorktreeEnv preserves user PYTHONPATH after worktree dirs and honors explicit empty PYTHONPATH
+    let pyEnvExtra ← pythonWorktreeEnv d.toString d.toString (some "/extra/lib")
+    let pyEnvEmpty ← pythonWorktreeEnv d.toString d.toString (some "")
+    check "resolveRuntimeExe, detectRuntimeIsJit, and pythonWorktreeEnv handle aliases, symlink/pyvenv.cfg JIT rules, misleading home/label, and PYTHONPATH merge"
+      (venvResolved.toOption == some "nox_pypy/bin/python" && appResolved.toOption == some "target/app" &&
+       symJit && copyJit && !cpyJit && !overrideFalse && overrideTrue && !barePyJit &&
+       pyEnvExtra.any (fun (k, v) => k == "PYTHONPATH" && v.endsWith ":/extra/lib") &&
+       pyEnvEmpty.any (fun (k, v) => k == "PYTHONPATH" && v == d.toString))
   if (← findInPath "python3").isSome then
     let cpyRes ← Melpomene.Cli.resolveRuntimeExe "cpython"
     check "resolveRuntimeExe maps bare 'cpython' alias to python3/python" cpyRes.toOption.isSome
@@ -1257,17 +1324,23 @@ private def testCli : IO Unit := do
       IO.FS.writeFile ⟨s!"{repoDir}/mymod.py"⟩ "VAL = 'v1'\n"
       IO.FS.writeFile ⟨s!"{repoDir}/melpomene.toml"⟩ (
         "build_cmd = false\n" ++
+        "[runtimes]\n" ++
+        "py_alias = \"python3\"\n" ++
+        "[env]\n" ++
+        "MEL_GLOBAL = \"g1\"\n" ++
         "[objectives]\n" ++
         "rope_percent = 500\n" ++
         "max_regression_percent = 500\n" ++
         "[[benchmarks]]\n" ++
         "id = \"py\"\n" ++
-        "command = \"{runtime} -c 'import mymod; print(len(mymod.VAL))'\"\n" ++
-        "runtimes = [\"cpython\", \"python3\"]\n" ++
+        "command = \"{runtime} -c 'import os, mymod; assert os.environ[\\\"MEL_GLOBAL\\\"] == \\\"g1\\\" and os.environ[\\\"MEL_BENCH\\\"] == \\\"b1\\\"; print(len(mymod.VAL))'\"\n" ++
+        "runtimes = [\"cpython\", \"py_alias\"]\n" ++
+        "env = { MEL_BENCH = \"b1\" }\n" ++
         "[[verify]]\n" ++
         "name = \"check_v2\"\n" ++
-        "command = \"{runtime} -c 'import mymod; assert mymod.VAL == \\\"v2\\\"'\"\n" ++
-        "timeout_seconds = 30\n")
+        "command = \"{runtime} -c 'import os, mymod; assert os.environ[\\\"MEL_GLOBAL\\\"] == \\\"g1\\\" and os.environ[\\\"MEL_VER\\\"] == \\\"v1\\\" and mymod.VAL == \\\"v2\\\"'\"\n" ++
+        "timeout_seconds = 30\n" ++
+        "env = { MEL_VER = \"v1\" }\n")
       let _ ← runGit #["add", "."]
       let _ ← runGit #["commit", "-m", "v1"]
       let sha1 ← runGit #["rev-parse", "HEAD"]
@@ -1293,10 +1366,38 @@ private def testCli : IO Unit := do
       let rcBadPlaceholder ← Melpomene.Cli.runCli [
         "compare", "--config", cfgPath, "--cmd", "/bin/echo hi", "--runtime", "no_such_rt_999"
       ]
+      -- Also test per-worktree .nox venv resolution with build_cmd set (PyO3-style) AND --no-share-caches blocking it
+      let pyBin := (← findInPath "python3").getD "python3"
+      IO.FS.createDirAll ⟨s!"{repoDir}/.nox/py/bin"⟩
+      IO.FS.writeFile ⟨s!"{repoDir}/.nox/py/pyvenv.cfg"⟩ "implementation = CPython\n"
+      let _ ← execTimed #["ln", "-s", "--", pyBin, s!"{repoDir}/.nox/py/bin/python"]
+      let noxCfg := s!"{repoDir}/nox_mel.toml"
+      IO.FS.writeFile ⟨noxCfg⟩ (
+        "build_cmd = \"/bin/sh -c 'test \\\"$MEL_BUILD\\\" = ok'\"\n" ++
+        "[runtimes]\n" ++
+        "noxpy = \".nox/py/bin/python\"\n" ++
+        "[env]\n" ++
+        "MEL_BUILD = \"ok\"\n" ++
+        "[objectives]\n" ++
+        "rope_percent = 500\n" ++
+        "max_regression_percent = 500\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"nox\"\n" ++
+        "command = \"{runtime} -c 'import mymod; print(len(mymod.VAL))'\"\n" ++
+        "runtimes = [\"noxpy\"]\n")
+      let rcNoxBuild ← Melpomene.Cli.runCli [
+        "compare", "--config", noxCfg, "--base", sha1, "--cand", sha2,
+        "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      let rcNoxNoShare ← Melpomene.Cli.runCli [
+        "compare", "--config", noxCfg, "--base", sha1, "--cand", sha2,
+        "--no-share-caches", "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
       let wtOut ← runGit #["worktree", "list", "--porcelain"]
       let wtCount := (wtOut.splitOn "\n").filter (·.startsWith "worktree ") |>.length
-      check "CLI compare isolates detached mixed-repo [[verify]] PYTHONPATH, expands {runtime}, and exits 6 on VERIFY_FAILED"
-        (rcDetached == 0 && rcFailVerify == 6 && rcNoVerify == 0 && rcBadPlaceholder == 1 && wtCount == 1)
+      check "CLI compare isolates detached mixed-repo [[verify]] PYTHONPATH, expands {runtime}, forwards [env] to build_cmd, resolves .nox venvs when shareCaches=true (and blocks on --no-share-caches), and exits 6 on VERIFY_FAILED"
+        (rcDetached == 0 && rcFailVerify == 6 && rcNoVerify == 0 && rcBadPlaceholder == 1 &&
+         rcNoxBuild == 0 && rcNoxNoShare == 1 && wtCount == 1)
 
 def main : IO Unit := do
   testExec

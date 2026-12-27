@@ -93,8 +93,13 @@ instance : ParseableType PercentBps where
 private def isJsonMode (p : Parsed) : Bool :=
   p.hasFlag "json" || (p.flag? "format" |>.map (·.as! OutputFormat == .json) |>.getD false)
 
+private def cfgAnchorFor (p : Parsed) : String :=
+  match p.flag? "config" |>.map (·.as! String) with
+  | some cp => (System.FilePath.mk cp).parent.map (·.toString) |>.getD "."
+  | none    => "."
+
 private def loadCfgFor (p : Parsed) : IO (Except String Config) :=
-  loadConfig (p.flag? "config" |>.map (·.as! String))
+  loadConfig (p.flag? "config" |>.map (·.as! String)) (cfgAnchorFor p)
 
 private def medianNat (xs : Array Nat) : Nat :=
   if xs.isEmpty then 0 else (xs.qsort (· < ·))[xs.size / 2]!
@@ -226,32 +231,119 @@ private def parseExplicitCmdPair (p : Parsed) (hasCompareFlags : Bool := false) 
 private def parseRuntimeFlag (p : Parsed) : Option String :=
   p.flag? "runtime" |>.map fun f => (f.as! String).trimAscii.toString
 
-/-- Resolve a runtime identifier (e.g. `"cpython3.15"`, `"python3.15"`, `"pypy3"`, or
-    `".venv/bin/python"`) to an executable. Bare names are verified in `PATH` and absolute paths
-    via `isExecutable` up front so missing runtimes fail closed before creating worktrees; relative
-    paths containing `'/'` are preserved so each worktree executes its own local binary/venv. -/
-def resolveRuntimeExe (rt : String) : IO (Except String String) := do
+/-- Resolve a PEP 405 virtualenv entrypoint path (`<venv>/bin/python`) under `anchorDir` to an
+    absolute path while preserving the symlink leaf so Python still discovers `pyvenv.cfg`. -/
+private def resolveLocalVenvPath? (relExe anchorDir : String) : IO (Option String) := do
+  let base := if anchorDir.isEmpty then System.FilePath.mk "." else System.FilePath.mk anchorDir
+  let cand := base / relExe
+  if !(← isExecutable cand.toString) then return none
+  let some binDir := cand.parent | return none
+  let some leaf := cand.fileName | return none
+  let binReal ← try IO.FS.realPath binDir catch _ => return none
+  let some venvRoot := binReal.parent | return none
+  if !(← (venvRoot / "pyvenv.cfg").pathExists) then return none
+  return some (binReal / leaf).toString
+
+/-- Resolve a runtime identifier or `[runtimes]` alias (e.g. `"pypy"`, `"cpython3.15"`, or
+    `".nox/bench-pypy/bin/python"`) to an executable. Bare names are verified in `PATH` and
+    absolute paths via `isExecutable` up front; relative paths containing `'/'` are preserved
+    so each worktree executes its own binary/venv (falling back to live PEP 405 venvs per
+    worktree only when `shareCaches` is enabled and the worktree has no local executable). -/
+def resolveRuntimeExe (rt : String) (aliases : List (String × String) := []) :
+    IO (Except String String) := do
   let trimmed := rt.trimAscii.toString
   if trimmed.isEmpty then return .error "runtime cannot be empty"
-  if trimmed.contains '/' then
-    if trimmed.startsWith "/" then
-      if !(← isExecutable trimmed) then
-        return .error s!"runtime '{trimmed}' is not an executable file"
-    return .ok trimmed
-  if let some bin ← findInPath trimmed then return .ok bin
-  if trimmed.startsWith "cpython" then
-    let suffix := (trimmed.drop 7).toString
+  let target := (aliases.find? (·.1 == trimmed) |>.map Prod.snd).getD trimmed
+  if target.contains '/' then
+    if target.startsWith "/" then
+      if !(← isExecutable target) then
+        if target == trimmed then
+          return .error s!"runtime '{trimmed}' is not an executable file"
+        else
+          return .error s!"runtime '{trimmed}' ('{target}') is not an executable file"
+    return .ok target
+  if let some bin ← findInPath target then return .ok bin
+  if target.startsWith "cpython" then
+    let suffix := (target.drop 7).toString
     let candidates := if suffix.isEmpty then ["python3", "python"] else ["python" ++ suffix]
     for cand in candidates do
       if let some bin ← findInPath cand then return .ok bin
     let tried := String.intercalate "' or '" candidates
     return .error s!"runtime '{trimmed}' (resolved as '{tried}') not found in PATH"
-  return .error s!"runtime '{trimmed}' not found in PATH"
+  if target == trimmed then return .error s!"runtime '{trimmed}' not found in PATH"
+  return .error s!"runtime '{trimmed}' (aliased to '{target}') not found in PATH"
+
+/-- Inspect a PEP 405 `pyvenv.cfg` file for JIT vs non-JIT implementation.
+    `implementation` is authoritative (e.g. `CPython` -> `some false`, `PyPy` -> `some true`),
+    preventing false positives from unrelated user/directory names in `home`. -/
+private def pyvenvCfgJit? (cfgPath : System.FilePath) : IO (Option Bool) := do
+  if !(← cfgPath.pathExists) then return none
+  let text ← try IO.FS.readFile cfgPath catch _ => return none
+  let mut impl? : Option String := none
+  let mut baseExe? : Option String := none
+  let mut home? : Option String := none
+  for line in text.splitOn "\n" do
+    match line.splitOn "=" with
+    | k :: v :: vRest =>
+      let key := k.trimAscii.toString.toLower
+      let val := (String.intercalate "=" (v :: vRest)).trimAscii.toString
+      if key == "implementation" then impl? := some val
+      else if key == "base-executable" || key == "executable" then
+        if baseExe?.isNone then baseExe? := some val
+      else if key == "home" then home? := some val
+    | _ => pure ()
+  if let some impl := impl? then
+    return some (runtimeLooksLikeJit impl)
+  if let some be := baseExe? then
+    if runtimeLooksLikeJit be then return some true
+  if let some h := home? then
+    -- Check only the trailing path components of `home` (e.g. `.../pypy-3.12/bin`), not ancestor user dirs.
+    let hp : System.FilePath := ⟨h⟩
+    let segs : List (Option String) := [
+      hp.fileName,
+      hp.parent.bind (·.fileName),
+      (hp.parent.bind (·.parent)).bind (·.fileName)
+    ]
+    if segs.any fun s? => (s?.map runtimeLooksLikeJit).getD false then
+      return some true
+  return none
+
+private def exePyvenvJit? (exePath : System.FilePath) : IO (Option Bool) := do
+  let some binDir := exePath.parent | return none
+  let binReal ← try IO.FS.realPath binDir catch _ => return none
+  let some venvRoot := binReal.parent | return none
+  pyvenvCfgJit? (venvRoot / "pyvenv.cfg")
+
+/-- Classify whether a runtime target is a JIT runtime, honoring explicit `jit = true/false`,
+    then inspecting the resolved executable (resolving bare names via `PATH`, canonical parent
+    `pyvenv.cfg`, and symlink target `realPath`), falling back to `rtLabel?` for opaque wrappers. -/
+def detectRuntimeIsJit (explicitJit? : Option Bool) (rtLabel? rtExe? : Option String)
+    (anchorDir : String := ".") : IO Bool := do
+  if let some j := explicitJit? then return j
+  if let some exe := rtExe? then
+    if runtimeLooksLikeJit exe then return true
+    let exePath? : Option System.FilePath ←
+      if exe.startsWith "/" then pure (some ⟨exe⟩)
+      else if exe.contains '/' then
+        let base := if anchorDir.isEmpty then System.FilePath.mk "." else System.FilePath.mk anchorDir
+        pure (some (base / exe))
+      else
+        pure ((← findInPath exe).map System.FilePath.mk)
+    if let some exePath := exePath? then
+      if let some v := ← exePyvenvJit? exePath then return v
+      let realExe? ← try pure (some (← IO.FS.realPath exePath)) catch _ => pure none
+      if let some realExe := realExe? then
+        if runtimeLooksLikeJit realExe.toString then return true
+        if let some v := ← exePyvenvJit? realExe then return v
+  if let some lbl := rtLabel? then
+    if runtimeLooksLikeJit lbl then return true
+  return false
 
 /-- Validate `{runtime}` placeholder presence before resolving the runtime executable so
     misplaced `--runtime` flags report a placeholder error rather than a `PATH` lookup error. -/
 private def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Option String)
-    (explicitRuntime : Bool) (label : String := "benchmark") :
+    (explicitRuntime : Bool) (aliases : List (String × String) := [])
+    (label : String := "benchmark") :
     IO (Except String (Array String × Option String × Option String)) := do
   let hasRuntime := rawTokens.any (·.contains "{runtime}")
   if hasRuntime then
@@ -260,7 +352,7 @@ private def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Op
       return .error s!"{label} command contains '\{runtime}' but neither --runtime nor runtimes is set"
     | some rt =>
       let trimmed := rt.trimAscii.toString
-      match ← resolveRuntimeExe trimmed with
+      match ← resolveRuntimeExe trimmed aliases with
       | .error e => return .error e
       | .ok exe  => return .ok (rawTokens.map (·.replace "{runtime}" exe), some trimmed, some exe)
   else
@@ -270,10 +362,12 @@ private def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Op
 
 private def resolveTemplateArgvIO (cmdTemplate : String) (scales : List String)
     (inputFlag? : Option String) (allowLastScale : Bool)
-    (runtimeName? : Option String) (explicitRuntime : Bool) :
+    (runtimeName? : Option String) (explicitRuntime : Bool)
+    (aliases : List (String × String) := []) :
     IO (Except String (Array String × Option String × Option String)) := do
   let rawTokens := splitArgv cmdTemplate
-  let (rtTokens, resolvedRt?, resolvedExe?) ← match ← resolveRuntimeInTokens rawTokens runtimeName? explicitRuntime with
+  let (rtTokens, resolvedRt?, resolvedExe?) ←
+    match ← resolveRuntimeInTokens rawTokens runtimeName? explicitRuntime aliases with
     | .ok x    => pure x
     | .error e => return .error e
   let hasPlaceholder := rtTokens.any (·.contains "{input}")
@@ -369,10 +463,17 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     IO.eprintln "error: --reps must be at least 1"
     return 1
   -- Only fall back to `melpomene.toml` default benchmark when not inspecting an offline `--profile`.
-  let (cmdArgv, diagBenchId?, diagRuntime?) ← match cmdFlag? with
+  let diagAnchor := cfgAnchorFor p
+  let resolveDiagVenv (a : Array String) : IO (Array String) := do
+    if !hasValidExe a || !a[0]!.contains '/' || a[0]!.startsWith "/" then return a
+    if ← isExecutable a[0]! then return a
+    match ← resolveLocalVenvPath? a[0]! diagAnchor with
+    | some absExe => return a.set! 0 absExe
+    | none        => return a
+  let (cmdArgv, diagBenchId?, diagRuntime?, diagEnv) ← match cmdFlag? with
     | some c =>
-      match ← resolveTemplateArgvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome with
-      | .ok (a, rt?, _) => pure (a, none, rt?)
+      match ← resolveTemplateArgvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome cfg.runtimeAliases with
+      | .ok (a, rt?, _) => pure (← resolveDiagVenv a, none, rt?, cfg.env.toArray)
       | .error e        => IO.eprintln s!"error: {e}"; return 1
     | none =>
       let benchOpt? ← match benchFlag? with
@@ -389,11 +490,11 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         if runtimeFlag?.isSome then
           IO.eprintln "error: --runtime requires --cmd or a benchmark with '{runtime}'"
           return 1
-        pure (#[], none, none)
+        pure (#[], none, none, cfg.env.toArray)
       | some b =>
         let chosenRt? := runtimeFlag?.orElse fun _ => b.runtimes.head?
-        match ← resolveTemplateArgvIO b.command b.scales inputFlag? true chosenRt? runtimeFlag?.isSome with
-        | .ok (a, rt?, _) => pure (a, some b.id, rt?)
+        match ← resolveTemplateArgvIO b.command b.scales inputFlag? true chosenRt? runtimeFlag?.isSome cfg.runtimeAliases with
+        | .ok (a, rt?, _) => pure (← resolveDiagVenv a, some b.id, rt?, (cfg.env ++ b.env).toArray)
         | .error e        => IO.eprintln s!"error: {e}"; return 1
   let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg) (← resolveCwdReal?).toList
   if !hasValidExe cmdArgv && profilePath?.isNone then
@@ -404,7 +505,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   if !cmdArgv.isEmpty then
     match repsFlag? with
     | some 1 =>
-      let res ← execTimed cmdArgv
+      let res ← execTimed cmdArgv "" 120000 diagEnv
       if !res.succeeded then
         IO.eprintln s!"error: command failed {res.errSummary}"
         return 1
@@ -413,7 +514,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     | some n =>
       let mut runs : Array ExecResult := Array.mkEmpty n
       for i in [0:n] do
-        let res ← execTimed cmdArgv
+        let res ← execTimed cmdArgv "" 120000 diagEnv
         if !res.succeeded then
           IO.eprintln s!"error: command failed on rep {i + 1}/{n} {res.errSummary}"
           return 1
@@ -425,18 +526,18 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     | none =>
       -- Warm up once to absorb cold-cache and macOS Gatekeeper stalls, then decide extra reps
       -- from the first post-warmup measurement (`r0`) rather than the cold warmup duration.
-      let warm ← execTimed cmdArgv
+      let warm ← execTimed cmdArgv "" 120000 diagEnv
       if !warm.succeeded then
         IO.eprintln s!"error: command failed during warmup {warm.errSummary}"
         return 1
-      let r0 ← execTimed cmdArgv
+      let r0 ← execTimed cmdArgv "" 120000 diagEnv
       if !r0.succeeded then
         IO.eprintln s!"error: command failed on rep 1 {r0.errSummary}"
         return 1
       let mut runs : Array ExecResult := #[r0]
       if r0.wallNs <= 2000000000 then
         for i in [1:3] do
-          let res ← execTimed cmdArgv
+          let res ← execTimed cmdArgv "" 120000 diagEnv
           if !res.succeeded then
             IO.eprintln s!"error: command failed on rep {i + 1}/3 {res.errSummary}"
             return 1
@@ -456,7 +557,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   | none =>
     if !cmdArgv.isEmpty && profilerOpt != .none then
       let profReps := chooseProfileReps bd.wallNs (repsFlag? == some 1) profilerOpt (isPythonCommand cmdArgv)
-      match ← captureLiveProfileMulti cmdArgv isOwned profilerOpt profReps with
+      match ← captureLiveProfileMulti cmdArgv isOwned profilerOpt profReps 120000 "" diagEnv with
       | .captured backend ir note? _ => prof? := some ir; profilerUsed := backend.asStr; profileNote? := note?
       | .unavailable reason          => profileNote? := some reason
       | .failed err                  => IO.eprintln s!"error: {err}"; return 1
@@ -614,8 +715,10 @@ private def isVenvEntrypointIn (argv : Array String) (cwdDir : String) : IO Bool
 
 private def dirHasPythonManifest (dir : String) : IO Bool := do
   let p : System.FilePath := ⟨dir⟩
-  if ← (p / "pyproject.toml").pathExists then return true
-  (p / "setup.py").pathExists
+  for mf in ["pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg",
+             "poetry.lock", "pdm.lock", "Pipfile.lock", ".python-version"] do
+    if ← (p / mf).pathExists then return true
+  return false
 
 /-- True when `argv` or the repo worktree needs `PYTHONPATH` worktree isolation to prevent
     editable installs in a shared `.venv` from importing the live working tree instead of `rootDir`. -/
@@ -627,29 +730,58 @@ private def needsPythonWorktreeEnv (cfg : Config) (argv : Array String)
   if cwdDir != rootDir then return ← dirHasPythonManifest cwdDir
   return false
 
+private def lastEnvVal? (env : Array (String × String)) (key : String) : Option String :=
+  env.foldl (fun acc (k, v) => if k == key then some v else acc) none
+
+private def mergeWorktreePyEnv (userEnv : Array (String × String)) (wtRoot wtCwd : String) :
+    IO (Array (String × String)) := do
+  let pyEnv ← pythonWorktreeEnv wtRoot wtCwd (lastEnvVal? userEnv "PYTHONPATH")
+  return userEnv ++ pyEnv
+
 private def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
-    (gitMeta? : Option (GitRefPair × Option String)) :
+    (gitMeta? : Option (GitRefPair × Option String))
+    (extraEnv : Array (String × String) := #[]) :
     IO (Array (String × String) × Array (String × String)) := do
+  let userEnv := cfg.env.toArray ++ extraEnv
   match gitMeta? with
-  | none => return (#[], #[])
+  | none => return (userEnv, userEnv)
   | some (pair, _) =>
     let needB ← needsPythonWorktreeEnv cfg argvB pair.baseRoot pair.baseCwd
     let needC ← needsPythonWorktreeEnv cfg argvC pair.candRoot pair.candCwd
     if needB || needC then
-      return (← pythonWorktreeEnv pair.baseRoot pair.baseCwd,
-              ← pythonWorktreeEnv pair.candRoot pair.candCwd)
-    return (#[], #[])
+      return (← mergeWorktreePyEnv userEnv pair.baseRoot pair.baseCwd,
+              ← mergeWorktreePyEnv userEnv pair.candRoot pair.candCwd)
+    return (userEnv, userEnv)
 
-private def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool) :
+/-- Per-worktree PEP 405 virtualenv fallback for relative paths like `.nox/.../bin/python` or
+    `.nox/.../bin/pytest`. Only runs when `shareCaches` is enabled and the worktree does not
+    already contain the executable (after `build_cmd` and `.venv` sharing). Leaves `.venv/...`
+    alone when a Python manifest exists so `linkPythonVenvIfCompatible` remains authoritative. -/
+private def resolveWorktreeVenvArgv (argv : Array String) (wtCwd anchorDir : String)
+    (shareCaches : Bool) : IO (Array String) := do
+  if !shareCaches || !hasValidExe argv then return argv
+  let exe := argv[0]!
+  if !exe.contains '/' || exe.startsWith "/" then return argv
+  let wtExe := (System.FilePath.mk wtCwd / exe).toString
+  if ← isExecutable wtExe then return argv
+  let stripped := if exe.startsWith "./" then (exe.drop 2).toString else exe
+  if stripped.startsWith ".venv/" && (← dirHasPythonManifest anchorDir) then
+    return argv
+  match ← resolveLocalVenvPath? exe anchorDir with
+  | some absExe => return argv.set! 0 absExe
+  | none        => return argv
+
+private def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool)
+    (env : Array (String × String) := #[]) :
     IO (Except String Unit) := do
   if let some bArgv := buildArgv? then
     let baseBuildCwd := if buildAtRoot then pair.baseRoot else pair.baseCwd
     let candBuildCwd := if buildAtRoot then pair.candRoot else pair.candCwd
-    let bRes ← execTimed bArgv baseBuildCwd 300000
+    let bRes ← execTimed bArgv baseBuildCwd 300000 env
     if !bRes.succeeded then
       return .error s!"baseline ({pair.baseLabel}) build failed {bRes.errSummary}"
     if candBuildCwd != baseBuildCwd then
-      let cRes ← execTimed bArgv candBuildCwd 300000
+      let cRes ← execTimed bArgv candBuildCwd 300000 env
       if !cRes.succeeded then
         return .error s!"candidate ({pair.candLabel}) build failed {cRes.errSummary}"
   return .ok ()
@@ -669,6 +801,7 @@ private structure CompareCell where
   runtimeExe? : Option String
   argv        : Array String
   isJit       : Bool
+  env         : Array (String × String) := #[]
 
 private structure ResolvedVerifyGate where
   name      : String
@@ -676,6 +809,7 @@ private structure ResolvedVerifyGate where
   command   : String
   argv      : Array String
   timeoutMs : Nat
+  env       : Array (String × String) := #[]
 
 private structure VerifyOutcome where
   name     : String
@@ -719,6 +853,7 @@ private def expandVerifyGates (cfg : Config) (cells : Array CompareCell) :
   for v in cfg.verify do
     let vName := v.name.getD v.command
     let timeoutMs := (v.timeoutSeconds.getD 300) * 1000
+    let vEnv := v.env.toArray
     let rawToks := splitArgv v.command
     if rawToks.any (·.contains "{runtime}") then
       if activeRts.isEmpty then
@@ -730,35 +865,31 @@ private def expandVerifyGates (cfg : Config) (cells : Array CompareCell) :
         if let .error e := ← checkVerifyExePreflight gName argv then return .error e
         gates := gates.push {
           name := gName, runtime? := some rt,
-          command := expandedCmd, argv, timeoutMs
+          command := expandedCmd, argv, timeoutMs, env := vEnv
         }
     else
       if let .error e := ← checkVerifyExePreflight vName rawToks then return .error e
       gates := gates.push {
-        name := vName, runtime? := none, command := v.command, argv := rawToks, timeoutMs
+        name := vName, runtime? := none, command := v.command, argv := rawToks, timeoutMs, env := vEnv
       }
   return .ok gates
 
 /-- Execute pre-expanded `[[verify]]` gates against the candidate working directory, preserving
     Python worktree isolation (`PYTHONPATH`) when needed. Returns all gate outcomes and the name
     of the first failing gate (if any). -/
-private def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : GitRefPair) :
+private def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : GitRefPair)
+    (anchorDir : String) (shareCaches : Bool) :
     IO (Array VerifyOutcome × Option String) := do
   let mut outcomes : Array VerifyOutcome := Array.mkEmpty gates.size
   let mut firstFailed? : Option String := none
-  let mut cachedPyEnv? : Option (Array (String × String)) := none
   for g in gates do
-    let needPy ← needsPythonWorktreeEnv cfg g.argv pair.candRoot pair.candCwd
+    let argv ← resolveWorktreeVenvArgv g.argv pair.candCwd anchorDir shareCaches
+    let userEnv := cfg.env.toArray ++ g.env
+    let needPy ← needsPythonWorktreeEnv cfg argv pair.candRoot pair.candCwd
     let env ←
-      if needPy then
-        match cachedPyEnv? with
-        | some e => pure e
-        | none =>
-          let e ← pythonWorktreeEnv pair.candRoot pair.candCwd
-          cachedPyEnv? := some e
-          pure e
-      else pure #[]
-    let res ← execTimed g.argv pair.candCwd g.timeoutMs env
+      if needPy then mergeWorktreePyEnv userEnv pair.candRoot pair.candCwd
+      else pure userEnv
+    let res ← execTimed argv pair.candCwd g.timeoutMs env
     let err? := if res.succeeded then none else some res.errSummary
     outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, command := g.command,
                                 passed := res.succeeded, wallNs := res.wallNs, error? := err? }
@@ -774,7 +905,8 @@ private def printVerifyOutcomes (outcomes : Array VerifyOutcome) : IO Unit := do
       let eStr := v.error?.getD "failed"
       IO.println s!"  Verify [{v.name}]: FAIL ({fmtMs v.wallNs}) {eStr}"
 
-private def expandBenchmarkCells (b : BenchmarkSpec) (inputFlag? runtimeFlag? : Option String) :
+private def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
+    (inputFlag? runtimeFlag? : Option String) (anchorDir : String := ".") :
     IO (Except String (Array CompareCell)) := do
   let rtList : List (Option String) :=
     match runtimeFlag? with
@@ -782,12 +914,12 @@ private def expandBenchmarkCells (b : BenchmarkSpec) (inputFlag? runtimeFlag? : 
     | none    => if b.runtimes.isEmpty then [none] else b.runtimes.map some
   let mut cells : Array CompareCell := Array.mkEmpty rtList.length
   for rt? in rtList do
-    match ← resolveTemplateArgvIO b.command b.scales inputFlag? true rt? runtimeFlag?.isSome with
+    match ← resolveTemplateArgvIO b.command b.scales inputFlag? true rt? runtimeFlag?.isSome cfg.runtimeAliases with
     | .ok (argv, resolvedRt?, resolvedExe?) =>
-      let jitHint := resolvedRt?.orElse fun _ => argv[0]?
+      let isJit ← detectRuntimeIsJit b.jit resolvedRt? (resolvedExe?.orElse fun _ => argv[0]?) anchorDir
       cells := cells.push {
         benchId? := some b.id, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
-        argv, isJit := b.isJitFor jitHint
+        argv, isJit, env := b.env.toArray
       }
     | .error e =>
       let label := match rt? with | some rt => s!"{b.id}@{rt}" | none => b.id
@@ -819,19 +951,20 @@ private def printCompareOutcome (o : CompareOutcome) : IO Unit := do
     IO.println s!"{o.headerPrefix} ({o.blocksUsed} blocks, {o.looksEvaluated} looks) — Verdict: {vLabel}"
     IO.println s!"  Speedup: {fmtBps o.speedupBps} | Peak RSS: {o.basePeakMemBytes / 1024} KiB -> {o.candPeakMemBytes / 1024} KiB ({fmtBps o.memDeltaBps})"
 
-private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd : String) :
+private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd : String)
+    (anchorDir : String := ".") :
     IO (Except String CompareCell) := do
   let inputFlag? := p.flag? "input" |>.map (·.as! String)
   let runtimeFlag? := parseRuntimeFlag p
   match p.flag? "cmd" |>.map (·.as! String) with
   | some c =>
-    match ← resolveTemplateArgvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome with
+    match ← resolveTemplateArgvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome cfg.runtimeAliases with
     | .error e => return .error e
     | .ok (argv, resolvedRt?, resolvedExe?) =>
-      let jitHint := resolvedRt?.orElse fun _ => argv[0]?
+      let isJit ← detectRuntimeIsJit none resolvedRt? (resolvedExe?.orElse fun _ => argv[0]?) anchorDir
       return .ok {
         benchId? := none, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
-        argv, isJit := runtimeLooksLikeJit (jitHint.getD "")
+        argv, isJit
       }
   | none =>
     let b? ← match p.flag? "bench" |>.map (·.as! String) with
@@ -844,19 +977,20 @@ private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd 
     | none => return .error s!"{subcmd} requires --cmd-base/--cmd-cand, --cmd <cmd>, or a [[benchmarks]] entry in {cfgLabel}"
     | some b =>
       let chosenRt? := runtimeFlag?.orElse fun _ => b.runtimes.head?
-      match ← resolveTemplateArgvIO b.command b.scales inputFlag? true chosenRt? runtimeFlag?.isSome with
+      match ← resolveTemplateArgvIO b.command b.scales inputFlag? true chosenRt? runtimeFlag?.isSome cfg.runtimeAliases with
       | .error e => return .error e
       | .ok (argv, resolvedRt?, resolvedExe?) =>
-        let jitHint := resolvedRt?.orElse fun _ => argv[0]?
+        let isJit ← detectRuntimeIsJit b.jit resolvedRt? (resolvedExe?.orElse fun _ => argv[0]?) anchorDir
         return .ok {
           benchId? := some b.id, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
-          argv, isJit := b.isJitFor jitHint
+          argv, isJit, env := b.env.toArray
         }
 
 private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (gitMeta? : Option (GitRefPair × Option String)) (batchK : PosNat := PosNat.one)
-    (runtime? : Option String := none) (isJit : Bool := false) :
+    (runtime? : Option String := none) (isJit : Bool := false)
+    (extraEnv : Array (String × String) := #[]) :
     IO (Except String CompareOutcome) := do
   let (uMax, minWin) := effectiveBlockParams uMax0 minWin0 isJit
   let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
@@ -883,7 +1017,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   let mut baseMems : Array Nat := Array.mkEmpty uMax
   let mut candMems : Array Nat := Array.mkEmpty uMax
 
-  let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta?
+  let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta? extraEnv
   -- Discard randomized warmup pair(s) so OS page cache, .pyc bytecode cache, Gatekeeper, and CPU
   -- boost state stabilize symmetrically. Cross-invocation JIT variance is guarded by `minWin >= 32`;
   -- extra process-level warmup pairs run only on fast (< 500 ms) workloads since in-process JIT
@@ -969,8 +1103,9 @@ private def runCompare (p : Parsed) : IO UInt32 := do
     let (uMax, minWin) ← match parseBlockParams p cfg with
       | .ok x    => pure x
       | .error e => IO.eprintln s!"error: {e}"; return 1
-    let isJit := runtimeLooksLikeJit (argvB[0]?.getD "") || runtimeLooksLikeJit (argvC[0]?.getD "")
-    match ← runPairedCompare cfg p uMax minWin argvB "" argvC "" none (isJit := isJit) with
+    let isJitB ← detectRuntimeIsJit none none argvB[0]? "."
+    let isJitC ← detectRuntimeIsJit none none argvC[0]? "."
+    match ← runPairedCompare cfg p uMax minWin argvB "" argvC "" none (isJit := isJitB || isJitC) with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok o =>
       if jsonMode then IO.println o.jsonObj.pretty else printCompareOutcome o
@@ -1006,14 +1141,14 @@ private def runCompare (p : Parsed) : IO UInt32 := do
         return 1
       let mut allCells : Array CompareCell := #[]
       for b in cfg.benchmarks do
-        match ← expandBenchmarkCells b none none with
+        match ← expandBenchmarkCells cfg b none none anchorDir with
         | .ok cs   => allCells := allCells ++ cs
         | .error e => IO.eprintln s!"error: {e}"; return 1
       pure (true, allCells)
     else
       match p.flag? "cmd" |>.map (·.as! String) with
       | some _ =>
-        match ← resolveSingleGitTarget p cfg cfgLabel "compare" with
+        match ← resolveSingleGitTarget p cfg cfgLabel "compare" anchorDir with
         | .ok c    => pure (false, #[c])
         | .error e => IO.eprintln s!"error: {e}"; return 1
       | none =>
@@ -1030,7 +1165,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
               return 1
         let inputFlag? := p.flag? "input" |>.map (·.as! String)
         let runtimeFlag? := parseRuntimeFlag p
-        match ← expandBenchmarkCells b inputFlag? runtimeFlag? with
+        match ← expandBenchmarkCells cfg b inputFlag? runtimeFlag? anchorDir with
         | .ok cs   => pure (cs.size > 1, cs)
         | .error e => IO.eprintln s!"error: {e}"; return 1
 
@@ -1042,14 +1177,16 @@ private def runCompare (p : Parsed) : IO UInt32 := do
     else pure #[]
 
   match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
-    if let .error e := ← buildGitPair buildArgv? pair buildAtRoot then
+    if let .error e := ← buildGitPair buildArgv? pair buildAtRoot cfg.env.toArray then
       return .error e
     if isSuite then
       let batchK : PosNat := ⟨max 1 cells.size, by omega⟩
       let mut outcomes : Array CompareOutcome := Array.mkEmpty cells.size
       for cell in cells do
-        match ← runPairedCompare cfg p uMax minWin cell.argv pair.baseCwd cell.argv pair.candCwd
-            (some (pair, cell.benchId?)) batchK cell.runtime? cell.isJit with
+        let argvB ← resolveWorktreeVenvArgv cell.argv pair.baseCwd anchorDir shareCaches
+        let argvC ← resolveWorktreeVenvArgv cell.argv pair.candCwd anchorDir shareCaches
+        match ← runPairedCompare cfg p uMax minWin argvB pair.baseCwd argvC pair.candCwd
+            (some (pair, cell.benchId?)) batchK cell.runtime? cell.isJit cell.env with
         | .ok o    => outcomes := outcomes.push o
         | .error e =>
           let label := match cell.benchId?, cell.runtime? with
@@ -1059,7 +1196,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       -- Skip `[[verify]]` when performance/parity already failed (exitCode != 0) to avoid spending
       -- test time on already-rejected candidates.
       let (verifyOutcomes, failedGate?) ←
-        if runVerify && perfVerdict.exitCode == 0 then runVerifyGates cfg verifyGates pair
+        if runVerify && perfVerdict.exitCode == 0 then runVerifyGates cfg verifyGates pair anchorDir shareCaches
         else pure (#[], none)
       let suiteVerdict := applyVerifyGate perfVerdict failedGate?
       let suiteReason? : Option String := match suiteVerdict with
@@ -1090,12 +1227,14 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       return .ok suiteVerdict.exitCode
     else
       let some cell := cells[0]? | return .error "no benchmark cell to compare"
-      match ← runPairedCompare cfg p uMax minWin cell.argv pair.baseCwd cell.argv pair.candCwd
-          (some (pair, cell.benchId?)) PosNat.one cell.runtime? cell.isJit with
+      let argvB ← resolveWorktreeVenvArgv cell.argv pair.baseCwd anchorDir shareCaches
+      let argvC ← resolveWorktreeVenvArgv cell.argv pair.candCwd anchorDir shareCaches
+      match ← runPairedCompare cfg p uMax minWin argvB pair.baseCwd argvC pair.candCwd
+          (some (pair, cell.benchId?)) PosNat.one cell.runtime? cell.isJit cell.env with
       | .error e => return .error e
       | .ok o =>
         let (verifyOutcomes, failedGate?) ←
-          if runVerify && o.verdict.exitCode == 0 then runVerifyGates cfg verifyGates pair
+          if runVerify && o.verdict.exitCode == 0 then runVerifyGates cfg verifyGates pair anchorDir shareCaches
           else pure (#[], none)
         let finalVerdict := applyVerifyGate o.verdict failedGate?
         let finalReason? := match finalVerdict with
@@ -1120,7 +1259,8 @@ private def runCompare (p : Parsed) : IO UInt32 := do
 
 private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt : ProfilerOpt)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
-    (gitMeta? : Option (GitRefPair × Option String)) (runtime? : Option String := none) :
+    (gitMeta? : Option (GitRefPair × Option String)) (runtime? : Option String := none)
+    (extraEnv : Array (String × String) := #[]) :
     IO (Except String UInt32) := do
   let jsonMode := isJsonMode p
   let gitJsonFields := makeGitJsonFields gitMeta? runtime?
@@ -1135,7 +1275,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     | none           => cwdReal?.toList
   let isOwnedB := makeOwnershipFn ownedPrefixes baseRoots
   let isOwnedC := makeOwnershipFn ownedPrefixes candRoots
-  let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta?
+  let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta? extraEnv
 
   let emitParityMismatch (reason : String) : IO UInt32 := do
     if jsonMode then
@@ -1250,7 +1390,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   if p.hasFlag "bench" && p.hasFlag "cmd" then
     IO.eprintln "error: --bench and --cmd cannot be combined"
     return 1
-  let cell ← match ← resolveSingleGitTarget p cfg cfgLabel "probe" with
+  let cell ← match ← resolveSingleGitTarget p cfg cfgLabel "probe" anchorDir with
     | .ok x    => pure x
     | .error e => IO.eprintln s!"error: {e}"; return 1
   let baseRef := (p.flag? "base" |>.map (·.as! String)).getD "HEAD"
@@ -1260,10 +1400,12 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     | .ok a    => pure a
     | .error e => IO.eprintln s!"error: {e}"; return 1
   match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
-    if let .error e := ← buildGitPair buildArgv? pair buildAtRoot then
+    if let .error e := ← buildGitPair buildArgv? pair buildAtRoot cfg.env.toArray then
       return .error e
-    runPairedProbe cfg p reps profilerOpt cell.argv pair.baseCwd cell.argv pair.candCwd
-      (some (pair, cell.benchId?)) cell.runtime?
+    let argvB ← resolveWorktreeVenvArgv cell.argv pair.baseCwd anchorDir shareCaches
+    let argvC ← resolveWorktreeVenvArgv cell.argv pair.candCwd anchorDir shareCaches
+    runPairedProbe cfg p reps profilerOpt argvB pair.baseCwd argvC pair.candCwd
+      (some (pair, cell.benchId?)) cell.runtime? cell.env
   with
   | .ok rc   => return rc
   | .error e => IO.eprintln s!"error: {e}"; return 1
@@ -1299,18 +1441,19 @@ private def runScale (p : Parsed) : IO UInt32 := do
   if cmdFlag?.isSome && benchFlag?.isSome then
     IO.eprintln "error: --cmd and --bench cannot be combined"
     return 1
-  let (benchId?, cmd, defaultScales, defaultRts) ← match cmdFlag? with
-    | some c => pure (none, c, ([] : List String), ([] : List String))
+  let scaleAnchor := cfgAnchorFor p
+  let (benchId?, cmd, defaultScales, defaultRts, scaleEnv) ← match cmdFlag? with
+    | some c => pure (none, c, ([] : List String), ([] : List String), cfg.env.toArray)
     | none =>
       match benchFlag? with
       | some bid =>
         match findBenchmark cfg (cfgLabelFor p) bid with
-        | .ok b    => pure (some b.id, b.command, b.scales, b.runtimes)
+        | .ok b    => pure (some b.id, b.command, b.scales, b.runtimes, (cfg.env ++ b.env).toArray)
         | .error e => IO.eprintln s!"error: {e}"; return 1
       | none =>
         match cfg.benchmarks.head? with
-        | some b => pure (some b.id, b.command, b.scales, b.runtimes)
-        | none   => pure (none, "", ([] : List String), ([] : List String))
+        | some b => pure (some b.id, b.command, b.scales, b.runtimes, (cfg.env ++ b.env).toArray)
+        | none   => pure (none, "", ([] : List String), ([] : List String), cfg.env.toArray)
   let scales : List String := match p.flag? "scales" |>.map (·.as! String) with
     | some (s : String) => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | none              => defaultScales
@@ -1319,9 +1462,17 @@ private def runScale (p : Parsed) : IO UInt32 := do
     IO.eprintln "error: scale requires --cmd <template with {input}> (or --bench) and --scales n1,n2,n3,... (at least 3)"
     return 1
   let chosenRt? := runtimeFlag?.orElse fun _ => defaultRts.head?
-  let (rawToks, resolvedRt?, _) ← match ← resolveRuntimeInTokens rawToks0 chosenRt? runtimeFlag?.isSome "scale" with
+  let (rawToks1, resolvedRt?, _) ← match ← resolveRuntimeInTokens rawToks0 chosenRt? runtimeFlag?.isSome
+      cfg.runtimeAliases "scale" with
     | .ok x    => pure x
     | .error e => IO.eprintln s!"error: {e}"; return 1
+  let rawToks ←
+    if hasValidExe rawToks1 && rawToks1[0]!.contains '/' && !rawToks1[0]!.startsWith "/" &&
+       !(← isExecutable rawToks1[0]!) then
+      match ← resolveLocalVenvPath? rawToks1[0]! scaleAnchor with
+      | some absExe => pure (rawToks1.set! 0 absExe)
+      | none        => pure rawToks1
+    else pure rawToks1
   if !hasValidExe rawToks || !rawToks.any (·.contains "{input}") || scales.length < 3 then
     IO.eprintln "error: scale requires --cmd <template with {input}> (or --bench) and --scales n1,n2,n3,... (at least 3)"
     return 1
@@ -1331,7 +1482,7 @@ private def runScale (p : Parsed) : IO UInt32 := do
     parsedScales := parsedScales.push (n, s)
   -- Discard one warmup run at the first scale so freshly built binaries start warm.
   if let some (n0, s0) := parsedScales[0]? then
-    let warmRes ← execTimed (rawToks.map (·.replace "{input}" s0))
+    let warmRes ← execTimed (rawToks.map (·.replace "{input}" s0)) "" 120000 scaleEnv
     if !warmRes.succeeded then
       IO.eprintln s!"error: scale command failed during warmup at N={n0} {warmRes.errSummary}"
       return 1
@@ -1341,7 +1492,7 @@ private def runScale (p : Parsed) : IO UInt32 := do
     let argv := rawToks.map (·.replace "{input}" s)
     let mut reps : Array Nat := Array.mkEmpty 3
     for _ in [0:3] do
-      let res ← execTimed argv
+      let res ← execTimed argv "" 120000 scaleEnv
       if !res.succeeded then
         IO.eprintln s!"error: scale command failed at N={n} {res.errSummary}"
         return 1
