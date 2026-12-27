@@ -85,6 +85,95 @@ private def testExec : IO Unit := do
     check "isExecutable requires non-dir + X_OK"
       (!(← isExecutable nonExec) && !(← isExecutable subDir) && (← isExecutable execFile))
 
+  -- unlinkSymlinkSafeInDir: handles 0555/0000 parents, blocks parent-symlink swap, trailing slash & invalid rel
+  IO.FS.withTempDir fun d => do
+    let wt := d / "wt"
+    let ext := d / "ext"
+    IO.FS.createDirAll (wt / ".lake")
+    IO.FS.createDirAll (wt / "zero_dir")
+    IO.FS.createDirAll ext
+    let _ ← execTimed #["ln", "-s", "--", ext.toString, (wt / ".lake" / "packages").toString] "" 5000
+    let _ ← execTimed #["ln", "-s", "--", ext.toString, (wt / "zero_dir" / "pkg").toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "0555", (wt / ".lake").toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "0000", (wt / "zero_dir").toString] "" 5000
+    let okRo ← unlinkSymlinkSafeInDir wt.toString ".lake/packages"
+    let goneRo := !(← (wt / ".lake" / "packages").pathExists)
+    let okZero ← unlinkSymlinkSafeInDir wt.toString "zero_dir/pkg"
+    let goneZero := !(← (wt / "zero_dir" / "pkg").pathExists)
+    -- Missing intermediate/leaf returns true; non-symlink leaf returns false
+    let okMissingLeaf ← unlinkSymlinkSafeInDir wt.toString ".lake/no_such_link"
+    let okMissingPar ← unlinkSymlinkSafeInDir wt.toString "no_such_dir/pkg"
+    IO.FS.writeFile (wt / "reg.txt") "x\n"
+    let rejRegLeaf ← unlinkSymlinkSafeInDir wt.toString "reg.txt"
+    let rejDirLeaf ← unlinkSymlinkSafeInDir wt.toString ".lake"
+    -- Parent symlink swap + root symlink + trailing-slash bypass + invalid rel on missing wt_root
+    let _ ← execTimed #["ln", "-s", "--", ext.toString, (ext / "packages").toString] "" 5000
+    let _ ← execTimed #["ln", "-s", "--", ext.toString, (wt / "swapped").toString] "" 5000
+    let _ ← execTimed #["ln", "-s", "--", ext.toString, (d / "root_link").toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "0555", ext.toString] "" 5000
+    try
+      let swapRes ← unlinkSymlinkSafeInDir wt.toString "swapped/packages"
+      let rootLinkRes ← unlinkSymlinkSafeInDir (d / "root_link").toString "packages"
+      let rootSlashRes ← unlinkSymlinkSafeInDir s!"{d}/root_link/" "packages"
+      let wtSlashRes ← unlinkSymlinkSafeInDir s!"{wt}/" ".lake/packages"
+      let extPkgStill := (← (ext / "packages").symlinkMetadata).type == .symlink
+      let extModeStill := (← lstatMode? ext.toString) == some 0o555
+      let rejDotDot ← unlinkSymlinkSafeInDir wt.toString "../ext/packages"
+      let rejMissingBadRel ← unlinkSymlinkSafeInDir (d / "does_not_exist").toString "../ext/packages"
+      let rejAbs ← unlinkSymlinkSafeInDir wt.toString "/tmp/nope"
+      let rejDblSlash ← unlinkSymlinkSafeInDir wt.toString ".lake//packages"
+      let rejTrailRel ← unlinkSymlinkSafeInDir wt.toString ".lake/packages/"
+      let rejDot ← unlinkSymlinkSafeInDir wt.toString "."
+      let rejEmpty ← unlinkSymlinkSafeInDir wt.toString ""
+      check "unlinkSymlinkSafeInDir handles 0555/0000 parents and blocks swaps, trailing slashes, non-symlinks, & bad rels"
+        (okRo && goneRo && okZero && goneZero && okMissingLeaf && okMissingPar &&
+         !rejRegLeaf && !rejDirLeaf && !swapRes && !rootLinkRes && !rootSlashRes && !wtSlashRes &&
+         extPkgStill && extModeStill && !rejDotDot && !rejMissingBadRel && !rejAbs &&
+         !rejDblSlash && !rejTrailRel && !rejDot && !rejEmpty)
+    finally
+      let _ ← execTimed #["/bin/chmod", "0755", ext.toString] "" 5000
+
+  -- chmodTreeNoFollow: unlocks 0444/0000 dirs & files without modifying external symlink targets (file or dir)
+  IO.FS.withTempDir fun d => do
+    let wt := d / "wt"
+    let extFile := d / "ext_ro.txt"
+    let extDir := d / "ext_ro_dir"
+    IO.FS.createDirAll (wt / "ro_sub")
+    IO.FS.createDirAll (wt / "zero_sub")
+    IO.FS.createDirAll extDir
+    IO.FS.writeFile (wt / "ro_sub" / "in.txt") "in\n"
+    IO.FS.writeFile (wt / "zero_sub" / "z.txt") "z\n"
+    IO.FS.writeFile extFile "ext\n"
+    let _ ← execTimed #["ln", "-s", "--", extFile.toString, (wt / "ext_file_link").toString] "" 5000
+    let _ ← execTimed #["ln", "-s", "--", extDir.toString, (wt / "ext_dir_link").toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "0444", (wt / "ro_sub" / "in.txt").toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "0444", (wt / "ro_sub").toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "0000", (wt / "zero_sub" / "z.txt").toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "0000", (wt / "zero_sub").toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "0444", extFile.toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "0555", extDir.toString] "" 5000
+    try
+      let okCh ← chmodTreeNoFollow wt.toString
+      let rejSlash ← chmodTreeNoFollow s!"{wt}/"
+      let inMode := (← lstatMode? (wt / "ro_sub" / "in.txt").toString).map (· &&& 0o600) == some 0o600
+      let zMode := (← lstatMode? (wt / "zero_sub" / "z.txt").toString).map (· &&& 0o600) == some 0o600
+      let extFileStill := (← lstatMode? extFile.toString) == some 0o444
+      let extDirStill := (← lstatMode? extDir.toString) == some 0o555
+      check "chmodTreeNoFollow unlocks internal 0444/0000 tree without touching external file/dir symlink targets"
+        (okCh && !rejSlash && inMode && zMode && extFileStill && extDirStill)
+    finally
+      let _ ← execTimed #["/bin/chmod", "0644", extFile.toString] "" 5000
+      let _ ← execTimed #["/bin/chmod", "0755", extDir.toString] "" 5000
+
+  -- supportsCowClone reports true on macOS APFS same-volume temp dirs
+  if System.Platform.isOSX then
+    IO.FS.withTempDir fun d => do
+      let src := d / "src"
+      let dst := d / "dst"
+      IO.FS.createDirAll src
+      IO.FS.createDirAll dst
+      check "supportsCowClone detects APFS CoW support on macOS" (← supportsCowClone src.toString dst.toString)
+
 private def testConfig : IO Unit := do
   let sample :=
     "owned_prefixes = [\"app::\"]\n" ++
@@ -115,6 +204,12 @@ private def testConfig : IO Unit := do
   match ← parseTomlString "[[benchmarks]]\nid = \"bad\"\ncmd = \"./run\"\n" with
   | .error _ => check "malformed [[benchmarks]] entry missing command returns error" true
   | .ok _    => throw <| IO.userError "expected missing command error"
+  match ← parseTomlString "share_caches = false\n" with
+  | .ok cfg => check "share_caches = false disables worktree cache sharing" (!cfg.shareCaches)
+  | .error e => throw <| IO.userError s!"share_caches = false failed: {e}"
+  match ← parseTomlString "share_caches = \"no\"\n" with
+  | .error _ => check "non-boolean share_caches returns parse error" true
+  | .ok _    => throw <| IO.userError "expected share_caches type error"
 
 /-- Exact closed-form upper-tail CDF for Student-t with `df = 3`:
     `P(T_3 >= t) = 0.5 - ((t/√3)/(1 + t²/3) + atan(t/√3)) / π`. -/
@@ -687,8 +782,8 @@ private def testGit : IO Unit := do
       pure (toString e |>.contains "action_boom")
     check "withGitRefPair propagates action exception and cleans worktrees" (threw && (← countWorktrees) == 1)
 
-    -- 5. .lake/packages symlink sharing when lake-manifest.json & lean-toolchain match,
-    --    and safe unlinking without touching repoRoot/.lake/packages
+    -- 5. .lake/packages cache sharing (CoW clone on APFS/reflink, symlink fallback) when
+    --    lake-manifest.json & lean-toolchain match, preserving caller cache even on worktree writes
     IO.FS.writeFile ⟨s!"{repoDir}/lake-manifest.json"⟩ "{\"version\":\"1\"}\n"
     IO.FS.writeFile ⟨s!"{repoDir}/lean-toolchain"⟩ "leanprover/lean4:v4.38.0-rc2\n"
     let _ ← runGit #["add", "lake-manifest.json", "lean-toolchain"]
@@ -696,12 +791,16 @@ private def testGit : IO Unit := do
     IO.FS.createDirAll ⟨s!"{repoDir}/.lake/packages/fake_dep"⟩
     IO.FS.writeFile ⟨s!"{repoDir}/.lake/packages/fake_dep/marker.txt"⟩ "cached\n"
     match ← withGitRefPair "HEAD" "WORKTREE" repoDir fun pair => do
-      let m ← IO.FS.readFile ⟨s!"{pair.baseRoot}/.lake/packages/fake_dep/marker.txt"⟩
-      return .ok (m == "cached\n")
+      let pkgPath : System.FilePath := ⟨s!"{pair.baseRoot}/.lake/packages"⟩
+      let m ← IO.FS.readFile (pkgPath / "fake_dep" / "marker.txt")
+      let isClonedDir := (← pkgPath.symlinkMetadata).type == .dir
+      if isClonedDir then
+        IO.FS.writeFile (pkgPath / "fake_dep" / "marker.txt") "mutated_in_wt\n"
+      return .ok (m == "cached\n" && (!System.Platform.isOSX || isClonedDir))
     with
     | .ok ok =>
       let stillIntact := (← IO.FS.readFile ⟨s!"{repoDir}/.lake/packages/fake_dep/marker.txt"⟩) == "cached\n"
-      check "withGitRefPair symlinks matching .lake/packages and preserves caller cache on cleanup"
+      check "withGitRefPair shares matching .lake/packages (CoW-isolated on macOS) and preserves caller cache"
         (ok && stillIntact && (← countWorktrees) == 1)
     | .error e => throw <| IO.userError s!".lake/packages cache test failed: {e}"
 
@@ -766,6 +865,81 @@ private def testGit : IO Unit := do
     | .ok ok => check "withGitRefPair skips .venv symlink when uv.lock differs" (ok && (← countWorktrees) == 1)
     | .error e => throw <| IO.userError s!".venv uv.lock mismatch test failed: {e}"
     let _ ← runGit #["checkout", "--", "uv.lock"]
+
+    -- 5c. shareCaches := false disables both .lake/packages and .venv sharing
+    match ← withGitRefPair "HEAD" "WORKTREE" repoDir (shareCaches := false) fun pair => do
+      let noLake := !(← System.FilePath.pathExists ⟨s!"{pair.baseRoot}/.lake/packages"⟩)
+      let noVenv := !(← System.FilePath.pathExists ⟨s!"{pair.baseRoot}/.venv"⟩)
+      return .ok (noLake && noVenv)
+    with
+    | .ok ok => check "withGitRefPair (shareCaches := false) skips .lake/packages and .venv sharing" (ok && (← countWorktrees) == 1)
+    | .error e => throw <| IO.userError s!"shareCaches := false test failed: {e}"
+
+    -- 5d. post-checkout hooks are disabled via -c core.hooksPath=/dev/null
+    IO.FS.withTempDir fun hooksDir => do
+      let sentinel := hooksDir / "hook_ran"
+      let hook := hooksDir / "post-checkout"
+      IO.FS.writeFile hook s!"#!/bin/sh\necho ran > '{sentinel}'\nexit 1\n"
+      let _ ← execTimed #["/bin/chmod", "+x", hook.toString]
+      let _ ← runGit #["config", "core.hooksPath", hooksDir.toString]
+      let hookRes ← withGitRefPair "HEAD" "WORKTREE" repoDir (fun _ => pure (.ok true))
+      let _ ← runGit #["config", "core.hooksPath", "/dev/null"]
+      check "withGitRefPair disables post-checkout hooks via core.hooksPath=/dev/null"
+        (hookRes.toOption == some true && !(← sentinel.pathExists) && (← countWorktrees) == 1)
+
+    -- 5e. Tracked-symlink escape from nested subdir and parent-symlink swap during finally cleanup
+    IO.FS.withTempDir fun extTmp => do
+      let extAbs ← IO.FS.realPath extTmp
+      let extTarget := extAbs / "escape_dir"
+      IO.FS.createDirAll (extTarget / "b")
+      -- Commit a tracked symlink `esc_a -> extTarget` (intermediate symlink for `esc_a/b`)
+      let _ ← execTimed #["ln", "-s", "--", extTarget.toString, s!"{repoDir}/esc_a"] "" 5000
+      let _ ← runGit #["add", "esc_a"]
+      let _ ← runGit #["commit", "-m", "tracked symlink esc_a"]
+      let symSha ← runGit #["rev-parse", "HEAD"]
+      -- Replace `esc_a` in WORKTREE with a real nested directory `esc_a/b` containing a Python manifest + .venv
+      IO.FS.removeFile ⟨s!"{repoDir}/esc_a"⟩
+      IO.FS.createDirAll ⟨s!"{repoDir}/esc_a/b/.venv"⟩
+      IO.FS.writeFile ⟨s!"{repoDir}/esc_a/b/pyproject.toml"⟩ "[project]\nname = \"sub\"\n"
+      IO.FS.writeFile (extTarget / "b" / "pyproject.toml") "[project]\nname = \"sub\"\n"
+      let escRes ← withGitRefPair symSha "WORKTREE" s!"{repoDir}/esc_a/b" (fun _ => pure (.ok ()))
+      let escDirectRes ← withGitRefPair symSha "WORKTREE" s!"{repoDir}/esc_a" (fun _ => pure (.ok ()))
+      let noExtVenv := !(← (extTarget / "b" / ".venv").pathExists)
+      let noExtLake := !(← (extTarget / "b" / ".lake").pathExists)
+      check "withGitRefPair blocks intermediate & direct tracked-symlink escape from subdirs"
+        (escRes.toOption.isNone && escDirectRes.toOption.isNone && noExtVenv && noExtLake && (← countWorktrees) == 1)
+      -- Parent-symlink swap inside action: commit real `swap_sub/pyproject.toml`, swap `swap_sub` -> read-only extDir
+      IO.FS.createDirAll ⟨s!"{repoDir}/swap_sub"⟩
+      IO.FS.writeFile ⟨s!"{repoDir}/swap_sub/pyproject.toml"⟩ "[project]\nname = \"swap\"\n"
+      let _ ← runGit #["add", "swap_sub/pyproject.toml"]
+      let _ ← runGit #["commit", "-m", "real swap_sub"]
+      IO.FS.createDirAll ⟨s!"{repoDir}/swap_sub/.venv"⟩
+      -- Read-only real parent `swap_sub` still unlinks `.venv` symlink safely via `unlinkSymlinkSafeInDir`
+      let roVenvRes ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" fun pair => do
+        let isSym := (← (System.FilePath.mk s!"{pair.baseRoot}/swap_sub/.venv").symlinkMetadata).type == .symlink
+        let _ ← execTimed #["/bin/chmod", "0555", s!"{pair.baseRoot}/swap_sub"] "" 5000
+        return (.ok isSym : Except String Bool)
+      check "read-only nested parent unlinks .venv symlink safely without touching caller .venv"
+        (roVenvRes.toOption == some true && (← System.FilePath.pathExists ⟨s!"{repoDir}/swap_sub/.venv"⟩) && (← countWorktrees) == 1)
+      let extSwap := extAbs / "swap_victim"
+      IO.FS.createDirAll extSwap
+      let _ ← execTimed #["ln", "-s", "--", extAbs.toString, (extSwap / ".venv").toString] "" 5000
+      let _ ← execTimed #["/bin/chmod", "0555", extSwap.toString] "" 5000
+      try
+        let swapRes ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" fun pair => do
+          -- Replace `<wt>/swap_sub` with a symlink pointing to `extSwap` before cleanup runs
+          IO.FS.removeFile ⟨s!"{pair.baseRoot}/swap_sub/.venv"⟩
+          IO.FS.removeDirAll ⟨s!"{pair.baseRoot}/swap_sub"⟩
+          let _ ← execTimed #["ln", "-s", "--", extSwap.toString, s!"{pair.baseRoot}/swap_sub"] "" 5000
+          return (.ok true : Except String Bool)
+        let victimLinkIntact := (← (extSwap / ".venv").symlinkMetadata).type == .symlink
+        let victimModeStill := (← lstatMode? extSwap.toString) == some 0o555
+        check "finally cleanup blocks parent-symlink swap without chmodding or unlinking external target"
+          (swapRes.toOption == some true && victimLinkIntact && victimModeStill && (← countWorktrees) == 1)
+      finally
+        let _ ← execTimed #["/bin/chmod", "0755", extSwap.toString] "" 5000
+      IO.FS.removeDirAll ⟨s!"{repoDir}/esc_a"⟩
+      let _ ← runGit #["checkout", "--", "esc_a"]
 
     -- 6. Invalid / flag-like / blob refs and missing subdir in HEAD
     let badRef ← withGitRefPair "no_such_ref_999" "WORKTREE" repoDir (fun _ => pure (.ok ()))

@@ -194,10 +194,11 @@ private def parseExplicitCmdPair (p : Parsed) (hasAllFlag : Bool := false) :
   let allMode := hasAllFlag && p.hasFlag "all"
   let hasGitFlags :=
     p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "bench" ||
-    p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build" || allMode
+    p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build" ||
+    p.hasFlag "no-share-caches" || allMode
   if hasGitFlags then
-    let flagList := if hasAllFlag then "--base, --cand, --bench, --all, --cmd, --input, --no-build"
-                    else "--base, --cand, --bench, --cmd, --input, --no-build"
+    let flagList := if hasAllFlag then "--base, --cand, --bench, --all, --cmd, --input, --no-build, --no-share-caches"
+                    else "--base, --cand, --bench, --cmd, --input, --no-build, --no-share-caches"
     throw s!"--cmd-base/--cmd-cand cannot be combined with git-ref flags ({flagList})"
   let (some cmdB, some cmdC) := (cmdB?, cmdC?)
     | throw "--cmd-base and --cmd-cand must be provided together"
@@ -720,6 +721,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
   let buildArgv? ← match resolveBuildArgv cfg (p.hasFlag "no-build") with
     | .ok a    => pure a
     | .error e => IO.eprintln s!"error: {e}"; return 1
+  let shareCaches := cfg.shareCaches && !p.hasFlag "no-share-caches"
 
   if allMode then
     if cfg.benchmarks.isEmpty then
@@ -730,7 +732,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       match resolveTemplateArgv b.command b.scales none true with
       | .ok argv => targets := targets.push (b.id, argv)
       | .error e => IO.eprintln s!"error: benchmark '{b.id}': {e}"; return 1
-    match ← withGitRefPair baseRef candRef anchorDir fun pair => do
+    match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
       if let .error e := ← buildGitPair buildArgv? pair buildAtRoot then
         return .error e
       let batchK : PosNat := ⟨max 1 targets.size, by omega⟩
@@ -767,7 +769,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
   let (benchId?, benchArgv) ← match resolveSingleGitTarget p cfg cfgLabel "compare" with
     | .ok x    => pure x
     | .error e => IO.eprintln s!"error: {e}"; return 1
-  match ← withGitRefPair baseRef candRef anchorDir fun pair => do
+  match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
     if let .error e := ← buildGitPair buildArgv? pair buildAtRoot then
       return .error e
     match ← runPairedCompare cfg p uMax minWin benchArgv pair.baseCwd benchArgv pair.candCwd (some (pair, benchId?)) with
@@ -918,7 +920,8 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   let buildArgv? ← match resolveBuildArgv cfg (p.hasFlag "no-build") with
     | .ok a    => pure a
     | .error e => IO.eprintln s!"error: {e}"; return 1
-  match ← withGitRefPair baseRef candRef anchorDir fun pair => do
+  let shareCaches := cfg.shareCaches && !p.hasFlag "no-share-caches"
+  match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
     if let .error e := ← buildGitPair buildArgv? pair buildAtRoot then
       return .error e
     runPairedProbe cfg p reps profilerOpt benchArgv pair.baseCwd benchArgv pair.candCwd (some (pair, benchId?))
@@ -1049,6 +1052,7 @@ private def compareCmd : Cmd := `[Cli|
     cmd : String;                "Benchmark command to run in both git refs (overrides melpomene.toml)."
     input : String;              "Value to substitute for {input} in benchmark command."
     "no-build";                  "Skip build_cmd in git-ref comparison mode."
+    "no-share-caches";           "Disable sharing/cloning .lake/packages and .venv into temp worktrees."
     "cmd-base" : String;         "Explicit baseline command (bypasses git-ref mode)."
     "cmd-cand" : String;         "Explicit candidate command (bypasses git-ref mode)."
     blocks : Nat;                "Maximum number of paired blocks."
@@ -1070,6 +1074,7 @@ private def probeCmd : Cmd := `[Cli|
     cmd : String;            "Benchmark command to run in both git refs (overrides melpomene.toml)."
     input : String;          "Value to substitute for {input} in benchmark command."
     "no-build";              "Skip build_cmd in git-ref mode."
+    "no-share-caches";       "Disable sharing/cloning .lake/packages and .venv into temp worktrees."
     "cmd-base" : String;     "Explicit baseline command (bypasses git-ref mode)."
     "cmd-cand" : String;     "Explicit candidate command (bypasses git-ref mode)."
     reps : Nat;              "Paired timing repetitions after warmup (default: 3)."

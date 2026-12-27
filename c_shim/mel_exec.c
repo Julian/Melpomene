@@ -2,16 +2,20 @@
 #define _GNU_SOURCE
 #elif defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#else
+#define _POSIX_C_SOURCE 200809L
 #endif
 
 #include <lean/lean.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -24,11 +28,17 @@
 #include <crt_externs.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
+#include <sys/attr.h>
 #include <sys/event.h>
 #define MEL_ENVIRON (*_NSGetEnviron())
 #else
 extern char **environ;
 #define MEL_ENVIRON environ
+#endif
+
+#if defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #endif
 
 #define MAX_CAPTURE_BYTES (4u * 1024u * 1024u)
@@ -170,6 +180,347 @@ LEAN_EXPORT lean_obj_res lean_mel_is_executable(b_lean_obj_arg path_str) {
     struct stat st;
     uint8_t ok = (p[0] != '\0' && stat(p, &st) == 0 && !S_ISDIR(st.st_mode) && access(p, X_OK) == 0) ? 1 : 0;
     return lean_io_result_mk_ok(lean_box(ok));
+}
+
+static int lean_cstr_no_nul(b_lean_obj_arg s, const char **out_ptr, size_t *out_len) {
+    const char *p = lean_string_cstr(s);
+    size_t sz = lean_string_size(s);
+    if (sz == 0) return 0;
+    size_t len = strlen(p);
+    if (len != sz - 1) return 0;
+    *out_ptr = p;
+    *out_len = len;
+    return 1;
+}
+
+/* Change mode bits on `name` inside `parent_fd` without following symlinks, verifying the target
+   matches `want_dir ? S_ISDIR : S_ISREG`. On Linux uses `O_PATH | O_NOFOLLOW` + `/proc/self/fd`. */
+static int chmod_entry_nofollow(int parent_fd, const char *name, mode_t add_bits,
+                                int want_dir, int *out_enoent) {
+    *out_enoent = 0;
+#if defined(__APPLE__)
+    struct stat st;
+    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) *out_enoent = 1;
+        return -1;
+    }
+    if (want_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) return -1;
+    if (fchmodat(parent_fd, name, (st.st_mode & 07777) | add_bits, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) *out_enoent = 1;
+        return -1;
+    }
+    return 0;
+#elif defined(__linux__) && defined(O_PATH)
+    int pfd = openat(parent_fd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0) {
+        if (errno == ENOENT) *out_enoent = 1;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(pfd, &st) != 0 || (want_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))) {
+        close(pfd);
+        return -1;
+    }
+    char fdpath[64];
+    (void)snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", pfd);
+    int rc = chmod(fdpath, (st.st_mode & 07777) | add_bits);
+    close(pfd);
+    return rc;
+#else
+    struct stat st;
+    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) *out_enoent = 1;
+        return -1;
+    }
+    if (want_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) return -1;
+    if (fchmodat(parent_fd, name, (st.st_mode & 07777) | add_bits, 0) != 0) {
+        if (errno == ENOENT) *out_enoent = 1;
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+/* Open `name` inside `parent_fd` as a real directory without following symlinks, restoring owner
+   `0700` permissions when needed so read-only build outputs can be traversed and cleaned. */
+static int open_dir_nofollow_writable(int parent_fd, const char *name, int *out_enoent) {
+    *out_enoent = 0;
+    struct stat st;
+    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) *out_enoent = 1;
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) return -1;
+
+    int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && errno == EACCES) {
+        if (chmod_entry_nofollow(parent_fd, name, 0700, 1, out_enoent) != 0) {
+            return -1;
+        }
+        fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    if (fd < 0) {
+        if (errno == ENOENT) *out_enoent = 1;
+        return -1;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    if ((st.st_mode & 0700) != 0700) {
+        if (fchmod(fd, (st.st_mode & 07777) | 0700) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+/* Validate that `rel` is a non-empty relative path with no leading/trailing `/`, no `//`,
+   and no `.` or `..` components. */
+static int validate_rel_path(const char *rel) {
+    if (rel[0] == '\0' || rel[0] == '/') return 0;
+    const char *p = rel;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 0 || (len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) {
+            return 0;
+        }
+        if (!slash) return 1;
+        p = slash + 1;
+    }
+}
+
+/* Safely unlink a symlink at `rel_path` under `wt_root`, traversing every intermediate directory
+   with `O_DIRECTORY | O_NOFOLLOW` so a swapped parent symlink can never escape `wt_root`. */
+LEAN_EXPORT lean_obj_res lean_mel_unlink_symlink_safe(
+    b_lean_obj_arg wt_root_str,
+    b_lean_obj_arg rel_path_str
+) {
+    const char *wt_root = NULL;
+    const char *rel = NULL;
+    size_t wt_len = 0, rel_len = 0;
+    if (!lean_cstr_no_nul(wt_root_str, &wt_root, &wt_len) ||
+        !lean_cstr_no_nul(rel_path_str, &rel, &rel_len)) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    /* Reject trailing `/` on `wt_root` (when len > 1) because POSIX dereferences symlinks before `/`. */
+    if (wt_len == 0 || (wt_len > 1 && wt_root[wt_len - 1] == '/') || !validate_rel_path(rel)) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+
+    int enoent = 0;
+    int dirfd = open_dir_nofollow_writable(AT_FDCWD, wt_root, &enoent);
+    if (dirfd < 0) {
+        return lean_io_result_mk_ok(lean_box(enoent ? 1 : 0));
+    }
+
+    const char *p = rel;
+    uint8_t ok = 0;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        char *comp = (char *)malloc(len + 1);
+        if (!comp) {
+            close(dirfd);
+            return lean_io_result_mk_ok(lean_box(0));
+        }
+        memcpy(comp, p, len);
+        comp[len] = '\0';
+
+        if (slash) {
+            int next_enoent = 0;
+            int nextfd = open_dir_nofollow_writable(dirfd, comp, &next_enoent);
+            free(comp);
+            close(dirfd);
+            if (nextfd < 0) {
+                return lean_io_result_mk_ok(lean_box(next_enoent ? 1 : 0));
+            }
+            dirfd = nextfd;
+            p = slash + 1;
+        } else {
+            struct stat st;
+            if (fstatat(dirfd, comp, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                ok = (errno == ENOENT) ? 1 : 0;
+            } else if (S_ISLNK(st.st_mode)) {
+                ok = (unlinkat(dirfd, comp, 0) == 0 || errno == ENOENT) ? 1 : 0;
+            } else {
+                ok = 0;
+            }
+            free(comp);
+            close(dirfd);
+            return lean_io_result_mk_ok(lean_box(ok));
+        }
+    }
+}
+
+static int chmod_dir_nofollow_rec(int cur_fd, int depth) {
+    if (depth > 128) {
+        close(cur_fd);
+        return 0;
+    }
+    DIR *d = fdopendir(cur_fd);
+    if (!d) {
+        close(cur_fd);
+        return 0;
+    }
+    int dfd = dirfd(d);
+    int ok = 1;
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(d);
+        if (!ent) {
+            if (errno != 0) ok = 0;
+            break;
+        }
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        struct stat st;
+        if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno != ENOENT) ok = 0;
+            continue;
+        }
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            int sub_enoent = 0;
+            int subfd = open_dir_nofollow_writable(dfd, name, &sub_enoent);
+            if (subfd >= 0) {
+                if (!chmod_dir_nofollow_rec(subfd, depth + 1)) ok = 0;
+            } else if (!sub_enoent) {
+                ok = 0;
+            }
+        } else if (S_ISREG(st.st_mode) && (st.st_mode & 0600) != 0600) {
+            int ffd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (ffd >= 0) {
+                struct stat st2;
+                if (fstat(ffd, &st2) == 0 && S_ISREG(st2.st_mode)) {
+                    if (fchmod(ffd, (st2.st_mode & 07777) | 0600) != 0) ok = 0;
+                } else {
+                    ok = 0;
+                }
+                close(ffd);
+            } else if (errno == EACCES) {
+                int f_enoent = 0;
+                if (chmod_entry_nofollow(dfd, name, 0600, 0, &f_enoent) != 0 && !f_enoent) {
+                    ok = 0;
+                }
+            } else if (errno != ENOENT) {
+                ok = 0;
+            }
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
+/* Recursively restore owner `rwx`/`rw` permissions inside `root` without ever following or
+   chmodding symlinks (avoids BSD `chmod -R` touching symlink targets). */
+LEAN_EXPORT lean_obj_res lean_mel_chmod_tree_nofollow(b_lean_obj_arg root_str) {
+    const char *root = NULL;
+    size_t root_len = 0;
+    if (!lean_cstr_no_nul(root_str, &root, &root_len)) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    if (root_len == 0 || (root_len > 1 && root[root_len - 1] == '/')) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    int enoent = 0;
+    int rootfd = open_dir_nofollow_writable(AT_FDCWD, root, &enoent);
+    if (rootfd < 0) return lean_io_result_mk_ok(lean_box(enoent ? 1 : 0));
+    uint8_t ok = chmod_dir_nofollow_rec(rootfd, 0) ? 1 : 0;
+    return lean_io_result_mk_ok(lean_box(ok));
+}
+
+/* O(1) preflight check: verify `src_dir` and `dst_parent` reside on the same filesystem AND that
+   the filesystem actually supports Copy-on-Write clones (prevents macOS `cp -c` silent deep-copy
+   fallback across volumes and Linux `cp --reflink=always` skeleton/error storms on ext4/tmpfs). */
+LEAN_EXPORT lean_obj_res lean_mel_supports_cow_clone(
+    b_lean_obj_arg src_dir_str,
+    b_lean_obj_arg dst_parent_str
+) {
+    const char *src_dir = NULL;
+    const char *dst_parent = NULL;
+    size_t src_len = 0, dst_len = 0;
+    if (!lean_cstr_no_nul(src_dir_str, &src_dir, &src_len) ||
+        !lean_cstr_no_nul(dst_parent_str, &dst_parent, &dst_len) ||
+        src_len == 0 || dst_len == 0) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    struct stat st_src, st_dst;
+    if (stat(src_dir, &st_src) != 0 || !S_ISDIR(st_src.st_mode)) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    if (stat(dst_parent, &st_dst) != 0 || !S_ISDIR(st_dst.st_mode)) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    if (st_src.st_dev != st_dst.st_dev) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+#if defined(__APPLE__)
+    struct attrlist al;
+    memset(&al, 0, sizeof(al));
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.volattr = ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES;
+    struct {
+        uint32_t length;
+        vol_capabilities_attr_t caps;
+    } buf;
+    memset(&buf, 0, sizeof(buf));
+    if (getattrlist(dst_parent, &al, &buf, sizeof(buf), 0) == 0) {
+        uint32_t valid = buf.caps.valid[VOL_CAPABILITIES_INTERFACES];
+        uint32_t cap   = buf.caps.capabilities[VOL_CAPABILITIES_INTERFACES];
+        if ((valid & VOL_CAP_INT_CLONE) && (cap & VOL_CAP_INT_CLONE)) {
+            return lean_io_result_mk_ok(lean_box(1));
+        }
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+#elif defined(__linux__) && defined(FICLONE)
+    int dfd = open(dst_parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return lean_io_result_mk_ok(lean_box(0));
+    unsigned long long pid_u = (unsigned long long)getpid();
+    unsigned long long ns_u = (unsigned long long)mono_ns();
+    char n1[96], n2[96];
+    (void)snprintf(n1, sizeof(n1), ".mel_cow_src_%llu_%llu", pid_u, ns_u);
+    (void)snprintf(n2, sizeof(n2), ".mel_cow_dst_%llu_%llu", pid_u, ns_u);
+    int fd1 = openat(dfd, n1, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd1 < 0) {
+        close(dfd);
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    int fd2 = openat(dfd, n2, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd2 < 0) {
+        close(fd1);
+        (void)unlinkat(dfd, n1, 0);
+        close(dfd);
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    const char byte = 'x';
+    ssize_t w = write(fd1, &byte, 1);
+    uint8_t ok = (w == 1 && ioctl(fd2, FICLONE, fd1) == 0) ? 1 : 0;
+    close(fd2);
+    close(fd1);
+    (void)unlinkat(dfd, n2, 0);
+    (void)unlinkat(dfd, n1, 0);
+    close(dfd);
+    return lean_io_result_mk_ok(lean_box(ok));
+#else
+    return lean_io_result_mk_ok(lean_box(0));
+#endif
+}
+
+/* Return POSIX permission bits (`st_mode & 07777`) via `lstat` (or `0xFFFFFFFF` on error). */
+LEAN_EXPORT lean_obj_res lean_mel_lstat_mode(b_lean_obj_arg path_str) {
+    const char *p = NULL;
+    size_t len = 0;
+    if (!lean_cstr_no_nul(path_str, &p, &len) || len == 0) {
+        return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu));
+    }
+    struct stat st;
+    if (lstat(p, &st) != 0) {
+        return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu));
+    }
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(st.st_mode & 07777)));
 }
 
 /* Build a new envp array in the parent (async-signal-safe before fork) merging

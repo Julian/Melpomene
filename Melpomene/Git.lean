@@ -41,10 +41,11 @@ private def joinSubdir (root relPrefix : String) : String :=
   if cleanRel.isEmpty then root
   else (System.FilePath.mk root / cleanRel).toString
 
-/-- Run `git` with `fsmonitor` and recursive submodules disabled so ephemeral worktrees never
-    spawn background monitor daemons or pull submodules during benchmarking. -/
+/-- Run `git` with `fsmonitor`, recursive submodules, and hooks disabled so ephemeral worktrees
+    never spawn background monitor daemons, pull submodules, or run `post-checkout` hooks. -/
 private def runGit (args : Array String) (cwd : String) (timeoutMs : Nat := 15000) : IO ExecResult :=
-  execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"] ++ args) cwd timeoutMs
+  execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+               "-c", "core.hooksPath=/dev/null"] ++ args) cwd timeoutMs
 
 /-- Resolve `(repoRoot, relPrefix)` for `dir` using `git rev-parse`. -/
 def resolveRepo (dir : String := ".") : IO (Except String (String × String)) := do
@@ -87,18 +88,77 @@ private def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
   try return some (← p.symlinkMetadata).type
   catch _ => return none
 
-/-- Symlink `<wtProject>/.lake/packages` to `<liveProject>/.lake/packages` when `lake-manifest.json`,
-    `lean-toolchain`, and `lakefile.{lean,toml}` match identically, sharing precompiled package
-    builds read-write so `lake build` works offline without re-fetching dependencies. -/
-private def linkLakePackagesIfCompatible (liveProject wtProject : String) : IO (Option String) := do
+private def isPathContained (rootReal candReal : System.FilePath) : Bool :=
+  let r := rootReal.toString
+  let c := candReal.toString
+  c == r || (if r == "/" then c.startsWith "/" else c.startsWith (r ++ "/"))
+
+private def splitRelComponents (rel : String) : Option (List String) :=
+  if rel.startsWith "/" then none
+  else
+    let clean := (rel.dropEndWhile (· == '/')).toString
+    if clean.isEmpty then some []
+    else
+      let parts := clean.splitOn "/"
+      if parts.any (fun p => p.isEmpty || p == "." || p == "..") then none
+      else some parts
+
+private def joinRel (relPrefix leaf : String) : String :=
+  let clean := (relPrefix.dropEndWhile (· == '/')).toString
+  if clean.isEmpty then leaf else s!"{clean}/{leaf}"
+
+/-- Verify that `relPath` under `wtRoot` traverses strictly non-symlink directories and resolves
+    inside `IO.FS.realPath wtRoot` (prevents git-tracked symlink escapes from nested subdirs). -/
+private def verifyContainedDir (wtRoot relPath : String) : IO Bool := do
+  if (← lstatType? ⟨wtRoot⟩) != some .dir then return false
+  let some parts := splitRelComponents relPath | return false
+  let mut cur : System.FilePath := ⟨wtRoot⟩
+  for comp in parts do
+    cur := cur / comp
+    if (← lstatType? cur) != some .dir then return false
+  let wtReal ← try IO.FS.realPath ⟨wtRoot⟩ catch _ => return false
+  let curReal ← try IO.FS.realPath cur catch _ => return false
+  return isPathContained wtReal curReal
+
+/-- Attempt a Copy-on-Write directory clone (`cp -cRpPN` on macOS APFS, `cp -a --reflink=always`
+    on Linux btrfs/XFS) after an O(1) same-volume CoW capability preflight. Cleans up any partial
+    destination and returns `false` if unsupported or failed. -/
+private def tryCowCloneDir (src dst : System.FilePath) : IO Bool := do
+  let some dstParent := dst.parent | return false
+  if !(← supportsCowClone src.toString dstParent.toString) then
+    return false
+  let argv :=
+    if System.Platform.isOSX then
+      #["/bin/cp", "-cRpPN", "--", src.toString, dst.toString]
+    else
+      #["cp", "-a", "--reflink=always", "--", src.toString, dst.toString]
+  let r ← execTimed argv "" 60000
+  if r.succeeded then return true
+  match ← lstatType? dst with
+  | some .dir =>
+    let _ ← chmodTreeNoFollow dst.toString
+    try IO.FS.removeDirAll dst catch _ => pure ()
+  | some _ =>
+    try IO.FS.removeFile dst catch _ => pure ()
+  | none => pure ()
+  return false
+
+/-- Share `<liveProject>/.lake/packages` into `<wtProject>/.lake/packages` when `lake-manifest.json`,
+    `lean-toolchain`, and `lakefile.{lean,toml}` match identically. Prefers a Copy-on-Write clone
+    for full write isolation; falls back to a symlink (returned as a `wtRoot`-relative path for
+    safe `finally` unlinking) only when the filesystem does not support CoW cloning. -/
+private def linkLakePackagesIfCompatible (wtRoot liveProject wtProject relPrefix : String) :
+    IO (Option String) := do
   let repoPkgs := System.FilePath.mk liveProject / ".lake" / "packages"
   let wtLake := System.FilePath.mk wtProject / ".lake"
   let wtPkgs := wtLake / "packages"
   if !(← repoPkgs.isDir) then return none
-  -- Reject if `wtProject` is inside `repoPkgs` (e.g. `TMPDIR` inside `.lake/packages`), avoiding cycles.
+  let wtRootReal ← try IO.FS.realPath ⟨wtRoot⟩ catch _ => return none
   let repoPkgsReal ← try IO.FS.realPath repoPkgs catch _ => return none
   let wtReal ← try IO.FS.realPath ⟨wtProject⟩ catch _ => return none
-  if wtReal == repoPkgsReal || wtReal.toString.startsWith (repoPkgsReal.toString ++ "/") then
+  if !isPathContained wtRootReal wtReal then return none
+  -- Reject if `wtProject` is inside `repoPkgs` (e.g. `TMPDIR` inside `.lake/packages`), avoiding cycles.
+  if repoPkgsReal.toString == "/" || isPathContained repoPkgsReal wtReal then
     return none
   -- Never follow a tracked `.lake` symlink or overwrite an existing/dangling `packages` entry.
   match ← lstatType? wtLake with
@@ -115,27 +175,36 @@ private def linkLakePackagesIfCompatible (liveProject wtProject : String) : IO (
   if !(← optFilesEqual (System.FilePath.mk liveProject / "lakefile.toml")
                        (System.FilePath.mk wtProject / "lakefile.toml")) then return none
   try
-    IO.FS.createDirAll wtLake
+    if (← lstatType? wtLake).isNone then
+      IO.FS.createDir wtLake
+    if ← tryCowCloneDir repoPkgsReal wtPkgs then
+      return none
+    -- Do not fall back to `ln -s` if a failed CoW attempt left `wtPkgs` behind (otherwise POSIX
+    -- `ln -s` would nest a symlink inside the leftover directory).
+    if (← lstatType? wtPkgs).isSome then
+      return none
     let r ← execTimed #["ln", "-s", "--", repoPkgsReal.toString, wtPkgs.toString] "" 5000
     if r.succeeded then
-      return some wtPkgs.toString
+      return some (joinRel relPrefix ".lake/packages")
     if (← lstatType? wtPkgs) == some .symlink then
-      try IO.FS.removeFile wtPkgs catch _ => pure ()
+      let _ ← unlinkSymlinkSafeInDir wtRoot (joinRel relPrefix ".lake/packages")
     return none
   catch _ =>
     return none
 
 /-- Symlink `<wtProject>/.venv` to `<liveProject>/.venv` when at least one Python manifest exists
-    and all standard manifests/lockfiles match identically, so `.venv/bin/python` works offline
-    inside detached worktrees without reinstalling dependencies. -/
-private def linkPythonVenvIfCompatible (liveProject wtProject : String) : IO (Option String) := do
+    and all standard manifests/lockfiles match identically, returning its `wtRoot`-relative path
+    for safe `finally` unlinking. -/
+private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix : String) :
+    IO (Option String) := do
   let repoVenv := System.FilePath.mk liveProject / ".venv"
   let wtVenv := System.FilePath.mk wtProject / ".venv"
   if !(← repoVenv.isDir) then return none
+  let wtRootReal ← try IO.FS.realPath ⟨wtRoot⟩ catch _ => return none
   let repoVenvReal ← try IO.FS.realPath repoVenv catch _ => return none
   let wtReal ← try IO.FS.realPath ⟨wtProject⟩ catch _ => return none
-  if repoVenvReal.toString == "/" || wtReal == repoVenvReal ||
-     wtReal.toString.startsWith (repoVenvReal.toString ++ "/") then
+  if !isPathContained wtRootReal wtReal then return none
+  if repoVenvReal.toString == "/" || isPathContained repoVenvReal wtReal then
     return none
   if (← lstatType? wtVenv).isSome then return none
   let manifests := [
@@ -152,9 +221,9 @@ private def linkPythonVenvIfCompatible (liveProject wtProject : String) : IO (Op
   try
     let r ← execTimed #["ln", "-s", "--", repoVenvReal.toString, wtVenv.toString] "" 5000
     if r.succeeded then
-      return some wtVenv.toString
+      return some (joinRel relPrefix ".venv")
     if (← lstatType? wtVenv) == some .symlink then
-      try IO.FS.removeFile wtVenv catch _ => pure ()
+      let _ ← unlinkSymlinkSafeInDir wtRoot (joinRel relPrefix ".venv")
     return none
   catch _ =>
     return none
@@ -182,28 +251,12 @@ def pythonWorktreeEnv (wtRoot wtCwd : String) : IO (Array (String × String)) :=
   let parts := dirs.toList ++ (if existing.isEmpty then [] else [existing])
   return #[("PYTHONPATH", String.intercalate ":" parts)]
 
-private def unlinkSymlinkSafe (wtRoot linkPath : String) : IO Bool := do
-  let lp : System.FilePath := ⟨linkPath⟩
-  -- Ensure parent dirs are owner-writable/traversable (non-recursively) before unlinking.
-  let _ ← execTimed #["chmod", "u+rwx", "--", wtRoot] "" 5000
-  if let some parent := lp.parent then
-    let _ ← execTimed #["chmod", "u+rwx", "--", parent.toString] "" 5000
-  match ← lstatType? lp with
-  | none => return true
-  | some .symlink =>
-    try
-      IO.FS.removeFile lp
-      return (← lstatType? lp).isNone
-    catch _ =>
-      return false
-  | some _ => return false
-
 private def removeWorktreeForce (repoRoot wtPath : String) (allowChmod : Bool := true) : IO Bool := do
   let r1 ← runGit #["worktree", "remove", "--force", "--force", "--", wtPath] repoRoot 30000
   if r1.succeeded then return true
   if !allowChmod then return false
-  -- Restore owner r/w/x on directories (`u+rwX`) so read-only build artifacts (`0444`/`0000`) can be removed.
-  let _ ← execTimed #["chmod", "-R", "u+rwX", "--", wtPath] "" 30000
+  -- Restore owner r/w/x on real directories/files without following any symlinks.
+  let _ ← chmodTreeNoFollow wtPath
   let r2 ← runGit #["worktree", "remove", "--force", "--force", "--", wtPath] repoRoot 30000
   return r2.succeeded
 
@@ -211,7 +264,7 @@ private def removeWorktreeForce (repoRoot wtPath : String) (allowChmod : Bool :=
     `"WORKTREE"` points directly at the live working tree; any other ref is checked out in a
     temporary detached git worktree and removed before returning. -/
 def withGitRefPair (baseRef candRef : String) (dir : String := ".")
-    (action : GitRefPair → IO (Except String α)) : IO (Except String α) := do
+    (action : GitRefPair → IO (Except String α)) (shareCaches : Bool := true) : IO (Except String α) := do
   let (repoRoot, relPrefix) ← match ← resolveRepo dir with
     | .ok x    => pure x
     | .error e => return .error e
@@ -247,16 +300,17 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
             if !addRes.succeeded then
               needPruneRef.set true
               return .error s!"failed to create git worktree for '{sha.take 7}': {addRes.errSummary}"
-            if let some linkPath ← linkLakePackagesIfCompatible repoRoot wtPath then
-              createdLinksRef.modify (·.push (wtPath, linkPath))
-            if let some venvLink ← linkPythonVenvIfCompatible repoRoot wtPath then
-              createdLinksRef.modify (·.push (wtPath, venvLink))
-            let wtSub := joinSubdir wtPath relPrefix
-            if wtSub != wtPath && (← lstatType? ⟨wtSub⟩) == some .dir then
-              if let some subLink ← linkLakePackagesIfCompatible liveCwd wtSub then
-                createdLinksRef.modify (·.push (wtPath, subLink))
-              if let some subVenv ← linkPythonVenvIfCompatible liveCwd wtSub then
-                createdLinksRef.modify (·.push (wtPath, subVenv))
+            if shareCaches then
+              if let some relLink ← linkLakePackagesIfCompatible wtPath repoRoot wtPath "" then
+                createdLinksRef.modify (·.push (wtPath, relLink))
+              if let some relVenv ← linkPythonVenvIfCompatible wtPath repoRoot wtPath "" then
+                createdLinksRef.modify (·.push (wtPath, relVenv))
+              let wtSub := joinSubdir wtPath relPrefix
+              if wtSub != wtPath && (← verifyContainedDir wtPath relPrefix) then
+                if let some subLink ← linkLakePackagesIfCompatible wtPath liveCwd wtSub relPrefix then
+                  createdLinksRef.modify (·.push (wtPath, subLink))
+                if let some subVenv ← linkPythonVenvIfCompatible wtPath liveCwd wtSub relPrefix then
+                  createdLinksRef.modify (·.push (wtPath, subVenv))
             return .ok wtPath
           let baseRoot ← match baseSha? with
             | none => pure repoRoot
@@ -272,18 +326,25 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
               | .error e => return .error e
           let baseCwd := joinSubdir baseRoot relPrefix
           let candCwd := joinSubdir candRoot relPrefix
-          if !(← (System.FilePath.mk baseCwd).isDir) then
-            return .error s!"directory '{relPrefix}' does not exist in baseline ref '{baseRef}'"
-          if !(← (System.FilePath.mk candCwd).isDir) then
-            return .error s!"directory '{relPrefix}' does not exist in candidate ref '{candRef}'"
+          let baseOk ←
+            if baseSha?.isSome then verifyContainedDir baseRoot relPrefix
+            else (System.FilePath.mk baseCwd).isDir
+          if !baseOk then
+            return .error s!"directory '{relPrefix}' does not exist (or escapes worktree via symlink) in baseline ref '{baseRef}'"
+          let candOk ←
+            if candSha?.isSome then verifyContainedDir candRoot relPrefix
+            else (System.FilePath.mk candCwd).isDir
+          if !candOk then
+            return .error s!"directory '{relPrefix}' does not exist (or escapes worktree via symlink) in candidate ref '{candRef}'"
           let res ← action { baseRef, candRef, baseSha?, candSha?, baseRoot, candRoot, baseCwd, candCwd }
           actionResRef.set (some res)
           return res
         finally
-          -- Unlink shared package symlinks first; never run recursive `chmod -R` if a symlink could not be removed.
+          -- Unlink shared package symlinks via kernel-enforced `O_DIRECTORY | O_NOFOLLOW`;
+          -- never run recursive chmod if a symlink could not be verified and removed.
           let mut unsafeChmodWts : Array String := #[]
-          for (wtPath, linkPath) in ← createdLinksRef.get do
-            if !(← unlinkSymlinkSafe wtPath linkPath) then
+          for (wtPath, relLink) in ← createdLinksRef.get do
+            if !(← unlinkSymlinkSafeInDir wtPath relLink) then
               unsafeChmodWts := unsafeChmodWts.push wtPath
               needPruneRef.set true
           for wt in ← createdWtsRef.get do

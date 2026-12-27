@@ -13,6 +13,28 @@ opaque execRaw (argv : @& Array String) (cwd : @& String) (outPath : @& String)
 @[extern "lean_mel_is_executable"]
 opaque isExecutable (path : @& String) : IO Bool
 
+/-- Unlink a symlink at relative path `relPath` under `wtRoot` using `O_DIRECTORY | O_NOFOLLOW`
+    at every intermediate directory component so a swapped parent symlink can never escape. -/
+@[extern "lean_mel_unlink_symlink_safe"]
+opaque unlinkSymlinkSafeInDir (wtRoot : @& String) (relPath : @& String) : IO Bool
+
+/-- Recursively restore owner `rwx`/`rw` permissions inside `root` without following or
+    modifying any symlinks. -/
+@[extern "lean_mel_chmod_tree_nofollow"]
+opaque chmodTreeNoFollow (root : @& String) : IO Bool
+
+/-- O(1) check that `srcDir` and `dstParent` share a filesystem supporting Copy-on-Write clones. -/
+@[extern "lean_mel_supports_cow_clone"]
+opaque supportsCowClone (srcDir : @& String) (dstParent : @& String) : IO Bool
+
+@[extern "lean_mel_lstat_mode"]
+private opaque lstatModeRaw (path : @& String) : IO UInt32
+
+/-- Return POSIX permission bits (`st_mode & 0o7777`) via `lstat`, or `none` if absent/inaccessible. -/
+def lstatMode? (path : String) : IO (Option UInt32) := do
+  let m ← lstatModeRaw path
+  return if m == 0xFFFFFFFF then none else some m
+
 structure ExecResult where
   exitCode        : Int
   timedOut        : Bool

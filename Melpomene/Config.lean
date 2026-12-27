@@ -13,6 +13,7 @@ structure BenchmarkSpec where
 structure Config where
   language       : String := "unknown"
   buildCmd       : Option String := none
+  shareCaches    : Bool := true
   ownedPrefixes  : List String := []
   benchmarks     : List BenchmarkSpec := []
   ropeBps        : Nat := 100
@@ -81,6 +82,10 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       | some (.string _ s)     => pure (if s.trimAscii.toString.isEmpty then none else some s)
       | some (.boolean _ false) => pure none
       | some _                 => return .error s!"{fileName}: 'build_cmd' must be a string or false"
+    let shareCaches ← match tblGet t "share_caches" with
+      | none                => pure true
+      | some (.boolean _ b) => pure b
+      | some _              => return .error s!"{fileName}: 'share_caches' must be a boolean"
     let owned := (tblGet t "owned_prefixes").map asStrList |>.getD []
     let objTbl := tblGet t "objectives" >>= asTable?
     let ropeBps := (objTbl >>= (tblGet · "rope_percent") >>= asBps?).getD 100
@@ -105,6 +110,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     return .ok {
       language := defaultLang
       buildCmd
+      shareCaches
       ownedPrefixes := owned
       benchmarks := benches.toList
       ropeBps, regBps, layoutFloorBps := floorBps, maxMemRegBps := maxMemBps, blocks
