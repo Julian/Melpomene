@@ -8,7 +8,7 @@ structure ExecWire where
 
 @[extern "lean_mel_exec"]
 opaque execRaw (argv : @& Array String) (cwd : @& String) (outPath : @& String)
-  (env : @& Array String) (timeoutMs : UInt64) : IO ExecWire
+  (env : @& Array String) (timeoutMs : UInt64) (enableTiming : Bool) : IO ExecWire
 
 @[extern "lean_mel_is_executable"]
 opaque isExecutable (path : @& String) : IO Bool
@@ -40,6 +40,8 @@ structure ExecResult where
   timedOut        : Bool
   spawnErrno      : Int
   wallNs          : Nat
+  steadyWallNs    : Option Nat := none
+  startupWallNs   : Option Nat := none
   userNs          : Nat
   sysNs           : Nat
   peakMemBytes    : Nat
@@ -49,6 +51,9 @@ structure ExecResult where
   stdout          : String
   stderr          : String
   deriving BEq
+
+def ExecResult.effectiveWallNs (r : ExecResult) : Nat :=
+  r.steadyWallNs.getD r.wallNs
 
 def ExecResult.succeeded (r : ExecResult) : Bool :=
   r.spawnErrno == 0 && !r.timedOut && r.exitCode == 0
@@ -69,6 +74,7 @@ def ExecResult.errSummary (r : ExecResult) : String :=
 private def decodeWire (w : ExecWire) : ExecResult :=
   let gi (i : Nat) : Int := w.ints[i]?.getD 0
   let gn (i : Nat) : Nat := w.nats[i]?.getD 0
+  let sawReady := gi 5 != 0
   {
     exitCode        := gi 0
     timedOut        := gi 1 != 0
@@ -76,6 +82,8 @@ private def decodeWire (w : ExecWire) : ExecResult :=
     stdoutTruncated := gi 3 != 0
     stderrTruncated := gi 4 != 0
     wallNs          := gn 0
+    steadyWallNs    := if sawReady then some (gn 4) else none
+    startupWallNs   := if sawReady then some (gn 5) else none
     userNs          := gn 1
     sysNs           := gn 2
     peakMemBytes    := gn 3
@@ -97,8 +105,9 @@ private def encodeEnv (env : Array (String × String)) (unsetEnv : Array String 
   unsets ++ sets
 
 def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000)
-    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[]) : IO ExecResult :=
-  decodeWire <$> execRaw argv cwd "" (encodeEnv env unsetEnv) (clampTimeoutMs timeoutMs)
+    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
+    (timingPipe : Bool := false) : IO ExecResult :=
+  decodeWire <$> execRaw argv cwd "" (encodeEnv env unsetEnv) (clampTimeoutMs timeoutMs) timingPipe
 
 /-- Execute `argv` streaming stdout directly to `outPath` (bypassing the 4 MiB pipe capture cap).
     Relative `outPath` resolves against the caller's working directory (not `cwd`). -/
@@ -112,7 +121,7 @@ def execTimedToFile (argv : Array String) (outPath : String)
       stdoutTruncated := false, stderrTruncated := false,
       stdoutBytes := ByteArray.empty, stdout := "", stderr := "empty output path"
     }
-  decodeWire <$> execRaw argv cwd outPath (encodeEnv env unsetEnv) (clampTimeoutMs timeoutMs)
+  decodeWire <$> execRaw argv cwd outPath (encodeEnv env unsetEnv) (clampTimeoutMs timeoutMs) false
 
 /-- Split a command string into argv tokens, respecting single/double quotes and backslash escapes. -/
 def splitArgv (template : String) : Array String := Id.run do

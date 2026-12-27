@@ -42,6 +42,11 @@ extern char **environ;
 #endif
 
 #define MAX_CAPTURE_BYTES (4u * 1024u * 1024u)
+#define MAX_CTL_DRAIN_PER_CALL (64u * 1024u)
+#define MEL_STR_IMPL(x) #x
+#define MEL_STR(x) MEL_STR_IMPL(x)
+#define MEL_TIMING_CHILD_FD 3
+#define MEL_TIMING_ENV_VAL "MEL_TIMING_FD=" MEL_STR(MEL_TIMING_CHILD_FD)
 
 static uint64_t mono_ns(void) {
     struct timespec ts;
@@ -83,13 +88,69 @@ static int make_pipe_cloexec(int p[2]) {
 #endif
 }
 
-static int ensure_above_2(int *fd) {
-    if (*fd < 0 || *fd > 2) return 0;
-    int m = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
+static int ensure_fd_ge(int *fd, int min_fd) {
+    if (*fd < 0 || *fd >= min_fd) return 0;
+    int m = fcntl(*fd, F_DUPFD_CLOEXEC, min_fd);
     if (m < 0) return -1;
     close(*fd);
     *fd = m;
     return 0;
+}
+
+typedef struct {
+    char line[64];
+    size_t len;
+    int overflow;
+    int saw_ready;
+    int saw_done;
+    uint64_t ready_ns;
+    uint64_t done_ns;
+} ctl_t;
+
+static void ctl_handle_line(ctl_t *c, uint64_t now) {
+    if (!c->overflow) {
+        size_t n = c->len;
+        while (n > 0 && c->line[n - 1] == '\r') n--;
+        if (!c->saw_ready && n == 5 && memcmp(c->line, "READY", 5) == 0) {
+            c->saw_ready = 1;
+            c->ready_ns = now;
+        } else if (c->saw_ready && !c->saw_done && n == 4 && memcmp(c->line, "DONE", 4) == 0) {
+            c->saw_done = 1;
+            c->done_ns = now;
+        }
+    }
+    c->len = 0;
+    c->overflow = 0;
+}
+
+static void drain_ctl_nb(int fd, ctl_t *c, int *open_flag) {
+    if (!*open_flag) return;
+    char tmp[256];
+    size_t total = 0;
+    while (total < MAX_CTL_DRAIN_PER_CALL) {
+        ssize_t r = read(fd, tmp, sizeof(tmp));
+        if (r > 0) {
+            total += (size_t)r;
+            uint64_t now = mono_ns();
+            for (ssize_t i = 0; i < r; i++) {
+                if (tmp[i] == '\n') {
+                    ctl_handle_line(c, now);
+                } else if (c->len < sizeof(c->line)) {
+                    c->line[c->len++] = tmp[i];
+                } else {
+                    c->overflow = 1;
+                }
+            }
+        } else if (r == 0) {
+            *open_flag = 0;
+            return;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) *open_flag = 0;
+            return;
+        }
+    }
 }
 
 typedef struct { char *data; size_t len, cap; int truncated; } buf_t;
@@ -129,11 +190,11 @@ static lean_object *mk_byte_array(const char *data, size_t len) {
     return ba;
 }
 
-static lean_obj_res mk_wire(int64_t ints[5], uint64_t nats[4], buf_t *ob, buf_t *eb) {
-    lean_object *ia = lean_alloc_array(5, 5);
-    for (size_t i = 0; i < 5; i++) lean_array_set_core(ia, i, lean_int64_to_int(ints[i]));
-    lean_object *na = lean_alloc_array(4, 4);
-    for (size_t i = 0; i < 4; i++) lean_array_set_core(na, i, lean_uint64_to_nat(nats[i]));
+static lean_obj_res mk_wire(int64_t ints[6], uint64_t nats[6], buf_t *ob, buf_t *eb) {
+    lean_object *ia = lean_alloc_array(6, 6);
+    for (size_t i = 0; i < 6; i++) lean_array_set_core(ia, i, lean_int64_to_int(ints[i]));
+    lean_object *na = lean_alloc_array(6, 6);
+    for (size_t i = 0; i < 6; i++) lean_array_set_core(na, i, lean_uint64_to_nat(nats[i]));
     lean_object *wire = lean_alloc_ctor(0, 4, 0);
     lean_ctor_set(wire, 0, ia);
     lean_ctor_set(wire, 1, na);
@@ -524,19 +585,27 @@ LEAN_EXPORT lean_obj_res lean_mel_lstat_mode(b_lean_obj_arg path_str) {
 }
 
 /* Build a new envp array in the parent (async-signal-safe before fork) merging `environ` with
-   `"KEY=VAL"` overrides and bare `"KEY"` unsets from `env_arr` (last entry wins per key).
+   `"KEY=VAL"` overrides and bare `"KEY"` unsets from `env_arr`, plus an optional final `extra_env`
+   entry (`"KEY=VAL"` or bare `"KEY"` unset) that always takes highest precedence.
    Caller frees the returned pointer array. */
-static char **build_child_envp(b_lean_obj_arg env_arr, int *out_err) {
+static char **build_child_envp(b_lean_obj_arg env_arr, const char *extra_env, int *out_err) {
     *out_err = 0;
     size_t n_ov = lean_array_size(env_arr);
-    if (n_ov == 0) return NULL;
+    if (n_ov == 0 && !extra_env) return NULL;
+
+    size_t extra_klen = 0;
+    const char *extra_eq = NULL;
+    if (extra_env) {
+        extra_eq = strchr(extra_env, '=');
+        extra_klen = extra_eq ? (size_t)(extra_eq - extra_env) : strlen(extra_env);
+    }
 
     char **cur_env = MEL_ENVIRON;
     size_t n_base = 0;
     if (cur_env) {
         while (cur_env[n_base] != NULL) n_base++;
     }
-    char **envp = (char **)calloc(n_base + n_ov + 1, sizeof(char *));
+    char **envp = (char **)calloc(n_base + n_ov + (extra_env ? 1 : 0) + 1, sizeof(char *));
     if (!envp) { *out_err = ENOMEM; return NULL; }
 
     size_t out = 0;
@@ -545,7 +614,10 @@ static char **build_child_envp(b_lean_obj_arg env_arr, int *out_err) {
         const char *eq = strchr(entry, '=');
         size_t klen = eq ? (size_t)(eq - entry) : strlen(entry);
         int overridden = 0;
-        for (size_t j = 0; j < n_ov; j++) {
+        if (extra_klen > 0 && extra_klen == klen && memcmp(entry, extra_env, klen) == 0) {
+            overridden = 1;
+        }
+        for (size_t j = 0; !overridden && j < n_ov; j++) {
             const char *ov = lean_string_cstr(lean_array_get_core(env_arr, j));
             const char *oeq = strchr(ov, '=');
             size_t oklen = oeq ? (size_t)(oeq - ov) : strlen(ov);
@@ -562,6 +634,9 @@ static char **build_child_envp(b_lean_obj_arg env_arr, int *out_err) {
         const char *oeq = strchr(ov, '=');
         if (!oeq || oeq == ov) continue; /* bare "KEY" unsets only */
         size_t oklen = (size_t)(oeq - ov);
+        if (extra_klen > 0 && extra_klen == oklen && memcmp(ov, extra_env, oklen) == 0) {
+            continue;
+        }
         /* Keep only if no later set or unset entry targets the same key. */
         int dup_later = 0;
         for (size_t k = j + 1; k < n_ov; k++) {
@@ -576,6 +651,9 @@ static char **build_child_envp(b_lean_obj_arg env_arr, int *out_err) {
         }
         if (!dup_later) envp[out++] = (char *)ov;
     }
+    if (extra_env && extra_eq && extra_klen > 0) {
+        envp[out++] = (char *)extra_env;
+    }
     envp[out] = NULL;
     return envp;
 }
@@ -585,10 +663,11 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     b_lean_obj_arg cwd_str,
     b_lean_obj_arg out_path_str,
     b_lean_obj_arg env_arr,
-    uint64_t timeout_ms
+    uint64_t timeout_ms,
+    uint8_t enable_timing
 ) {
-    int64_t ints[5] = {-1, 0, 0, 0, 0}; /* exitCode, timedOut, spawnErrno, outTrunc, errTrunc */
-    uint64_t nats[4] = {0, 0, 0, 0};    /* wallNs, userNs, sysNs, peakMemBytes */
+    int64_t ints[6] = {-1, 0, 0, 0, 0, 0};      /* exitCode, timedOut, spawnErrno, outTrunc, errTrunc, sawReady */
+    uint64_t nats[6] = {0, 0, 0, 0, 0, 0};      /* wallNs, userNs, sysNs, peakMemBytes, steadyWallNs, startupWallNs */
     buf_t ob = {0}, eb = {0};
 
     size_t argc = lean_array_size(argv_arr);
@@ -596,8 +675,16 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     char **argv = (char **)calloc(argc + 1, sizeof(char *));
     if (!argv) { ints[2] = ENOMEM; return mk_wire(ints, nats, &ob, &eb); }
     for (size_t i = 0; i < argc; i++) argv[i] = (char *)lean_string_cstr(lean_array_get_core(argv_arr, i));
+
+    const char *timing_env = NULL;
+    if (enable_timing) {
+        timing_env = MEL_TIMING_ENV_VAL;
+    } else if (getenv("MEL_TIMING_FD") != NULL || lean_array_size(env_arr) > 0) {
+        /* Never leak an inherited or user-spoofed MEL_TIMING_FD when timing pipe is disabled. */
+        timing_env = "MEL_TIMING_FD";
+    }
     int env_err = 0;
-    char **child_envp = build_child_envp(env_arr, &env_err);
+    char **child_envp = build_child_envp(env_arr, timing_env, &env_err);
     if (env_err != 0) {
         ints[2] = env_err;
         free(argv);
@@ -608,9 +695,14 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     const char *out_path = lean_string_cstr(out_path_str);
     if (out_path[0] == '\0') out_path = NULL;
 
-    int out_p[2] = {-1,-1}, err_p[2] = {-1,-1}, exec_p[2] = {-1,-1};
+    int out_p[2] = {-1,-1}, err_p[2] = {-1,-1}, exec_p[2] = {-1,-1}, ctl_p[2] = {-1,-1};
     int out_fd = -1;
     if (make_pipe_cloexec(err_p) || make_pipe_cloexec(exec_p)) {
+        ints[2] = errno;
+        free(argv); free(child_envp);
+        goto close_pipes;
+    }
+    if (enable_timing && make_pipe_cloexec(ctl_p)) {
         ints[2] = errno;
         free(argv); free(child_envp);
         goto close_pipes;
@@ -645,13 +737,28 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         if (cwd && chdir(cwd) != 0) write_errno_and_exit(exec_p[1], errno);
         if (child_envp) MEL_ENVIRON = child_envp;
         int target_out = out_path ? out_fd : out_p[1];
-        if (ensure_above_2(&target_out) || ensure_above_2(&err_p[1]) || ensure_above_2(&exec_p[1]))
+        int min_fd = enable_timing ? (MEL_TIMING_CHILD_FD + 1) : 3;
+        if (ensure_fd_ge(&target_out, min_fd) || ensure_fd_ge(&err_p[1], min_fd) ||
+            ensure_fd_ge(&exec_p[1], min_fd))
+            write_errno_and_exit(exec_p[1], errno);
+        if (enable_timing && ensure_fd_ge(&ctl_p[1], MEL_TIMING_CHILD_FD))
             write_errno_and_exit(exec_p[1], errno);
         int d1, d2;
         do { d1 = dup2(target_out, STDOUT_FILENO); } while (d1 < 0 && errno == EINTR);
         if (d1 < 0) write_errno_and_exit(exec_p[1], errno);
         do { d2 = dup2(err_p[1], STDERR_FILENO); } while (d2 < 0 && errno == EINTR);
         if (d2 < 0) write_errno_and_exit(exec_p[1], errno);
+        if (enable_timing) {
+            if (ctl_p[1] == MEL_TIMING_CHILD_FD) {
+                /* POSIX dup2(fd, fd) does not clear FD_CLOEXEC; clear explicitly. */
+                if (fcntl(MEL_TIMING_CHILD_FD, F_SETFD, 0) != 0)
+                    write_errno_and_exit(exec_p[1], errno);
+            } else {
+                int d3;
+                do { d3 = dup2(ctl_p[1], MEL_TIMING_CHILD_FD); } while (d3 < 0 && errno == EINTR);
+                if (d3 < 0) write_errno_and_exit(exec_p[1], errno);
+            }
+        }
         execvp(argv[0], argv);
         write_errno_and_exit(exec_p[1], errno);
     }
@@ -662,20 +769,26 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     if (out_p[1] >= 0) { close(out_p[1]); out_p[1] = -1; }
     close(err_p[1]); err_p[1] = -1;
     close(exec_p[1]); exec_p[1] = -1;
+    if (ctl_p[1] >= 0) { close(ctl_p[1]); ctl_p[1] = -1; }
     if (out_p[0] >= 0) (void)fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
     (void)fcntl(err_p[0], F_SETFL, fcntl(err_p[0], F_GETFL, 0) | O_NONBLOCK);
     (void)fcntl(exec_p[0], F_SETFL, fcntl(exec_p[0], F_GETFL, 0) | O_NONBLOCK);
+    if (ctl_p[0] >= 0) (void)fcntl(ctl_p[0], F_SETFL, fcntl(ctl_p[0], F_GETFL, 0) | O_NONBLOCK);
 
-    int out_open = (out_p[0] >= 0) ? 1 : 0, err_open = 1, exited = 0;
+    int out_open = (out_p[0] >= 0) ? 1 : 0, err_open = 1, ctl_open = (ctl_p[0] >= 0) ? 1 : 0;
+    int exited = 0;
     uint64_t end_ns = 0;
+    ctl_t ctl;
+    memset(&ctl, 0, sizeof(ctl));
 
 #if defined(__APPLE__)
     int kq = kqueue();
     if (kq >= 0) {
         (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
-        struct kevent evs[3];
+        struct kevent evs[4];
         int nevs = 0;
         EV_SET(&evs[nevs++], (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (ctl_open) EV_SET(&evs[nevs++], (uintptr_t)ctl_p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
         if (out_open) EV_SET(&evs[nevs++], (uintptr_t)out_p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
         EV_SET(&evs[nevs++], (uintptr_t)err_p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
         for (int i = 0; i < nevs; i++) {
@@ -683,15 +796,23 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
             do { kr = kevent(kq, &evs[i], 1, NULL, 0, NULL); } while (kr < 0 && errno == EINTR);
             if (kr < 0 && i == 0 && errno == ESRCH) {
                 exited = 1; end_ns = mono_ns();
+                break;
             }
         }
     }
     while (!exited) {
         if (handle_timeout(pid, start_ns, timeout_ms, &ints[1], &exited, &end_ns)) break;
         if (kq >= 0) {
-            struct kevent fired[4];
+            struct kevent fired[8];
             struct timespec ts = {0, 10000000};
-            int nev = kevent(kq, NULL, 0, fired, 4, &ts);
+            int nev = kevent(kq, NULL, 0, fired, 8, &ts);
+            /* Process timing control events first so stdout bursts do not delay READY/DONE timestamps. */
+            for (int i = 0; i < nev; i++) {
+                if (ctl_open && fired[i].filter == EVFILT_READ && (int)fired[i].ident == ctl_p[0]) {
+                    drain_ctl_nb(ctl_p[0], &ctl, &ctl_open);
+                    if (!ctl_open) { struct kevent d; EV_SET(&d, (uintptr_t)ctl_p[0], EVFILT_READ, EV_DELETE, 0, 0, NULL); (void)kevent(kq, &d, 1, NULL, 0, NULL); }
+                }
+            }
             for (int i = 0; i < nev; i++) {
                 if (fired[i].filter == EVFILT_PROC) { exited = 1; end_ns = mono_ns(); }
                 else if (out_open && (int)fired[i].ident == out_p[0]) {
@@ -703,6 +824,7 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
                 }
             }
         } else {
+            drain_ctl_nb(ctl_p[0], &ctl, &ctl_open);
             drain_nb(out_p[0], &ob, &out_open);
             drain_nb(err_p[0], &eb, &err_open);
             struct timespec sl = {0, 1000000};
@@ -714,11 +836,13 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
 #else
     while (!exited) {
         if (handle_timeout(pid, start_ns, timeout_ms, &ints[1], &exited, &end_ns)) break;
-        struct pollfd pfds[2]; int nfds = 0;
+        struct pollfd pfds[3]; int nfds = 0;
+        if (ctl_open) { pfds[nfds].fd = ctl_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (out_open) { pfds[nfds].fd = out_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (err_open) { pfds[nfds].fd = err_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (nfds > 0) {
             if (poll(pfds, (nfds_t)nfds, 10) > 0) {
+                drain_ctl_nb(ctl_p[0], &ctl, &ctl_open);
                 drain_nb(out_p[0], &ob, &out_open);
                 drain_nb(err_p[0], &eb, &err_open);
             }
@@ -728,9 +852,21 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         (void)check_exited(pid, &exited, &end_ns);
     }
 #endif
+    drain_ctl_nb(ctl_p[0], &ctl, &ctl_open);
     drain_nb(out_p[0], &ob, &out_open);
     drain_nb(err_p[0], &eb, &err_open);
-    nats[0] = (end_ns >= start_ns) ? (end_ns - start_ns) : 0;
+    uint64_t end_clamped = (end_ns >= start_ns) ? end_ns : start_ns;
+    nats[0] = end_clamped - start_ns;
+    if (ctl.saw_ready) {
+        uint64_t r_ns = (ctl.ready_ns < start_ns) ? start_ns
+                      : ((ctl.ready_ns > end_clamped) ? end_clamped : ctl.ready_ns);
+        uint64_t s_end = ctl.saw_done
+            ? ((ctl.done_ns < r_ns) ? r_ns : ((ctl.done_ns > end_clamped) ? end_clamped : ctl.done_ns))
+            : end_clamped;
+        ints[5] = 1;
+        nats[4] = s_end - r_ns;
+        nats[5] = r_ns - start_ns;
+    }
 
     int child_err = 0;
     ssize_t er;
@@ -773,5 +909,7 @@ close_pipes:
     if (err_p[1] >= 0) close(err_p[1]);
     if (exec_p[0] >= 0) close(exec_p[0]);
     if (exec_p[1] >= 0) close(exec_p[1]);
+    if (ctl_p[0] >= 0) close(ctl_p[0]);
+    if (ctl_p[1] >= 0) close(ctl_p[1]);
     return mk_wire(ints, nats, &ob, &eb);
 }

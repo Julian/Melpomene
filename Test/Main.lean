@@ -78,6 +78,62 @@ private def testExec : IO Unit := do
   let rEmptyOut ← execTimedToFile #["/bin/echo", "x"] "" "" 5000
   check "execTimedToFile returns spawnErrno on unwritable or empty output path" (rBadOut.spawnErrno != 0 && rEmptyOut.spawnErrno == 22)
 
+  -- MEL_TIMING_FD steady-state READY/DONE timing pipe
+  let rNoPipe ← execTimed #["/bin/sh", "-c", "printf '%s' \"${MEL_TIMING_FD-UNSET}\""] "" 5000
+    #[("MEL_TIMING_FD", "1")]
+  check "execTimed strips spoofed MEL_TIMING_FD when timingPipe=false"
+    (rNoPipe.succeeded && rNoPipe.stdout == "UNSET" && rNoPipe.steadyWallNs.isNone)
+
+  let rPipeIgnored ← execTimed #["/bin/sh", "-c", "printf '%s' \"$MEL_TIMING_FD\""] "" 5000
+    #[("MEL_TIMING_FD", "99")] #[] (timingPipe := true)
+  check "execTimed sets MEL_TIMING_FD=3 (overriding user env) and returns steadyWallNs=none if unused"
+    (rPipeIgnored.succeeded && rPipeIgnored.stdout == "3" && rPipeIgnored.steadyWallNs.isNone &&
+     rPipeIgnored.effectiveWallNs == rPipeIgnored.wallNs)
+
+  let rDoneOnly ← execTimed #["/bin/sh", "-c", "printf 'DONE\\n' >&3; echo ok"] "" 5000 #[] #[] (timingPipe := true)
+  check "execTimed ignores DONE without preceding READY"
+    (rDoneOnly.succeeded && rDoneOnly.steadyWallNs.isNone)
+
+  let rNoNewline ← execTimed #["/bin/sh", "-c", "printf 'READY' >&3; echo ok"] "" 5000 #[] #[] (timingPipe := true)
+  check "execTimed ignores READY without trailing newline before EOF"
+    (rNoNewline.succeeded && rNoNewline.steadyWallNs.isNone)
+
+  let rSameWrite ← execTimed #["/bin/sh", "-c", "printf 'READY\\nDONE\\n' >&3; echo ok"] "" 5000 #[] #[] (timingPipe := true)
+  check "execTimed handles READY+DONE in a single write without underflow"
+    (rSameWrite.succeeded && rSameWrite.steadyWallNs == some 0)
+
+  let rGrandchildCtl ← execTimed #["/bin/sh", "-c", "(/bin/sleep 5) >/dev/null 2>&1 & printf 'READY\\nDONE\\n' >&3; echo ok"] "" 3000 #[] #[] (timingPipe := true)
+  check "execTimed does not hang when detached grandchild holds timing fd 3 open"
+    (rGrandchildCtl.succeeded && !rGrandchildCtl.timedOut && rGrandchildCtl.wallNs < 1500000000 &&
+     rGrandchildCtl.steadyWallNs.isSome)
+
+  if let some pyBin ← findInPath "python3" then
+    let rNulReady ← execTimed #[pyBin, "-c",
+      "import os\nfd = int(os.environ['MEL_TIMING_FD'])\nos.write(fd, b'READY\\x00\\n')\nprint('nul_ok')\n"
+    ] "" 5000 #[] #[] (timingPipe := true)
+    check "execTimed rejects READY with embedded NUL byte"
+      (rNulReady.succeeded && rNulReady.steadyWallNs.isNone)
+
+    let rReadyDone ← execTimed #[pyBin, "-c",
+      "import os, time\nfd = int(os.environ['MEL_TIMING_FD'])\ntime.sleep(0.12)\nos.write(fd, b'READY\\n')\ntime.sleep(0.06)\nos.write(fd, b'DONE\\n')\ntime.sleep(0.12)\nprint('rd_ok')\n"
+    ] "" 10000 #[] #[] (timingPipe := true)
+    let rdOk := match rReadyDone.steadyWallNs, rReadyDone.startupWallNs with
+      | some s, some st =>
+        s >= 40000000 && s <= 200000000 && st >= 90000000 &&
+        st + s < rReadyDone.wallNs && rReadyDone.wallNs >= 250000000
+      | _, _ => false
+    check "execTimed READY+DONE excludes both startup and teardown on parent monotonic clock"
+      (rReadyDone.succeeded && rReadyDone.stdout.trimAscii.toString == "rd_ok" && rdOk)
+
+    let rPartial ← execTimed #[pyBin, "-c",
+      "import os, time\nfd = int(os.environ['MEL_TIMING_FD'])\nos.write(fd, b'X'*200 + b'\\n')\nos.write(fd, b'RE')\ntime.sleep(0.05)\nos.write(fd, b'ADY\\r\\n')\ntime.sleep(0.06)\nos.write(fd, b'READY\\n')\nprint('p_ok')\n"
+    ] "" 10000 #[] #[] (timingPipe := true)
+    let partOk := match rPartial.steadyWallNs, rPartial.startupWallNs with
+      | some s, some st => s >= 40000000 && st >= 40000000 && st + s == rPartial.wallNs
+      | _, _ => false
+    check "execTimed handles oversized junk lines, partial CRLF READY writes, duplicate READY, and exit-as-DONE"
+      (rPartial.succeeded && rPartial.stdout.trimAscii.toString == "p_ok" && partOk)
+
   -- isExecutable distinguishes executable files from non-executable files and directories
   IO.FS.withTempDir fun d => do
     let nonExec := (d / "noexec").toString
@@ -1338,7 +1394,7 @@ private def testCli : IO Unit := do
         "env = { MEL_BENCH = \"b1\" }\n" ++
         "[[verify]]\n" ++
         "name = \"check_v2\"\n" ++
-        "command = \"{runtime} -c 'import os, mymod; assert os.environ[\\\"MEL_GLOBAL\\\"] == \\\"g1\\\" and os.environ[\\\"MEL_VER\\\"] == \\\"v1\\\" and mymod.VAL == \\\"v2\\\"'\"\n" ++
+        "command = \"{runtime} -c 'import os, mymod; assert \\\"MEL_TIMING_FD\\\" not in os.environ and os.environ[\\\"MEL_GLOBAL\\\"] == \\\"g1\\\" and os.environ[\\\"MEL_VER\\\"] == \\\"v1\\\" and mymod.VAL == \\\"v2\\\"'\"\n" ++
         "timeout_seconds = 30\n" ++
         "env = { MEL_VER = \"v1\" }\n")
       let _ ← runGit #["add", "."]
@@ -1373,7 +1429,7 @@ private def testCli : IO Unit := do
       let _ ← execTimed #["ln", "-s", "--", pyBin, s!"{repoDir}/.nox/py/bin/python"]
       let noxCfg := s!"{repoDir}/nox_mel.toml"
       IO.FS.writeFile ⟨noxCfg⟩ (
-        "build_cmd = \"/bin/sh -c 'test \\\"$MEL_BUILD\\\" = ok'\"\n" ++
+        "build_cmd = \"/bin/sh -c 'test -z \\\"${MEL_TIMING_FD:-}\\\" && test \\\"$MEL_BUILD\\\" = ok'\"\n" ++
         "[runtimes]\n" ++
         "noxpy = \".nox/py/bin/python\"\n" ++
         "[env]\n" ++
@@ -1395,9 +1451,57 @@ private def testCli : IO Unit := do
       ]
       let wtOut ← runGit #["worktree", "list", "--porcelain"]
       let wtCount := (wtOut.splitOn "\n").filter (·.startsWith "worktree ") |>.length
-      check "CLI compare isolates detached mixed-repo [[verify]] PYTHONPATH, expands {runtime}, forwards [env] to build_cmd, resolves .nox venvs when shareCaches=true (and blocks on --no-share-caches), and exits 6 on VERIFY_FAILED"
+      -- Timing-mode parity & consistency across compare, probe, diagnose, and scale
+      let rcTimingMismatch ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--blocks", "4", "--min-win-blocks", "4", "--json",
+        "--cmd-base", "/bin/sh -c 'printf \"READY\\n\" >&3; echo same'",
+        "--cmd-cand", "/bin/sh -c 'echo same'"
+      ]
+      let rcTimingBoth ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--blocks", "4", "--min-win-blocks", "4", "--json",
+        "--cmd-base", "/bin/sh -c 'printf \"READY\\n\" >&3; printf \"DONE\\n\" >&3; echo same'",
+        "--cmd-cand", "/bin/sh -c 'printf \"READY\\n\" >&3; printf \"DONE\\n\" >&3; echo same'"
+      ]
+      -- Mid-run READY flip: candidate emits READY only on first invocation (warmup), then stops -> exit 5
+      let flipFlag := s!"{repoDir}/flip_once"
+      let rcTimingMidFlip ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--blocks", "4", "--min-win-blocks", "4", "--json",
+        "--cmd-base", "/bin/sh -c 'printf \"READY\\n\" >&3; printf \"DONE\\n\" >&3; echo same'",
+        "--cmd-cand", s!"/bin/sh -c 'if [ ! -f \"{flipFlag}\" ]; then touch \"{flipFlag}\"; printf \"READY\\n\" >&3; printf \"DONE\\n\" >&3; fi; echo same'"
+      ]
+      let rcProbeSteady ← Melpomene.Cli.runCli [
+        "probe", "--reps", "2", "--profiler", "none", "--json",
+        "--cmd-base", "/bin/sh -c 'printf \"READY\\n\" >&3; printf \"DONE\\n\" >&3; echo same'",
+        "--cmd-cand", "/bin/sh -c 'printf \"READY\\n\" >&3; printf \"DONE\\n\" >&3; echo same'"
+      ]
+      let rcProbeMismatch ← Melpomene.Cli.runCli [
+        "probe", "--reps", "1", "--profiler", "none", "--json",
+        "--cmd-base", "/bin/sh -c 'printf \"READY\\n\" >&3; echo same'",
+        "--cmd-cand", "/bin/sh -c 'echo same'"
+      ]
+      let diagFlip := s!"{repoDir}/diag_flip"
+      let rcDiagSteady ← Melpomene.Cli.runCli [
+        "diagnose", "--reps", "2", "--profiler", "none", "--json",
+        "--cmd", "/bin/sh -c 'printf \"READY\\n\" >&3; printf \"DONE\\n\" >&3; echo same'"
+      ]
+      let rcDiagFlip ← Melpomene.Cli.runCli [
+        "diagnose", "--reps", "2", "--profiler", "none", "--json",
+        "--cmd", s!"/bin/sh -c 'if [ ! -f \"{diagFlip}\" ]; then touch \"{diagFlip}\"; printf \"READY\\n\" >&3; fi; echo same'"
+      ]
+      let scaleFlip := s!"{repoDir}/scale_flip"
+      let rcScaleSteady ← Melpomene.Cli.runCli [
+        "scale", "--scales", "10,20,40", "--json",
+        "--cmd", "/bin/sh -c 'printf \"READY\\n\" >&3; printf \"DONE\\n\" >&3; echo {input}'"
+      ]
+      let rcScaleFlip ← Melpomene.Cli.runCli [
+        "scale", "--scales", "10,20,40", "--json",
+        "--cmd", s!"/bin/sh -c 'if [ ! -f \"{scaleFlip}\" ]; then touch \"{scaleFlip}\"; printf \"READY\\n\" >&3; fi; echo \{input}'"
+      ]
+      check "CLI compare isolates detached mixed-repo [[verify]] PYTHONPATH, expands {runtime}, forwards [env] to build_cmd, strips MEL_TIMING_FD from build_cmd/[[verify]], resolves .nox venvs when shareCaches=true (and blocks on --no-share-caches), enforces READY parity/consistency across compare/probe/diagnose/scale, and exits 6 on VERIFY_FAILED"
         (rcDetached == 0 && rcFailVerify == 6 && rcNoVerify == 0 && rcBadPlaceholder == 1 &&
-         rcNoxBuild == 0 && rcNoxNoShare == 1 && wtCount == 1)
+         rcNoxBuild == 0 && rcNoxNoShare == 1 && rcTimingMismatch == 5 && rcTimingBoth == 0 &&
+         rcTimingMidFlip == 5 && rcProbeSteady == 0 && rcProbeMismatch == 5 &&
+         rcDiagSteady == 0 && rcDiagFlip == 1 && rcScaleSteady == 0 && rcScaleFlip == 1 && wtCount == 1)
 
 def main : IO Unit := do
   testExec
