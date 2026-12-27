@@ -1,0 +1,18 @@
+build_cmd = "lake build mel-bench"
+owned_prefixes = ["lp_Melpomene_"]
+
+[objectives]
+rope_percent = 1.0
+max_regression_percent = 2.0
+layout_floor_percent = 3.0
+blocks = 16
+
+[[benchmarks]]
+id = "attrib"
+command = ".lake/build/bin/mel-bench attrib {input}"
+scales = ["200", "400", "800", "1600"]
+
+[[benchmarks]]
+id = "profile-json"
+command = ".lake/build/bin/mel-bench profile-json {input}"
+scales = ["4000", "8000", "16000", "32000"]

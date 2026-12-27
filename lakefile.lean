@@ -38,3 +38,6 @@ lean_exe «mel» where
 @[test_driver]
 lean_exe «mel-test» where
   root := `Test.Main
+
+lean_exe «mel-bench» where
+  root := `Bench.Main

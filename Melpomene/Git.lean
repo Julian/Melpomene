@@ -75,9 +75,76 @@ def resolveCommitSha (repoRoot ref : String) : IO (Except String String) := do
     return .error s!"git ref '{ref}' resolved to empty SHA"
   return .ok sha
 
-private def removeWorktreeForce (repoRoot wtPath : String) : IO Bool := do
+private def optFilesEqual (a b : System.FilePath) : IO Bool := do
+  let ea ← a.pathExists
+  let eb ← b.pathExists
+  if !ea && !eb then return true
+  if !ea || !eb then return false
+  try return (← IO.FS.readBinFile a) == (← IO.FS.readBinFile b)
+  catch _ => return false
+
+private def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
+  try return some (← p.symlinkMetadata).type
+  catch _ => return none
+
+/-- Symlink `<wtProject>/.lake/packages` to `<liveProject>/.lake/packages` when `lake-manifest.json`,
+    `lean-toolchain`, and `lakefile.{lean,toml}` match identically, sharing precompiled package
+    builds read-write so `lake build` works offline without re-fetching dependencies. -/
+private def linkLakePackagesIfCompatible (liveProject wtProject : String) : IO (Option String) := do
+  let repoPkgs := System.FilePath.mk liveProject / ".lake" / "packages"
+  let wtLake := System.FilePath.mk wtProject / ".lake"
+  let wtPkgs := wtLake / "packages"
+  if !(← repoPkgs.isDir) then return none
+  -- Reject if `wtProject` is inside `repoPkgs` (e.g. `TMPDIR` inside `.lake/packages`), avoiding cycles.
+  let repoPkgsReal ← try IO.FS.realPath repoPkgs catch _ => return none
+  let wtReal ← try IO.FS.realPath ⟨wtProject⟩ catch _ => return none
+  if wtReal == repoPkgsReal || wtReal.toString.startsWith (repoPkgsReal.toString ++ "/") then
+    return none
+  -- Never follow a tracked `.lake` symlink or overwrite an existing/dangling `packages` entry.
+  match ← lstatType? wtLake with
+  | none | some .dir => pure ()
+  | some _           => return none
+  if (← lstatType? wtPkgs).isSome then return none
+  let mfA := System.FilePath.mk liveProject / "lake-manifest.json"
+  let mfB := System.FilePath.mk wtProject / "lake-manifest.json"
+  if !(← mfA.pathExists) || !(← optFilesEqual mfA mfB) then return none
+  if !(← optFilesEqual (System.FilePath.mk liveProject / "lean-toolchain")
+                       (System.FilePath.mk wtProject / "lean-toolchain")) then return none
+  if !(← optFilesEqual (System.FilePath.mk liveProject / "lakefile.lean")
+                       (System.FilePath.mk wtProject / "lakefile.lean")) then return none
+  if !(← optFilesEqual (System.FilePath.mk liveProject / "lakefile.toml")
+                       (System.FilePath.mk wtProject / "lakefile.toml")) then return none
+  try
+    IO.FS.createDirAll wtLake
+    let r ← execTimed #["ln", "-s", "--", repoPkgsReal.toString, wtPkgs.toString] "" 5000
+    if r.succeeded then
+      return some wtPkgs.toString
+    if (← lstatType? wtPkgs) == some .symlink then
+      try IO.FS.removeFile wtPkgs catch _ => pure ()
+    return none
+  catch _ =>
+    return none
+
+private def unlinkSymlinkSafe (wtRoot linkPath : String) : IO Bool := do
+  let lp : System.FilePath := ⟨linkPath⟩
+  -- Ensure parent dirs are owner-writable/traversable (non-recursively) before unlinking.
+  let _ ← execTimed #["chmod", "u+rwx", "--", wtRoot] "" 5000
+  if let some parent := lp.parent then
+    let _ ← execTimed #["chmod", "u+rwx", "--", parent.toString] "" 5000
+  match ← lstatType? lp with
+  | none => return true
+  | some .symlink =>
+    try
+      IO.FS.removeFile lp
+      return (← lstatType? lp).isNone
+    catch _ =>
+      return false
+  | some _ => return false
+
+private def removeWorktreeForce (repoRoot wtPath : String) (allowChmod : Bool := true) : IO Bool := do
   let r1 ← runGit #["worktree", "remove", "--force", "--force", "--", wtPath] repoRoot 30000
   if r1.succeeded then return true
+  if !allowChmod then return false
   -- Restore owner r/w/x on directories (`u+rwX`) so read-only build artifacts (`0444`/`0000`) can be removed.
   let _ ← execTimed #["chmod", "-R", "u+rwX", "--", wtPath] "" 30000
   let r2 ← runGit #["worktree", "remove", "--force", "--force", "--", wtPath] repoRoot 30000
@@ -113,6 +180,7 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
         -- Canonicalize temp dir path so macOS `/var -> /private/var` symlinks match git's worktree record.
         let tmpDir ← IO.FS.realPath rawTmpDir
         let createdWtsRef ← IO.mkRef (#[] : Array String)
+        let createdLinksRef ← IO.mkRef (#[] : Array (String × String))
         try
           let addDetached (slot sha : String) : IO (Except String String) := do
             let wtPath := (tmpDir / slot).toString
@@ -122,6 +190,12 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
             if !addRes.succeeded then
               needPruneRef.set true
               return .error s!"failed to create git worktree for '{sha.take 7}': {addRes.errSummary}"
+            if let some linkPath ← linkLakePackagesIfCompatible repoRoot wtPath then
+              createdLinksRef.modify (·.push (wtPath, linkPath))
+            let wtSub := joinSubdir wtPath relPrefix
+            if wtSub != wtPath && (← (System.FilePath.mk wtSub).isDir) then
+              if let some subLink ← linkLakePackagesIfCompatible liveCwd wtSub then
+                createdLinksRef.modify (·.push (wtPath, subLink))
             return .ok wtPath
           let baseRoot ← match baseSha? with
             | none => pure repoRoot
@@ -145,8 +219,15 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
           actionResRef.set (some res)
           return res
         finally
+          -- Unlink shared package symlinks first; never run recursive `chmod -R` if a symlink could not be removed.
+          let mut unsafeChmodWts : Array String := #[]
+          for (wtPath, linkPath) in ← createdLinksRef.get do
+            if !(← unlinkSymlinkSafe wtPath linkPath) then
+              unsafeChmodWts := unsafeChmodWts.push wtPath
+              needPruneRef.set true
           for wt in ← createdWtsRef.get do
-            if !(← removeWorktreeForce repoRoot wt) then
+            let allowChmod := !unsafeChmodWts.contains wt
+            if !(← removeWorktreeForce repoRoot wt allowChmod) then
               needPruneRef.set true
     catch e =>
       -- Preserve a completed `action` result if only temp-dir cleanup threw; rethrow `action` errors directly.

@@ -56,13 +56,21 @@ def totalSelfNs (nodes : Array CctNode) : Nat :=
 /-- Default ownership heuristic: flags common libc/kernel/allocator/runtime/idle frames as external. -/
 def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool :=
   let externalPrefixes := [
-    "libc::", "libsystem", "libpthread", "libdyld", "dyld", "malloc", "free", "realloc",
-    "calloc", "memcpy", "memmove", "memset", "pthread_", "__", "_platform_",
+    "libc::", "libsystem", "libSystem", "libpthread", "libdyld", "dyld", "_libxpc_", "_xpc_",
+    "_kernelrpc_", "mach_o::", "lsl::", "vm_protect", "malloc", "free", "realloc",
+    "calloc", "memcpy", "memmove", "memset",
+    "mi_malloc", "mi_free", "mi_realloc", "mi_calloc", "mi_heap_", "mi_page_", "mi_segment_", "_mi_",
+    "pthread_", "__", "_platform_", "_tlv_", "OUTLINED_FUNCTION_",
     "std::", "core::", "alloc::", "runtime.", "runtime_", "gc_", "PyObject_", "PyEval_",
-    "lean_", "[kernel", "[vdso]", "[unknown]", "kernel",
+    "lean_", "lean::", "[kernel", "[vdso]", "[unknown]", "kernel",
     "kevent", "mach_msg", "select", "poll"
   ]
-  if externalPrefixes.any (fun p => sym.startsWith p) then false
+  let isSystemHex :=
+    sym.startsWith "0x" &&
+    (sym.contains "(dyld " || sym.contains "(libsystem" || sym.contains "(libSystem" ||
+     sym.contains "(CoreFoundation " || sym.contains "(Foundation ")
+  if (sym == "start" && fileOpt.isNone) || isSystemHex ||
+     externalPrefixes.any (fun p => sym.startsWith p) then false
   else match fileOpt with
     | some f =>
       !(f.startsWith "/usr/" || f.startsWith "/System/" || f.startsWith "/Library/" ||
@@ -440,10 +448,9 @@ private def tableField? (th : Json) (shared? : Option Json) (k : String) : Optio
 private def isHexPlaceholder (s : String) : Bool :=
   s.startsWith "0x" && s.length > 2
 
-def importFirefoxProfilerJson (text : String)
+private def importFirefoxProfilerJsonValue (root : Json)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
     (syms? : Option SymsSidecar := none) : Except String ProfileIR := do
-  let root ← Json.parse text
   let rawInterval := (jField? root "meta" >>= (jField? · "interval") >>= jFloat?).getD 1.0
   let intervalMs := if rawInterval > 0.0 && rawInterval.isFinite then rawInterval else 1.0
   let threads := jArr (jField? root "threads")
@@ -581,6 +588,12 @@ def importFirefoxProfilerJson (text : String)
       b := b.addSelfNs cctCur wNs
   return b.toIR
 
+def importFirefoxProfilerJson (text : String)
+    (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
+    (syms? : Option SymsSidecar := none) : Except String ProfileIR := do
+  let root ← Json.parse text
+  importFirefoxProfilerJsonValue root isOwnedFn syms?
+
 private def isAsciiHex (c : Char) : Bool :=
   (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 
@@ -675,6 +688,133 @@ def importPerfScript (text : String) (nsPerSample : Nat := 1000000)
   if !curFrames.isEmpty then b := b.addPath curFrames curWeight
   return b.toIR
 
+private def looksLikeSourceFile (s : String) : Bool :=
+  if s.isEmpty then false
+  else if s.contains '/' then true
+  else
+    match (s.splitOn ".").reverse with
+    | ext :: stem :: _ => !stem.isEmpty && !ext.isEmpty && ext.all Char.isAlpha
+    | _ => false
+
+/-- Parse `xctrace show --include-source-info` node names (`sym (file:line) [disassembly]`).
+    Returns `(name, fileOpt, lineOpt, hadDisasmTag)`. -/
+private def parseXctraceNodeName (raw : String) : String × Option String × Option Nat × Bool :=
+  let trimmed := raw.trimAscii.toString
+  let (noDisasm, hadDisasm) :=
+    if trimmed.endsWith " [disassembly]" then ((trimmed.dropEnd 14).toString.trimAscii.toString, true)
+    else (trimmed, false)
+  let (head, tag?) := splitTrailingParenTag noDisasm
+  if head.isEmpty then (noDisasm, none, none, hadDisasm)
+  else match tag? with
+  | none => (noDisasm, none, none, hadDisasm)
+  | some tag =>
+    match (tag.splitOn ":").reverse with
+    | p1 :: p2 :: revRest =>
+      if !p1.isEmpty && p1.all Char.isDigit then
+        let file1 := String.intercalate ":" (p2 :: revRest).reverse
+        if !p2.isEmpty && p2.all Char.isDigit && !revRest.isEmpty then
+          -- Handle `file:line:col` by taking `p2` as the line number.
+          let file2 := String.intercalate ":" revRest.reverse
+          if looksLikeSourceFile file2 then (head, some file2, p2.toNat?, hadDisasm)
+          else (noDisasm, none, none, hadDisasm)
+        else if looksLikeSourceFile file1 then (head, some file1, p1.toNat?, hadDisasm)
+        else (noDisasm, none, none, hadDisasm)
+      else (noDisasm, none, none, hadDisasm)
+    | _ => (noDisasm, none, none, hadDisasm)
+
+private def xctraceUnitToNs? (unit : String) : Option Float :=
+  match unit with
+  | "ns"        => some 1.0
+  | "us" | "µs" | "μs" => some 1000.0
+  | "ms"        => some 1000000.0
+  | "s"         => some 1000000000.0
+  | "min"       => some 60000000000.0
+  | "h"         => some 3600000000000.0
+  | _           => none
+
+private def isXctraceWrapperName (nm : String) : Bool :=
+  if nm.startsWith "Main Thread" || nm.startsWith "Thread " || nm == "All Processes" then true
+  else
+    let (_, tag?) := splitTrailingParenTag nm
+    match tag? with
+    | some tag =>
+      (!tag.isEmpty && tag.all Char.isDigit) ||
+      (tag.startsWith "0x" && tag.length > 2 && (tag.drop 2).toString.all isAsciiHex)
+    | none => false
+
+private def importXctraceShowJsonValue (root : Json)
+    (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned) : Except String ProfileIR := do
+  let some (.arr nodesArr) := jField? root "nodes"
+    | throw "xctrace show JSON missing 'nodes' array"
+  let some colsObj := jField? root "columns"
+    | throw "xctrace show JSON missing 'columns' object"
+  let some selfCol := jField? colsObj "Self Weight"
+    | throw "xctrace show JSON missing 'Self Weight' column"
+  let unit := (jField? selfCol "unit" >>= jStr?).getD "ns"
+  let some unitMul := xctraceUnitToNs? unit
+    | throw s!"xctrace show JSON has unsupported Self Weight unit '{unit}'"
+  let nNodes := nodesArr.size
+  let mut parents : Array (Option Nat) := Array.mkEmpty nNodes
+  let mut names : Array String := Array.mkEmpty nNodes
+  let mut selfWeights : Array Nat := Array.mkEmpty nNodes
+  for idx in [0:nNodes] do
+    let nd := nodesArr[idx]!
+    parents := parents.push (jField? nd "parentIndex" >>= jNat?)
+    names := names.push ((jField? nd "name" >>= jStr?).getD s!"node_{idx}")
+    let rawW := (jField? nd "columns" >>= (jField? · "Self Weight") >>= (jField? · "value") >>= jFloat?).getD 0.0
+    let scaled := rawW * unitMul + 0.5
+    let wNs :=
+      if !rawW.isFinite || rawW <= 0.0 || !scaled.isFinite || scaled < 1.0 then 0
+      else if scaled >= Float.ofNat (UInt64.size - 1) then UInt64.size - 1
+      else scaled.toUInt64.toNat
+    selfWeights := selfWeights.push wNs
+  let mut b : CctBuilder := {}
+  let mut nodeCct : Array (Option Nat) := Array.replicate nNodes none
+  let mut seenStamp : Array Nat := Array.replicate nNodes 0
+  let maxDepth := min 4096 (nNodes + 1)
+  for idx in [0:nNodes] do
+    let wNs := selfWeights[idx]!
+    if wNs == 0 then continue
+    let stamp := idx + 1
+    let mut pending : List Nat := []
+    let mut cur? : Option Nat := some idx
+    let mut baseCct : Nat := 0
+    let mut fuel : Nat := maxDepth
+    while fuel > 0 do
+      fuel := fuel - 1
+      let some i := cur? | break
+      if i >= nNodes then break
+      match nodeCct[i]! with
+      | some cached => baseCct := cached; break
+      | none =>
+        if seenStamp[i]! == stamp then break
+        seenStamp := seenStamp.set! i stamp
+        pending := i :: pending
+        cur? := parents[i]!
+    let mut cctCur := baseCct
+    for i in pending do
+      let (nm, fileOpt, lineOpt, hadDisasm) := parseXctraceNodeName names[i]!
+      let isTopHierarchy := match parents[i]! with
+        | none    => true
+        | some p0 => p0 < nNodes && parents[p0]!.isNone
+      -- Only treat zero-self-weight, non-code process/thread container nodes as wrappers
+      -- so flat `--top-functions` or inverted trees never lose real depth-0/1 functions.
+      let isWrapper :=
+        isTopHierarchy && selfWeights[i]! == 0 && !hadDisasm && fileOpt.isNone && isXctraceWrapperName nm
+      let owned := if isWrapper then false else isOwnedFn nm fileOpt
+      let (b1, sid) := b.internSym nm fileOpt lineOpt owned
+      let (b2, nid) := b1.ensureChild cctCur sid
+      b := b2; cctCur := nid
+      nodeCct := nodeCct.set! i (some cctCur)
+    b := b.addSelfNs cctCur wNs
+  return b.toIR
+
+/-- Parse Apple `xctrace show --calltree Profile --include-source-info --format json` output into `ProfileIR`. -/
+def importXctraceShowJson (text : String)
+    (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned) : Except String ProfileIR := do
+  let root ← Json.parse text
+  importXctraceShowJsonValue root isOwnedFn
+
 private def looksLikePerfScript (text : String) : Bool :=
   let lines := (text.splitOn "\n").take 64
   lines.any (·.startsWith "\t") &&
@@ -727,6 +867,13 @@ def loadProfileFile (path : String)
     | .error e => return .error (if e.startsWith "file not found:" then s!"profile {e}" else e)
   let isJson := path.endsWith ".json" || path.endsWith ".json.gz" || text.trimAsciiStart.startsWith "{"
   if isJson then
+    let root ← match Json.parse text with
+      | .ok r    => pure r
+      | .error e => return .error e
+    if (jField? root "threads").isNone && (jField? root "nodes").isSome && (jField? root "columns").isSome then
+      if let some sp := symsPath? then
+        return .error s!"--syms '{sp}' is only supported for Firefox Profiler JSON profiles"
+      return importXctraceShowJsonValue root isOwnedFn
     let resolvedSymsPath? ← match symsPath? with
       | some sp => pure (some sp)
       | none    => findSidecarSymsPath path
@@ -739,7 +886,7 @@ def loadProfileFile (path : String)
           match parseSymsJson sText with
           | .ok sc   => pure (some sc)
           | .error e => return .error s!"failed to parse sidecar '{sp}': {e}"
-    return importFirefoxProfilerJson text isOwnedFn syms?
+    return importFirefoxProfilerJsonValue root isOwnedFn syms?
   else
     if let some sp := symsPath? then
       return .error s!"--syms '{sp}' is only supported for Firefox Profiler JSON profiles"
@@ -797,7 +944,42 @@ private def captureWithPerf (perfBin : String) (cmdArgv : Array String)
   catch e =>
     return .failed s!"perf workspace error: {e}"
 
-/-- Live-profile `cmdArgv` with `samply` or `perf` (`backend` in `{"auto", "samply", "perf"}`).
+private def captureWithXctrace (xctraceBin : String) (cmdArgv : Array String)
+    (isOwnedFn : String → Option String → Bool) (timeoutMs : Nat) : IO LiveCaptureResult := do
+  -- Fail fast on older Xcode (< 26) or CLT-only macOS where `xctrace show` is absent.
+  let probe ← execTimed #[xctraceBin, "help", "show"] "" 10000
+  if !probe.succeeded then
+    return .failed "xctrace 'show' is unavailable (requires Xcode 26+; install samply or upgrade Xcode)"
+  try
+    IO.FS.withTempDir fun tmpDir => do
+      let tracePath := (tmpDir / "profile.trace").toString
+      let jsonPath := (tmpDir / "calltree.json").toString
+      let recArgv := #[xctraceBin, "record", "--template", "Time Profiler", "--no-prompt",
+                       "--output", tracePath, "--launch", "--"] ++ cmdArgv
+      let r ← execTimed recArgv "" timeoutMs
+      if !r.succeeded then
+        return .failed s!"xctrace record failed {r.errSummary}"
+      if !(← System.FilePath.pathExists ⟨tracePath⟩) then
+        return .failed s!"xctrace exited cleanly but did not write '{tracePath}'"
+      let showArgv := #[xctraceBin, "show", tracePath, "--track", "Time Profiler",
+                        "--calltree", "Profile", "--include-source-info", "--format", "json"]
+      let sh ← execTimedToFile showArgv jsonPath "" timeoutMs
+      if !sh.succeeded then
+        return .failed s!"xctrace show failed {sh.errSummary}"
+      let raw ← try IO.FS.readBinFile ⟨jsonPath⟩
+        catch e => return .failed s!"failed to read xctrace calltree JSON: {e}"
+      match importXctraceShowJson (String.fromUTF8Lossy raw) isOwnedFn with
+      | .ok ir =>
+        let note? :=
+          if totalSelfNs ir.cctNodes == 0 then
+            some "xctrace captured 0 samples (command may have exited faster than the 1 ms sampling interval)"
+          else none
+        return .captured "xctrace" ir note?
+      | .error e => return .failed s!"failed to parse xctrace calltree JSON: {e}"
+  catch e =>
+    return .failed s!"xctrace workspace error: {e}"
+
+/-- Live-profile `cmdArgv` with `samply`, `perf`, or `xctrace` (`backend` in `{"auto", "samply", "perf", "xctrace"}`).
     In `"auto"` mode, missing or permission-blocked profilers degrade to `.unavailable` so
     callers still receive wall-time and RSS diagnostics. -/
 def captureLiveProfile (cmdArgv : Array String)
@@ -814,22 +996,32 @@ def captureLiveProfile (cmdArgv : Array String)
     match ← findInPath "perf" with
     | some bin => captureWithPerf bin cmdArgv isOwnedFn timeoutMs
     | none     => return .failed "profiler 'perf' not found in PATH"
+  | "xctrace" =>
+    match ← findInPath "xctrace" with
+    | some bin => captureWithXctrace bin cmdArgv isOwnedFn timeoutMs
+    | none     => return .failed "profiler 'xctrace' not found in PATH"
   | "auto" =>
-    let mut lastErr? : Option String := none
+    let mut errs : Array String := #[]
     if let some bin ← findInPath "samply" then
       match ← captureWithSamply bin cmdArgv isOwnedFn timeoutMs with
       | .captured p ir n => return .captured p ir n
-      | .failed err      => lastErr? := some err
-      | .unavailable r   => lastErr? := some r
+      | .failed err      => errs := errs.push err
+      | .unavailable r   => errs := errs.push r
     if let some bin ← findInPath "perf" then
       match ← captureWithPerf bin cmdArgv isOwnedFn timeoutMs with
       | .captured p ir n => return .captured p ir n
-      | .failed err      => lastErr? := some err
-      | .unavailable r   => lastErr? := some r
-    match lastErr? with
-    | some err => return .unavailable s!"live capture skipped ({err}; pass --profiler samply|perf to fail hard or --profile <file>)"
-    | none     => return .unavailable "neither 'samply' nor 'perf' found in PATH; install samply or pass --profile <file>"
+      | .failed err      => errs := errs.push err
+      | .unavailable r   => errs := errs.push r
+    if let some bin ← findInPath "xctrace" then
+      match ← captureWithXctrace bin cmdArgv isOwnedFn timeoutMs with
+      | .captured p ir n => return .captured p ir n
+      | .failed err      => errs := errs.push err
+      | .unavailable r   => errs := errs.push r
+    if !errs.isEmpty then
+      let joined := String.intercalate "; " errs.toList
+      return .unavailable s!"live capture skipped ({joined}; pass --profiler samply|perf|xctrace to fail hard or --profile <file>)"
+    return .unavailable "neither 'samply', 'perf', nor 'xctrace' found in PATH; install samply or pass --profile <file>"
   | other =>
-    return .failed s!"unknown profiler '{other}' (expected auto, samply, perf, or none)"
+    return .failed s!"unknown profiler '{other}' (expected auto, samply, perf, xctrace, or none)"
 
 end Melpomene.Profile

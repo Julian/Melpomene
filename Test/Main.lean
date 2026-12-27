@@ -330,6 +330,68 @@ private def testProfile : IO Unit := do
       check "loadProfileFile auto-detects offline perf script files" ((computeOwnedAttribution loadedIr).totalCost == 6000000)
     | .error e => throw <| IO.userError s!"offline perf script load failed: {e}"
 
+  -- Apple xctrace show --calltree Profile --include-source-info --format json importer
+  let xctraceJson :=
+    "{\"columns\":{\"Self Weight\":{\"type\":\"weight\",\"unit\":\"ns\"},\"Weight\":{\"type\":\"weight\",\"unit\":\"ns\"}}," ++
+    "\"nodes\":[" ++
+    "{\"id\":\"0:1\",\"name\":\"spin (1234)\",\"columns\":{\"Self Weight\":{\"value\":0}}}," ++
+    "{\"id\":\"0:2\",\"parentIndex\":0,\"name\":\"Main Thread (0x1)\",\"columns\":{\"Self Weight\":{\"value\":0}}}," ++
+    "{\"id\":\"0:3\",\"parentIndex\":1,\"name\":\"start [disassembly]\",\"columns\":{\"Self Weight\":{\"value\":0}}}," ++
+    "{\"id\":\"400:4\",\"parentIndex\":2,\"name\":\"main (/tmp/spin.c:10) [disassembly]\",\"columns\":{\"Self Weight\":{\"value\":0}}}," ++
+    "{\"id\":\"400:5\",\"parentIndex\":3,\"name\":\"hot_work (/tmp/spin.c:6) [disassembly]\",\"columns\":{\"Self Weight\":{\"value\":29000000}}}," ++
+    "{\"id\":\"400:6\",\"parentIndex\":4,\"name\":\"mi_free [disassembly]\",\"columns\":{\"Self Weight\":{\"value\":6000000}}}," ++
+    "{\"id\":\"0:4\",\"parentIndex\":2,\"name\":\"0x185329c53 (dyld +0x4ec53) [disassembly]\",\"columns\":{\"Self Weight\":{\"value\":5000000}}}" ++
+    "]}"
+  match importXctraceShowJson xctraceJson defaultSymbolIsOwned with
+  | .ok xcIr =>
+    let xcAttr := computeOwnedAttribution xcIr
+    let topS := xcAttr.ownedCosts[0]?.bind fun (sid, _) => xcIr.symbols[sid]?
+    let topC := xcAttr.ownedCosts[0]?.map Prod.snd
+    check "importXctraceShowJson parses calltree, source file:line, rolls mi_free up, and marks dyld/wrappers external"
+      (xcAttr.totalCost == 40000000 && xcAttr.externalCost == 5000000 &&
+       topS.map Symbol.name == some "hot_work" && topS.bind Symbol.file == some "/tmp/spin.c" &&
+       topS.bind Symbol.line == some 6 && topC == some 35000000)
+  | .error e => throw <| IO.userError s!"xctrace show JSON failed: {e}"
+  IO.FS.withTempDir fun tmpDir => do
+    let xcFile := (tmpDir / "calltree.json").toString
+    IO.FS.writeFile ⟨xcFile⟩ xctraceJson
+    match ← loadProfileFile xcFile defaultSymbolIsOwned with
+    | .ok loadedXc =>
+      check "loadProfileFile auto-detects xctrace show JSON" ((computeOwnedAttribution loadedXc).totalCost == 40000000)
+    | .error e => throw <| IO.userError s!"offline xctrace JSON load failed: {e}"
+    -- --syms is rejected explicitly on xctrace JSON
+    match ← loadProfileFile xcFile defaultSymbolIsOwned (some "/tmp/ignored.syms.json") with
+    | .error e => check "loadProfileFile rejects --syms on xctrace JSON" (e.contains "--syms")
+    | .ok _    => throw <| IO.userError "expected --syms error on xctrace JSON"
+    -- xctrace JSON containing a symbol literally named "threads" still loads cleanly
+    let xcWithThreads :=
+      "{\"columns\":{\"Self Weight\":{\"unit\":\"ms\"}},\"nodes\":[" ++
+      "{\"name\":\"threads (/src/pool.c:12:4) [disassembly]\",\"columns\":{\"Self Weight\":{\"value\":3.0}}}," ++
+      "{\"name\":\"foo (v1.0:123) [disassembly]\",\"parentIndex\":0,\"columns\":{\"Self Weight\":{\"value\":2.0}}}" ++
+      "]}"
+    let xcThreadsFile := (tmpDir / "xc_threads.json").toString
+    IO.FS.writeFile ⟨xcThreadsFile⟩ xcWithThreads
+    match ← loadProfileFile xcThreadsFile defaultSymbolIsOwned with
+    | .ok irT =>
+      let attrT := computeOwnedAttribution irT
+      let hasThreads := irT.symbols.any fun s => s.name == "threads" && s.file == some "/src/pool.c" && s.line == some 12 && s.isOwned
+      let hasV1 := irT.symbols.any fun s => s.name == "foo (v1.0:123)" && s.file.isNone && s.isOwned
+      check "xctrace JSON handles symbol named 'threads', ms unit, file:line:col, flat depth-0 frames, and preserves (v1.0:123)"
+        (attrT.totalCost == 5000000 && hasThreads && hasV1)
+    | .error e => throw <| IO.userError s!"xcWithThreads failed: {e}"
+    -- Non-xctrace {"nodes": [...]} (e.g. V8 .cpuprofile) is rejected, not silently accepted with 0 samples
+    let v8File := (tmpDir / "v8.json").toString
+    IO.FS.writeFile ⟨v8File⟩ "{\"nodes\":[{\"id\":1}],\"startTime\":0}"
+    match ← loadProfileFile v8File defaultSymbolIsOwned with
+    | .error _ => check "loadProfileFile rejects non-xctrace JSON with nodes array" true
+    | .ok _    => throw <| IO.userError "expected error on V8 cpuprofile"
+    -- Unsupported unit (e.g. cycles) rejected; μs (U+03BC) accepted
+    let badUnit := "{\"columns\":{\"Self Weight\":{\"unit\":\"cycles\"}},\"nodes\":[]}"
+    let greekUs := "{\"columns\":{\"Self Weight\":{\"unit\":\"μs\"}},\"nodes\":[{\"name\":\"work (/a.c:1)\",\"columns\":{\"Self Weight\":{\"value\":5}}}]}"
+    check "importXctraceShowJson rejects unknown unit and accepts Greek μs"
+      ((match importXctraceShowJson badUnit with | .error _ => true | .ok _ => false) &&
+       (match importXctraceShowJson greekUs with | .ok ir => totalSelfNs ir.cctNodes == 5000 | .error _ => false))
+
 private def testScaling : IO Unit := do
   let lin : List (Nat × Rat) := [(100, 1000), (200, 2000), (400, 4000), (600, 6000)]
   let linShifted := lin.map fun (n, t) => (n, t + 500000000)
@@ -434,7 +496,54 @@ private def testGit : IO Unit := do
       pure (toString e |>.contains "action_boom")
     check "withGitRefPair propagates action exception and cleans worktrees" (threw && (← countWorktrees) == 1)
 
-    -- 5. Invalid / flag-like / blob refs and missing subdir in HEAD
+    -- 5. .lake/packages symlink sharing when lake-manifest.json & lean-toolchain match,
+    --    and safe unlinking without touching repoRoot/.lake/packages
+    IO.FS.writeFile ⟨s!"{repoDir}/lake-manifest.json"⟩ "{\"version\":\"1\"}\n"
+    IO.FS.writeFile ⟨s!"{repoDir}/lean-toolchain"⟩ "leanprover/lean4:v4.38.0-rc2\n"
+    let _ ← runGit #["add", "lake-manifest.json", "lean-toolchain"]
+    let _ ← runGit #["commit", "-m", "add manifest"]
+    IO.FS.createDirAll ⟨s!"{repoDir}/.lake/packages/fake_dep"⟩
+    IO.FS.writeFile ⟨s!"{repoDir}/.lake/packages/fake_dep/marker.txt"⟩ "cached\n"
+    match ← withGitRefPair "HEAD" "WORKTREE" repoDir fun pair => do
+      let m ← IO.FS.readFile ⟨s!"{pair.baseRoot}/.lake/packages/fake_dep/marker.txt"⟩
+      return .ok (m == "cached\n")
+    with
+    | .ok ok =>
+      let stillIntact := (← IO.FS.readFile ⟨s!"{repoDir}/.lake/packages/fake_dep/marker.txt"⟩) == "cached\n"
+      check "withGitRefPair symlinks matching .lake/packages and preserves caller cache on cleanup"
+        (ok && stillIntact && (← countWorktrees) == 1)
+    | .error e => throw <| IO.userError s!".lake/packages cache test failed: {e}"
+
+    -- Mismatched lake-manifest.json does NOT symlink .lake/packages
+    IO.FS.writeFile ⟨s!"{repoDir}/lake-manifest.json"⟩ "{\"version\":\"2\"}\n"
+    match ← withGitRefPair "HEAD" "WORKTREE" repoDir fun pair => do
+      return .ok (!(← System.FilePath.pathExists ⟨s!"{pair.baseRoot}/.lake/packages"⟩))
+    with
+    | .ok ok => check "withGitRefPair skips .lake/packages symlink when lake-manifest.json differs" (ok && (← countWorktrees) == 1)
+    | .error e => throw <| IO.userError s!".lake/packages mismatch test failed: {e}"
+    let _ ← runGit #["checkout", "--", "lake-manifest.json"]
+
+    -- Mismatched lean-toolchain does NOT symlink .lake/packages
+    IO.FS.writeFile ⟨s!"{repoDir}/lean-toolchain"⟩ "leanprover/lean4:v4.99.0\n"
+    match ← withGitRefPair "HEAD" "WORKTREE" repoDir fun pair => do
+      return .ok (!(← System.FilePath.pathExists ⟨s!"{pair.baseRoot}/.lake/packages"⟩))
+    with
+    | .ok ok => check "withGitRefPair skips .lake/packages symlink when lean-toolchain differs" (ok && (← countWorktrees) == 1)
+    | .error e => throw <| IO.userError s!"lean-toolchain mismatch test failed: {e}"
+    let _ ← runGit #["checkout", "--", "lean-toolchain"]
+
+    -- Read-only wtRoot/.lake still unlinks symlink safely without touching repoRoot/.lake/packages
+    match ← withGitRefPair "HEAD" "WORKTREE" repoDir fun pair => do
+      let _ ← execTimed #["chmod", "0555", s!"{pair.baseRoot}/.lake"]
+      return .ok ()
+    with
+    | .ok _ =>
+      let stillIntact := (← IO.FS.readFile ⟨s!"{repoDir}/.lake/packages/fake_dep/marker.txt"⟩) == "cached\n"
+      check "read-only wtRoot/.lake unlinks .lake/packages symlink safely without touching caller cache"
+        (stillIntact && (← countWorktrees) == 1)
+    | .error e => throw <| IO.userError s!"read-only .lake cleanup failed: {e}"
+
+    -- 6. Invalid / flag-like / blob refs and missing subdir in HEAD
     let badRef ← withGitRefPair "no_such_ref_999" "WORKTREE" repoDir (fun _ => pure (.ok ()))
     let flagRef ← withGitRefPair "--detach" "WORKTREE" repoDir (fun _ => pure (.ok ()))
     let blobRef ← withGitRefPair blobSha "WORKTREE" repoDir (fun _ => pure (.ok ()))

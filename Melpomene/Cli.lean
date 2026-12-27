@@ -53,23 +53,25 @@ instance : ParseableType OutputFormat where
     | _      => none
 
 private inductive ProfilerOpt where
-  | auto | samply | perf | none
+  | auto | samply | perf | xctrace | none
   deriving BEq, Inhabited
 
 private def ProfilerOpt.asStr : ProfilerOpt → String
-  | .auto   => "auto"
-  | .samply => "samply"
-  | .perf   => "perf"
-  | .none   => "none"
+  | .auto    => "auto"
+  | .samply  => "samply"
+  | .perf    => "perf"
+  | .xctrace => "xctrace"
+  | .none    => "none"
 
 instance : ParseableType ProfilerOpt where
-  name := "auto|samply|perf|none"
+  name := "auto|samply|perf|xctrace|none"
   parse?
-    | "auto"   => some .auto
-    | "samply" => some .samply
-    | "perf"   => some .perf
-    | "none"   => some .none
-    | _        => Option.none
+    | "auto"    => some .auto
+    | "samply"  => some .samply
+    | "perf"    => some .perf
+    | "xctrace" => some .xctrace
+    | "none"    => some .none
+    | _         => Option.none
 
 /-- Decimal percentage string (e.g. `"0.5"`, `"1.5"`, `"3"`) parsed to basis points (`50`, `150`, `300`). -/
 private structure PercentBps where
@@ -162,11 +164,64 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   if profilePath?.isSome && profilerFlag?.isSome then
     IO.eprintln "error: --profiler cannot be combined with --profile"
     return 1
+  let cmdFlag? := p.flag? "cmd" |>.map (·.as! String)
+  let benchFlag? := p.flag? "bench" |>.map (·.as! String)
+  let inputFlag? := p.flag? "input" |>.map (·.as! String)
+  let repsFlag? := p.flag? "reps" |>.map (·.as! Nat)
+  if cmdFlag?.isSome && benchFlag?.isSome then
+    IO.eprintln "error: --cmd and --bench cannot be combined"
+    return 1
+  if repsFlag? == some 0 then
+    IO.eprintln "error: --reps must be at least 1"
+    return 1
   -- Only fall back to `melpomene.toml` default benchmark when not inspecting an offline `--profile`.
-  let cmd := match p.flag? "cmd" |>.map (·.as! String) with
-    | some c => c
-    | none   => if profilePath?.isNone then (cfg.benchmarks.head?.map (·.command)).getD "" else ""
-  let cmdArgv := splitArgv cmd
+  let cmdArgv ← match cmdFlag? with
+    | some c =>
+      let toks := splitArgv c
+      let hasPh := toks.any (·.contains "{input}")
+      let expanded ←
+        if hasPh then
+          match inputFlag? with
+          | some v => pure (toks.map (·.replace "{input}" v))
+          | none   => IO.eprintln "error: --cmd contains '{input}' but --input was not set"; return 1
+        else
+          if inputFlag?.isSome then
+            IO.eprintln "error: --input was specified but --cmd does not contain '{input}'"
+            return 1
+          pure toks
+      if expanded.isEmpty || expanded[0]!.isEmpty then
+        IO.eprintln "error: --cmd must be a non-empty command"
+        return 1
+      pure expanded
+    | none =>
+      let benchOpt? ← match benchFlag? with
+        | some bid =>
+          match cfg.benchmarks.find? (·.id == bid) with
+          | some b => pure (some b)
+          | none =>
+            let avail := String.intercalate ", " (cfg.benchmarks.map (·.id))
+            IO.eprintln s!"error: benchmark '{bid}' not found in melpomene.toml (available: {if avail.isEmpty then "none" else avail})"
+            return 1
+        | none => pure (if profilePath?.isNone then cfg.benchmarks.head? else none)
+      match benchOpt? with
+      | none =>
+        if inputFlag?.isSome then
+          IO.eprintln "error: --input requires --cmd or a benchmark with '{input}'"
+          return 1
+        pure #[]
+      | some b =>
+        let toks := splitArgv b.command
+        if toks.any (·.contains "{input}") then
+          match inputFlag?.orElse (fun _ => b.scales.getLast?) with
+          | some v => pure (toks.map (·.replace "{input}" v))
+          | none =>
+            IO.eprintln "error: benchmark contains '{input}' but neither --input nor scales is set"
+            return 1
+        else
+          if inputFlag?.isSome then
+            IO.eprintln "error: --input was specified but benchmark command does not contain '{input}'"
+            return 1
+          pure toks
   let ownedPrefixes := match p.flag? "owned-prefix" |>.map (·.as! String) with
     | some s => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | none   => cfg.ownedPrefixes
@@ -177,12 +232,49 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let mut bd : WallTimeBreakdown := { wallNs := 0, userNs := 0, sysNs := 0, offCpuWaitNs := 0 }
   let mut peakMem : Nat := 0
   if !cmdArgv.isEmpty then
-    let res ← execTimed cmdArgv
-    if !res.succeeded then
-      IO.eprintln s!"error: command failed {res.errSummary}"
-      return 1
-    bd := WallTimeBreakdown.fromExec res
-    peakMem := res.peakMemBytes
+    match repsFlag? with
+    | some 1 =>
+      let res ← execTimed cmdArgv
+      if !res.succeeded then
+        IO.eprintln s!"error: command failed {res.errSummary}"
+        return 1
+      bd := WallTimeBreakdown.fromExec res
+      peakMem := res.peakMemBytes
+    | some n =>
+      let mut runs : Array ExecResult := Array.mkEmpty n
+      for i in [0:n] do
+        let res ← execTimed cmdArgv
+        if !res.succeeded then
+          IO.eprintln s!"error: command failed on rep {i + 1}/{n} {res.errSummary}"
+          return 1
+        runs := runs.push res
+      let sorted := runs.qsort (fun a b => a.wallNs < b.wallNs)
+      if let some med := sorted[sorted.size / 2]? then
+        bd := WallTimeBreakdown.fromExec med
+        peakMem := med.peakMemBytes
+    | none =>
+      -- Warm up once to absorb cold-cache and macOS Gatekeeper stalls, then decide extra reps
+      -- from the first post-warmup measurement (`r0`) rather than the cold warmup duration.
+      let warm ← execTimed cmdArgv
+      if !warm.succeeded then
+        IO.eprintln s!"error: command failed during warmup {warm.errSummary}"
+        return 1
+      let r0 ← execTimed cmdArgv
+      if !r0.succeeded then
+        IO.eprintln s!"error: command failed on rep 1 {r0.errSummary}"
+        return 1
+      let mut runs : Array ExecResult := #[r0]
+      if r0.wallNs <= 2000000000 then
+        for i in [1:3] do
+          let res ← execTimed cmdArgv
+          if !res.succeeded then
+            IO.eprintln s!"error: command failed on rep {i + 1}/3 {res.errSummary}"
+            return 1
+          runs := runs.push res
+      let sorted := runs.qsort (fun a b => a.wallNs < b.wallNs)
+      let med := (sorted[sorted.size / 2]?).getD r0
+      bd := WallTimeBreakdown.fromExec med
+      peakMem := med.peakMemBytes
   let mut prof? : Option ProfileIR := none
   let mut profilerUsed : String := "none"
   let mut profileNote? : Option String := none
@@ -576,9 +668,12 @@ private def diagnoseCmd : Cmd := `[Cli|
   "Measure wall-time breakdown and attribute hotspots to owned code with Amdahl ceilings."
   FLAGS:
     cmd : String;            "Command to execute and profile."
+    bench : String;          "Benchmark id from melpomene.toml (default: first entry)."
+    input : String;          "Value to substitute for {input} in benchmark command."
+    reps : Nat;              "Timing repetitions (default: warmup + 3; pass 1 for single-shot)."
     profile : String;        "Offline profile file (.folded, .json, .json.gz, or perf script)."
     syms : String;           "Explicit .syms.json sidecar for a Firefox Profiler JSON profile."
-    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, or none)."
+    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, or none)."
     "owned-prefix" : String; "Comma-separated symbol/file prefixes treated as owned code."
     format : OutputFormat;   "Output format (text or json)."
     json;                    "Shorthand for --format json."
