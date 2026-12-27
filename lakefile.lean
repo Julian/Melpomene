@@ -1,0 +1,33 @@
+import Lake
+open Lake DSL System
+
+package «Melpomene» where
+  version := v!"0.1.0"
+
+extern_lib libmel_exec pkg := do
+  let src ← inputTextFile (pkg.dir / "c_shim" / "mel_exec.c")
+  let lean ← getLeanInstall
+  let obj ← buildO (pkg.buildDir / "c_shim" / "mel_exec.o") src
+    #["-I", lean.includeDir.toString] #["-O2", "-Wall", "-Wextra", "-Werror", "-std=c99", "-fPIC"] "cc"
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "mel_exec") #[obj]
+
+lean_lib «Melpomene» where
+  roots := #[
+    `Melpomene.Exec,
+    `Melpomene.Config,
+    `Melpomene.Stats,
+    `Melpomene.Profile,
+    `Melpomene.Scaling,
+    `Melpomene.Cli
+  ]
+
+lean_lib «MelpomeneProofs» where
+  roots := #[`Melpomene.Proofs]
+
+@[default_target]
+lean_exe «mel» where
+  root := `Melpomene.Main
+
+@[test_driver]
+lean_exe «mel-test» where
+  root := `Test.Main
