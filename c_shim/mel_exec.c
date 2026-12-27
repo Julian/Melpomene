@@ -21,9 +21,14 @@
 #include <unistd.h>
 
 #if defined(__APPLE__)
+#include <crt_externs.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <sys/event.h>
+#define MEL_ENVIRON (*_NSGetEnviron())
+#else
+extern char **environ;
+#define MEL_ENVIRON environ
 #endif
 
 #define MAX_CAPTURE_BYTES (4u * 1024u * 1024u)
@@ -167,10 +172,66 @@ LEAN_EXPORT lean_obj_res lean_mel_is_executable(b_lean_obj_arg path_str) {
     return lean_io_result_mk_ok(lean_box(ok));
 }
 
+/* Build a new envp array in the parent (async-signal-safe before fork) merging
+   `environ` with `"KEY=VAL"` overrides from `env_arr`. Caller frees the returned pointer array. */
+static char **build_child_envp(b_lean_obj_arg env_arr, int *out_err) {
+    *out_err = 0;
+    size_t n_ov = lean_array_size(env_arr);
+    if (n_ov == 0) return NULL;
+
+    char **cur_env = MEL_ENVIRON;
+    size_t n_base = 0;
+    if (cur_env) {
+        while (cur_env[n_base] != NULL) n_base++;
+    }
+    char **envp = (char **)calloc(n_base + n_ov + 1, sizeof(char *));
+    if (!envp) { *out_err = ENOMEM; return NULL; }
+
+    size_t out = 0;
+    for (size_t i = 0; i < n_base; i++) {
+        char *entry = cur_env[i];
+        const char *eq = strchr(entry, '=');
+        size_t klen = eq ? (size_t)(eq - entry) : strlen(entry);
+        int overridden = 0;
+        for (size_t j = 0; j < n_ov; j++) {
+            const char *ov = lean_string_cstr(lean_array_get_core(env_arr, j));
+            const char *oeq = strchr(ov, '=');
+            if (!oeq || oeq == ov) continue;
+            size_t oklen = (size_t)(oeq - ov);
+            if (oklen == klen && memcmp(entry, ov, klen) == 0) {
+                overridden = 1;
+                break;
+            }
+        }
+        if (!overridden) envp[out++] = entry;
+    }
+    for (size_t j = 0; j < n_ov; j++) {
+        const char *ov = lean_string_cstr(lean_array_get_core(env_arr, j));
+        const char *oeq = strchr(ov, '=');
+        if (!oeq || oeq == ov) continue;
+        size_t oklen = (size_t)(oeq - ov);
+        /* Keep the last occurrence if env_arr specifies the same key twice. */
+        int dup_later = 0;
+        for (size_t k = j + 1; k < n_ov; k++) {
+            const char *ov2 = lean_string_cstr(lean_array_get_core(env_arr, k));
+            const char *oeq2 = strchr(ov2, '=');
+            if (!oeq2 || oeq2 == ov2) continue;
+            if ((size_t)(oeq2 - ov2) == oklen && memcmp(ov, ov2, oklen) == 0) {
+                dup_later = 1;
+                break;
+            }
+        }
+        if (!dup_later) envp[out++] = (char *)ov;
+    }
+    envp[out] = NULL;
+    return envp;
+}
+
 LEAN_EXPORT lean_obj_res lean_mel_exec(
     b_lean_obj_arg argv_arr,
     b_lean_obj_arg cwd_str,
     b_lean_obj_arg out_path_str,
+    b_lean_obj_arg env_arr,
     uint64_t timeout_ms
 ) {
     int64_t ints[5] = {-1, 0, 0, 0, 0}; /* exitCode, timedOut, spawnErrno, outTrunc, errTrunc */
@@ -182,6 +243,13 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     char **argv = (char **)calloc(argc + 1, sizeof(char *));
     if (!argv) { ints[2] = ENOMEM; return mk_wire(ints, nats, &ob, &eb); }
     for (size_t i = 0; i < argc; i++) argv[i] = (char *)lean_string_cstr(lean_array_get_core(argv_arr, i));
+    int env_err = 0;
+    char **child_envp = build_child_envp(env_arr, &env_err);
+    if (env_err != 0) {
+        ints[2] = env_err;
+        free(argv);
+        return mk_wire(ints, nats, &ob, &eb);
+    }
     const char *cwd = lean_string_cstr(cwd_str);
     if (cwd[0] == '\0') cwd = NULL;
     const char *out_path = lean_string_cstr(out_path_str);
@@ -191,7 +259,7 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     int out_fd = -1;
     if (make_pipe_cloexec(err_p) || make_pipe_cloexec(exec_p)) {
         ints[2] = errno;
-        free(argv);
+        free(argv); free(child_envp);
         goto close_pipes;
     }
     if (out_path) {
@@ -201,12 +269,12 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         } while (out_fd < 0 && errno == EINTR);
         if (out_fd < 0) {
             ints[2] = errno;
-            free(argv);
+            free(argv); free(child_envp);
             goto close_pipes;
         }
     } else if (make_pipe_cloexec(out_p)) {
         ints[2] = errno;
-        free(argv);
+        free(argv); free(child_envp);
         goto close_pipes;
     }
 
@@ -214,7 +282,7 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     pid_t pid = fork();
     if (pid < 0) {
         ints[2] = errno;
-        free(argv);
+        free(argv); free(child_envp);
         goto close_pipes;
     }
 
@@ -222,6 +290,7 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         (void)signal(SIGPIPE, SIG_DFL);
         (void)setsid();
         if (cwd && chdir(cwd) != 0) write_errno_and_exit(exec_p[1], errno);
+        if (child_envp) MEL_ENVIRON = child_envp;
         int target_out = out_path ? out_fd : out_p[1];
         if (ensure_above_2(&target_out) || ensure_above_2(&err_p[1]) || ensure_above_2(&exec_p[1]))
             write_errno_and_exit(exec_p[1], errno);
@@ -235,6 +304,7 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     }
 
     free(argv);
+    free(child_envp);
     if (out_fd >= 0) { close(out_fd); out_fd = -1; }
     if (out_p[1] >= 0) { close(out_p[1]); out_p[1] = -1; }
     close(err_p[1]); err_p[1] = -1;

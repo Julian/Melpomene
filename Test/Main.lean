@@ -48,6 +48,19 @@ private def testExec : IO Unit := do
     let rRel ← execTimed #["./run.sh"] sub 5000
     check "exec relative executable in cwd" (rRel.exitCode == 0 && rRel.spawnErrno == 0 && rRel.stdout.trimAscii.toString == "rel_ok")
 
+  -- Child environment overrides (add, override inherited key, empty value, last-wins dup, invalid keys ignored, execTimedToFile)
+  let rEnv ← execTimed #["/bin/sh", "-c", "printf '%s|%s|%s|%s' \"$MEL_TEST_A\" \"$MEL_TEST_EMPTY\" \"$HOME\" \"$MEL_TEST_B\""] "" 5000
+    #[("MEL_TEST_A", "first"), ("MEL_TEST_EMPTY", ""), ("HOME", "/mel_fake_home"),
+      ("MEL_TEST_B", "ok"), ("MEL_TEST_A", "second"), ("", "bad"), ("MEL_TEST_A=X", "bad2")]
+  let parentStillNone := (← IO.getEnv "MEL_TEST_A").isNone
+  let parentHomeOk := (← IO.getEnv "HOME") != some "/mel_fake_home"
+  check "execTimed applies/overrides env cleanly, skips invalid keys, and leaves parent environ untouched"
+    (rEnv.succeeded && rEnv.stdout == "second||/mel_fake_home|ok" && parentStillNone && parentHomeOk)
+  IO.FS.withTempFile fun _h outPath => do
+    let rFileEnv ← execTimedToFile #["/bin/sh", "-c", "printf '%s' \"$MEL_FILE_ENV\""] outPath.toString "" 5000 #[("MEL_FILE_ENV", "file_ok")]
+    let txt ← IO.FS.readFile outPath
+    check "execTimedToFile forwards child env overrides" (rFileEnv.succeeded && txt == "file_ok")
+
   -- execTimedToFile streams > 4 MiB stdout directly to file without truncation
   IO.FS.withTempFile fun _h outPath => do
     let rBig ← execTimedToFile #["/bin/sh", "-c", "dd if=/dev/zero bs=65536 count=80 2>/dev/null | tr '\\0' 'A'"] outPath.toString "" 10000
@@ -497,6 +510,75 @@ private def testProfile : IO Unit := do
     check "importXctraceShowJson rejects unknown unit and accepts Greek μs"
       ((match importXctraceShowJson badUnit with | .error _ => true | .ok _ => false) &&
        (match importXctraceShowJson greekUs with | .ok ir => totalSelfNs ir.cctNodes == 5000 | .error _ => false))
+
+  -- Path-aware ownership & Python external defaults
+  let pyOwn := makeOwnershipFn ["./referencing/"] ["/private/var/proj//"]
+  check "makeOwnershipFn resolves relative/./ prefixes across /private/var aliases without matching site-packages or prefix neighbors" (
+    pyOwn "Registry.crawl" (some "/var/proj/referencing/_core.py") &&
+    pyOwn "Registry.crawl" (some "/private/var/proj/referencing/_core.py") &&
+    !pyOwn "Registry.crawl" (some "/var/proj2/referencing/_core.py") &&
+    !pyOwn "Registry.crawl" (some "/var/proj/.venv/lib/python3.15/site-packages/referencing/_core.py") &&
+    !pyOwn "Registry.crawl" (some "/other/referencing/_core.py"))
+  check "defaultSymbolIsOwned filters CPython/Homebrew/venv/frozen/attrs while keeping user Py*, Python dunders, and repo lib/python" (
+    defaultSymbolIsOwned "Registry.crawl" (some "/work/proj/referencing/_core.py") &&
+    defaultSymbolIsOwned "Pyramid.build" (some "/work/proj/app.py") &&
+    defaultSymbolIsOwned "PyAst::parse" (some "/work/proj/src/lib.rs") &&
+    defaultSymbolIsOwned "__call__" (some "/work/proj/referencing/_core.py") &&
+    defaultSymbolIsOwned "work" (some "/work/proj/lib/python/core.py") &&
+    !defaultSymbolIsOwned "_PyEval_EvalFrameDefault" none &&
+    !defaultSymbolIsOwned "PyObject_Vectorcall" none &&
+    !defaultSymbolIsOwned "<native>" none &&
+    !defaultSymbolIsOwned "<GC>" none &&
+    !defaultSymbolIsOwned "evolve" (some "/work/proj/.venv/lib/python3.15/site-packages/attr/_make.py") &&
+    !defaultSymbolIsOwned "urljoin" (some "/opt/homebrew/Cellar/python@3.15/lib/python3.15/urllib/parse.py") &&
+    !defaultSymbolIsOwned "__init__" (some "<attrs generated init referencing._core.Resource>") &&
+    !defaultSymbolIsOwned "_find_and_load" (some "<frozen importlib._bootstrap>"))
+
+  -- mergeProfileIRs & scaleProfileIR edge cases (empty, <root>, file/line, div=0/1)
+  let mA := importFoldedStacks "main;app::a 40\nmain;app::b 10\n" 1000000 defaultSymbolIsOwned
+  let mB := importFoldedStacks "main;app::a 60\nmain;app::c 10\n" 1000000 defaultSymbolIsOwned
+  let mRoot := importFoldedStacks "; 5\n" 1000000 defaultSymbolIsOwned
+  let merged := mergeProfileIRs #[mA, mB, mRoot]
+  let scaled := scaleProfileIR merged 2
+  check "mergeProfileIRs aggregates stacks & <root>, and scaleProfileIR handles div=0/1/2"
+    (totalSelfNs (mergeProfileIRs #[]).cctNodes == 0 &&
+     totalSelfNs merged.cctNodes == 125000000 && totalSelfNs scaled.cctNodes == 62500000 &&
+     scaleProfileIR merged 0 == merged && scaleProfileIR merged 1 == merged &&
+     (computeOwnedAttribution scaled).ownedCosts.size == 3)
+
+  -- isPythonCommand positive & negative checks
+  check "isPythonCommand matches Python interpreters and rejects python3.15-config or empty" (
+    isPythonCommand #["python"] && isPythonCommand #["python3"] && isPythonCommand #["python3t"] &&
+    isPythonCommand #[".venv/bin/python3.15t"] && isPythonCommand #["pypy3.12"] &&
+    !isPythonCommand #["python3.15-config"] && !isPythonCommand #["pytest"] && !isPythonCommand #[])
+
+  -- Live Python profiler capture (script, -c with __main__/flags, sys.exit(0), non-zero exit, multi-rep)
+  if let some pyBin ← findInPath "python3" then
+    IO.FS.withTempDir fun tmpDir => do
+      let tmpAbs ← IO.FS.realPath tmpDir
+      let pyScript := (tmpAbs / "py_hot.py").toString
+      IO.FS.writeFile ⟨pyScript⟩
+        "import sys\ndef burn(n):\n    return sum(i * i for i in range(n))\ndef main():\n    total = 0\n    for _ in range(120): total += burn(10000)\n    print(total)\n    sys.exit(0)\nmain()\n"
+      match ← captureLiveProfileMulti #[pyBin, "-O", "--check-hash-based-pycs", "always", pyScript]
+          (makeOwnershipFn ["py_hot.py"] [tmpAbs.toString]) .python 2 30000 with
+      | .captured .python pyIr _ _ =>
+        let pyAttr := computeOwnedAttribution pyIr
+        let sawBurn := pyIr.symbols.any fun s => s.name == "burn" && s.isOwned
+        check "captureLiveProfileMulti .python captures script with flags, sys.exit(0), file:line, and ownership"
+          (pyAttr.totalCost > 0 && sawBurn)
+      | .captured other _ _ _ => throw <| IO.userError s!"expected .python backend, got {other.asStr}"
+      | .unavailable r => throw <| IO.userError s!"python capture unavailable: {r}"
+      | .failed e => throw <| IO.userError s!"python capture failed: {e}"
+      -- -c mode preserves sys.modules['__main__'] and honors -P
+      match ← captureLiveProfile #[pyBin, "-P", "-c", "import sys, typing\nclass C:\n    x: int\nassert typing.get_type_hints(C)['x'] is int\nassert sum(i*i for i in range(40000)) > 0\n"] defaultSymbolIsOwned .python 30000 with
+      | .captured .python _ _ _ => check "captureLiveProfile .python -P -c preserves __main__ module" true
+      | .captured other _ _ _ => throw <| IO.userError s!"expected .python, got {other.asStr}"
+      | .unavailable r => throw <| IO.userError s!"python -c unavailable: {r}"
+      | .failed e => throw <| IO.userError s!"python -c failed: {e}"
+      -- Non-zero target exit fails hard under .python
+      match ← captureLiveProfile #[pyBin, "-c", "import sys; sys.exit(2)"] defaultSymbolIsOwned .python 30000 with
+      | .failed _ => check "captureLiveProfile .python fails cleanly on non-zero target exit" true
+      | _ => throw <| IO.userError "expected failure on sys.exit(2)"
   check "captureLiveProfile handles .none and empty command cleanly" (
     (match ← captureLiveProfile #["/bin/echo", "x"] defaultSymbolIsOwned .none with | .unavailable _ => true | _ => false) &&
     (match ← captureLiveProfile #[] defaultSymbolIsOwned .auto with | .failed _ => true | _ => false))
@@ -651,6 +733,39 @@ private def testGit : IO Unit := do
       check "read-only wtRoot/.lake unlinks .lake/packages symlink safely without touching caller cache"
         (stillIntact && (← countWorktrees) == 1)
     | .error e => throw <| IO.userError s!"read-only .lake cleanup failed: {e}"
+
+    -- 5b. Python .venv symlink sharing + safe unlinking + pythonWorktreeEnv (src layout vs src/__init__.py)
+    IO.FS.writeFile ⟨s!"{repoDir}/pyproject.toml"⟩ "[project]\nname = \"demo\"\n"
+    IO.FS.writeFile ⟨s!"{repoDir}/uv.lock"⟩ "version = 1\n"
+    IO.FS.createDirAll ⟨s!"{repoDir}/src"⟩
+    IO.FS.writeFile ⟨s!"{repoDir}/src/mod.py"⟩ "X = 1\n"
+    let _ ← runGit #["add", "pyproject.toml", "uv.lock", "src/mod.py"]
+    let _ ← runGit #["commit", "-m", "add pyproject"]
+    IO.FS.createDirAll ⟨s!"{repoDir}/.venv/bin"⟩
+    IO.FS.writeFile ⟨s!"{repoDir}/.venv/bin/marker"⟩ "venv_ok\n"
+    match ← withGitRefPair "HEAD" "WORKTREE" repoDir fun pair => do
+      let m ← IO.FS.readFile ⟨s!"{pair.baseRoot}/.venv/bin/marker"⟩
+      let envSrc ← pythonWorktreeEnv pair.baseRoot pair.baseCwd
+      let hasSrcFirst := envSrc.any fun (k, v) =>
+        k == "PYTHONPATH" && v.startsWith s!"{pair.baseRoot}/src:{pair.baseRoot}"
+      IO.FS.writeFile ⟨s!"{pair.baseRoot}/src/__init__.py"⟩ ""
+      let envPkg ← pythonWorktreeEnv pair.baseRoot pair.baseCwd
+      let skipsSrcPkg := envPkg.any fun (k, v) =>
+        k == "PYTHONPATH" && v.startsWith pair.baseRoot && !v.startsWith s!"{pair.baseRoot}/src:"
+      return .ok (m == "venv_ok\n" && hasSrcFirst && skipsSrcPkg)
+    with
+    | .ok ok =>
+      let stillIntact := (← IO.FS.readFile ⟨s!"{repoDir}/.venv/bin/marker"⟩) == "venv_ok\n"
+      check "withGitRefPair symlinks matching .venv, respects PEP-517 src/ vs src/__init__.py, and preserves caller .venv"
+        (ok && stillIntact && (← countWorktrees) == 1)
+    | .error e => throw <| IO.userError s!".venv cache test failed: {e}"
+    IO.FS.writeFile ⟨s!"{repoDir}/uv.lock"⟩ "version = 2\n"
+    match ← withGitRefPair "HEAD" "WORKTREE" repoDir fun pair => do
+      return .ok (!(← System.FilePath.pathExists ⟨s!"{pair.baseRoot}/.venv"⟩))
+    with
+    | .ok ok => check "withGitRefPair skips .venv symlink when uv.lock differs" (ok && (← countWorktrees) == 1)
+    | .error e => throw <| IO.userError s!".venv uv.lock mismatch test failed: {e}"
+    let _ ← runGit #["checkout", "--", "uv.lock"]
 
     -- 6. Invalid / flag-like / blob refs and missing subdir in HEAD
     let badRef ← withGitRefPair "no_such_ref_999" "WORKTREE" repoDir (fun _ => pure (.ok ()))

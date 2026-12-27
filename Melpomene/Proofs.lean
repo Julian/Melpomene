@@ -984,6 +984,64 @@ theorem mckenney_sum_conservation (pairs : List (Nat × Nat)) :
         ih, listFoldl_nat_shift Prod.fst tl ca, listFoldl_nat_shift Prod.snd tl cb]
     unfold mckenneyDelta; push_cast; grind
 
+theorem scaleProfileIR_le_one (ir : ProfileIR) (div : Nat) (h : div ≤ 1) :
+    scaleProfileIR ir div = ir := by
+  simp [scaleProfileIR, h]
+
+/-- Scaling a `div`-run merged profile back to per-run nanoseconds never inflates total cost. -/
+theorem scaleProfileIR_total_mul_le (ir : ProfileIR) (div : Nat) :
+    totalSelfNs (scaleProfileIR ir div).cctNodes * div ≤ totalSelfNs ir.cctNodes := by
+  unfold scaleProfileIR
+  by_cases hLe : div ≤ 1
+  · simp only [hLe, ↓reduceIte]
+    have hCases : div = 0 ∨ div = 1 := by omega
+    rcases hCases with rfl | rfl <;> simp
+  · simp only [hLe, ↓reduceIte]
+    unfold totalSelfNs
+    rw [← Array.foldl_toList, ← Array.foldl_toList, Array.toList_map]
+    suffices ∀ (l : List CctNode),
+        (l.map fun nd => { nd with selfNs := nd.selfNs / div }).foldl (fun a nd => a + nd.selfNs) 0 * div ≤
+        l.foldl (fun a nd => a + nd.selfNs) 0 from this ir.cctNodes.toList
+    intro l; induction l with
+    | nil => simp
+    | cons hd tl ih =>
+      simp only [List.map_cons, List.foldl_cons, Nat.zero_add]
+      rw [listFoldl_nat_shift CctNode.selfNs _ (hd.selfNs / div), listFoldl_nat_shift CctNode.selfNs tl hd.selfNs, Nat.add_mul]
+      have hHead : hd.selfNs / div * div ≤ hd.selfNs := Nat.div_mul_le_self hd.selfNs div
+      exact Nat.add_le_add hHead ih
+
+/-- Truncation loss from `scaleProfileIR ir div` is strictly bounded by `div` per CCT node. -/
+theorem scaleProfileIR_total_le_upper (ir : ProfileIR) (div : Nat) (hDiv : 0 < div) :
+    totalSelfNs ir.cctNodes ≤ (totalSelfNs (scaleProfileIR ir div).cctNodes + ir.cctNodes.size) * div := by
+  unfold scaleProfileIR
+  by_cases hLe : div ≤ 1
+  · have h1 : div = 1 := by omega
+    subst h1; simp [Nat.le_add_right]
+  · simp only [hLe, ↓reduceIte]
+    unfold totalSelfNs
+    rw [← Array.foldl_toList, ← Array.foldl_toList, Array.toList_map]
+    suffices ∀ (l : List CctNode),
+        l.foldl (fun a nd => a + nd.selfNs) 0 ≤
+        ((l.map fun nd => { nd with selfNs := nd.selfNs / div }).foldl (fun a nd => a + nd.selfNs) 0 + l.length) * div
+      from by simpa using this ir.cctNodes.toList
+    intro l; induction l with
+    | nil => simp
+    | cons hd tl ih =>
+      simp only [List.map_cons, List.foldl_cons, Nat.zero_add, List.length_cons]
+      rw [listFoldl_nat_shift CctNode.selfNs _ (hd.selfNs / div), listFoldl_nat_shift CctNode.selfNs tl hd.selfNs]
+      have hMod : hd.selfNs % div < div := Nat.mod_lt hd.selfNs hDiv
+      have hDivMod : hd.selfNs / div * div + hd.selfNs % div = hd.selfNs := by
+        rw [Nat.mul_comm]; exact Nat.div_add_mod hd.selfNs div
+      have hHead : hd.selfNs ≤ (hd.selfNs / div + 1) * div := by
+        rw [Nat.add_mul, Nat.one_mul]; omega
+      let s := (tl.map fun nd => { nd with selfNs := nd.selfNs / div }).foldl (fun a nd => a + nd.selfNs) 0
+      have hCombine : (hd.selfNs / div + 1) * div + (s + tl.length) * div =
+          (hd.selfNs / div + s + (tl.length + 1)) * div := by
+        rw [← Nat.add_mul]; congr 1; omega
+      change hd.selfNs + tl.foldl (fun a nd => a + nd.selfNs) 0 ≤ (hd.selfNs / div + s + (tl.length + 1)) * div
+      rw [← hCombine]
+      exact Nat.add_le_add hHead ih
+
 /-! ### 3. Unconditional Scaling Classifier Additive-Offset Invariance (`T(N) + c₀`) -/
 
 private theorem centerRat_shift_invariant (xs : List Rat) (c : Rat) :
@@ -1061,6 +1119,9 @@ run_cmd do
     ``amdahl_speedup_upper_bound,
     ``wallTime_amdahl_le_onCpu_amdahl,
     ``mckenney_sum_conservation,
+    ``scaleProfileIR_le_one,
+    ``scaleProfileIR_total_mul_le,
+    ``scaleProfileIR_total_le_upper,
     ``classifyScaling_offset_invariant
   ]
   let env ← getEnv

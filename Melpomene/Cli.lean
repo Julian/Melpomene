@@ -56,12 +56,13 @@ instance : ParseableType OutputFormat where
     | _      => none
 
 instance : ParseableType ProfilerOpt where
-  name := "auto|samply|perf|xctrace|none"
+  name := "auto|samply|perf|xctrace|python|none"
   parse?
     | "auto"    => some .auto
     | "samply"  => some .samply
     | "perf"    => some .perf
     | "xctrace" => some .xctrace
+    | "python"  => some .python
     | "none"    => some .none
     | _         => Option.none
 
@@ -262,6 +263,19 @@ private def runDoctor (p : Parsed) : IO UInt32 := do
     IO.println s!"  Compute noise floor: median {fmtMs med}, IQR {fmtFixed2 iqrBps}%"
   return 0
 
+private def chooseProfileReps (wallNs : Nat) (singleShot : Bool) (profilerOpt : ProfilerOpt)
+    (isPy : Bool) : Nat :=
+  if singleShot || wallNs == 0 || wallNs >= 400000000 then 1
+  else if profilerOpt == .python || (profilerOpt == .auto && isPy) then
+    min 5 (max 1 (800000000 / wallNs))
+  else if wallNs < 150000000 then 3
+  else if wallNs < 300000000 then 2
+  else 1
+
+private def resolveCwdReal? : IO (Option String) := do
+  try pure (some (← IO.FS.realPath (← IO.currentDir)).toString)
+  catch _ => pure none
+
 private def runDiagnose (p : Parsed) : IO UInt32 := do
   let cfg ← match ← loadCfgFor p with
     | .ok c    => pure c
@@ -310,7 +324,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         match resolveTemplateArgv b.command b.scales inputFlag? true with
         | .ok a    => pure a
         | .error e => IO.eprintln s!"error: {e}"; return 1
-  let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg)
+  let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg) (← resolveCwdReal?).toList
   if !hasValidExe cmdArgv && profilePath?.isNone then
     IO.eprintln s!"error: diagnose requires --cmd <command>, --profile <file>, or a [[benchmarks]] entry in {cfgLabelFor p}"
     return 1
@@ -370,10 +384,11 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     | .error e => IO.eprintln s!"error: {e}"; return 1
   | none =>
     if !cmdArgv.isEmpty && profilerOpt != .none then
-      match ← captureLiveProfile cmdArgv isOwned profilerOpt with
-      | .captured backend ir note? => prof? := some ir; profilerUsed := backend.asStr; profileNote? := note?
-      | .unavailable reason        => profileNote? := some reason
-      | .failed err                => IO.eprintln s!"error: {err}"; return 1
+      let profReps := chooseProfileReps bd.wallNs (repsFlag? == some 1) profilerOpt (isPythonCommand cmdArgv)
+      match ← captureLiveProfileMulti cmdArgv isOwned profilerOpt profReps with
+      | .captured backend ir note? _ => prof? := some ir; profilerUsed := backend.asStr; profileNote? := note?
+      | .unavailable reason          => profileNote? := some reason
+      | .failed err                  => IO.eprintln s!"error: {err}"; return 1
   let cpuTotal := bd.userNs + bd.sysNs
   let attr? := prof?.map fun ir =>
     let attr := computeOwnedAttribution ir
@@ -482,20 +497,39 @@ private def checkStdoutParity (resB resC : ExecResult) : Except String Unit :=
 
 /-- Run baseline and candidate in randomized order, short-circuiting on failure. -/
 private def runRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
-    (baseTag candTag : String) (phase : String := "") : IO (Except String (ExecResult × ExecResult)) := do
+    (baseTag candTag : String) (phase : String := "")
+    (envB : Array (String × String) := #[]) (envC : Array (String × String) := #[]) :
+    IO (Except String (ExecResult × ExecResult)) := do
   let flip := (← IO.rand 0 1) == 1
   if flip then
-    let c ← execTimed argvC cwdC
+    let c ← execTimed argvC cwdC 120000 envC
     if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
-    let b ← execTimed argvB cwdB
+    let b ← execTimed argvB cwdB 120000 envB
     if !b.succeeded then return .error s!"{baseTag} command failed{phase} {b.errSummary}"
     return .ok (b, c)
   else
-    let b ← execTimed argvB cwdB
+    let b ← execTimed argvB cwdB 120000 envB
     if !b.succeeded then return .error s!"{baseTag} command failed{phase} {b.errSummary}"
-    let c ← execTimed argvC cwdC
+    let c ← execTimed argvC cwdC 120000 envC
     if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
     return .ok (b, c)
+
+private def isVenvEntrypoint (argv : Array String) : Bool :=
+  match argv[0]? with
+  | some exe => exe.startsWith ".venv/bin/" || exe.contains "/.venv/bin/"
+  | none     => false
+
+private def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
+    (gitMeta? : Option (GitRefPair × Option String)) :
+    IO (Array (String × String) × Array (String × String)) := do
+  match gitMeta? with
+  | none => return (#[], #[])
+  | some (pair, _) =>
+    if cfg.language == "python" || isPythonCommand argvB || isPythonCommand argvC ||
+       isVenvEntrypoint argvB || isVenvEntrypoint argvC then
+      return (← pythonWorktreeEnv pair.baseRoot pair.baseCwd,
+              ← pythonWorktreeEnv pair.candRoot pair.candCwd)
+    return (#[], #[])
 
 private def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool) :
     IO (Except String Unit) := do
@@ -586,15 +620,16 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
   let mut baseMems : Array Nat := Array.mkEmpty uMax
   let mut candMems : Array Nat := Array.mkEmpty uMax
 
+  let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta?
   -- Discard one randomized warmup pair so both refs start with symmetric warm caches/Gatekeeper checks.
-  let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" with
+  let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC with
     | .ok pair => pure pair
     | .error e => return .error e
   if let .error reason := checkStdoutParity warmB warmC then
     return .ok (mkParityOutcome reason 0)
 
   for _ in [0:uMax] do
-    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag with
+    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag "" envB envC with
       | .ok pair => pure pair
       | .error e => return .error e
     if let .error reason := checkStdoutParity resB resC then
@@ -750,7 +785,17 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   let jsonMode := isJsonMode p
   let gitJsonFields := makeGitJsonFields gitMeta?
   let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta?
-  let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg)
+  let ownedPrefixes := parseOwnedPrefixes p cfg
+  let cwdReal? ← resolveCwdReal?
+  let baseRoots := match gitMeta? with
+    | some (pair, _) => [pair.baseCwd, pair.baseRoot]
+    | none           => cwdReal?.toList
+  let candRoots := match gitMeta? with
+    | some (pair, _) => [pair.candCwd, pair.candRoot]
+    | none           => cwdReal?.toList
+  let isOwnedB := makeOwnershipFn ownedPrefixes baseRoots
+  let isOwnedC := makeOwnershipFn ownedPrefixes candRoots
+  let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta?
 
   let emitParityMismatch (reason : String) : IO UInt32 := do
     if jsonMode then
@@ -761,7 +806,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
       IO.println s!"{headerPrefix} — Verdict: PARITY_MISMATCH ({reason})"
     return Verdict.parityMismatch.exitCode
 
-  let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" with
+  let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC with
     | .ok pair => pure pair
     | .error e => return .error e
   if let .error reason := checkStdoutParity warmB warmC then
@@ -772,7 +817,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   let mut baseMems : Array Nat := Array.mkEmpty reps
   let mut candMems : Array Nat := Array.mkEmpty reps
   for _ in [0:reps] do
-    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag with
+    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag "" envB envC with
       | .ok pair => pure pair
       | .error e => return .error e
     if let .error reason := checkStdoutParity resB resC then
@@ -795,20 +840,22 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   let mut profileNote? : Option String := none
   let mut diffs? : Option (Array McKenneyEntry × Int) := none
   if profilerOpt != .none then
-    match ← captureLiveProfile argvB isOwned profilerOpt 120000 cwdB with
+    let profReps := chooseProfileReps (max medBWall medCWall) (reps == 1) profilerOpt
+      (isPythonCommand argvB || isPythonCommand argvC)
+    match ← captureLiveProfileMulti argvB isOwnedB profilerOpt profReps 120000 cwdB envB with
     | .unavailable reason => profileNote? := some reason
     | .failed err         => return .error s!"{baseTag} profile capture failed: {err}"
-    | .captured pB irB nB =>
-      -- Lock candidate capture to the same backend `pB` so both profiles are directly comparable.
+    | .captured pB irB nB pyLock? =>
+      -- Lock candidate capture to the same backend `pB`, Python sub-backend `pyLock?`, and `profReps`.
       -- In `auto` mode, degrade candidate capture failures to a note rather than discarding timings.
-      match ← captureLiveProfile argvC isOwned pB 120000 cwdC with
+      match ← captureLiveProfileMulti argvC isOwnedC pB profReps 120000 cwdC envC pyLock? with
       | .unavailable reason => profileNote? := some s!"{candTag} profile unavailable: {reason}"
       | .failed err =>
         if profilerOpt == .auto then
           profileNote? := some s!"{candTag} profile capture skipped ({pB.asStr}): {err}"
         else
           return .error s!"{candTag} profile capture failed: {err}"
-      | .captured _ irC nC  =>
+      | .captured _ irC nC _ =>
         profilerUsed := pB.asStr
         let notes := [nB.map (s!"baseline: " ++ ·), nC.map (s!"candidate: " ++ ·)].filterMap id
         if !notes.isEmpty then profileNote? := some (String.intercalate "; " notes)
@@ -884,7 +931,7 @@ private def runDiffProfiles (p : Parsed) : IO UInt32 := do
     | .ok c    => pure c
     | .error e => IO.eprintln s!"error: {e}"; return 1
   let jsonMode := isJsonMode p
-  let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg)
+  let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg) (← resolveCwdReal?).toList
   let pA := (p.positionalArg! "profileA").as! String
   let pB := (p.positionalArg! "profileB").as! String
   let irA ← match ← loadProfileFile pA isOwned with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
@@ -984,7 +1031,7 @@ private def diagnoseCmd : Cmd := `[Cli|
     reps : Nat;              "Timing repetitions (default: warmup + 3; pass 1 for single-shot)."
     profile : String;        "Offline profile file (.folded, .json, .json.gz, or perf script)."
     syms : String;           "Explicit .syms.json sidecar for a Firefox Profiler JSON profile."
-    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, or none)."
+    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, or none)."
     "owned-prefix" : String; "Comma-separated symbol/file prefixes treated as owned code."
     format : OutputFormat;   "Output format (text or json)."
     json;                    "Shorthand for --format json."
@@ -1026,7 +1073,7 @@ private def probeCmd : Cmd := `[Cli|
     "cmd-base" : String;     "Explicit baseline command (bypasses git-ref mode)."
     "cmd-cand" : String;     "Explicit candidate command (bypasses git-ref mode)."
     reps : Nat;              "Paired timing repetitions after warmup (default: 3)."
-    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, or none)."
+    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, or none)."
     "owned-prefix" : String; "Comma-separated symbol/file prefixes treated as owned code."
     format : OutputFormat;   "Output format (text or json)."
     json;                    "Shorthand for --format json."

@@ -125,6 +125,63 @@ private def linkLakePackagesIfCompatible (liveProject wtProject : String) : IO (
   catch _ =>
     return none
 
+/-- Symlink `<wtProject>/.venv` to `<liveProject>/.venv` when at least one Python manifest exists
+    and all standard manifests/lockfiles match identically, so `.venv/bin/python` works offline
+    inside detached worktrees without reinstalling dependencies. -/
+private def linkPythonVenvIfCompatible (liveProject wtProject : String) : IO (Option String) := do
+  let repoVenv := System.FilePath.mk liveProject / ".venv"
+  let wtVenv := System.FilePath.mk wtProject / ".venv"
+  if !(← repoVenv.isDir) then return none
+  let repoVenvReal ← try IO.FS.realPath repoVenv catch _ => return none
+  let wtReal ← try IO.FS.realPath ⟨wtProject⟩ catch _ => return none
+  if repoVenvReal.toString == "/" || wtReal == repoVenvReal ||
+     wtReal.toString.startsWith (repoVenvReal.toString ++ "/") then
+    return none
+  if (← lstatType? wtVenv).isSome then return none
+  let manifests := [
+    "pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg",
+    "poetry.lock", "pdm.lock", "Pipfile.lock", ".python-version"
+  ]
+  let mut hasAnyManifest := false
+  for mf in manifests do
+    let a := System.FilePath.mk liveProject / mf
+    let b := System.FilePath.mk wtProject / mf
+    if ← a.pathExists then hasAnyManifest := true
+    if !(← optFilesEqual a b) then return none
+  if !hasAnyManifest then return none
+  try
+    let r ← execTimed #["ln", "-s", "--", repoVenvReal.toString, wtVenv.toString] "" 5000
+    if r.succeeded then
+      return some wtVenv.toString
+    if (← lstatType? wtVenv) == some .symlink then
+      try IO.FS.removeFile wtVenv catch _ => pure ()
+    return none
+  catch _ =>
+    return none
+
+/-- Build a `PYTHONPATH` override prepending `wtCwd` (and a PEP-517 `src/` directory without
+    `__init__.py` when present, plus `wtRoot` when nested) ahead of site-packages so editable
+    `.pth` files inside a shared `.venv` resolve imports from the target worktree. -/
+def pythonWorktreeEnv (wtRoot wtCwd : String) : IO (Array (String × String)) := do
+  let mut dirs : Array String := #[]
+  let addBase (d : String) (acc : Array String) : IO (Array String) := do
+    if d.isEmpty then return acc
+    let real ← try pure (← IO.FS.realPath ⟨d⟩).toString catch _ => pure d
+    let mut out := acc
+    let srcDir := System.FilePath.mk real / "src"
+    if (← srcDir.isDir) && !(← (srcDir / "__init__.py").pathExists) then
+      let s := srcDir.toString
+      if !out.contains s then out := out.push s
+    if !out.contains real then out := out.push real
+    return out
+  dirs ← addBase wtCwd dirs
+  if wtRoot != wtCwd then
+    dirs ← addBase wtRoot dirs
+  if dirs.isEmpty then return #[]
+  let existing := (← IO.getEnv "PYTHONPATH").getD ""
+  let parts := dirs.toList ++ (if existing.isEmpty then [] else [existing])
+  return #[("PYTHONPATH", String.intercalate ":" parts)]
+
 private def unlinkSymlinkSafe (wtRoot linkPath : String) : IO Bool := do
   let lp : System.FilePath := ⟨linkPath⟩
   -- Ensure parent dirs are owner-writable/traversable (non-recursively) before unlinking.
@@ -192,10 +249,14 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
               return .error s!"failed to create git worktree for '{sha.take 7}': {addRes.errSummary}"
             if let some linkPath ← linkLakePackagesIfCompatible repoRoot wtPath then
               createdLinksRef.modify (·.push (wtPath, linkPath))
+            if let some venvLink ← linkPythonVenvIfCompatible repoRoot wtPath then
+              createdLinksRef.modify (·.push (wtPath, venvLink))
             let wtSub := joinSubdir wtPath relPrefix
-            if wtSub != wtPath && (← (System.FilePath.mk wtSub).isDir) then
+            if wtSub != wtPath && (← lstatType? ⟨wtSub⟩) == some .dir then
               if let some subLink ← linkLakePackagesIfCompatible liveCwd wtSub then
                 createdLinksRef.modify (·.push (wtPath, subLink))
+              if let some subVenv ← linkPythonVenvIfCompatible liveCwd wtSub then
+                createdLinksRef.modify (·.push (wtPath, subVenv))
             return .ok wtPath
           let baseRoot ← match baseSha? with
             | none => pure repoRoot
