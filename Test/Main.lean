@@ -4,9 +4,10 @@ import Melpomene.Stats
 import Melpomene.Profile
 import Melpomene.Scaling
 import Melpomene.Git
+import Melpomene.Format
 import Melpomene.Cli
 
-open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git
+open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git Melpomene.Format
 
 private def check (label : String) (cond : Bool) : IO Unit := do
   if !cond then throw <| IO.userError s!"FAILED: {label}"
@@ -193,6 +194,22 @@ private def testExec : IO Unit := do
           rCpu.pCoreShareBps.isNone
       check "bare-metal macOS Apple Silicon RUSAGE_INFO_V6 populates instructions, cycles, IPC, and P-core share"
         (rCpu.succeeded && rCpu.instructions.isSome && rCpu.cycles.isSome && rCpu.ipcX100.isSome && pOk)
+
+  -- Formatting & P-core skew helper boundary checks (Melpomene.Format)
+  check "Format.fmtCountShort and pCoreSkewWarning? handle boundary values cleanly" (
+    fmtCountShort 0 == "0" && fmtCountShort 999 == "999" &&
+    fmtCountShort 1000 == "1.00K" && fmtCountShort 999999 == "999.99K" &&
+    fmtCountShort 1000000 == "1.00M" && fmtCountShort 1000000000 == "1.00B" &&
+    (pCoreSkewWarning? (some 9500) (some 9800)).isNone &&
+    (pCoreSkewWarning? (some 9000) (some 9499)).isNone &&
+    (pCoreSkewWarning? (some 9000) (some 9500)).isSome &&
+    (pCoreSkewWarning? (some 9500) (some 9000)).isSome &&
+    (pCoreSkewWarning? (some 8999) (some 9000)).isSome &&
+    (pCoreSkewWarning? (some 9000) (some 8999)).isSome &&
+    (pCoreSkewWarning? (some 5000) none).isSome &&
+    (pCoreSkewWarning? none (some 8999)).isSome &&
+    (pCoreSkewWarning? (some 9500) none).isNone &&
+    (pCoreSkewWarning? none none).isNone)
 
   -- isExecutable distinguishes executable files from non-executable files and directories
   IO.FS.withTempDir fun d => do
