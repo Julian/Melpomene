@@ -31,9 +31,14 @@ def ExecResult.succeeded (r : ExecResult) : Bool :=
   r.spawnErrno == 0 && !r.timedOut && r.exitCode == 0
 
 def ExecResult.errSummary (r : ExecResult) : String :=
-  let tail := r.stderr.trimAscii.toString
+  let out :=
+    let e := r.stderr.trimAscii.toString
+    if !e.isEmpty then e else r.stdout.trimAscii.toString
+  let clipped :=
+    if out.length <= 2000 then out
+    else "...\n" ++ (out.drop (out.length - 2000)).toString
   let metaStr := s!"exit={r.exitCode}, errno={r.spawnErrno}, timedOut={r.timedOut}"
-  if tail.isEmpty then s!"({metaStr})" else s!"({metaStr}): {tail}"
+  if clipped.isEmpty then s!"({metaStr})" else s!"({metaStr}): {clipped}"
 
 private def decodeWire (w : ExecWire) : ExecResult :=
   let gi (i : Nat) : Int := w.ints[i]?.getD 0
@@ -72,9 +77,8 @@ def execTimedToFile (argv : Array String) (outPath : String)
     }
   decodeWire <$> execRaw argv cwd outPath (clampTimeoutMs timeoutMs)
 
-/-- Split a command template into argv tokens (respecting quotes/escapes) and substitute `{input}`
-    within each token so spaces inside `input` never split into extra arguments. -/
-def expandArgv (template : String) (inputVal : String := "") : Array String := Id.run do
+/-- Split a command string into argv tokens, respecting single/double quotes and backslash escapes. -/
+def splitArgv (template : String) : Array String := Id.run do
   let mut tokens : Array String := #[]
   let mut cur : List Char := []
   let mut hasToken := false
@@ -101,7 +105,12 @@ def expandArgv (template : String) (inputVal : String := "") : Array String := I
       else
         cur := c :: cur; hasToken := true
   if hasToken then tokens := tokens.push (String.ofList cur.reverse)
-  return tokens.map (fun tok => tok.replace "{input}" inputVal)
+  return tokens
+
+/-- Split a command template into argv tokens and substitute `{input}` within each token so
+    spaces inside `inputVal` never split into extra arguments. -/
+def expandArgv (template : String) (inputVal : String := "") : Array String :=
+  (splitArgv template).map (fun tok => tok.replace "{input}" inputVal)
 
 def findInPath (cmd : String) : IO (Option String) := do
   let pathEnv := (← IO.getEnv "PATH").getD "/usr/local/bin:/usr/bin:/bin"

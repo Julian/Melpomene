@@ -5,12 +5,13 @@ import Melpomene.Config
 import Melpomene.Stats
 import Melpomene.Profile
 import Melpomene.Scaling
+import Melpomene.Git
 
 open _root_.Cli
 
 namespace Melpomene.Cli
 
-open Lean Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling
+open Lean Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git
 
 private def pad2 (n : Nat) : String := if n < 10 then s!"0{n}" else toString n
 
@@ -165,12 +166,12 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let cmd := match p.flag? "cmd" |>.map (·.as! String) with
     | some c => c
     | none   => if profilePath?.isNone then (cfg.benchmarks.head?.map (·.command)).getD "" else ""
-  let cmdArgv := expandArgv cmd
+  let cmdArgv := splitArgv cmd
   let ownedPrefixes := match p.flag? "owned-prefix" |>.map (·.as! String) with
     | some s => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | none   => cfg.ownedPrefixes
   let isOwned := makeOwnershipFn ownedPrefixes
-  if cmdArgv.isEmpty && profilePath?.isNone then
+  if (cmdArgv.isEmpty || cmdArgv[0]!.isEmpty) && profilePath?.isNone then
     IO.eprintln "error: diagnose requires --cmd <command>, --profile <file>, or a [[benchmarks]] entry in melpomene.toml"
     return 1
   let mut bd : WallTimeBreakdown := { wallNs := 0, userNs := 0, sysNs := 0, offCpuWaitNs := 0 }
@@ -241,23 +242,70 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         IO.println s!"    {fmtSymLoc ir.symbols[sid]? sid}: {pct / 100}.{pad2 (pct % 100)}% (wall {fmtCeil wallC}, on-CPU {fmtCeil onCpu})"
   return 0
 
-private def runCompare (p : Parsed) : IO UInt32 := do
-  let cfg ← match ← loadCfgFor p with
-    | .ok c    => pure c
-    | .error e => IO.eprintln s!"error: {e}"; return 1
+private def hasValidExe (argv : Array String) : Bool :=
+  !argv.isEmpty && !argv[0]!.isEmpty
+
+/-- Resolve `(config, projectAnchorDir, configLabel, buildAtRepoRoot)` for git-ref comparison:
+    - With `--config <p>`: anchor to `<p>`'s parent dir when inside a git repo, else CWD.
+    - Without `--config`: prefer `./melpomene.toml`; if absent inside a git repo, fall back to
+      `<repoRoot>/melpomene.toml` anchored to `repoRoot`, or detect language/build at `repoRoot`
+      while keeping command execution in CWD (`buildAtRepoRoot = true`). -/
+private def loadCompareConfig (cfgOpt : Option String) : IO (Except String (Config × String × String × Bool)) := do
+  match cfgOpt with
+  | some p =>
+    let parentDir := (System.FilePath.mk p).parent.map (·.toString) |>.getD "."
+    let anchorDir ← match ← resolveRepo parentDir with
+      | .ok _    => pure parentDir
+      | .error _ => pure "."
+    match ← loadConfig (some p) anchorDir with
+    | .ok cfg  => return .ok (cfg, anchorDir, p, false)
+    | .error e => return .error e
+  | none =>
+    if ← System.FilePath.pathExists ⟨"melpomene.toml"⟩ then
+      match ← loadConfig none "." with
+      | .ok cfg  => return .ok (cfg, ".", "melpomene.toml", false)
+      | .error e => return .error e
+    match ← resolveRepo "." with
+    | .ok (repoRoot, _) =>
+      let rootCfg := System.FilePath.mk repoRoot / "melpomene.toml"
+      if ← rootCfg.pathExists then
+        match ← loadConfig (some rootCfg.toString) repoRoot with
+        | .ok cfg  => return .ok (cfg, repoRoot, rootCfg.toString, false)
+        | .error e => return .error e
+      match ← loadConfig none "." with
+      | .error e => return .error e
+      | .ok localCfg =>
+        if localCfg.language != "unknown" then return .ok (localCfg, ".", "melpomene.toml", false)
+        else
+          match ← loadConfig none repoRoot with
+          | .ok rootDefaults => return .ok (rootDefaults, ".", "melpomene.toml", true)
+          | .error e         => return .error e
+    | .error _ =>
+      match ← loadConfig none "." with
+      | .ok cfg  => return .ok (cfg, ".", "melpomene.toml", false)
+      | .error e => return .error e
+
+private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
+    (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
+    (gitMeta? : Option (GitRefPair × Option String)) : IO UInt32 := do
   let jsonMode := isJsonMode p
-  let cmdB := (p.flag? "cmd-base" |>.map (·.as! String)).getD ""
-  let cmdC := (p.flag? "cmd-cand" |>.map (·.as! String)).getD ""
-  let argvB := expandArgv cmdB
-  let argvC := expandArgv cmdC
-  if argvB.isEmpty || argvC.isEmpty then
-    IO.eprintln "error: compare requires --cmd-base <cmd> and --cmd-cand <cmd>"
-    return 1
-  let blocks := (p.flag? "blocks" |>.map (·.as! Nat)).getD cfg.blocks
-  let uMax := max 4 blocks
-  let minWin := (p.flag? "min-win-blocks" |>.map (·.as! Nat)).getD (min uMax 32)
   let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
   let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.layoutFloorBps
+
+  let gitJsonFields : List (String × Json) := match gitMeta? with
+    | none => []
+    | some (pair, benchId?) =>
+      [("base_ref", Json.str pair.baseRef), ("cand_ref", Json.str pair.candRef)] ++
+      (match pair.baseSha? with | some s => [("base_sha", Json.str s)] | none => []) ++
+      (match pair.candSha? with | some s => [("cand_sha", Json.str s)] | none => []) ++
+      (match benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
+  let headerPrefix : String := match gitMeta? with
+    | none => "Compare"
+    | some (pair, benchId?) =>
+      let bTag := match benchId? with | some b => s!" [{b}]" | none => ""
+      s!"Compare {pair.baseLabel} vs {pair.candLabel}{bTag}"
+  let baseTag := match gitMeta? with | some (pair, _) => s!"baseline ({pair.baseLabel})" | none => "baseline"
+  let candTag := match gitMeta? with | some (pair, _) => s!"candidate ({pair.candLabel})" | none => "candidate"
 
   let plans := (buildLookPlan uMax minWin).toArray
   let mut lookIdx : Nat := 0
@@ -274,22 +322,25 @@ private def runCompare (p : Parsed) : IO UInt32 := do
   for _ in [0:uMax] do
     let flip := (← IO.rand 0 1) == 1
     let (resB, resC) ←
-      if flip then do let c ← execTimed argvC; let b ← execTimed argvB; pure (b, c)
-      else do let b ← execTimed argvB; let c ← execTimed argvC; pure (b, c)
+      if flip then do let c ← execTimed argvC cwdC; let b ← execTimed argvB cwdB; pure (b, c)
+      else do let b ← execTimed argvB cwdB; let c ← execTimed argvC cwdC; pure (b, c)
     if !resB.succeeded then
-      IO.eprintln s!"error: baseline command failed {resB.errSummary}"
+      IO.eprintln s!"error: {baseTag} command failed {resB.errSummary}"
       return 1
     if !resC.succeeded then
-      IO.eprintln s!"error: candidate command failed {resC.errSummary}"
+      IO.eprintln s!"error: {candTag} command failed {resC.errSummary}"
       return 1
     if resB.stdoutTruncated || resC.stdoutTruncated || resB.stdoutBytes != resC.stdoutBytes then
       let reason :=
         if resB.stdoutTruncated || resC.stdoutTruncated then "stdout truncated (>4 MiB)"
         else "stdout differs between baseline and candidate"
       if jsonMode then
-        IO.println <| (Json.mkObj [("command", "compare"), ("verdict", Verdict.parityMismatch.name), ("reason", reason)]).pretty
+        let fields := [("command", Json.str "compare"), ("verdict", Json.str Verdict.parityMismatch.name),
+                       ("blocks_used", toJson (baseNs.length + 1)),
+                       ("reason", Json.str reason)] ++ gitJsonFields
+        IO.println <| (Json.mkObj fields).pretty
       else
-        IO.println s!"Compare — Verdict: PARITY_MISMATCH ({reason})"
+        IO.println s!"{headerPrefix} — Verdict: PARITY_MISMATCH ({reason})"
       return Verdict.parityMismatch.exitCode
     baseNs := baseNs ++ [resB.wallNs]
     candNs := candNs ++ [resC.wallNs]
@@ -335,15 +386,120 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       ("drift_blocked", dec0.driftBlocked),
       ("base_peak_mem_bytes", medBMem), ("cand_peak_mem_bytes", medCMem), ("mem_delta_bps", memDeltaBps)
     ]
-    let fields := match reasonOpt with
-      | some r => baseFields ++ [("reason", Json.str r)]
-      | none   => baseFields
+    let fields := baseFields ++ gitJsonFields ++
+      (match reasonOpt with | some r => [("reason", Json.str r)] | none => [])
     IO.println <| (Json.mkObj fields).pretty
   else
     let vLabel := match reasonOpt with | some r => s!"{verdict.name} ({r})" | none => verdict.name
-    IO.println s!"Compare ({dec0.blocksUsed} blocks, {dec0.looksEvaluated} looks) — Verdict: {vLabel}"
+    IO.println s!"{headerPrefix} ({dec0.blocksUsed} blocks, {dec0.looksEvaluated} looks) — Verdict: {vLabel}"
     IO.println s!"  Speedup: {fmtBps dec0.speedupBps} | Peak RSS: {medBMem / 1024} KiB -> {medCMem / 1024} KiB ({fmtBps memDeltaBps})"
   return verdict.exitCode
+
+private def runCompare (p : Parsed) : IO UInt32 := do
+  let cmdB? := p.flag? "cmd-base" |>.map (·.as! String)
+  let cmdC? := p.flag? "cmd-cand" |>.map (·.as! String)
+  let hasGitFlags :=
+    p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "bench" ||
+    p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build"
+  if cmdB?.isSome || cmdC?.isSome then
+    let cfg ← match ← loadCfgFor p with
+      | .ok c    => pure c
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+    let blocks := (p.flag? "blocks" |>.map (·.as! Nat)).getD cfg.blocks
+    let uMax := max 4 blocks
+    let minWin := (p.flag? "min-win-blocks" |>.map (·.as! Nat)).getD (min uMax 32)
+    if minWin > uMax then
+      IO.eprintln s!"error: --min-win-blocks ({minWin}) cannot exceed --blocks ({uMax})"
+      return 1
+    if hasGitFlags then
+      IO.eprintln "error: --cmd-base/--cmd-cand cannot be combined with git-ref flags (--base, --cand, --bench, --cmd, --input, --no-build)"
+      return 1
+    let (some cmdB, some cmdC) := (cmdB?, cmdC?)
+      | do IO.eprintln "error: --cmd-base and --cmd-cand must be provided together"; return 1
+    let argvB := splitArgv cmdB
+    let argvC := splitArgv cmdC
+    if !hasValidExe argvB || !hasValidExe argvC then
+      IO.eprintln "error: --cmd-base and --cmd-cand must be non-empty commands"
+      return 1
+    return ← runPairedCompare cfg p uMax minWin argvB "" argvC "" none
+
+  let (cfg, anchorDir, cfgLabel, buildAtRoot) ← match ← loadCompareConfig (p.flag? "config" |>.map (·.as! String)) with
+    | .ok x    => pure x
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+  let blocks := (p.flag? "blocks" |>.map (·.as! Nat)).getD cfg.blocks
+  let uMax := max 4 blocks
+  let minWin := (p.flag? "min-win-blocks" |>.map (·.as! Nat)).getD (min uMax 32)
+  if minWin > uMax then
+    IO.eprintln s!"error: --min-win-blocks ({minWin}) cannot exceed --blocks ({uMax})"
+    return 1
+  if p.hasFlag "bench" && p.hasFlag "cmd" then
+    IO.eprintln "error: --bench and --cmd cannot be combined"
+    return 1
+  let (benchId?, cmdTemplate, scales) ←
+    match p.flag? "cmd" |>.map (·.as! String) with
+    | some c => pure (none, c, ([] : List String))
+    | none =>
+      match p.flag? "bench" |>.map (·.as! String) with
+      | some bid =>
+        match cfg.benchmarks.find? (·.id == bid) with
+        | some b => pure (some b.id, b.command, b.scales)
+        | none =>
+          let avail := String.intercalate ", " (cfg.benchmarks.map (·.id))
+          IO.eprintln s!"error: benchmark '{bid}' not found in {cfgLabel} (available: {if avail.isEmpty then "none" else avail})"
+          return 1
+      | none =>
+        match cfg.benchmarks.head? with
+        | some b => pure (some b.id, b.command, b.scales)
+        | none =>
+          IO.eprintln "error: compare requires --cmd-base/--cmd-cand, --cmd <cmd>, or a [[benchmarks]] entry in melpomene.toml"
+          return 1
+  let rawTokens := splitArgv cmdTemplate
+  let hasPlaceholder := rawTokens.any (·.contains "{input}")
+  let inputFlag? := p.flag? "input" |>.map (·.as! String)
+  let benchArgv ←
+    if hasPlaceholder then
+      match inputFlag?.orElse (fun _ => scales.getLast?) with
+      | some v => pure (rawTokens.map (·.replace "{input}" v))
+      | none =>
+        IO.eprintln "error: benchmark command contains '{input}' but neither --input nor scales is set"
+        return 1
+    else
+      if inputFlag?.isSome then
+        IO.eprintln "error: --input was specified but benchmark command does not contain '{input}'"
+        return 1
+      pure rawTokens
+  if !hasValidExe benchArgv then
+    IO.eprintln "error: benchmark command is empty"
+    return 1
+
+  let baseRef := (p.flag? "base" |>.map (·.as! String)).getD "HEAD"
+  let candRef := (p.flag? "cand" |>.map (·.as! String)).getD worktreeRef
+  let buildArgv? ←
+    if p.hasFlag "no-build" then pure none
+    else match cfg.buildCmd with
+      | none => pure none
+      | some bCmd =>
+        let bArgv := splitArgv bCmd
+        if !hasValidExe bArgv then
+          IO.eprintln s!"error: invalid empty build_cmd '{bCmd}'"
+          return 1
+        pure (some bArgv)
+  match ← withGitRefPair baseRef candRef anchorDir fun pair => do
+    if let some bArgv := buildArgv? then
+      let baseBuildCwd := if buildAtRoot then pair.baseRoot else pair.baseCwd
+      let candBuildCwd := if buildAtRoot then pair.candRoot else pair.candCwd
+      let bRes ← execTimed bArgv baseBuildCwd 300000
+      if !bRes.succeeded then
+        return .error s!"baseline ({pair.baseLabel}) build failed {bRes.errSummary}"
+      if candBuildCwd != baseBuildCwd then
+        let cRes ← execTimed bArgv candBuildCwd 300000
+        if !cRes.succeeded then
+          return .error s!"candidate ({pair.candLabel}) build failed {cRes.errSummary}"
+    let rc ← runPairedCompare cfg p uMax minWin benchArgv pair.baseCwd benchArgv pair.candCwd (some (pair, benchId?))
+    return .ok rc
+  with
+  | .ok rc   => return rc
+  | .error e => IO.eprintln s!"error: {e}"; return 1
 
 private def runDiffProfiles (p : Parsed) : IO UInt32 := do
   let cfg ← match ← loadCfgFor p with
@@ -431,10 +587,16 @@ private def diagnoseCmd : Cmd := `[Cli|
 
 private def compareCmd : Cmd := `[Cli|
   compare VIA runCompare;
-  "Run group-sequential paired benchmark comparison with exact-Rat statistical guards."
+  "Compare baseline vs candidate (defaults to git HEAD vs WORKTREE via melpomene.toml, or explicit --cmd-base/--cmd-cand)."
   FLAGS:
-    "cmd-base" : String;         "Baseline command."
-    "cmd-cand" : String;         "Candidate command."
+    base : String;               "Baseline git ref (default: HEAD; use WORKTREE for live tree)."
+    cand : String;               "Candidate git ref (default: WORKTREE)."
+    bench : String;              "Benchmark id from melpomene.toml (default: first entry)."
+    cmd : String;                "Benchmark command to run in both git refs (overrides melpomene.toml)."
+    input : String;              "Value to substitute for {input} in benchmark command."
+    "no-build";                  "Skip build_cmd in git-ref comparison mode."
+    "cmd-base" : String;         "Explicit baseline command (bypasses git-ref mode)."
+    "cmd-cand" : String;         "Explicit candidate command (bypasses git-ref mode)."
     blocks : Nat;                "Maximum number of paired blocks."
     "min-win-blocks" : Nat;      "Minimum blocks before certifying a win."
     rope : PercentBps;           "Region of practical equivalence (percent, e.g. 1.0)."

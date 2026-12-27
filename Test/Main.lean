@@ -3,8 +3,9 @@ import Melpomene.Config
 import Melpomene.Stats
 import Melpomene.Profile
 import Melpomene.Scaling
+import Melpomene.Git
 
-open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling
+open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git
 
 private def check (label : String) (cond : Bool) : IO Unit := do
   if !cond then throw <| IO.userError s!"FAILED: {label}"
@@ -14,9 +15,15 @@ private def testExec : IO Unit := do
   let r ← execTimed #["/bin/echo", "hello"]
   check "exec basic echo" (r.exitCode == 0 && !r.timedOut && r.wallNs > 0 && r.stdout.trimAscii.toString == "hello")
 
-  -- Token-safe {input} expansion
+  -- Token-safe splitArgv & {input} expansion
+  let rawToks := splitArgv "./bin --lit '{input}' --ok"
+  check "splitArgv preserves literal {input} without stripping" (rawToks == #["./bin", "--lit", "{input}", "--ok"])
   let argv := expandArgv "./bin --file {input} --ok" "path with spaces.json"
   check "expandArgv preserves spaces in {input}" (argv == #["./bin", "--file", "path with spaces.json", "--ok"])
+
+  -- errSummary falls back to stdout when stderr is empty (e.g. lake build errors)
+  let rStdoutFail ← execTimed #["/bin/sh", "-c", "echo build_err_on_stdout; exit 1"]
+  check "errSummary falls back to stdout when stderr is empty" (rStdoutFail.errSummary.contains "build_err_on_stdout")
 
   -- Lossy UTF-8 decoding + exact binary stdoutBytes preservation
   let rBin ← execTimed #["/usr/bin/printf", "ok\\000\\377end"]
@@ -79,6 +86,23 @@ private def testConfig : IO Unit := do
   match ← parseTomlString "invalid = [1, 2" with
   | .error _ => check "Lake.Toml rejects invalid TOML" true
   | .ok _    => throw <| IO.userError "expected TOML parse error"
+  match ← parseTomlString "build_cmd = \"\"\n" "melpomene.toml" 300 "c" (some "make") with
+  | .ok cfg => check "empty build_cmd disables auto-detected build" (cfg.buildCmd == none)
+  | .error e => throw <| IO.userError s!"empty build_cmd parse failed: {e}"
+  match ← parseTomlString "build_cmd = false\n" "melpomene.toml" 300 "c" (some "make") with
+  | .ok cfg => check "build_cmd = false disables auto-detected build" (cfg.buildCmd == none)
+  | .error e => throw <| IO.userError s!"false build_cmd parse failed: {e}"
+  match ← parseTomlString "build_cmd = 123\n" "melpomene.toml" 300 "c" (some "make") with
+  | .error _ => check "non-string/non-false build_cmd returns parse error" true
+  | .ok _    => throw <| IO.userError "expected build_cmd type error"
+  let intScales := "[[benchmarks]]\nid = \"m\"\ncommand = \"./run {input}\"\nscales = [100, 200, 400]\n"
+  match ← parseTomlString intScales with
+  | .ok cfg => check "TOML integer scales accepted in [[benchmarks]]"
+                 (cfg.benchmarks.head?.map (·.scales) == some ["100", "200", "400"])
+  | .error e => throw <| IO.userError s!"integer scales failed: {e}"
+  match ← parseTomlString "[[benchmarks]]\nid = \"bad\"\ncmd = \"./run\"\n" with
+  | .error _ => check "malformed [[benchmarks]] entry missing command returns error" true
+  | .ok _    => throw <| IO.userError "expected missing command error"
 
 /-- Exact closed-form upper-tail CDF for Student-t with `df = 3`:
     `P(T_3 >= t) = 0.5 - ((t/√3)/(1 + t²/3) + atan(t/√3)) / π`. -/
@@ -318,10 +342,113 @@ private def testScaling : IO Unit := do
   check "quadratic + constant offset detected" (
     match (classifyScaling quad).cls with | .superlinear _ | .mixedQuadratic _ => true | _ => false)
 
+private def testGit : IO Unit := do
+  -- Non-git directory returns clean error
+  IO.FS.withTempDir fun nonGitDir => do
+    match ← withGitRefPair "HEAD" "WORKTREE" nonGitDir.toString (fun _ => pure (.ok ())) with
+    | .error _ => check "withGitRefPair rejects non-git directory cleanly" true
+    | .ok _    => throw <| IO.userError "expected non-git error"
+
+  -- Full git repo lifecycle (including spaces in path, signing/hooks disabled for portability)
+  IO.FS.withTempDir fun rawDir => do
+    let repoBase := (← IO.FS.realPath rawDir) / "repo with spaces"
+    IO.FS.createDirAll repoBase
+    let repoDir := repoBase.toString
+    let runGit (args : Array String) : IO String := do
+      let r ← execTimed (#["git"] ++ args) repoDir 15000
+      if !r.succeeded then throw <| IO.userError s!"git {args} failed: {r.errSummary}"
+      return r.stdout.trimAscii.toString
+    let countWorktrees : IO Nat := do
+      let out ← runGit #["worktree", "list", "--porcelain"]
+      return (out.splitOn "\n").filter (·.startsWith "worktree ") |>.length
+
+    let _ ← runGit #["init", "--template="]
+    let _ ← runGit #["config", "user.email", "test@mel.local"]
+    let _ ← runGit #["config", "user.name", "Mel Test"]
+    let _ ← runGit #["config", "commit.gpgsign", "false"]
+    let _ ← runGit #["config", "tag.gpgsign", "false"]
+    let _ ← runGit #["config", "core.hooksPath", "/dev/null"]
+
+    -- Unborn HEAD fails cleanly before creating any worktree
+    let unborn ← withGitRefPair "HEAD" "WORKTREE" repoDir (fun _ => pure (.ok ()))
+    check "withGitRefPair rejects unborn HEAD cleanly" (unborn.toOption.isNone && (← countWorktrees) == 1)
+
+    IO.FS.createDirAll ⟨s!"{repoDir}/sub dir"⟩
+    IO.FS.writeFile ⟨s!"{repoDir}/sub dir/val.txt"⟩ "v1\n"
+    let _ ← runGit #["add", "sub dir/val.txt"]
+    let _ ← runGit #["commit", "-m", "v1"]
+    let _ ← runGit #["tag", "-a", "v1-tag", "-m", "annotated v1"]
+    let blobSha ← runGit #["rev-parse", "HEAD:sub dir/val.txt"]
+
+    IO.FS.writeFile ⟨s!"{repoDir}/sub dir/val.txt"⟩ "v2\n"
+    let _ ← runGit #["add", "sub dir/val.txt"]
+    let _ ← runGit #["commit", "-m", "v2"]
+    -- Leave dirty tracked edit + untracked file in WORKTREE
+    IO.FS.writeFile ⟨s!"{repoDir}/sub dir/val.txt"⟩ "worktree_dirty\n"
+    IO.FS.writeFile ⟨s!"{repoDir}/untracked.txt"⟩ "keep_me\n"
+
+    -- 1. HEAD vs WORKTREE from subdirectory with spaces
+    match ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/sub dir" fun pair => do
+      let baseTxt ← IO.FS.readFile ⟨s!"{pair.baseCwd}/val.txt"⟩
+      let candTxt ← IO.FS.readFile ⟨s!"{pair.candCwd}/val.txt"⟩
+      return .ok (pair.baseSha?.isSome && pair.candSha?.isNone && baseTxt == "v2\n" && candTxt == "worktree_dirty\n")
+    with
+    | .ok ok => check "withGitRefPair isolates HEAD from dirty WORKTREE in subdir with spaces" ok
+    | .error e => throw <| IO.userError s!"HEAD vs WORKTREE failed: {e}"
+    let untrackedStill := (← IO.FS.readFile ⟨s!"{repoDir}/untracked.txt"⟩) == "keep_me\n"
+    let dirtyStill := (← IO.FS.readFile ⟨s!"{repoDir}/sub dir/val.txt"⟩) == "worktree_dirty\n"
+    check "withGitRefPair leaves WORKTREE untouched and removes temp worktree"
+      (untrackedStill && dirtyStill && (← countWorktrees) == 1)
+
+    -- 2. WORKTREE vs WORKTREE fast path creates zero worktrees; HEAD vs HEAD creates two independent worktrees
+    match ← withGitRefPair "WORKTREE" "WORKTREE" repoDir (fun p => pure (.ok (p.baseCwd == p.candCwd && p.baseSha?.isNone))) with
+    | .ok ok => check "WORKTREE vs WORKTREE fast path creates zero worktrees" (ok && (← countWorktrees) == 1)
+    | .error e => throw <| IO.userError s!"WORKTREE vs WORKTREE failed: {e}"
+    match ← withGitRefPair "HEAD" "HEAD" repoDir (fun p => pure (.ok (p.baseCwd != p.candCwd && p.baseSha? == p.candSha?))) with
+    | .ok ok => check "HEAD vs HEAD creates two independent detached worktrees and cleans both" (ok && (← countWorktrees) == 1)
+    | .error e => throw <| IO.userError s!"HEAD vs HEAD failed: {e}"
+
+    -- 3. Annotated tag ref + cleanup on action error and on 0444 read-only dir inside worktree
+    match ← withGitRefPair "v1-tag" "HEAD" s!"{repoDir}/sub dir" fun pair => do
+      let bTxt ← IO.FS.readFile ⟨s!"{pair.baseCwd}/val.txt"⟩
+      let cTxt ← IO.FS.readFile ⟨s!"{pair.candCwd}/val.txt"⟩
+      if bTxt != "v1\n" || cTxt != "v2\n" then return (.error "wrong contents" : Except String Unit)
+      let roDir := s!"{pair.baseCwd}/ro_dir"
+      IO.FS.createDirAll ⟨roDir⟩
+      IO.FS.writeFile ⟨s!"{roDir}/locked.txt"⟩ "ro\n"
+      let _ ← execTimed #["chmod", "0444", s!"{roDir}/locked.txt"]
+      let _ ← execTimed #["chmod", "0444", roDir]
+      return (.error "intentional_abort" : Except String Unit)
+    with
+    | .error e => check "annotated tag + 0444 read-only dir cleanup on error leaves zero worktrees"
+                    (e == "intentional_abort" && (← countWorktrees) == 1)
+    | .ok _ => throw <| IO.userError "expected intentional_abort"
+
+    -- 4. Exception thrown by action propagates cleanly and removes temp worktrees
+    let threw ← try
+      let _ ← withGitRefPair "HEAD" "WORKTREE" repoDir fun _ => do
+        throw <| IO.userError "action_boom"
+        return (.ok () : Except String Unit)
+      pure false
+    catch e =>
+      pure (toString e |>.contains "action_boom")
+    check "withGitRefPair propagates action exception and cleans worktrees" (threw && (← countWorktrees) == 1)
+
+    -- 5. Invalid / flag-like / blob refs and missing subdir in HEAD
+    let badRef ← withGitRefPair "no_such_ref_999" "WORKTREE" repoDir (fun _ => pure (.ok ()))
+    let flagRef ← withGitRefPair "--detach" "WORKTREE" repoDir (fun _ => pure (.ok ()))
+    let blobRef ← withGitRefPair blobSha "WORKTREE" repoDir (fun _ => pure (.ok ()))
+    IO.FS.createDirAll ⟨s!"{repoDir}/new_only_in_wt"⟩
+    let missingSub ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/new_only_in_wt" (fun _ => pure (.ok ()))
+    check "withGitRefPair rejects bad/flag/blob refs and missing subdirs with zero leaked worktrees"
+      (badRef.toOption.isNone && flagRef.toOption.isNone && blobRef.toOption.isNone &&
+       missingSub.toOption.isNone && (← countWorktrees) == 1)
+
 def main : IO Unit := do
   testExec
   testConfig
   testStats
   testProfile
   testScaling
+  testGit
   IO.println "\nALL TESTS PASSED!"
