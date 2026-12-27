@@ -5,7 +5,7 @@ namespace Melpomene.Scaling
 /-!
 # Additive-Offset-Invariant Multi-Point Scaling Classifier
 
-Uses exact-`Rat` mean-centered least squares over sorted `(Nᵢ, Tᵢ)` observations,
+Uses exact-`Rat` `1/N`-weighted mean-centered least squares over sorted `(Nᵢ, Tᵢ)` observations,
 eliminating any constant startup/import overhead `c₀` identically.
 -/
 
@@ -37,36 +37,60 @@ def sortByN : List (Nat × Rat) → List (Nat × Rat)
   | []      => []
   | x :: xs => insertByN x (sortByN xs)
 
-def centerRat (xs : List Rat) : List Rat :=
-  if xs.isEmpty then []
+def weightsForN (ns : List Rat) : List Rat :=
+  let minPos? : Option Rat := ns.foldl (fun acc n =>
+    if 0 < n then match acc with | none => some n | some m => some (min m n)
+    else acc) none
+  let wZero : Rat := match minPos? with | some m => 1 / m | none => 1
+  ns.map fun n => if n <= 0 then wZero else 1 / n
+
+def wCenterRat (xs ws : List Rat) : List Rat :=
+  let sw := ws.foldl (· + ·) 0
+  if xs.isEmpty || sw == 0 then xs
   else
-    let mu := xs.foldl (· + ·) 0 / (xs.length : Rat)
+    let mu := (ws.zip xs).foldl (fun acc (w, x) => acc + w * x) 0 / sw
     xs.map (· - mu)
 
-def dotRat (xs ys : List Rat) : Rat :=
-  (xs.zip ys).foldl (fun acc (x, y) => acc + x * y) 0
+def wDotRat (xs ys ws : List Rat) : Rat :=
+  ((xs.zip ys).zip ws).foldl (fun acc ((x, y), w) => acc + w * x * y) 0
 
-def fitCentered1D (cx cy : List Rat) : Rat × Rat :=
-  let sxx := dotRat cx cx
-  if sxx == 0 then (0, dotRat cy cy)
+def wFitCentered1D (cx cy ws : List Rat) : Rat × Rat :=
+  let sxx := wDotRat cx cx ws
+  if sxx == 0 then (0, wDotRat cy cy ws)
   else
-    let b := dotRat cx cy / sxx
-    let rss := (cx.zip cy).foldl (fun acc (x, y) => let r := y - b * x; acc + r * r) 0
+    let b := wDotRat cx cy ws / sxx
+    let rss := ((cx.zip cy).zip ws).foldl (fun acc ((x, y), w) => let r := y - b * x; acc + w * r * r) 0
     (b, rss)
 
-def fitCentered2D (cx1 cx2 cy : List Rat) : Rat × Rat × Rat :=
-  let a11 := dotRat cx1 cx1; let a12 := dotRat cx1 cx2; let a22 := dotRat cx2 cx2
-  let rhs1 := dotRat cx1 cy; let rhs2 := dotRat cx2 cy
+def wFitCentered2D (cx1 cx2 cy ws : List Rat) : Rat × Rat × Rat :=
+  let a11 := wDotRat cx1 cx1 ws; let a12 := wDotRat cx1 cx2 ws; let a22 := wDotRat cx2 cx2 ws
+  let rhs1 := wDotRat cx1 cy ws; let rhs2 := wDotRat cx2 cy ws
   let det := a11 * a22 - a12 * a12
   if det == 0 then
-    let (b1, rss1) := fitCentered1D cx1 cy
+    let (b1, rss1) := wFitCentered1D cx1 cy ws
     (b1, 0, rss1)
   else
     let b1 := (rhs1 * a22 - rhs2 * a12) / det
     let b2 := (a11 * rhs2 - a12 * rhs1) / det
-    let rss := ((cx1.zip cx2).zip cy).foldl (fun acc ((x1, x2), y) =>
-      let r := y - b1 * x1 - b2 * x2; acc + r * r) 0
+    let rss := (((cx1.zip cx2).zip cy).zip ws).foldl (fun acc (((x1, x2), y), w) =>
+      let r := y - b1 * x1 - b2 * x2; acc + w * r * r) 0
     (b1, b2, rss)
+
+/-- True when every adjacent interval has positive growth and strictly increasing secant slope
+    `Δy / ΔN`. Evaluated on centered `cy` so it is identically invariant to additive offsets. -/
+def secantSlopesIncreasing (ns cy : List Rat) : Bool :=
+  let rec go (prevSlope? : Option Rat) : List (Rat × Rat) → Bool
+    | (n1, y1) :: (n2, y2) :: rest =>
+      let dn := n2 - n1
+      let dy := y2 - y1
+      if dn <= 0 || dy <= 0 then false
+      else
+        let s := dy / dn
+        match prevSlope? with
+        | none    => go (some s) ((n2, y2) :: rest)
+        | some ps => if s > ps then go (some s) ((n2, y2) :: rest) else false
+    | _ => prevSlope?.isSome
+  go none (ns.zip cy)
 
 def nLog2NRat (n : Nat) : Rat :=
   if n <= 1 then 0
@@ -101,15 +125,16 @@ def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
   else
     let sortedPts := sortByN points
     let ns    := sortedPts.map fun (n, _) => (n : Rat)
+    let ws    := weightsForN ns
     let nlogn := sortedPts.map fun (n, _) => nLog2NRat n
     let n2s   := sortedPts.map fun (n, _) => (n : Rat) * (n : Rat)
-    let cy    := centerRat (sortedPts.map Prod.snd)
-    let sst   := dotRat cy cy
+    let cy    := wCenterRat (sortedPts.map Prod.snd) ws
+    let sst   := wDotRat cy cy ws
     if sst == 0 then { cls := .flatOrNoise, quadShareBps := 0 }
     else
-      let (bLin, rssLin) := fitCentered1D (centerRat ns) cy
-      let (bLog, rssLog) := fitCentered1D (centerRat nlogn) cy
-      let (_, b2, rssMix) := fitCentered2D (centerRat ns) (centerRat n2s) cy
+      let (bLin, rssLin) := wFitCentered1D (wCenterRat ns ws) cy ws
+      let (bLog, rssLog) := wFitCentered1D (wCenterRat nlogn ws) cy ws
+      let (_, b2, rssMix) := wFitCentered2D (wCenterRat ns ws) (wCenterRat n2s ws) cy ws
       let netGrowth := cy.getLastD 0 - cy.headD 0
       if netGrowth <= 0 then { cls := .flatOrNoise, quadShareBps := 0 }
       else
@@ -124,7 +149,7 @@ def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
             if b2 > 0 && rssMix * 4 <= bestSimpleRss && rssMix * 5 <= sst && quadShareBps >= 3500 then
               quadClass quadShareBps
             else if min bestSimpleRss rssMix * 2 > sst then .flatOrNoise
-            else if bLog > 0 && rssLog * 4 < rssLin && rssLin * 100 > sst then .logLinear
+            else if bLog > 0 && rssLog * 4 < rssLin && secantSlopesIncreasing ns cy then .logLinear
             else if bLin <= 0 && b2 <= 0 then .flatOrNoise
             else .linear
           { cls, quadShareBps }

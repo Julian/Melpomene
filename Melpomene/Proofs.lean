@@ -534,6 +534,67 @@ theorem effectiveBlockParams_sound (uMax minWin : Nat) (isJit : Bool) :
     4 ≤ u ∧ uMax ≤ u ∧ minWin ≤ m ∧ m ≤ u ∧ (isJit = true → 32 ≤ m) := by
   cases isJit <;> simp [effectiveBlockParams] <;> omega
 
+theorem earlyStopVerdict_equiv_requires_minWin (ev : LookEval) (minWin floorBps : Nat)
+    (h : earlyStopVerdict ev minWin floorBps = some .equivalent) :
+    minWin ≤ ev.blocksUsed := by
+  unfold earlyStopVerdict at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · split at h
+      · rename_i hEq
+        exact decide_eq_true_eq.mp ((Bool.and_eq_true _ _).mp hEq).1
+      · cases h
+
+private theorem kimDeMetsSchedule_go_length (alpha : Rat) (batchK : PosNat) (uMax : Nat) :
+    ∀ (prev : Nat) (looks : List Nat),
+      (kimDeMetsSchedule.go alpha batchK uMax prev looks).length = looks.length := by
+  intro prev looks
+  induction looks generalizing prev with
+  | nil => rfl
+  | cons u us ih => simp [kimDeMetsSchedule.go, ih u]
+
+private theorem buildAllLooks_getLastD (uMax : Nat) :
+    (buildAllLooks uMax).getLastD 0 = uMax := by
+  unfold buildAllLooks
+  split <;> try rfl
+  split <;> try rfl
+  split <;> try rfl
+  split <;> rfl
+
+theorem buildLookPlan_reg_fwer_bound (uMax minWin : Nat) (alpha : Rat) (batchK : PosNat)
+    (hPos : 0 < uMax) :
+    sumRat ((buildLookPlan uMax minWin alpha batchK).map LookPlan.alphaReg) =
+    alpha / (batchK.val : Rat) := by
+  unfold buildLookPlan
+  dsimp only
+  rw [List.map_map]
+  have hLen : (kimDeMetsSchedule alpha batchK (buildAllLooks uMax) uMax).length =
+      (buildAllLooks uMax).length :=
+    kimDeMetsSchedule_go_length alpha batchK uMax 0 (buildAllLooks uMax)
+  have hSnd : ∀ (xs : List Nat) (ys : List Rat) (g : Nat × Rat → LookPlan),
+      (∀ p, (g p).alphaReg = p.2) → xs.length = ys.length →
+      (xs.zip ys).map (LookPlan.alphaReg ∘ g) = ys := by
+    intro xs; induction xs with
+    | nil => intro ys _ _ h; cases ys with | nil => rfl | cons _ _ => simp at h
+    | cons x xt ih =>
+      intro ys g hg h
+      cases ys with
+      | nil => simp at h
+      | cons y yt => simp [Function.comp_apply, hg, ih yt g hg (Nat.succ.inj h)]
+  rw [hSnd _ _ _ (fun _ => rfl) hLen.symm]
+  exact kimDeMetsSchedule_sum alpha batchK (buildAllLooks uMax) uMax hPos (buildAllLooks_getLastD uMax)
+
+theorem buildLookPlan_win_none_below_minWin (uMax minWin : Nat) (alpha : Rat) (batchK : PosNat) :
+    ∀ p ∈ buildLookPlan uMax minWin alpha batchK, p.u < minWin → p.alphaWin? = none := by
+  intro p hp hLt
+  unfold buildLookPlan at hp
+  rcases List.mem_map.mp hp with ⟨⟨u, aReg⟩, _, rfl⟩
+  dsimp only at hLt ⊢
+  have hNotGe : ¬ (u ≥ minWin) := by omega
+  simp [hNotGe]
+
 /-! ### 2. Owned-Code Attribution Conservation, Amdahl Ceilings & McKenney Diffs -/
 
 theorem deepestOwnedAncestor_is_owned (ir : ProfileIR) (idx sid : Nat)
@@ -1104,23 +1165,114 @@ theorem scaleProfileIR_total_le_upper (ir : ProfileIR) (div : Nat) (hDiv : 0 < d
 
 /-! ### 3. Unconditional Scaling Classifier Additive-Offset Invariance (`T(N) + c₀`) -/
 
-private theorem centerRat_shift_invariant (xs : List Rat) (c : Rat) :
-    centerRat (xs.map (· + c)) = centerRat xs := by
-  have hSum : ∀ (ys : List Rat), (ys.map (· + c)).foldl (· + ·) 0 = ys.foldl (· + ·) 0 + (ys.length : Rat) * c := by
-    intro ys; induction ys with
-    | nil => simp [Rat.zero_mul, Rat.add_zero]
-    | cons h t ih =>
-      simp only [List.map_cons, List.foldl_cons, Rat.zero_add, List.length_cons]
-      rw [listFoldl_rat_shift (t.map (· + c)) (h + c), listFoldl_rat_shift t h, ih, rat_natCast_succ]; grind
-  unfold centerRat; cases xs with
+private theorem weightsForN_pos : ∀ (ns : List Rat) (w : Rat), w ∈ weightsForN ns → 0 < w := by
+  have hMinPos : ∀ (xs : List Rat) (acc : Option Rat),
+      (∀ m, acc = some m → 0 < m) →
+      ∀ m, xs.foldl (fun a n =>
+        if 0 < n then match a with | none => some n | some k => some (min k n)
+        else a) acc = some m → 0 < m := by
+    intro xs; induction xs with
+    | nil => intro acc hAcc m hm; exact hAcc m hm
+    | cons x xt ih =>
+      intro acc hAcc m hm
+      simp only [List.foldl_cons] at hm
+      apply ih _ _ m hm
+      intro k hk
+      by_cases hx : 0 < x
+      · simp only [hx, ↓reduceIte] at hk
+        cases acc with
+        | none => cases hk; exact hx
+        | some a =>
+          cases hk
+          have ha : 0 < a := hAcc a rfl
+          change 0 < if a ≤ x then a else x
+          split <;> assumption
+      · simp only [hx, ↓reduceIte] at hk
+        exact hAcc k hk
+  intro ns w hw
+  unfold weightsForN at hw
+  dsimp only at hw
+  rcases List.mem_map.mp hw with ⟨n, _, rfl⟩
+  by_cases hLe : n ≤ 0
+  · simp only [hLe, ↓reduceIte]
+    split
+    · rename_i m hFold
+      have hm : 0 < m := hMinPos ns none (fun _ h => by cases h) m hFold
+      rw [Rat.div_def, Rat.one_mul]
+      exact Rat.inv_pos.mpr hm
+    · decide
+  · simp only [hLe, ↓reduceIte]
+    have hPos : (0 : Rat) < n := Rat.not_le.mp hLe
+    rw [Rat.div_def, Rat.one_mul]
+    exact Rat.inv_pos.mpr hPos
+
+private theorem foldl_rat_sum_pos : ∀ (ws : List Rat), ws ≠ [] → (∀ w ∈ ws, 0 < w) →
+    0 < ws.foldl (· + ·) 0 := by
+  intro ws hNe hPos
+  induction ws with
+  | nil => exact absurd rfl hNe
+  | cons w wt ih =>
+    simp only [List.foldl_cons, Rat.zero_add]
+    rw [listFoldl_rat_shift wt w]
+    have hw : 0 < w := hPos w List.mem_cons_self
+    cases wt with
+    | nil => simpa [Rat.add_zero] using hw
+    | cons w2 wt2 =>
+      have hTail : 0 < (w2 :: wt2).foldl (· + ·) 0 :=
+        ih (List.cons_ne_nil _ _) fun u hu => hPos u (List.mem_cons_of_mem w hu)
+      have hAdd : 0 + w < (w2 :: wt2).foldl (· + ·) 0 + w := Rat.add_lt_add_right.mpr hTail
+      rw [Rat.zero_add, Rat.add_comm] at hAdd
+      exact Std.lt_trans hw hAdd
+
+private theorem wCenterRat_shift_invariant (xs ws : List Rat) (c : Rat)
+    (hLen : ws.length = xs.length) (hSwPos : 0 < ws.foldl (· + ·) 0) :
+    wCenterRat (xs.map (· + c)) ws = wCenterRat xs ws := by
+  have hZipSum : ∀ (as bs : List Rat), as.length = bs.length →
+      (as.zip (bs.map (· + c))).foldl (fun acc (w, x) => acc + w * x) 0 =
+      (as.zip bs).foldl (fun acc (w, x) => acc + w * x) 0 + (as.foldl (· + ·) 0) * c := by
+    intro as; induction as with
+    | nil => intro bs h; cases bs with | nil => simp [Rat.zero_mul, Rat.add_zero] | cons _ _ => simp at h
+    | cons w wt ih =>
+      intro bs h
+      cases bs with
+      | nil => simp at h
+      | cons x xt =>
+        simp only [List.map_cons, List.zip_cons_cons, List.foldl_cons, Rat.zero_add]
+        have h1 := foldl_op_shift (· + ·) 0 (fun p : Rat × Rat => p.1 * p.2)
+          Rat.zero_add Rat.add_zero Rat.add_assoc (wt.zip (xt.map (· + c))) (w * (x + c))
+        have h2 := foldl_op_shift (· + ·) 0 (fun p : Rat × Rat => p.1 * p.2)
+          Rat.zero_add Rat.add_zero Rat.add_assoc (wt.zip xt) (w * x)
+        have h3 := listFoldl_rat_shift wt w
+        rw [h1, h2, h3, ih xt (Nat.succ.inj h)]
+        grind
+  unfold wCenterRat
+  have hNz : ws.foldl (· + ·) 0 ≠ 0 := Rat.ne_of_gt hSwPos
+  have hSwF : (ws.foldl (· + ·) 0 == 0) = false := beq_false_of_ne hNz
+  cases xs with
   | nil => simp
-  | cons h t =>
-    simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.length_map, List.map_map, hSum]
-    have hNz : ((h :: t).length : Rat) ≠ 0 := by
-      intro h0; have := Rat.natCast_eq_zero_iff.mp h0; simp at this
-    have hM : ((h :: t).foldl (· + ·) 0 + ((h :: t).length : Rat) * c) / ((h :: t).length : Rat) =
-              (h :: t).foldl (· + ·) 0 / ((h :: t).length : Rat) + c := by rw [Rat.div_def, Rat.div_def]; grind
-    rw [hM]; apply List.map_congr_left; intro x _; simp only [Function.comp_apply]; grind
+  | cons x xt =>
+    have hEmp : ((x :: xt).map (· + c)).isEmpty = false := by simp
+    simp only [hEmp, List.isEmpty_cons, Bool.false_eq_true, Bool.false_or, hSwF, ↓reduceIte]
+    have hSum := hZipSum ws (x :: xt) hLen
+    rw [hSum]
+    have hM : ((ws.zip (x :: xt)).foldl (fun acc (w, y) => acc + w * y) 0 +
+               ws.foldl (· + ·) 0 * c) / ws.foldl (· + ·) 0 =
+              (ws.zip (x :: xt)).foldl (fun acc (w, y) => acc + w * y) 0 / ws.foldl (· + ·) 0 + c := by
+      rw [Rat.div_def, Rat.div_def]; grind
+    rw [hM, List.map_map]
+    apply List.map_congr_left
+    intro y _
+    simp only [Function.comp_apply]; grind
+
+private theorem sortByN_length (points : List (Nat × Rat)) :
+    (sortByN points).length = points.length := by
+  have hIns : ∀ (x : Nat × Rat) (ys : List (Nat × Rat)), (insertByN x ys).length = ys.length + 1 := by
+    intro x ys; induction ys with
+    | nil => rfl
+    | cons y rest ih => simp only [insertByN]; split <;> simp [ih]
+  induction points with
+  | nil => rfl
+  | cons x xs ih => simp [sortByN, hIns, ih]
 
 private theorem sortByN_map_shift (points : List (Nat × Rat)) (c0 : Rat) :
     sortByN (points.map fun p => (p.1, p.2 + c0)) = (sortByN points).map fun p => (p.1, p.2 + c0) := by
@@ -1137,16 +1289,29 @@ private theorem sortByN_map_shift (points : List (Nat × Rat)) (c0 : Rat) :
 theorem classifyScaling_offset_invariant (points : List (Nat × Rat)) (c0 : Rat) :
     classifyScaling (points.map fun p => (p.1, p.2 + c0)) = classifyScaling points := by
   unfold classifyScaling
-  simp only [List.length_map, sortByN_map_shift]
-  have h1 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => (n : Rat)) =
-            ((sortByN points).map fun (n, _) => (n : Rat)) := by rw [List.map_map]; rfl
-  have h2 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => nLog2NRat n) =
-            ((sortByN points).map fun (n, _) => nLog2NRat n) := by rw [List.map_map]; rfl
-  have h3 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => (n : Rat) * (n : Rat)) =
-            ((sortByN points).map fun (n, _) => (n : Rat) * (n : Rat)) := by rw [List.map_map]; rfl
-  have h4 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map Prod.snd) =
-            (((sortByN points).map Prod.snd).map (· + c0)) := by rw [List.map_map, List.map_map]; rfl
-  simp only [h1, h2, h3, h4, centerRat_shift_invariant]
+  simp only [List.length_map]
+  by_cases hShort : points.length < 3
+  · simp [hShort]
+  · simp only [hShort, ↓reduceIte, sortByN_map_shift]
+    have h1 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => (n : Rat)) =
+              ((sortByN points).map fun (n, _) => (n : Rat)) := by rw [List.map_map]; rfl
+    have h2 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => nLog2NRat n) =
+              ((sortByN points).map fun (n, _) => nLog2NRat n) := by rw [List.map_map]; rfl
+    have h3 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => (n : Rat) * (n : Rat)) =
+              ((sortByN points).map fun (n, _) => (n : Rat) * (n : Rat)) := by rw [List.map_map]; rfl
+    have h4 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map Prod.snd) =
+              (((sortByN points).map Prod.snd).map (· + c0)) := by rw [List.map_map, List.map_map]; rfl
+    have hWLen : (weightsForN ((sortByN points).map fun (n, _) => (n : Rat))).length =
+                 ((sortByN points).map Prod.snd).length := by
+      simp [weightsForN]
+    have hWNe : weightsForN ((sortByN points).map fun (n, _) => (n : Rat)) ≠ [] := by
+      intro hNil
+      have hLen0 : (weightsForN ((sortByN points).map fun (n, _) => (n : Rat))).length = 0 := by rw [hNil]; rfl
+      rw [hWLen, List.length_map, sortByN_length] at hLen0
+      omega
+    have hSwPos : 0 < (weightsForN ((sortByN points).map fun (n, _) => (n : Rat))).foldl (· + ·) 0 :=
+      foldl_rat_sum_pos _ hWNe (weightsForN_pos _)
+    simp only [h1, h2, h3, h4, List.length_map, wCenterRat_shift_invariant _ _ c0 hWLen hSwPos]
 
 /-! ### 4. Compile-Time Axiom Audit (Zero `sorryAx`) -/
 
@@ -1173,6 +1338,9 @@ run_cmd do
     ``applyVerifyGate_pass_preserves,
     ``applyVerifyGate_fail_blocks_win,
     ``effectiveBlockParams_sound,
+    ``earlyStopVerdict_equiv_requires_minWin,
+    ``buildLookPlan_reg_fwer_bound,
+    ``buildLookPlan_win_none_below_minWin,
     ``deepestOwnedAncestor_is_owned,
     ``aggregateCctArr_eq_spec,
     ``computeOwnedAttribution_exact_conservation,

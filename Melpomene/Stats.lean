@@ -233,7 +233,7 @@ structure CompareDecision where
   driftBlocked   : Bool
   deriving Repr
 
-/-- Scheduled look sizes for early `REGRESSION`/`EQUIVALENT` stops (and wins once `u ≥ minWin`). -/
+/-- Scheduled look sizes for early `REGRESSION` stops (and `DOMINANT_WIN`/`EQUIVALENT` once `u ≥ minWin`). -/
 def buildAllLooks (uMax : Nat) : List Nat :=
   if uMax <= 8 then [uMax]
   else if uMax <= 16 then [8, uMax]
@@ -241,7 +241,7 @@ def buildAllLooks (uMax : Nat) : List Nat :=
   else if uMax <= 32 then [8, 16, 24, uMax]
   else [16, 24, 32, uMax]
 
-/-- Win-eligible look schedule (`u ≥ minWin`) so speedup α-budget is never wasted on unreachable looks. -/
+/-- Win/equivalence-eligible look schedule (`u ≥ minWin`) so α-budget is never wasted on unreachable looks. -/
 def buildWinLooks (uMax minWin : Nat) : List Nat :=
   let reach := (buildAllLooks uMax).filter (· >= minWin)
   if reach.isEmpty then [uMax] else reach
@@ -252,18 +252,61 @@ structure LookPlan where
   alphaWin?  : Option Rat
   deriving Repr, Inhabited
 
-/-- Pair each look `u` with its regression/TOST budget `alphaReg` and (when `u ≥ minWin`) its
-    full non-wasted speedup budget `alphaWin?` (Bonferroni-divided by `batchK` for suites). -/
+/-- Pair each look `u` with its regression budget `alphaReg` and (when `u ≥ minWin`) its
+    full non-wasted win/equivalence budget `alphaWin?`, both Bonferroni-divided by `batchK`
+    for multi-cell suites so family-wise false-win, false-equivalence, and false-regression
+    rates each remain ≤ `alpha`. -/
 def buildLookPlan (uMax minWin : Nat) (alpha : Rat := mkRat 1 20)
     (batchK : PosNat := PosNat.one) : List LookPlan :=
   let allLooks := buildAllLooks uMax
-  let regSpends := kimDeMetsSchedule alpha PosNat.one allLooks uMax
+  let regSpends := kimDeMetsSchedule alpha batchK allLooks uMax
   let winLooks := buildWinLooks uMax minWin
   let winSpends := kimDeMetsSchedule alpha batchK winLooks uMax
   let winMap := winLooks.zip winSpends
   (allLooks.zip regSpends).map fun (u, aReg) =>
     let aWin? := if u >= minWin then (winMap.find? (fun p => p.1 == u)).map Prod.snd else none
     { u, alphaReg := aReg, alphaWin? := aWin? }
+
+/-- Nominal fixed-sample AR(1)-adjusted two-sided 95% Student-t confidence interval
+    `(lowBps, highBps)` for percentage speedup `1 - sum(cand) / sum(base)` using paired linear
+    residuals at `r̂` (not sequentially, Bonferroni, or skewness-adjusted, so boundary verdicts
+    at one-sided `α = 0.05 / batchK` may differ slightly from the nominal 95% endpoints).
+    Endpoints are rounded strictly outward (`lo ≤ exact - half`, `hi ≥ exact + half`).
+    Returns `none` when `base` sums to 0, drift is detected, or `dfEffOpt` is unavailable. -/
+def speedupCi95Bps (base cand : List Nat) : Option (Int × Int) :=
+  let n := min base.length cand.length
+  if n < 4 then none
+  else
+    let b := base.take n; let c := cand.take n
+    let sb : Nat := b.foldl (· + ·) 0
+    let sc : Nat := c.foldl (· + ·) 0
+    if sb == 0 then none
+    else
+      let ratio : Rat := mkRat sc sb
+      let spdRat : Rat := (1 - ratio) * 10000
+      let spdFloor : Int := spdRat.floor
+      let resid := linearPairedDiffs b c ratio
+      if hasDifferentialDrift resid then none
+      else match dfEffOpt resid with
+      | none => none
+      | some df =>
+        let seSq := seEffSqRat resid
+        if seSq <= 0 then
+          let frac := ratToFloat (spdRat - (spdFloor : Rat))
+          let hi : Int := if frac > 0.0 then spdFloor + 1 else spdFloor
+          some (spdFloor, hi)
+        else
+          let meanB := Float.ofNat sb / Float.ofNat n
+          let seRatio := Float.sqrt (ratToFloat seSq) / meanB
+          let tc := tCritFloat 0.025 df
+          let half := tc * seRatio * 10000.0
+          if half.isNaN || half.isInf || half < 0.0 || half > 1.0e12 then none
+          else
+            let frac := ratToFloat (spdRat - (spdFloor : Rat))
+            let lo : Int :=
+              spdFloor - (if half <= frac then 0 else ((Float.ceil (half - frac)).toUInt64.toNat : Int))
+            let hi : Int := spdFloor + ((Float.ceil (frac + half)).toUInt64.toNat : Int)
+            some (lo, hi)
 
 structure LookEval where
   blocksUsed   : Nat
@@ -290,7 +333,9 @@ def evalLook (base cand : List Nat) (plan : LookPlan) (ropeBps regBps : Nat) : L
     | some aWin => guardedRejectLower zSpeed aWin
     | none      => false
   let regOk   := guardedRejectUpper zReg plan.alphaReg
-  let eqOk    := guardedRejectUpper zSpeed plan.alphaReg && guardedRejectLower zEqHi plan.alphaReg
+  let eqOk    := match plan.alphaWin? with
+    | some aEq => guardedRejectUpper zSpeed aEq && guardedRejectLower zEqHi aEq
+    | none     => false
   { blocksUsed := n, speedupBps := spdBps, rhoCorr := marriottPopeRho zSpeed,
     dfEff := dfEffOpt zSpeed, driftBlocked := hasDifferentialDrift zSpeed,
     speedCert := speedOk, regCert := regOk, equivCert := eqOk }
@@ -299,7 +344,7 @@ def earlyStopVerdict (ev : LookEval) (minWin layoutFloorBps : Nat) : Option Verd
   if ev.regCert then some .regression
   else if ev.blocksUsed >= minWin && ev.speedCert && ev.speedupBps >= (layoutFloorBps : Int) then
     some .dominantWin
-  else if ev.equivCert then some .equivalent
+  else if ev.blocksUsed >= minWin && ev.equivCert then some .equivalent
   else none
 
 def finalizeDecision (ev : LookEval) (looksEvaluated minWin : Nat) : CompareDecision :=

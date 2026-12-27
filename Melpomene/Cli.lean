@@ -986,6 +986,9 @@ private structure CompareOutcome where
   blocksUsed       : Nat
   looksEvaluated   : Nat
   speedupBps       : Int
+  baseMeanNs       : Nat := 0
+  candMeanNs       : Nat := 0
+  speedupCi?       : Option (Int × Int) := none
   basePeakMemBytes : Nat
   candPeakMemBytes : Nat
   memDeltaBps      : Int
@@ -1006,9 +1009,12 @@ private def printCompareOutcome (o : CompareOutcome) : IO Unit := do
     IO.println s!"{o.headerPrefix} — Verdict: PARITY_MISMATCH ({r})"
   | _ =>
     let vLabel := match o.reason? with | some r => s!"{o.verdict.name} ({r})" | none => o.verdict.name
+    let ciPart := match o.speedupCi? with
+      | some (lo, hi) => s!", 95% CI [{fmtBps lo}, {fmtBps hi}]"
+      | none          => ""
     let timingTag := if o.steadyState then s!" (steady-state; startup {fmtMs o.baseStartupNs} -> {fmtMs o.candStartupNs})" else ""
     IO.println s!"{o.headerPrefix} ({o.blocksUsed} blocks, {o.looksEvaluated} looks) — Verdict: {vLabel}"
-    IO.println s!"  Speedup: {fmtBps o.speedupBps}{timingTag} | Peak RSS: {o.basePeakMemBytes / 1024} KiB -> {o.candPeakMemBytes / 1024} KiB ({fmtBps o.memDeltaBps})"
+    IO.println s!"  Wall: {fmtMs o.baseMeanNs} -> {fmtMs o.candMeanNs} ({fmtBps o.speedupBps}{ciPart}){timingTag} | Peak RSS: {o.basePeakMemBytes / 1024} KiB -> {o.candPeakMemBytes / 1024} KiB ({fmtBps o.memDeltaBps})"
 
 private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd : String)
     (anchorDir : String := ".") :
@@ -1133,6 +1139,13 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   let dec0 := match earlyDec? with
     | some d => d
     | none   => finalizeDecision lastEv lookIdx minWin
+  let meanNat (xs : Array Nat) : Nat :=
+    if xs.isEmpty then 0 else xs.foldl (· + ·) 0 / xs.size
+  let baseMeanNs := meanNat baseNs
+  let candMeanNs := meanNat candNs
+  let speedupCi? :=
+    if dec0.driftBlocked || dec0.dfEff.isNone then none
+    else speedupCi95Bps baseNs.toList candNs.toList
   let medBMem := medianNat baseMems
   let medCMem := medianNat candMems
   let medBStart := medianNat baseStartups
@@ -1152,19 +1165,24 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
       [("timing_mode", Json.str "steady_state"),
        ("base_startup_ns", toJson medBStart), ("cand_startup_ns", toJson medCStart)]
     else []
+  let ciJsonFields : List (String × Json) := match speedupCi? with
+    | some (lo, hi) => [("speedup_ci_low_bps", toJson lo), ("speedup_ci_high_bps", toJson hi)]
+    | none          => []
   let baseFields : List (String × Json) := [
     ("command", "compare"), ("verdict", verdict.name),
     ("blocks_used", dec0.blocksUsed), ("looks_evaluated", dec0.looksEvaluated),
+    ("base_mean_ns", baseMeanNs), ("cand_mean_ns", candMeanNs),
     ("speedup_bps", dec0.speedupBps), ("rho_corr", jsonFloat (ratToFloat dec0.rhoCorr)),
     ("df_eff", match dec0.dfEff with | some d => toJson d | none => Json.null),
     ("drift_blocked", dec0.driftBlocked),
     ("base_peak_mem_bytes", medBMem), ("cand_peak_mem_bytes", medCMem), ("mem_delta_bps", memDeltaBps)
   ]
-  let fields := baseFields ++ gitJsonFields ++ jitJsonFields ++ steadyJsonFields ++
+  let fields := baseFields ++ ciJsonFields ++ gitJsonFields ++ jitJsonFields ++ steadyJsonFields ++
     (match reasonOpt with | some r => [("reason", Json.str r)] | none => [])
   return .ok {
     verdict, blocksUsed := dec0.blocksUsed, looksEvaluated := dec0.looksEvaluated,
-    speedupBps := dec0.speedupBps, basePeakMemBytes := medBMem, candPeakMemBytes := medCMem,
+    speedupBps := dec0.speedupBps, baseMeanNs, candMeanNs, speedupCi?,
+    basePeakMemBytes := medBMem, candPeakMemBytes := medCMem,
     memDeltaBps, steadyState := useSteady, baseStartupNs := medBStart, candStartupNs := medCStart,
     reason? := reasonOpt, headerPrefix, jsonFields := fields
   }

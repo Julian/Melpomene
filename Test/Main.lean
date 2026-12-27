@@ -432,7 +432,13 @@ private def testStats : IO Unit := do
   let regEarly := compareSamples b32 s32 100 200 300 32
   check "10% slowdown early-stops REGRESSION at Look 1 (8 blocks) even when minWin=32"
     (regEarly.verdict == .regression && regEarly.blocksUsed == 8)
-  check "identical -> EQUIVALENT" ((compareSamples b32 b32 100 200 300 32).verdict == .equivalent)
+  let eq32 := compareSamples b32 b32 100 200 300 32
+  let eqEarly8 := compareSamples b32 b32 100 200 300 8
+  let eqShortBlocked := compareSamples (b32.take 16) (b32.take 16) 100 200 300 32
+  check "identical -> EQUIVALENT respects minWin (waits to 32 on JIT, stops at 8 when minWin=8, blocks when uMax < minWin)"
+    (eq32.verdict == .equivalent && eq32.blocksUsed == 32 &&
+     eqEarly8.verdict == .equivalent && eqEarly8.blocksUsed == 8 &&
+     (match eqShortBlocked.verdict with | .inconclusive _ => true | _ => false))
   check "2% win below 3% floor -> PROVISIONAL_WIN" ((compareSamples b32 mod32 100 200 300 32).verdict == .provisionalWin)
   check "16-block run with minWin=16 certifies DOMINANT_WIN"
     ((compareSamples (b32.take 16) (f32.take 16) 100 200 0 16).verdict == .dominantWin)
@@ -479,14 +485,47 @@ private def testStats : IO Unit := do
     effectiveBlockParams 64 48 true == (64, 48))
   let p1 := buildLookPlan 16 8 (batchK := PosNat.one)
   let p2 := buildLookPlan 16 8 (batchK := ⟨2, by omega⟩)
-  check "buildLookPlan batchK > 1 halves alphaWin while preserving alphaReg" (
+  let pJit := buildLookPlan 32 32 (batchK := ⟨2, by omega⟩)
+  let pJitOk :=
+    pJit.length == 4 &&
+    (pJit.take 3).all (·.alphaWin?.isNone) &&
+    pJit[3]?.bind (·.alphaWin?) == some (mkRat 1 40)
+  check "buildLookPlan batchK > 1 halves both alphaWin and alphaReg and gates alphaWin? on minWin" (
+    pJitOk &&
     match p1[0]?, p2[0]? with
     | some l1, some l2 =>
-      l1.alphaReg == l2.alphaReg &&
+      l2.alphaReg * 2 == l1.alphaReg &&
       match l1.alphaWin?, l2.alphaWin? with
       | some a1, some a2 => a2 * 2 == a1
       | _, _ => false
     | _, _ => false)
+  let ciZero := speedupCi95Bps b32 b32
+  let bNoisy := [1000, 1020, 990, 1010, 1005, 995, 1015, 985]
+  let cNoisy := [900, 910, 895, 905, 902, 898, 908, 892]
+  let ciNoisy := speedupCi95Bps bNoisy cNoisy
+  -- Positive AR(1) autocorrelation (0 < rho <= 0.45): compare against shuffled i.i.d. version with same marginal variance
+  let bAr := List.replicate 16 10000
+  let cAr := [9020, 9010, 8985, 8990, 9015, 9005, 8980, 8992, 9018, 9008, 8982, 8995, 9012, 9002, 8988, 8998]
+  let cIid := [9020, 8980, 9018, 8982, 9015, 8985, 9012, 8988, 9010, 8990, 9008, 8992, 9005, 8995, 9002, 8998]
+  let arWider := match speedupCi95Bps bAr cAr, speedupCi95Bps bAr cIid with
+    | some (loA, hiA), some (loI, hiI) =>
+      let rAr := linearPairedDiffs bAr cAr (mkRat (cAr.foldl (· + ·) 0 : Nat) (bAr.foldl (· + ·) 0))
+      marriottPopeRho rAr > 0 && !hasDifferentialDrift rAr && (hiA - loA) > (hiI - loI)
+    | _, _ => false
+  -- Negative speedup (regression) CI, non-drifting dfEff=none (n=4, 0 < rho <= 0.45), and mismatched lengths
+  let ciRegOk := match speedupCi95Bps cNoisy bNoisy with
+    | some (lo, hi) => lo < -1100 && hi < -1000 && lo <= hi
+    | none => false
+  let rN4 := linearPairedDiffs [1000, 1000, 1000, 1000] [1010, 995, 998, 997] 1
+  let ciN4SmallRho := !hasDifferentialDrift rN4 && dfEffOpt rN4 == none &&
+    (speedupCi95Bps [1000, 1000, 1000, 1000] [1010, 995, 998, 997]).isNone
+  let ciDrift := speedupCi95Bps (List.replicate 8 1000) [1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070]
+  let ciMismatch := speedupCi95Bps bNoisy (cNoisy ++ [900, 900])
+  check "speedupCi95Bps covers outward rounding, AR(1) widening, negative speedup, drift/dfEff=none, and length mismatch" (
+    ciZero == some (0, 0) && ciNoisy == some (970, 1050) && arWider && ciRegOk &&
+    ciMismatch == ciNoisy && ciN4SmallRho && ciDrift.isNone &&
+    (speedupCi95Bps [100, 100, 100] [90, 90, 90]).isNone &&
+    (speedupCi95Bps [0, 0, 0, 0] [0, 0, 0, 0]).isNone)
 
 private def testProfile : IO Unit := do
   let folded := "main;app::parse;libc::malloc 60\nmain;app::parse;libc::memcpy 20\nmain;runtime_gc 20\n"
@@ -949,16 +988,41 @@ private def testProfile : IO Unit := do
     (match ← captureLiveProfile #[] defaultSymbolIsOwned .auto with | .failed _ => true | _ => false))
 
 private def testScaling : IO Unit := do
-  let lin : List (Nat × Rat) := [(100, 1000), (200, 2000), (400, 4000), (600, 6000)]
+  let lin : List (Nat × Rat) := [(1000, 1000), (2000, 2000), (4000, 4000), (8000, 8000)]
   let linShifted := lin.map fun (n, t) => (n, t + 500000000)
   check "linear classification & exact +500M offset invariance"
     ((classifyScaling lin).cls == .linear && classifyScaling lin == classifyScaling linShifted)
+  let nlogn1 : List (Nat × Rat) := [1000, 2000, 4000, 8000].map fun n => (n, nLog2NRat n)
+  let nlogn2 : List (Nat × Rat) := [10, 100, 1000, 10000].map fun n => (n, nLog2NRat n)
+  let nlognShifted := nlogn1.map fun (n, t) => (n, t + 500000000)
+  check "exact N log2 N detected as .logLinear on 1k..8k and 10..10k with offset invariance" (
+    (classifyScaling nlogn1).cls == .logLinear &&
+    (classifyScaling nlogn2).cls == .logLinear &&
+    classifyScaling nlogn1 == classifyScaling nlognShifted)
   let flat3 : List (Nat × Rat) := [(100, 1000), (200, 999), (400, 1005)]
   check "3-point noisy flat curve is not quadratic" (
     match (classifyScaling flat3).cls with | .superlinear _ | .mixedQuadratic _ => false | _ => true)
   let quad : List (Nat × Rat) := [(10, 100100), (40, 101600), (160, 125600), (320, 202400)]
   check "quadratic + constant offset detected" (
     match (classifyScaling quad).cls with | .superlinear _ | .mixedQuadratic _ => true | _ => false)
+  let mixQ : List (Nat × Rat) := [1000, 2000, 4000, 8000].map fun n =>
+    (n, (n : Rat) + ((n * n : Nat) : Rat) / 8000)
+  check "mixed linear+quadratic detected as .mixedQuadratic" (
+    match (classifyScaling mixQ).cls with | .mixedQuadratic _ => true | _ => false)
+  -- Edge cases: noisy linear, concave sqrt(N), N=0 mixed with positive scales, duplicate N, unsorted N log N, negative y
+  let noisyLin : List (Nat × Rat) := [(1000, 1010), (2000, 1980), (4000, 4040), (8000, 7960)]
+  let concave : List (Nat × Rat) := [(100, 1000), (400, 2000), (1600, 4000), (6400, 8000)]
+  let withZero : List (Nat × Rat) := [(0, 800), (1000, 1000), (2000, 2000), (4000, 4000)]
+  let dupN : List (Nat × Rat) := [(1000, 1000), (1000, 1010), (2000, 2000), (4000, 4000)]
+  let unsortedLog := [(4000, nLog2NRat 4000), (1000, nLog2NRat 1000), (8000, nLog2NRat 8000), (2000, nLog2NRat 2000)]
+  let negY := nlogn1.map fun (n, t) => (n, t - 200000)
+  check "scaling edge cases: noisy linear, concave sqrt(N), N=0, duplicate N, unsorted N log N, and negative y" (
+    (classifyScaling noisyLin).cls == .linear &&
+    (classifyScaling concave).cls == .linear &&
+    (classifyScaling withZero).cls == .linear &&
+    (classifyScaling dupN).cls == .linear &&
+    (classifyScaling unsortedLog).cls == .logLinear &&
+    (classifyScaling negY).cls == .logLinear)
 
 private def testGit : IO Unit := do
   -- Non-git directory returns clean error
