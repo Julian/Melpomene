@@ -4,6 +4,12 @@ open Lake DSL System
 package «Melpomene» where
   version := v!"0.1.0"
 
+require zip from git
+  "https://github.com/kim-em/lean-zip" @ "master"
+
+require Cli from git
+  "https://github.com/leanprover/lean4-cli" @ "v4.38.0-rc2"
+
 extern_lib libmel_exec pkg := do
   let src ← inputTextFile (pkg.dir / "c_shim" / "mel_exec.c")
   let lean ← getLeanInstall

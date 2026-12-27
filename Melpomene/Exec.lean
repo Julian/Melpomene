@@ -3,11 +3,14 @@ namespace Melpomene.Exec
 structure ExecWire where
   ints   : Array Int
   nats   : Array Nat
-  stdout : String
-  stderr : String
+  stdout : ByteArray
+  stderr : ByteArray
 
 @[extern "lean_mel_exec"]
-opaque execRaw (argv : @& Array String) (cwd : @& String) (timeoutMs : UInt64) : IO ExecWire
+opaque execRaw (argv : @& Array String) (cwd : @& String) (outPath : @& String) (timeoutMs : UInt64) : IO ExecWire
+
+@[extern "lean_mel_is_executable"]
+opaque isExecutable (path : @& String) : IO Bool
 
 structure ExecResult where
   exitCode        : Int
@@ -19,15 +22,23 @@ structure ExecResult where
   peakMemBytes    : Nat
   stdoutTruncated : Bool
   stderrTruncated : Bool
+  stdoutBytes     : ByteArray
   stdout          : String
   stderr          : String
-  deriving Repr, BEq
+  deriving BEq
 
-def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000) : IO ExecResult := do
-  let w ← execRaw argv cwd timeoutMs.toUInt64
+def ExecResult.succeeded (r : ExecResult) : Bool :=
+  r.spawnErrno == 0 && !r.timedOut && r.exitCode == 0
+
+def ExecResult.errSummary (r : ExecResult) : String :=
+  let tail := r.stderr.trimAscii.toString
+  let metaStr := s!"exit={r.exitCode}, errno={r.spawnErrno}, timedOut={r.timedOut}"
+  if tail.isEmpty then s!"({metaStr})" else s!"({metaStr}): {tail}"
+
+private def decodeWire (w : ExecWire) : ExecResult :=
   let gi (i : Nat) : Int := w.ints[i]?.getD 0
   let gn (i : Nat) : Nat := w.nats[i]?.getD 0
-  return {
+  {
     exitCode        := gi 0
     timedOut        := gi 1 != 0
     spawnErrno      := gi 2
@@ -37,9 +48,29 @@ def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120
     userNs          := gn 1
     sysNs           := gn 2
     peakMemBytes    := gn 3
-    stdout          := w.stdout
-    stderr          := w.stderr
+    stdoutBytes     := w.stdout
+    stdout          := String.fromUTF8Lossy w.stdout
+    stderr          := String.fromUTF8Lossy w.stderr
   }
+
+private def clampTimeoutMs (timeoutMs : Nat) : UInt64 :=
+  (min timeoutMs (UInt64.size - 1)).toUInt64
+
+def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000) : IO ExecResult :=
+  decodeWire <$> execRaw argv cwd "" (clampTimeoutMs timeoutMs)
+
+/-- Execute `argv` streaming stdout directly to `outPath` (bypassing the 4 MiB pipe capture cap).
+    Relative `outPath` resolves against the caller's working directory (not `cwd`). -/
+def execTimedToFile (argv : Array String) (outPath : String)
+    (cwd : String := "") (timeoutMs : Nat := 120000) : IO ExecResult := do
+  if outPath.isEmpty then
+    return {
+      exitCode := -1, timedOut := false, spawnErrno := 22,
+      wallNs := 0, userNs := 0, sysNs := 0, peakMemBytes := 0,
+      stdoutTruncated := false, stderrTruncated := false,
+      stdoutBytes := ByteArray.empty, stdout := "", stderr := "empty output path"
+    }
+  decodeWire <$> execRaw argv cwd outPath (clampTimeoutMs timeoutMs)
 
 /-- Split a command template into argv tokens (respecting quotes/escapes) and substitute `{input}`
     within each token so spaces inside `input` never split into extra arguments. -/
@@ -76,8 +107,8 @@ def findInPath (cmd : String) : IO (Option String) := do
   let pathEnv := (← IO.getEnv "PATH").getD "/usr/local/bin:/usr/bin:/bin"
   for dir in pathEnv.splitOn ":" do
     if dir.isEmpty then continue
-    let cand := s!"{dir}/{cmd}"
-    if ← System.FilePath.pathExists ⟨cand⟩ then
+    let cand := (System.FilePath.mk dir / cmd).toString
+    if ← isExecutable cand then
       return some cand
   return none
 

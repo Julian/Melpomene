@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -55,12 +56,16 @@ static uint64_t mach_to_ns(uint64_t ticks) {
 #endif
 
 static int make_pipe_cloexec(int p[2]) {
+#if defined(__linux__)
+    return pipe2(p, O_CLOEXEC);
+#else
     if (pipe(p) != 0) return -1;
     for (int i = 0; i < 2; i++) {
         int fl = fcntl(p[i], F_GETFD, 0);
         if (fl >= 0) (void)fcntl(p[i], F_SETFD, fl | FD_CLOEXEC);
     }
     return 0;
+#endif
 }
 
 static int ensure_above_2(int *fd) {
@@ -103,32 +108,10 @@ static void drain_nb(int fd, buf_t *b, int *open_flag) {
     }
 }
 
-static lean_object *mk_sanitized_utf8(const char *data, size_t len) {
-    if (!data || len == 0) return lean_mk_string_from_bytes("", 0);
-    const unsigned char *s = (const unsigned char *)data;
-    unsigned char *out = (unsigned char *)malloc(len * 3 + 1);
-    if (!out) return lean_mk_string_from_bytes("", 0);
-    size_t i = 0, o = 0;
-    while (i < len) {
-        unsigned char c = s[i];
-        if (c > 0 && c < 0x80) { out[o++] = c; i++; }
-        else if (c >= 0xC2 && c <= 0xDF && i + 1 < len && (s[i+1] & 0xC0) == 0x80) {
-            out[o++] = c; out[o++] = s[i+1]; i += 2;
-        } else if (c >= 0xE0 && c <= 0xEF && i + 2 < len &&
-                   (s[i+1] & 0xC0) == 0x80 && (s[i+2] & 0xC0) == 0x80 &&
-                   !(c == 0xE0 && s[i+1] < 0xA0) && !(c == 0xED && s[i+1] >= 0xA0)) {
-            out[o++] = c; out[o++] = s[i+1]; out[o++] = s[i+2]; i += 3;
-        } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < len &&
-                   (s[i+1] & 0xC0) == 0x80 && (s[i+2] & 0xC0) == 0x80 && (s[i+3] & 0xC0) == 0x80 &&
-                   !(c == 0xF0 && s[i+1] < 0x90) && !(c == 0xF4 && s[i+1] > 0x8F)) {
-            out[o++] = c; out[o++] = s[i+1]; out[o++] = s[i+2]; out[o++] = s[i+3]; i += 4;
-        } else {
-            out[o++] = 0xEF; out[o++] = 0xBF; out[o++] = 0xBD; i++;
-        }
-    }
-    lean_object *str = lean_mk_string_from_bytes((const char *)out, o);
-    free(out);
-    return str;
+static lean_object *mk_byte_array(const char *data, size_t len) {
+    lean_object *ba = lean_alloc_sarray(1, len, len);
+    if (data && len > 0) memcpy(lean_sarray_cptr(ba), data, len);
+    return ba;
 }
 
 static lean_obj_res mk_wire(int64_t ints[5], uint64_t nats[4], buf_t *ob, buf_t *eb) {
@@ -139,20 +122,30 @@ static lean_obj_res mk_wire(int64_t ints[5], uint64_t nats[4], buf_t *ob, buf_t 
     lean_object *wire = lean_alloc_ctor(0, 4, 0);
     lean_ctor_set(wire, 0, ia);
     lean_ctor_set(wire, 1, na);
-    lean_ctor_set(wire, 2, mk_sanitized_utf8(ob->data, ob->len));
-    lean_ctor_set(wire, 3, mk_sanitized_utf8(eb->data, eb->len));
+    lean_ctor_set(wire, 2, mk_byte_array(ob->data, ob->len));
+    lean_ctor_set(wire, 3, mk_byte_array(eb->data, eb->len));
     free(ob->data); free(eb->data);
     return lean_io_result_mk_ok(wire);
 }
 
 static void write_errno_and_exit(int fd, int e) {
-    if (write(fd, &e, sizeof(e)) < 0) {}
+    ssize_t r;
+    do { r = write(fd, &e, sizeof(e)); } while (r < 0 && errno == EINTR);
+    (void)r;
     _exit(127);
+}
+
+LEAN_EXPORT lean_obj_res lean_mel_is_executable(b_lean_obj_arg path_str) {
+    const char *p = lean_string_cstr(path_str);
+    struct stat st;
+    uint8_t ok = (p[0] != '\0' && stat(p, &st) == 0 && !S_ISDIR(st.st_mode) && access(p, X_OK) == 0) ? 1 : 0;
+    return lean_io_result_mk_ok(lean_box(ok));
 }
 
 LEAN_EXPORT lean_obj_res lean_mel_exec(
     b_lean_obj_arg argv_arr,
     b_lean_obj_arg cwd_str,
+    b_lean_obj_arg out_path_str,
     uint64_t timeout_ms
 ) {
     int64_t ints[5] = {-1, 0, 0, 0, 0}; /* exitCode, timedOut, spawnErrno, outTrunc, errTrunc */
@@ -166,9 +159,27 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     for (size_t i = 0; i < argc; i++) argv[i] = (char *)lean_string_cstr(lean_array_get_core(argv_arr, i));
     const char *cwd = lean_string_cstr(cwd_str);
     if (cwd[0] == '\0') cwd = NULL;
+    const char *out_path = lean_string_cstr(out_path_str);
+    if (out_path[0] == '\0') out_path = NULL;
 
     int out_p[2] = {-1,-1}, err_p[2] = {-1,-1}, exec_p[2] = {-1,-1};
-    if (make_pipe_cloexec(out_p) || make_pipe_cloexec(err_p) || make_pipe_cloexec(exec_p)) {
+    int out_fd = -1;
+    if (make_pipe_cloexec(err_p) || make_pipe_cloexec(exec_p)) {
+        ints[2] = errno;
+        free(argv);
+        goto close_pipes;
+    }
+    if (out_path) {
+        /* Stream stdout directly to file when out_path is non-empty, bypassing MAX_CAPTURE_BYTES. */
+        do {
+            out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        } while (out_fd < 0 && errno == EINTR);
+        if (out_fd < 0) {
+            ints[2] = errno;
+            free(argv);
+            goto close_pipes;
+        }
+    } else if (make_pipe_cloexec(out_p)) {
         ints[2] = errno;
         free(argv);
         goto close_pipes;
@@ -186,22 +197,28 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         (void)signal(SIGPIPE, SIG_DFL);
         (void)setsid();
         if (cwd && chdir(cwd) != 0) write_errno_and_exit(exec_p[1], errno);
-        if (ensure_above_2(&out_p[1]) || ensure_above_2(&err_p[1]) || ensure_above_2(&exec_p[1]))
+        int target_out = out_path ? out_fd : out_p[1];
+        if (ensure_above_2(&target_out) || ensure_above_2(&err_p[1]) || ensure_above_2(&exec_p[1]))
             write_errno_and_exit(exec_p[1], errno);
-        (void)dup2(out_p[1], STDOUT_FILENO);
-        (void)dup2(err_p[1], STDERR_FILENO);
+        int d1, d2;
+        do { d1 = dup2(target_out, STDOUT_FILENO); } while (d1 < 0 && errno == EINTR);
+        if (d1 < 0) write_errno_and_exit(exec_p[1], errno);
+        do { d2 = dup2(err_p[1], STDERR_FILENO); } while (d2 < 0 && errno == EINTR);
+        if (d2 < 0) write_errno_and_exit(exec_p[1], errno);
         execvp(argv[0], argv);
         write_errno_and_exit(exec_p[1], errno);
     }
 
     free(argv);
-    close(out_p[1]); out_p[1] = -1;
+    if (out_fd >= 0) { close(out_fd); out_fd = -1; }
+    if (out_p[1] >= 0) { close(out_p[1]); out_p[1] = -1; }
     close(err_p[1]); err_p[1] = -1;
     close(exec_p[1]); exec_p[1] = -1;
-    (void)fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
+    if (out_p[0] >= 0) (void)fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
     (void)fcntl(err_p[0], F_SETFL, fcntl(err_p[0], F_GETFL, 0) | O_NONBLOCK);
+    (void)fcntl(exec_p[0], F_SETFL, fcntl(exec_p[0], F_GETFL, 0) | O_NONBLOCK);
 
-    int out_open = 1, err_open = 1, exited = 0;
+    int out_open = (out_p[0] >= 0) ? 1 : 0, err_open = 1, exited = 0;
     uint64_t end_ns = 0;
 
 #if defined(__APPLE__)
@@ -209,19 +226,30 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     if (kq >= 0) {
         (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
         struct kevent evs[3];
-        EV_SET(&evs[0], (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
-        EV_SET(&evs[1], (uintptr_t)out_p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
-        EV_SET(&evs[2], (uintptr_t)err_p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
-        for (int i = 0; i < 3; i++) {
-            if (kevent(kq, &evs[i], 1, NULL, 0, NULL) < 0 && i == 0 && errno == ESRCH) {
+        int nevs = 0;
+        EV_SET(&evs[nevs++], (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (out_open) EV_SET(&evs[nevs++], (uintptr_t)out_p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+        EV_SET(&evs[nevs++], (uintptr_t)err_p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+        for (int i = 0; i < nevs; i++) {
+            int kr;
+            do { kr = kevent(kq, &evs[i], 1, NULL, 0, NULL); } while (kr < 0 && errno == EINTR);
+            if (kr < 0 && i == 0 && errno == ESRCH) {
                 exited = 1; end_ns = mono_ns();
             }
         }
     }
     while (!exited) {
-        uint64_t now = mono_ns();
-        if (timeout_ms > 0 && !ints[1] && now >= start_ns && (now - start_ns) / 1000000ull >= timeout_ms) {
-            ints[1] = 1; (void)killpg(pid, SIGKILL); (void)kill(pid, SIGKILL);
+        if (timeout_ms > 0 && !ints[1]) {
+            uint64_t now = mono_ns();
+            if (now >= start_ns && (now - start_ns) / 1000000ull >= timeout_ms) {
+                /* Re-check exit status before declaring timeout to avoid racing a clean exit. */
+                siginfo_t si; memset(&si, 0, sizeof(si));
+                int w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | WNOHANG);
+                if ((w == 0 && si.si_pid == pid) || (w < 0 && errno != EINTR)) {
+                    exited = 1; end_ns = mono_ns(); break;
+                }
+                ints[1] = 1; (void)killpg(pid, SIGKILL); (void)kill(pid, SIGKILL);
+            }
         }
         if (kq >= 0) {
             struct kevent fired[4];
@@ -229,10 +257,10 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
             int nev = kevent(kq, NULL, 0, fired, 4, &ts);
             for (int i = 0; i < nev; i++) {
                 if (fired[i].filter == EVFILT_PROC) { exited = 1; end_ns = mono_ns(); }
-                else if ((int)fired[i].ident == out_p[0]) {
+                else if (out_open && (int)fired[i].ident == out_p[0]) {
                     drain_nb(out_p[0], &ob, &out_open);
                     if (!out_open) { struct kevent d; EV_SET(&d, (uintptr_t)out_p[0], EVFILT_READ, EV_DELETE, 0, 0, NULL); (void)kevent(kq, &d, 1, NULL, 0, NULL); }
-                } else if ((int)fired[i].ident == err_p[0]) {
+                } else if (err_open && (int)fired[i].ident == err_p[0]) {
                     drain_nb(err_p[0], &eb, &err_open);
                     if (!err_open) { struct kevent d; EV_SET(&d, (uintptr_t)err_p[0], EVFILT_READ, EV_DELETE, 0, 0, NULL); (void)kevent(kq, &d, 1, NULL, 0, NULL); }
                 }
@@ -252,9 +280,16 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     if (kq >= 0) close(kq);
 #else
     while (!exited) {
-        uint64_t now = mono_ns();
-        if (timeout_ms > 0 && !ints[1] && now >= start_ns && (now - start_ns) / 1000000ull >= timeout_ms) {
-            ints[1] = 1; (void)killpg(pid, SIGKILL); (void)kill(pid, SIGKILL);
+        if (timeout_ms > 0 && !ints[1]) {
+            uint64_t now = mono_ns();
+            if (now >= start_ns && (now - start_ns) / 1000000ull >= timeout_ms) {
+                siginfo_t si; memset(&si, 0, sizeof(si));
+                int w = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT | WNOHANG);
+                if ((w == 0 && si.si_pid == pid) || (w < 0 && errno != EINTR)) {
+                    exited = 1; end_ns = mono_ns(); break;
+                }
+                ints[1] = 1; (void)killpg(pid, SIGKILL); (void)kill(pid, SIGKILL);
+            }
         }
         struct pollfd pfds[2]; int nfds = 0;
         if (out_open) { pfds[nfds].fd = out_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
@@ -310,6 +345,7 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     ints[4] = eb.truncated;
 
 close_pipes:
+    if (out_fd >= 0) close(out_fd);
     if (out_p[0] >= 0) close(out_p[0]);
     if (out_p[1] >= 0) close(out_p[1]);
     if (err_p[0] >= 0) close(err_p[0]);

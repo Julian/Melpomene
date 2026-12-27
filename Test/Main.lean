@@ -18,9 +18,10 @@ private def testExec : IO Unit := do
   let argv := expandArgv "./bin --file {input} --ok" "path with spaces.json"
   check "expandArgv preserves spaces in {input}" (argv == #["./bin", "--file", "path with spaces.json", "--ok"])
 
-  -- Lossy UTF-8 / NUL sanitization
+  -- Lossy UTF-8 decoding + exact binary stdoutBytes preservation
   let rBin ← execTimed #["/usr/bin/printf", "ok\\000\\377end"]
-  check "exec sanitizes NUL and invalid UTF-8" (rBin.exitCode == 0 && rBin.stdout.startsWith "ok" && rBin.stdout.endsWith "end")
+  check "exec preserves raw stdoutBytes and lossily decodes stdout"
+    (rBin.exitCode == 0 && rBin.stdoutBytes.size == 7 && rBin.stdout.startsWith "ok" && rBin.stdout.endsWith "end")
 
   -- Timeout kills process group promptly
   let rTo ← execTimed #["/bin/sleep", "5"] "" 120
@@ -40,6 +41,30 @@ private def testExec : IO Unit := do
   let rRel ← execTimed #["./run.sh"] sub 5000
   let _ ← execTimed #["/bin/rm", "-rf", tmp]
   check "exec relative executable in cwd" (rRel.exitCode == 0 && rRel.spawnErrno == 0 && rRel.stdout.trimAscii.toString == "rel_ok")
+
+  -- execTimedToFile streams > 4 MiB stdout directly to file without truncation
+  IO.FS.withTempFile fun _h outPath => do
+    let rBig ← execTimedToFile #["/bin/sh", "-c", "dd if=/dev/zero bs=65536 count=80 2>/dev/null | tr '\\0' 'A'"] outPath.toString "" 10000
+    let bytes ← IO.FS.readBinFile outPath
+    check "execTimedToFile captures > 4 MiB without truncation" (rBig.exitCode == 0 && !rBig.stdoutTruncated && bytes.size == 5242880)
+
+  -- execTimedToFile reports open errno cleanly without spawning and rejects empty outPath
+  let rBadOut ← execTimedToFile #["/bin/echo", "x"] "/nonexistent_mel_dir_999/out.txt" "" 5000
+  let rEmptyOut ← execTimedToFile #["/bin/echo", "x"] "" "" 5000
+  check "execTimedToFile returns spawnErrno on unwritable or empty output path" (rBadOut.spawnErrno != 0 && rEmptyOut.spawnErrno == 22)
+
+  -- isExecutable distinguishes executable files from non-executable files and directories
+  IO.FS.withTempDir fun d => do
+    let nonExec := (d / "noexec").toString
+    let execFile := (d / "yesexec").toString
+    let subDir := (d / "adir").toString
+    IO.FS.writeFile ⟨nonExec⟩ "#!/bin/sh\n"
+    IO.FS.writeFile ⟨execFile⟩ "#!/bin/sh\n"
+    IO.FS.createDirAll ⟨subDir⟩
+    let _ ← execTimed #["/bin/chmod", "0644", nonExec]
+    let _ ← execTimed #["/bin/chmod", "0755", execFile]
+    check "isExecutable requires non-dir + X_OK"
+      (!(← isExecutable nonExec) && !(← isExecutable subDir) && (← isExecutable execFile))
 
 private def testConfig : IO Unit := do
   let sample :=
@@ -148,6 +173,138 @@ private def testProfile : IO Unit := do
   let (diffs, totDelta) := diffOwnedProfiles ir irB
   let sumD := diffs.foldl (fun a e => a + e.delta) 0
   check "McKenney owned profile diff conserves total delta (-50ms)" (totDelta == -50000000 && sumD == totDelta)
+
+  -- > 4 MiB decompressed .gz profile succeeds in-process via Zip.Native.GzipDecode
+  IO.FS.withTempDir fun tmpDir => do
+    let bigPath := (tmpDir / "big.folded").toString
+    let mut chunk := ""
+    for _ in [0:100] do
+      chunk := chunk ++ "main;app::work_function_with_long_name_for_padding_bytes;libc::memcpy 1\n"
+    IO.FS.withFile ⟨bigPath⟩ .write fun h => do
+      for _ in [0:800] do h.putStr chunk
+    let _ ← execTimed #["gzip", "-f", bigPath]
+    match ← loadProfileFile s!"{bigPath}.gz" defaultSymbolIsOwned with
+    | .ok bigIr =>
+      let bigAttr := computeOwnedAttribution bigIr
+      check "loadProfileFile handles > 4 MiB decompressed .gz profile" (bigAttr.totalCost == 80000000000 && bigAttr.externalCost == 0)
+    | .error e => throw <| IO.userError s!"large .gz profile failed: {e}"
+
+  -- Firefox Profiler JSON + auto-discovered .json.syms.json sidecar:
+  -- covers RVA range, known_addresses, inline expansion, multi-line function aggregation,
+  -- malformed symbol_table row alignment, negative known_addresses cache, duplicate RVA collapse,
+  -- and sparse size=0/none exact-only matching.
+  IO.FS.withTempDir fun tmpDir => do
+    let profJson :=
+      "{\"meta\":{\"interval\":1.0}," ++
+      "\"libs\":[{\"name\":\"mybin\",\"debugName\":\"mybin\",\"breakpadId\":\"AABBCCDD-EEFF-0011-2233-445566778899-0\",\"codeId\":\"deadbeef\"}]," ++
+      "\"threads\":[{\"stringArray\":[\"0x1000\",\"0x1040\",\"0x1044\",\"0x2010\",\"0x3004\",\"0x9999\"]," ++
+      "\"resourceTable\":{\"lib\":[0]}," ++
+      "\"funcTable\":{\"name\":[0,1,2,3,4,5],\"resource\":[0,0,0,0,0,0]}," ++
+      "\"frameTable\":{\"func\":[0,1,2,3,4,5],\"address\":[4096,4160,4164,8208,12292,39321]}," ++
+      "\"stackTable\":{\"frame\":[0,1,2,3,4,5],\"prefix\":[null,0,0,0,0,0]}," ++
+      "\"samples\":{\"stack\":[1,2,3,4,5],\"weight\":[40,20,25,5,10]}}]}"
+    let symsJson :=
+      "{\"string_table\":[\"main\",\"app::outer\",\"app::inlined_leaf\",\"libc::memcpy\",\"src/hot.rs\",\"app::rva_range_fn\",\"app::unsized_fn\"]," ++
+      "\"data\":[{\"debug_name\":\"mybin\",\"debug_id\":\"aabbccddeeff001122334455667788990\"," ++
+      "\"symbol_table\":[" ++
+      "{\"bad_row\":true}," ++
+      "{\"rva\":4096,\"size\":64,\"symbol\":0}," ++
+      "{\"rva\":4160,\"size\":64,\"symbol\":1,\"frames\":[{\"function\":3,\"file\":4,\"line\":99},{\"function\":2,\"file\":4,\"line\":42},{\"function\":1,\"file\":4,\"line\":10}]}," ++
+      "{\"rva\":4164,\"size\":64,\"symbol\":1,\"frames\":[{\"function\":2,\"file\":4,\"line\":48},{\"function\":1,\"file\":4,\"line\":10}]}," ++
+      "{\"rva\":8192,\"size\":16,\"symbol\":5}," ++
+      "{\"rva\":8192,\"size\":64,\"symbol\":5,\"frames\":[{\"function\":2,\"file\":4,\"line\":99}]}," ++
+      "{\"rva\":12288,\"symbol\":6}" ++
+      "],\"known_addresses\":[[4160,2],[4164,3],[39321,null]]}]}"
+    let rawPath := (tmpDir / "capture.json").toString
+    IO.FS.writeFile ⟨rawPath⟩ profJson
+    let _ ← execTimed #["gzip", "-f", rawPath]
+    IO.FS.writeFile (tmpDir / "capture.json.syms.json") symsJson
+    match ← loadProfileFile s!"{rawPath}.gz" defaultSymbolIsOwned with
+    | .ok symIr =>
+      let symAttr := computeOwnedAttribution symIr
+      let topEntry := symAttr.ownedCosts[0]?
+      let topName := topEntry.bind fun (sid, _) => symIr.symbols[sid]?.map Symbol.name
+      let topCost := topEntry.map Prod.snd
+      let topLoc := topEntry.bind fun (sid, _) => symIr.symbols[sid]?.map fun s => (s.file, s.line)
+      -- 0x2010 (8208) matches widened rva=8192 size=64 via range fallback with per-address frames stripped
+      let hasRangeFn := symAttr.ownedCosts.any fun (sid, c) => symIr.symbols[sid]?.map Symbol.name == some "app::rva_range_fn" && c == 25000000
+      -- 0x3004 (12292) does NOT match unsized rva=12288 (exact-only for unsized), and 0x9999 hits negative cache
+      let hasUnsizedMiss := symAttr.ownedCosts.any fun (sid, c) => symIr.symbols[sid]?.map Symbol.name == some "0x3004" && c == 5000000
+      let hasNegCache := symAttr.ownedCosts.any fun (sid, c) => symIr.symbols[sid]?.map Symbol.name == some "0x9999" && c == 10000000
+      check "syms.json aggregates multi-line DWARF samples per function and rolls external inlinee up"
+        (topName == some "app::inlined_leaf" && topCost == some 60000000 && topLoc == some (some "src/hot.rs", some 42) && symAttr.totalCost == 100000000)
+      check "syms.json handles row alignment, duplicate-RVA range fallback (no frame bleed), sparse unsized miss, and negative known_addresses"
+        (hasRangeFn && hasUnsizedMiss && hasNegCache)
+    | .error e => throw <| IO.userError s!"syms.json join failed: {e}"
+
+  -- parseSymsJson rejects missing 'data' array; matchProfileLib refuses conflicting debug_id
+  check "parseSymsJson rejects non-sidecar JSON object" (match parseSymsJson "{}" with | .error _ => true | .ok _ => false)
+  let conflictProf :=
+    "{\"meta\":{\"interval\":1.0},\"libs\":[{\"name\":\"app\",\"debugName\":\"app\",\"breakpadId\":\"AAAA\"}]," ++
+    "\"threads\":[{\"stringArray\":[\"0x1000\"],\"resourceTable\":{\"lib\":[0]},\"funcTable\":{\"name\":[0],\"resource\":[0]}," ++
+    "\"frameTable\":{\"func\":[0],\"address\":[4096]},\"stackTable\":{\"frame\":[0],\"prefix\":[null]},\"samples\":{\"stack\":[0],\"weight\":[10]}}]}"
+  let conflictSyms :=
+    "{\"string_table\":[\"wrong_sym\"],\"data\":[{\"debug_name\":\"app\",\"debug_id\":\"BBBB\",\"symbol_table\":[{\"rva\":4096,\"size\":16,\"symbol\":0}]}]}"
+  match parseSymsJson conflictSyms >>= fun sc => importFirefoxProfilerJson conflictProf defaultSymbolIsOwned (some sc) with
+  | .ok irC =>
+    let attrC := computeOwnedAttribution irC
+    let topNm := attrC.ownedCosts[0]?.bind fun (sid, _) => irC.symbols[sid]?.map Symbol.name
+    check "matchProfileLib refuses name fallback when debug_id conflicts" (topNm == some "0x1000")
+  | .error e => throw <| IO.userError s!"conflict test failed: {e}"
+
+  -- Modern Firefox Profiler `shared` tables, `sources`, `inlineDepth` guard, `threadCPUDelta` idle filter & null weight
+  let modernFf :=
+    "{\"meta\":{\"interval\":1.0}," ++
+    "\"shared\":{\"stringArray\":[\"main\",\"app::modern\",\"src/mod.rs\"],\"sources\":{\"filename\":[2]}," ++
+    "\"funcTable\":{\"name\":[0,1],\"source\":[null,0]},\"frameTable\":{\"func\":[0,1],\"inlineDepth\":[0,1]}," ++
+    "\"stackTable\":{\"frame\":[0,1],\"prefix\":[null,0]}}," ++
+    "\"threads\":[{\"samples\":{\"stack\":[1,1],\"threadCPUDelta\":[0,50000]}}]}"
+  match importFirefoxProfilerJson modernFf defaultSymbolIsOwned with
+  | .ok mIr =>
+    let mAttr := computeOwnedAttribution mIr
+    let topS := mAttr.ownedCosts[0]?.bind fun (sid, _) => mIr.symbols[sid]?
+    check "modern Firefox shared tables, sources, and threadCPUDelta idle filtering work"
+      (mAttr.totalCost == 1000000 && topS.map Symbol.name == some "app::modern" && topS.bind Symbol.file == some "src/mod.rs")
+  | .error e => throw <| IO.userError s!"modern Firefox JSON failed: {e}"
+
+  -- Cyclic stackTable.prefix terminates immediately without unrolling bogus nodes
+  let cyclicFf :=
+    "{\"meta\":{\"interval\":1.0},\"threads\":[{\"stringArray\":[\"app::loop\"]," ++
+    "\"funcTable\":{\"name\":[0]},\"frameTable\":{\"func\":[0]}," ++
+    "\"stackTable\":{\"frame\":[0],\"prefix\":[0]},\"samples\":{\"stack\":[0],\"weight\":[10]}}]}"
+  match importFirefoxProfilerJson cyclicFf defaultSymbolIsOwned with
+  | .ok cIr =>
+    check "cyclic stackTable.prefix breaks immediately without unrolling"
+      (cIr.cctNodes.size == 2 && (computeOwnedAttribution cIr).totalCost == 10000000)
+  | .error e => throw <| IO.userError s!"cyclic Firefox JSON failed: {e}"
+
+  -- Real Linux perf script format: right-aligned %16s space-padded headers, colons in comm (`kworker/u16:2`),
+  -- adaptive period, kernel/libc DSOs rolled up, C++ parens, short hex-word symbol (`add`), and offline loadProfileFile detection.
+  let perfTxt :=
+    "# perf script header\n" ++
+    "   kworker/u16:2   123 12345.678901:    5000000 cycles:\n" ++
+    "\tffffffff81001234 do_syscall_64+0x12 ([kernel.kallsyms])\n" ++
+    "\t7f8a12345678 read+0x8 (/lib/x86_64-linux-gnu/libc.so.6)\n" ++
+    "\t55ab12340020 app::eval(int, char const*)+0x8 (/opt/app (v2)/my_app)\n" ++
+    "\t55ab12340000 main+0x10 (/opt/app (v2)/my_app)\n\n" ++
+    "          my_app   123 12345.679901:    1000000 cycles:\n" ++
+    "\tadd (inlined)\n" ++
+    "\t55ab12340020 app::eval(int, char const*)+0x8 (/opt/app (v2)/my_app)\n" ++
+    "\t55ab12340000 main+0x10 (/opt/app (v2)/my_app)\n"
+  let perfIr := importPerfScript perfTxt 1000000 defaultSymbolIsOwned
+  let perfAttr := computeOwnedAttribution perfIr
+  let hasEval := perfAttr.ownedCosts.any fun (sid, c) => perfIr.symbols[sid]?.map Symbol.name == some "app::eval(int, char const*)" && c == 5000000
+  let hasAdd := perfAttr.ownedCosts.any fun (sid, c) => perfIr.symbols[sid]?.map Symbol.name == some "add" && c == 1000000
+  check "importPerfScript handles %16s space headers, adaptive period, kernel/libc DSO roll-up, and hex-word symbols"
+    (perfAttr.totalCost == 6000000 && hasEval && hasAdd)
+
+  IO.FS.withTempDir fun tmpDir => do
+    let pFile := (tmpDir / "saved.perf.txt").toString
+    IO.FS.writeFile ⟨pFile⟩ perfTxt
+    match ← loadProfileFile pFile defaultSymbolIsOwned with
+    | .ok loadedIr =>
+      check "loadProfileFile auto-detects offline perf script files" ((computeOwnedAttribution loadedIr).totalCost == 6000000)
+    | .error e => throw <| IO.userError s!"offline perf script load failed: {e}"
 
 private def testScaling : IO Unit := do
   let lin : List (Nat × Rat) := [(100, 1000), (200, 2000), (400, 4000), (600, 6000)]

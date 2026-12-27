@@ -1,9 +1,12 @@
+import Cli
 import Lean.Data.Json
 import Melpomene.Exec
 import Melpomene.Config
 import Melpomene.Stats
 import Melpomene.Profile
 import Melpomene.Scaling
+
+open _root_.Cli
 
 namespace Melpomene.Cli
 
@@ -37,7 +40,41 @@ private def ceilToJson : AmdahlCeiling → Json
   | .unbounded     => Json.str "unbounded"
   | .unavailable _ => Json.null
 
-/-- Parse decimal percentage string (e.g. `"0.5"`, `"1.5"`, `"3"`) to basis points (`50`, `150`, `300`). -/
+private inductive OutputFormat where
+  | text | json
+  deriving BEq, Inhabited
+
+instance : ParseableType OutputFormat where
+  name := "text|json"
+  parse?
+    | "text" => some .text
+    | "json" => some .json
+    | _      => none
+
+private inductive ProfilerOpt where
+  | auto | samply | perf | none
+  deriving BEq, Inhabited
+
+private def ProfilerOpt.asStr : ProfilerOpt → String
+  | .auto   => "auto"
+  | .samply => "samply"
+  | .perf   => "perf"
+  | .none   => "none"
+
+instance : ParseableType ProfilerOpt where
+  name := "auto|samply|perf|none"
+  parse?
+    | "auto"   => some .auto
+    | "samply" => some .samply
+    | "perf"   => some .perf
+    | "none"   => some .none
+    | _        => Option.none
+
+/-- Decimal percentage string (e.g. `"0.5"`, `"1.5"`, `"3"`) parsed to basis points (`50`, `150`, `300`). -/
+private structure PercentBps where
+  bps : Nat
+  deriving BEq, Inhabited
+
 private def parsePercentToBps (s : String) : Option Nat :=
   let t := s.trimAscii.toString
   if t.isEmpty then none
@@ -53,36 +90,30 @@ private def parsePercentToBps (s : String) : Option Nat :=
           padded.toString.toNat?.map (fun f => w * 100 + f)
     | _ => none
 
-private def hasFlag (args : List String) (flag : String) : Bool :=
-  args.any (· == flag)
+instance : ParseableType PercentBps where
+  name := "Percent"
+  parse? s := (parsePercentToBps s).map PercentBps.mk
 
-private def getOpt (args : List String) (flag : String) : Option String :=
-  let pfx := flag ++ "="
-  let rec go : List String → Option String
-    | [] => none
-    | a :: b :: rest =>
-      if a == flag then some b
-      else if a.startsWith pfx then some (a.drop pfx.length).toString
-      else go (b :: rest)
-    | [a] => if a.startsWith pfx then some (a.drop pfx.length).toString else none
-  go args
+private def isJsonMode (p : Parsed) : Bool :=
+  p.hasFlag "json" || (p.flag? "format" |>.map (·.as! OutputFormat == .json) |>.getD false)
 
-private def posArgs (args : List String) : List String :=
-  let valFlags := ["--cmd", "--cmd-base", "--cmd-cand", "--profile", "--scales", "--blocks",
-                   "--min-win-blocks", "--rope", "--layout-floor", "--format", "--config", "--owned-prefix"]
-  let rec go : List String → List String
-    | [] => []
-    | a :: b :: rest =>
-      if valFlags.contains a then go rest
-      else if a.startsWith "--" then go (b :: rest)
-      else a :: go (b :: rest)
-    | [a] => if a.startsWith "--" then [] else [a]
-  go args
+private def loadCfgFor (p : Parsed) : IO (Except String Config) :=
+  loadConfig (p.flag? "config" |>.map (·.as! String))
 
 private def medianNat (xs : Array Nat) : Nat :=
   if xs.isEmpty then 0 else (xs.qsort (· < ·))[xs.size / 2]!
 
-private def runDoctor (jsonMode : Bool) : IO UInt32 := do
+private def fmtSymLoc (sym? : Option Symbol) (sid : Nat) : String :=
+  match sym? with
+  | none => s!"sym_{sid}"
+  | some s =>
+    match s.file, s.line with
+    | some f, some l => s!"{s.name} ({f}:{l})"
+    | some f, none   => s!"{s.name} ({f})"
+    | none, _        => s.name
+
+private def runDoctor (p : Parsed) : IO UInt32 := do
+  let jsonMode := isJsonMode p
   let osRes ← execTimed #["uname", "-s"]
   let archRes ← execTimed #["uname", "-m"]
   let os := osRes.stdout.trimAscii.toString
@@ -91,7 +122,6 @@ private def runDoctor (jsonMode : Bool) : IO UInt32 := do
   let mut found : Array String := #[]
   for t in tools do
     if (← findInPath t).isSome then found := found.push t
-  -- Pure compute calibration probe (7 reps, reports median & IQR%)
   let mut times : Array Nat := #[]
   for _ in [0:7] do
     let t0 ← IO.monoNanosNow
@@ -116,90 +146,118 @@ private def runDoctor (jsonMode : Bool) : IO UInt32 := do
     IO.println s!"  Compute noise floor: median {fmtMs med}, IQR {iqrBps / 100}.{pad2 (iqrBps % 100)}%"
   return 0
 
-private def runDiagnose (cfg : Config) (rest : List String) (jsonMode : Bool) : IO UInt32 := do
-  let cmd := (getOpt rest "--cmd").orElse (fun _ => cfg.benchmarks.head?.map (·.command)) |>.getD ""
-  let profilePath? := getOpt rest "--profile"
-  let ownedPrefixes := match getOpt rest "--owned-prefix" with
-    | some p => p.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+private def runDiagnose (p : Parsed) : IO UInt32 := do
+  let cfg ← match ← loadCfgFor p with
+    | .ok c    => pure c
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+  let jsonMode := isJsonMode p
+  let profilePath? := p.flag? "profile" |>.map (·.as! String)
+  let symsPath? := p.flag? "syms" |>.map (·.as! String)
+  let profilerFlag? := p.flag? "profiler" |>.map (·.as! ProfilerOpt)
+  let profilerOpt := profilerFlag?.getD .auto
+  if symsPath?.isSome && profilePath?.isNone then
+    IO.eprintln "error: --syms requires --profile <file>"
+    return 1
+  if profilePath?.isSome && profilerFlag?.isSome then
+    IO.eprintln "error: --profiler cannot be combined with --profile"
+    return 1
+  -- Only fall back to `melpomene.toml` default benchmark when not inspecting an offline `--profile`.
+  let cmd := match p.flag? "cmd" |>.map (·.as! String) with
+    | some c => c
+    | none   => if profilePath?.isNone then (cfg.benchmarks.head?.map (·.command)).getD "" else ""
+  let cmdArgv := expandArgv cmd
+  let ownedPrefixes := match p.flag? "owned-prefix" |>.map (·.as! String) with
+    | some s => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | none   => cfg.ownedPrefixes
   let isOwned := makeOwnershipFn ownedPrefixes
-  if cmd.isEmpty && profilePath?.isNone then
+  if cmdArgv.isEmpty && profilePath?.isNone then
     IO.eprintln "error: diagnose requires --cmd <command>, --profile <file>, or a [[benchmarks]] entry in melpomene.toml"
     return 1
   let mut bd : WallTimeBreakdown := { wallNs := 0, userNs := 0, sysNs := 0, offCpuWaitNs := 0 }
   let mut peakMem : Nat := 0
-  if !cmd.isEmpty then
-    let res ← execTimed (expandArgv cmd)
-    if res.spawnErrno != 0 || res.timedOut || res.exitCode != 0 then
-      IO.eprintln s!"error: command failed (exit={res.exitCode}, errno={res.spawnErrno}, timedOut={res.timedOut}): {res.stderr}"
+  if !cmdArgv.isEmpty then
+    let res ← execTimed cmdArgv
+    if !res.succeeded then
+      IO.eprintln s!"error: command failed {res.errSummary}"
       return 1
     bd := WallTimeBreakdown.fromExec res
     peakMem := res.peakMemBytes
-  let prof? ← match profilePath? with
-    | none => pure none
-    | some p =>
-      match ← loadProfileFile p isOwned with
-      | .ok ir => pure (some ir)
-      | .error e => IO.eprintln s!"error: {e}"; return 1
+  let mut prof? : Option ProfileIR := none
+  let mut profilerUsed : String := "none"
+  let mut profileNote? : Option String := none
+  match profilePath? with
+  | some fp =>
+    match ← loadProfileFile fp isOwned symsPath? with
+    | .ok ir   => prof? := some ir; profilerUsed := "file"
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+  | none =>
+    if !cmdArgv.isEmpty && profilerOpt != .none then
+      match ← captureLiveProfile cmdArgv isOwned profilerOpt.asStr with
+      | .captured backend ir note? => prof? := some ir; profilerUsed := backend; profileNote? := note?
+      | .unavailable reason        => profileNote? := some reason
+      | .failed err                => IO.eprintln s!"error: {err}"; return 1
   let cpuTotal := bd.userNs + bd.sysNs
-  let mut targetsJson : Array Json := #[]
-  let mut extCost : Nat := 0
-  let mut totCost : Nat := 0
-  if let some ir := prof? then
-    let attr := computeOwnedAttribution ir
-    extCost := attr.externalCost; totCost := attr.totalCost
-    for (sid, cost) in attr.ownedCosts.extract 0 10 do
-      let nm := (ir.symbols[sid]?.map Symbol.name).getD s!"sym_{sid}"
-      let onCpu := amdahlCeiling attr.totalCost cost
-      let wallC := wallTimeAmdahlCeiling bd.wallNs cpuTotal attr.totalCost cost
-      let shareBps := if attr.totalCost == 0 then 0 else (cost * 10000) / attr.totalCost
-      targetsJson := targetsJson.push <| Json.mkObj [
-        ("symbol", nm), ("attributed_ns", cost), ("share_bps", shareBps),
-        ("on_cpu_amdahl", ceilToJson onCpu), ("wall_amdahl", ceilToJson wallC)
-      ]
+  let attr? := prof?.map fun ir => (ir, computeOwnedAttribution ir)
   if jsonMode then
-    IO.println <| (Json.mkObj [
-      ("command", "diagnose"),
+    let mut targetsJson : Array Json := #[]
+    let mut extCost : Nat := 0
+    let mut totCost : Nat := 0
+    if let some (ir, attr) := attr? then
+      extCost := attr.externalCost; totCost := attr.totalCost
+      for (sid, cost) in attr.ownedCosts.extract 0 10 do
+        let sym? := ir.symbols[sid]?
+        let nm := (sym?.map Symbol.name).getD s!"sym_{sid}"
+        let onCpu := amdahlCeiling attr.totalCost cost
+        let wallC := wallTimeAmdahlCeiling bd.wallNs cpuTotal attr.totalCost cost
+        let shareBps := if attr.totalCost == 0 then 0 else (cost * 10000) / attr.totalCost
+        let mut fields : List (String × Json) := [
+          ("symbol", nm), ("attributed_ns", cost), ("share_bps", shareBps),
+          ("on_cpu_amdahl", ceilToJson onCpu), ("wall_amdahl", ceilToJson wallC)
+        ]
+        if let some f := sym?.bind Symbol.file then fields := fields ++ [("file", Json.str f)]
+        if let some l := sym?.bind Symbol.line then fields := fields ++ [("line", toJson l)]
+        targetsJson := targetsJson.push (Json.mkObj fields)
+    let mut fields : List (String × Json) := [
+      ("command", "diagnose"), ("profiler", profilerUsed),
       ("wall_ns", bd.wallNs), ("user_ns", bd.userNs), ("sys_ns", bd.sysNs),
       ("off_cpu_wait_ns", bd.offCpuWaitNs), ("peak_mem_bytes", peakMem),
       ("owned_targets", Json.arr targetsJson), ("external_ns", extCost), ("total_profile_ns", totCost)
-    ]).pretty
+    ]
+    if let some note := profileNote? then fields := fields ++ [("profile_note", Json.str note)]
+    IO.println <| (Json.mkObj fields).pretty
   else
     IO.println "Melpomene Diagnose"
     if bd.wallNs > 0 then
       IO.println s!"  Wall: {fmtMs bd.wallNs} (user {fmtMs bd.userNs}, sys {fmtMs bd.sysNs}, off-CPU >= {fmtMs bd.offCpuWaitNs}) | Peak RSS: {peakMem / 1024} KiB"
-    if let some ir := prof? then
-      let attr := computeOwnedAttribution ir
-      IO.println s!"  Top Owned Hotspots (external={if attr.totalCost == 0 then 0 else (attr.externalCost * 100) / attr.totalCost}%):"
+    if let some note := profileNote? then
+      IO.println s!"  Note: {note}"
+    if let some (ir, attr) := attr? then
+      let srcTag := if profilerUsed == "file" then "" else s!" [{profilerUsed}]"
+      IO.println s!"  Top Owned Hotspots{srcTag} (external={if attr.totalCost == 0 then 0 else (attr.externalCost * 100) / attr.totalCost}%):"
       for (sid, cost) in attr.ownedCosts.extract 0 10 do
-        let nm := (ir.symbols[sid]?.map Symbol.name).getD s!"sym_{sid}"
         let onCpu := amdahlCeiling attr.totalCost cost
         let wallC := wallTimeAmdahlCeiling bd.wallNs cpuTotal attr.totalCost cost
         let pct := if attr.totalCost == 0 then 0 else (cost * 10000) / attr.totalCost
-        IO.println s!"    {nm}: {pct / 100}.{pad2 (pct % 100)}% (wall {fmtCeil wallC}, on-CPU {fmtCeil onCpu})"
+        IO.println s!"    {fmtSymLoc ir.symbols[sid]? sid}: {pct / 100}.{pad2 (pct % 100)}% (wall {fmtCeil wallC}, on-CPU {fmtCeil onCpu})"
   return 0
 
-private def runCompare (cfg : Config) (rest : List String) (jsonMode : Bool) : IO UInt32 := do
-  let cmdB := (getOpt rest "--cmd-base").getD ""
-  let cmdC := (getOpt rest "--cmd-cand").getD ""
-  if cmdB.isEmpty || cmdC.isEmpty then
-    IO.eprintln "error: compare requires --cmd-base <cmd> and --cmd-cand <cmd>"
-    return 1
+private def runCompare (p : Parsed) : IO UInt32 := do
+  let cfg ← match ← loadCfgFor p with
+    | .ok c    => pure c
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+  let jsonMode := isJsonMode p
+  let cmdB := (p.flag? "cmd-base" |>.map (·.as! String)).getD ""
+  let cmdC := (p.flag? "cmd-cand" |>.map (·.as! String)).getD ""
   let argvB := expandArgv cmdB
   let argvC := expandArgv cmdC
-  let blocks ← match getOpt rest "--blocks" with
-    | none   => pure cfg.blocks
-    | some s => match s.toNat? with | some n => pure n | none => IO.eprintln s!"error: invalid --blocks '{s}'"; return 1
+  if argvB.isEmpty || argvC.isEmpty then
+    IO.eprintln "error: compare requires --cmd-base <cmd> and --cmd-cand <cmd>"
+    return 1
+  let blocks := (p.flag? "blocks" |>.map (·.as! Nat)).getD cfg.blocks
   let uMax := max 4 blocks
-  let minWin ← match getOpt rest "--min-win-blocks" with
-    | none   => pure (min uMax 32)
-    | some s => match s.toNat? with | some n => pure n | none => IO.eprintln s!"error: invalid --min-win-blocks '{s}'"; return 1
-  let ropeBps ← match getOpt rest "--rope" with
-    | none   => pure cfg.ropeBps
-    | some s => match parsePercentToBps s with | some b => pure b | none => IO.eprintln s!"error: invalid --rope '{s}'"; return 1
-  let floorBps ← match getOpt rest "--layout-floor" with
-    | none   => pure cfg.layoutFloorBps
-    | some s => match parsePercentToBps s with | some b => pure b | none => IO.eprintln s!"error: invalid --layout-floor '{s}'"; return 1
+  let minWin := (p.flag? "min-win-blocks" |>.map (·.as! Nat)).getD (min uMax 32)
+  let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
+  let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.layoutFloorBps
 
   let plans := (buildLookPlan uMax minWin).toArray
   let mut lookIdx : Nat := 0
@@ -208,25 +266,23 @@ private def runCompare (cfg : Config) (rest : List String) (jsonMode : Bool) : I
     blocksUsed := 0, speedupBps := 0, rhoCorr := 0, dfEff := none,
     driftBlocked := false, speedCert := false, regCert := false, equivCert := false
   }
-  let mut rng : UInt64 ← IO.monoNanosNow >>= fun t => pure (UInt64.ofNat t ^^^ 0x9e3779b97f4a7c15)
   let mut baseNs : List Nat := []
   let mut candNs : List Nat := []
   let mut baseMems : Array Nat := #[]
   let mut candMems : Array Nat := #[]
 
   for _ in [0:uMax] do
-    rng := rng * 6364136223846793005 + 1442695040888963407
-    let flip := (rng >>> 63) == 1
+    let flip := (← IO.rand 0 1) == 1
     let (resB, resC) ←
       if flip then do let c ← execTimed argvC; let b ← execTimed argvB; pure (b, c)
       else do let b ← execTimed argvB; let c ← execTimed argvC; pure (b, c)
-    if resB.spawnErrno != 0 || resB.timedOut || resB.exitCode != 0 then
-      IO.eprintln s!"error: baseline command failed (exit={resB.exitCode}, errno={resB.spawnErrno}, timedOut={resB.timedOut})"
+    if !resB.succeeded then
+      IO.eprintln s!"error: baseline command failed {resB.errSummary}"
       return 1
-    if resC.spawnErrno != 0 || resC.timedOut || resC.exitCode != 0 then
-      IO.eprintln s!"error: candidate command failed (exit={resC.exitCode}, errno={resC.spawnErrno}, timedOut={resC.timedOut})"
+    if !resC.succeeded then
+      IO.eprintln s!"error: candidate command failed {resC.errSummary}"
       return 1
-    if resB.stdoutTruncated || resC.stdoutTruncated || resB.stdout != resC.stdout then
+    if resB.stdoutTruncated || resC.stdoutTruncated || resB.stdoutBytes != resC.stdoutBytes then
       let reason :=
         if resB.stdoutTruncated || resC.stdoutTruncated then "stdout truncated (>4 MiB)"
         else "stdout differs between baseline and candidate"
@@ -289,34 +345,40 @@ private def runCompare (cfg : Config) (rest : List String) (jsonMode : Bool) : I
     IO.println s!"  Speedup: {fmtBps dec0.speedupBps} | Peak RSS: {medBMem / 1024} KiB -> {medCMem / 1024} KiB ({fmtBps memDeltaBps})"
   return verdict.exitCode
 
-private def runDiffProfiles (cfg : Config) (rest : List String) (jsonMode : Bool) : IO UInt32 := do
-  let ownedPrefixes := match getOpt rest "--owned-prefix" with
-    | some p => p.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+private def runDiffProfiles (p : Parsed) : IO UInt32 := do
+  let cfg ← match ← loadCfgFor p with
+    | .ok c    => pure c
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+  let jsonMode := isJsonMode p
+  let ownedPrefixes := match p.flag? "owned-prefix" |>.map (·.as! String) with
+    | some s => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | none   => cfg.ownedPrefixes
   let isOwned := makeOwnershipFn ownedPrefixes
-  match posArgs rest with
-  | [pA, pB] =>
-    let irA ← match ← loadProfileFile pA isOwned with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
-    let irB ← match ← loadProfileFile pB isOwned with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
-    let (diffs, totDelta) := diffOwnedProfiles irA irB
-    if jsonMode then
-      let arr := diffs.map fun e => Json.mkObj [("symbol", e.symbol), ("cost_a", e.costA), ("cost_b", e.costB), ("delta", e.delta)]
-      IO.println <| (Json.mkObj [("command", "diff-profiles"), ("total_delta", totDelta), ("diffs", Json.arr arr)]).pretty
-    else
-      IO.println s!"Owned-Code McKenney Profile Diff (total delta = {totDelta} ns):"
-      for e in diffs.extract 0 15 do
-        IO.println s!"  {e.symbol}: {e.delta} ns ({e.costA} -> {e.costB})"
-    return 0
-  | _ =>
-    IO.eprintln "usage: mel diff-profiles <profileA> <profileB> [--owned-prefix P] [--format json]"
-    return 1
+  let pA := (p.positionalArg! "profileA").as! String
+  let pB := (p.positionalArg! "profileB").as! String
+  let irA ← match ← loadProfileFile pA isOwned with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
+  let irB ← match ← loadProfileFile pB isOwned with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
+  let (diffs, totDelta) := diffOwnedProfiles irA irB
+  if jsonMode then
+    let arr := diffs.map fun e => Json.mkObj [("symbol", e.symbol), ("cost_a", e.costA), ("cost_b", e.costB), ("delta", e.delta)]
+    IO.println <| (Json.mkObj [("command", "diff-profiles"), ("total_delta", totDelta), ("diffs", Json.arr arr)]).pretty
+  else
+    IO.println s!"Owned-Code McKenney Profile Diff (total delta = {totDelta} ns):"
+    for e in diffs.extract 0 15 do
+      IO.println s!"  {e.symbol}: {e.delta} ns ({e.costA} -> {e.costB})"
+  return 0
 
-private def runScale (cfg : Config) (rest : List String) (jsonMode : Bool) : IO UInt32 := do
-  let cmd := (getOpt rest "--cmd").orElse (fun _ => cfg.benchmarks.head?.map (·.command)) |>.getD ""
-  let scalesStr := (getOpt rest "--scales").orElse
+private def runScale (p : Parsed) : IO UInt32 := do
+  let cfg ← match ← loadCfgFor p with
+    | .ok c    => pure c
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+  let jsonMode := isJsonMode p
+  let cmd := (p.flag? "cmd" |>.map (·.as! String)).orElse
+    (fun _ => cfg.benchmarks.head?.map (·.command)) |>.getD ""
+  let scalesStr := (p.flag? "scales" |>.map (·.as! String)).orElse
     (fun _ => cfg.benchmarks.head?.map (fun b => String.intercalate "," b.scales)) |>.getD ""
   let scales := scalesStr.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
-  if cmd.isEmpty || scales.length < 3 then
+  if (expandArgv cmd "1").isEmpty || scales.length < 3 then
     IO.eprintln "error: scale requires --cmd <template with {input}> and --scales n1,n2,n3,... (at least 3)"
     return 1
   let mut pts : List (Nat × Rat) := []
@@ -327,8 +389,8 @@ private def runScale (cfg : Config) (rest : List String) (jsonMode : Bool) : IO 
     let mut reps : Array Nat := #[]
     for _ in [0:3] do
       let res ← execTimed argv
-      if res.spawnErrno != 0 || res.timedOut || res.exitCode != 0 then
-        IO.eprintln s!"error: scale command failed at N={n} (exit={res.exitCode})"
+      if !res.succeeded then
+        IO.eprintln s!"error: scale command failed at N={n} {res.errSummary}"
         return 1
       reps := reps.push res.wallNs
     let med := medianNat reps
@@ -345,30 +407,92 @@ private def runScale (cfg : Config) (rest : List String) (jsonMode : Bool) : IO 
     for (n, t) in pts do IO.println s!"  N={n}: {fmtMs t.floor.toNat}"
   return 0
 
-def usage : String :=
-  "mel 0.1.0 — Formally grounded performance advisor & verification CLI\n\n" ++
-  "USAGE:\n" ++
-  "  mel doctor [--format json]\n" ++
-  "  mel diagnose [--cmd <cmd>] [--profile <file>] [--owned-prefix P] [--format json]\n" ++
-  "  mel compare --cmd-base <cmd> --cmd-cand <cmd> [--blocks N] [--min-win-blocks N] [--format json]\n" ++
-  "  mel diff-profiles <profileA> <profileB> [--owned-prefix P] [--format json]\n" ++
-  "  mel scale --cmd '<cmd> {input}' --scales n1,n2,n3,... [--format json]\n"
+private def doctorCmd : Cmd := `[Cli|
+  doctor VIA runDoctor;
+  "Inspect system environment, installed profilers, and compute noise floor."
+  FLAGS:
+    format : OutputFormat; "Output format (text or json)."
+    json;                  "Shorthand for --format json."
+]
 
-def runCli (args : List String) : IO UInt32 := do
-  match args with
-  | [] | ["--help"] | ["-h"] | ["help"] => IO.print usage; return 0
-  | ["--version"] | ["-V"] => IO.println "mel 0.1.0"; return 0
-  | cmd :: rest =>
-    let jsonMode := getOpt rest "--format" == some "json" || hasFlag rest "--json"
-    let cfg ← match ← loadConfig (getOpt rest "--config") with
-      | .ok c => pure c
-      | .error e => IO.eprintln s!"error: {e}"; return 1
-    match cmd with
-    | "doctor"        => runDoctor jsonMode
-    | "diagnose"      => runDiagnose cfg rest jsonMode
-    | "compare"       => runCompare cfg rest jsonMode
-    | "diff-profiles" => runDiffProfiles cfg rest jsonMode
-    | "scale"         => runScale cfg rest jsonMode
-    | other           => IO.eprintln s!"unknown command '{other}'\n\n{usage}"; return 1
+private def diagnoseCmd : Cmd := `[Cli|
+  diagnose VIA runDiagnose;
+  "Measure wall-time breakdown and attribute hotspots to owned code with Amdahl ceilings."
+  FLAGS:
+    cmd : String;            "Command to execute and profile."
+    profile : String;        "Offline profile file (.folded, .json, .json.gz, or perf script)."
+    syms : String;           "Explicit .syms.json sidecar for a Firefox Profiler JSON profile."
+    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, or none)."
+    "owned-prefix" : String; "Comma-separated symbol/file prefixes treated as owned code."
+    format : OutputFormat;   "Output format (text or json)."
+    json;                    "Shorthand for --format json."
+    config : String;         "Path to melpomene.toml."
+]
+
+private def compareCmd : Cmd := `[Cli|
+  compare VIA runCompare;
+  "Run group-sequential paired benchmark comparison with exact-Rat statistical guards."
+  FLAGS:
+    "cmd-base" : String;         "Baseline command."
+    "cmd-cand" : String;         "Candidate command."
+    blocks : Nat;                "Maximum number of paired blocks."
+    "min-win-blocks" : Nat;      "Minimum blocks before certifying a win."
+    rope : PercentBps;           "Region of practical equivalence (percent, e.g. 1.0)."
+    "layout-floor" : PercentBps; "Minimum speedup floor for DOMINANT_WIN (percent)."
+    format : OutputFormat;       "Output format (text or json)."
+    json;                        "Shorthand for --format json."
+    config : String;             "Path to melpomene.toml."
+]
+
+private def diffProfilesCmd : Cmd := `[Cli|
+  "diff-profiles" VIA runDiffProfiles;
+  "Compute exact owned-code McKenney delta between two profiles."
+  FLAGS:
+    "owned-prefix" : String; "Comma-separated symbol/file prefixes treated as owned code."
+    format : OutputFormat;   "Output format (text or json)."
+    json;                    "Shorthand for --format json."
+    config : String;         "Path to melpomene.toml."
+  ARGS:
+    profileA : String; "Baseline profile path."
+    profileB : String; "Candidate profile path."
+]
+
+private def scaleCmd : Cmd := `[Cli|
+  scale VIA runScale;
+  "Classify empirical runtime scaling across input sizes (offset-invariant)."
+  FLAGS:
+    cmd : String;          "Command template containing {input}."
+    scales : String;       "Comma-separated natural-number input sizes (at least 3)."
+    format : OutputFormat; "Output format (text or json)."
+    json;                  "Shorthand for --format json."
+    config : String;       "Path to melpomene.toml."
+]
+
+private def runRoot (p : Parsed) : IO UInt32 := do
+  p.printHelp
+  return 0
+
+private def shortVersionFlag : Extension := {
+  extend := fun cmd =>
+    cmd.update (flags := cmd.flags.map fun f =>
+      if f.longName == "version" then { f with shortName? := some "V" } else f)
+}
+
+def melCmd : Cmd := `[Cli|
+  mel VIA runRoot; ["0.1.0"]
+  "Formally grounded performance advisor & verification CLI."
+  SUBCOMMANDS:
+    doctorCmd;
+    diagnoseCmd;
+    compareCmd;
+    diffProfilesCmd;
+    scaleCmd
+  EXTENSIONS:
+    shortVersionFlag;
+    helpSubCommand
+]
+
+def runCli (args : List String) : IO UInt32 :=
+  melCmd.validate args
 
 end Melpomene.Cli
