@@ -523,8 +523,9 @@ LEAN_EXPORT lean_obj_res lean_mel_lstat_mode(b_lean_obj_arg path_str) {
     return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(st.st_mode & 07777)));
 }
 
-/* Build a new envp array in the parent (async-signal-safe before fork) merging
-   `environ` with `"KEY=VAL"` overrides from `env_arr`. Caller frees the returned pointer array. */
+/* Build a new envp array in the parent (async-signal-safe before fork) merging `environ` with
+   `"KEY=VAL"` overrides and bare `"KEY"` unsets from `env_arr` (last entry wins per key).
+   Caller frees the returned pointer array. */
 static char **build_child_envp(b_lean_obj_arg env_arr, int *out_err) {
     *out_err = 0;
     size_t n_ov = lean_array_size(env_arr);
@@ -547,8 +548,8 @@ static char **build_child_envp(b_lean_obj_arg env_arr, int *out_err) {
         for (size_t j = 0; j < n_ov; j++) {
             const char *ov = lean_string_cstr(lean_array_get_core(env_arr, j));
             const char *oeq = strchr(ov, '=');
-            if (!oeq || oeq == ov) continue;
-            size_t oklen = (size_t)(oeq - ov);
+            size_t oklen = oeq ? (size_t)(oeq - ov) : strlen(ov);
+            if (oklen == 0) continue;
             if (oklen == klen && memcmp(entry, ov, klen) == 0) {
                 overridden = 1;
                 break;
@@ -559,15 +560,16 @@ static char **build_child_envp(b_lean_obj_arg env_arr, int *out_err) {
     for (size_t j = 0; j < n_ov; j++) {
         const char *ov = lean_string_cstr(lean_array_get_core(env_arr, j));
         const char *oeq = strchr(ov, '=');
-        if (!oeq || oeq == ov) continue;
+        if (!oeq || oeq == ov) continue; /* bare "KEY" unsets only */
         size_t oklen = (size_t)(oeq - ov);
-        /* Keep the last occurrence if env_arr specifies the same key twice. */
+        /* Keep only if no later set or unset entry targets the same key. */
         int dup_later = 0;
         for (size_t k = j + 1; k < n_ov; k++) {
             const char *ov2 = lean_string_cstr(lean_array_get_core(env_arr, k));
             const char *oeq2 = strchr(ov2, '=');
-            if (!oeq2 || oeq2 == ov2) continue;
-            if ((size_t)(oeq2 - ov2) == oklen && memcmp(ov, ov2, oklen) == 0) {
+            size_t oklen2 = oeq2 ? (size_t)(oeq2 - ov2) : strlen(ov2);
+            if (oklen2 == 0) continue;
+            if (oklen2 == oklen && memcmp(ov, ov2, oklen) == 0) {
                 dup_later = 1;
                 break;
             }

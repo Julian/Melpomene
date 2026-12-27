@@ -41,11 +41,34 @@ private def joinSubdir (root relPrefix : String) : String :=
   if cleanRel.isEmpty then root
   else (System.FilePath.mk root / cleanRel).toString
 
-/-- Run `git` with `fsmonitor`, recursive submodules, and hooks disabled so ephemeral worktrees
-    never spawn background monitor daemons, pull submodules, or run `post-checkout` hooks. -/
-private def runGit (args : Array String) (cwd : String) (timeoutMs : Nat := 15000) : IO ExecResult :=
+/-- Repo-local Git environment variables (`git rev-parse --local-env-vars`) cleared on every
+    internal git invocation so running inside `git rebase -x`, `git bisect`, hooks, or submodule
+    shells cannot hijack repository discovery, index paths, or object lookup. -/
+private def gitLocalEnvVars : Array String := #[
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE",
+  "GIT_IMPLICIT_WORK_TREE", "GIT_NAMESPACE", "GIT_SUPER_PREFIX",
+  "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+  "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE"
+]
+
+private def gitHardenedEnv : Array (String × String) := #[
+  ("GIT_OPTIONAL_LOCKS", "0"),
+  ("GIT_NO_LAZY_FETCH", "1"),
+  ("GIT_TERMINAL_PROMPT", "0"),
+  ("GIT_LFS_SKIP_SMUDGE", "1")
+]
+
+/-- Run `git` hermetically: repo-local `GIT_*` env vars cleared, lazy network fetches / protocols /
+    fsmonitor / hooks / split-index / sparse-checkout disabled. Caller `env` applies last so
+    explicit overrides (e.g. `GIT_INDEX_FILE`) still take effect. -/
+private def runGit (args : Array String) (cwd : String) (timeoutMs : Nat := 15000)
+    (env : Array (String × String) := #[]) : IO ExecResult :=
   execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
-               "-c", "core.hooksPath=/dev/null"] ++ args) cwd timeoutMs
+               "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false",
+               "-c", "core.sparseCheckout=false", "-c", "protocol.allow=never"] ++ args)
+    cwd timeoutMs (gitHardenedEnv ++ env) gitLocalEnvVars
 
 /-- Resolve `(repoRoot, relPrefix)` for `dir` using `git rev-parse`. -/
 def resolveRepo (dir : String := ".") : IO (Except String (String × String)) := do
@@ -251,6 +274,228 @@ def pythonWorktreeEnv (wtRoot wtCwd : String) : IO (Array (String × String)) :=
   let parts := dirs.toList ++ (if existing.isEmpty then [] else [existing])
   return #[("PYTHONPATH", String.intercalate ":" parts)]
 
+private def isValidCommitHex (sha : String) : Bool :=
+  (sha.length == 40 || sha.length == 64) &&
+  sha.all fun c => c.isDigit || ('a' <= c && c <= 'f')
+
+private def resolveGitRevDir (gitDirOrCwd flag : String) (isGitDir : Bool := false) : IO (Option String) := do
+  let args := if isGitDir then #["--git-dir", gitDirOrCwd, "--work-tree", gitDirOrCwd, "rev-parse", flag]
+              else #["rev-parse", flag]
+  let res ← runGit args gitDirOrCwd 5000
+  if !res.succeeded then return none
+  let raw := stripTrailingNewlines res.stdout
+  if raw.isEmpty then return none
+  let p : System.FilePath := if raw.startsWith "/" then ⟨raw⟩ else System.FilePath.mk gitDirOrCwd / raw
+  try return some (← IO.FS.realPath p).toString
+  catch _ => return none
+
+private def resolveGitCommonDir (gitDirOrCwd : String) (isGitDir : Bool := false) : IO (Option String) :=
+  resolveGitRevDir gitDirOrCwd "--git-common-dir" isGitDir
+
+private def resolveGitDir (cwd : String) : IO (Option String) :=
+  resolveGitRevDir cwd "--git-dir" false
+
+/-- Normalize a relative `.gitmodules` path (handling benign `./suite` and `a//b`), rejecting
+    leading `/`, NUL bytes, `..` traversal components, and empty results. -/
+private def normalizeSubPath (raw : String) : Option String :=
+  if raw.isEmpty || raw.startsWith "/" || raw.contains '\x00' then none
+  else
+    let parts := raw.splitOn "/"
+    if parts.any (· == "..") then none
+    else
+      let clean := parts.filter fun p => !p.isEmpty && p != "."
+      if clean.isEmpty then none else some (String.intercalate "/" clean)
+
+/-- Parse `(submoduleName, normalizedSubPath)` pairs from `<wtRoot>/.gitmodules` using
+    `git config --no-includes --null` (last-writer-wins per submodule name), requiring `.gitmodules`
+    to be a regular file (never following symlinks). -/
+private def readGitmodulesEntries (wtRoot : String) : IO (Array (String × String)) := do
+  let gmPath := System.FilePath.mk wtRoot / ".gitmodules"
+  if (← lstatType? gmPath) != some .file then return #[]
+  let res ← runGit #["config", "--no-includes", "--file", gmPath.toString, "--null",
+                     "--get-regexp", "^submodule\\..*\\.path$"] wtRoot 5000
+  if !res.succeeded || res.stdoutTruncated then return #[]
+  let mut out : Array (String × String) := #[]
+  for recStr in res.stdout.splitOn "\x00" do
+    if recStr.isEmpty then continue
+    match recStr.splitOn "\n" with
+    | key :: valParts =>
+      let rawVal := String.intercalate "\n" valParts
+      let pfx := "submodule."
+      let sfx := ".path"
+      if key.startsWith pfx && key.endsWith sfx && key.length > pfx.length + sfx.length then
+        let name := ((key.drop pfx.length).dropEnd sfx.length).toString
+        if !name.isEmpty then
+          if let some normVal := normalizeSubPath rawVal then
+            -- Last-writer-wins per submodule name, matching git config semantics.
+            if let some idx := out.findIdx? (·.1 == name) then
+              out := out.set! idx (name, normVal)
+            else
+              out := out.push (name, normVal)
+    | [] => pure ()
+  return out
+
+/-- Discover configured `filter.<driver>.{smudge,process}` drivers on `gitDirOrCwd` (including
+    global/system gitconfig) and return `-c` / `GIT_CONFIG_COUNT` overrides disabling them without
+    failing `required` filters. Fails closed on unexpected config errors or truncated output. -/
+private def disableFilterOverrides (gitDirOrCwd : String) (isGitDir : Bool := false) :
+    IO (Except String (Array String × Array (String × String))) := do
+  let cfgArgs :=
+    if isGitDir then
+      #["--git-dir", gitDirOrCwd, "--work-tree", gitDirOrCwd,
+        "config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(smudge|process)$"]
+    else
+      #["config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(smudge|process)$"]
+  let res ← runGit cfgArgs gitDirOrCwd 5000
+  if res.spawnErrno == 0 && !res.timedOut && res.exitCode == 1 then
+    return .ok (#[], #[])
+  if !res.succeeded || res.stdoutTruncated then
+    return .error s!"failed to inspect git filter config: {res.errSummary}"
+  let mut drivers : Array String := #[]
+  for key in res.stdout.splitOn "\x00" do
+    if key.isEmpty then continue
+    let pfx := "filter."
+    let drv? : Option String :=
+      if key.startsWith pfx && key.endsWith ".smudge" && key.length > pfx.length + 7 then
+        some ((key.drop pfx.length).dropEnd 7).toString
+      else if key.startsWith pfx && key.endsWith ".process" && key.length > pfx.length + 8 then
+        some ((key.drop pfx.length).dropEnd 8).toString
+      else none
+    if let some drv := drv? then
+      if !drv.isEmpty && !drv.contains '\n' && !drv.contains '\x00' && !drivers.contains drv then
+        drivers := drivers.push drv
+  let mut cliArgs : Array String := #[]
+  let mut envKvs : Array (String × String) := #[]
+  let mut envIdx : Nat := 0
+  for drv in drivers do
+    if !drv.contains '=' then
+      cliArgs := cliArgs.push "-c" |>.push s!"filter.{drv}.smudge="
+      cliArgs := cliArgs.push "-c" |>.push s!"filter.{drv}.process="
+      cliArgs := cliArgs.push "-c" |>.push s!"filter.{drv}.required=false"
+    else
+      -- Subsection names containing `=` cannot be passed via `-c`; use `GIT_CONFIG_KEY_<i>`.
+      for (sfx, val) in [("smudge", ""), ("process", ""), ("required", "false")] do
+        envKvs := envKvs.push (s!"GIT_CONFIG_KEY_{envIdx}", s!"filter.{drv}.{sfx}")
+        envKvs := envKvs.push (s!"GIT_CONFIG_VALUE_{envIdx}", val)
+        envIdx := envIdx + 1
+  if envIdx > 0 then
+    envKvs := envKvs.push ("GIT_CONFIG_COUNT", toString envIdx)
+  return .ok (cliArgs, envKvs)
+
+/-- Query the exact `160000` gitlink commit SHA for `subPath` inside `treeSha` via `--literal-pathspecs`
+    and `--full-tree` (O(1) per submodule, avoiding full-tree `ls-tree -r` output caps). -/
+private def lookupGitlinkSha (superGitDir treeSha subPath : String) : IO (Option String) := do
+  if !isValidCommitHex treeSha then return none
+  let res ← runGit #["--literal-pathspecs", "--git-dir", superGitDir, "--work-tree", superGitDir,
+                     "ls-tree", "--full-tree", "-z", treeSha, "--", subPath] superGitDir 5000
+  if !res.succeeded || res.stdoutTruncated then return none
+  for entry in res.stdout.splitOn "\x00" do
+    if entry.isEmpty then continue
+    match entry.splitOn "\t" with
+    | metaPart :: pathParts =>
+      let pathPart := String.intercalate "\t" pathParts
+      if pathPart == subPath then
+        match metaPart.splitOn " " with
+        | ["160000", "commit", sha] =>
+          if isValidCommitHex sha then return some sha
+        | _ => pure ()
+    | [] => pure ()
+  return none
+
+private def gitHasCommit (gitDir sha : String) : IO Bool := do
+  if !isValidCommitHex sha then return false
+  let res ← runGit #["--git-dir", gitDir, "--work-tree", gitDir, "cat-file", "-e", s!"{sha}^\{commit}"] gitDir 5000
+  return res.succeeded
+
+/-- Locate a verified local git directory containing `subSha` for submodule `(subName, subPath)`:
+    1. Live checked-out submodule at `<liveRoot>/<subPath>` (non-symlink `.git`, matching toplevel,
+       git dir strictly inside `superGitCommonDir` or `liveSubDir`).
+    2. Local module store at `<superGitCommonDir>/modules/<subName>` (and `<superGitDir>/modules/<subName>`
+       for linked worktrees), verified via non-symlink containment.
+    Never accesses the network or escapes `liveRoot`/`superGitCommonDir`. -/
+private def findLocalSubmoduleGitDir (superGitCommonDir superGitDir liveRoot subName subPath subSha : String) :
+    IO (Option String) := do
+  let superReal ← try IO.FS.realPath ⟨superGitCommonDir⟩ catch _ => return none
+  if !liveRoot.isEmpty && (← verifyContainedDir liveRoot subPath) then
+    let liveSubDir := (System.FilePath.mk liveRoot / subPath).toString
+    let dotGitType ← lstatType? (System.FilePath.mk liveSubDir / ".git")
+    if dotGitType == some .file || dotGitType == some .dir then
+      let topRes ← runGit #["rev-parse", "--show-toplevel"] liveSubDir 5000
+      let gdRes ← runGit #["rev-parse", "--git-dir"] liveSubDir 5000
+      if topRes.succeeded && gdRes.succeeded then
+        let topStr := stripTrailingNewlines topRes.stdout
+        let gdRaw := stripTrailingNewlines gdRes.stdout
+        let liveReal? ← try pure (some (← IO.FS.realPath ⟨liveSubDir⟩)) catch _ => pure none
+        let topReal? ← try pure (some (← IO.FS.realPath ⟨topStr⟩)) catch _ => pure none
+        let gdPath : System.FilePath :=
+          if gdRaw.startsWith "/" then ⟨gdRaw⟩ else System.FilePath.mk liveSubDir / gdRaw
+        let gdReal? ← try pure (some (← IO.FS.realPath gdPath)) catch _ => pure none
+        if let (some liveReal, some topReal, some gdReal) := (liveReal?, topReal?, gdReal?) then
+          if topReal == liveReal && gdReal != superReal && gdReal != liveReal &&
+             (isPathContained superReal gdReal || isPathContained liveReal gdReal) then
+            if ← gitHasCommit gdReal.toString subSha then
+              return some gdReal.toString
+  let checkModulesBase (baseGitDir : String) : IO (Option String) := do
+    let baseReal ← try IO.FS.realPath ⟨baseGitDir⟩ catch _ => return none
+    let modulesRoot := (System.FilePath.mk baseGitDir / "modules").toString
+    if ← verifyContainedDir modulesRoot subName then
+      let modDir := (System.FilePath.mk modulesRoot / subName).toString
+      let modReal? ← try pure (some (← IO.FS.realPath ⟨modDir⟩)) catch _ => pure none
+      if let some modReal := modReal? then
+        if modReal != baseReal && isPathContained baseReal modReal then
+          if ← gitHasCommit modReal.toString subSha then
+            return some modReal.toString
+    return none
+  if let some found ← checkModulesBase superGitCommonDir then return some found
+  if superGitDir != superGitCommonDir then
+    if let some found ← checkModulesBase superGitDir then return some found
+  return none
+
+private def dirIsEmpty (p : System.FilePath) : IO Bool := do
+  try return (← p.readDir).isEmpty
+  catch _ => return false
+
+/-- Populate locally available tracked git submodules into a detached worktree at their exact
+    committed `160000` SHAs using a temporary `GIT_INDEX_FILE` (`read-tree` + `checkout-index`)
+    with smudge/process filters, split-index, and sparse-checkout disabled, leaving the caller's
+    live submodule working trees, indexes, and `.git/modules` untouched. -/
+private def populateSubmodulesRec :
+    Nat → String → String → String → String → String → String → IO (Except String Unit)
+  | 0, _, _, _, _, _, _ => return .ok ()
+  | fuel + 1, superGitCommonDir, superGitDir, liveRoot, wtRoot, treeSha, tmpIdxPath => do
+    let entries ← readGitmodulesEntries wtRoot
+    if entries.isEmpty then return .ok ()
+    for (subName, subPath) in entries do
+      if !(← verifyContainedDir wtRoot subPath) then continue
+      let wtSubDir := (System.FilePath.mk wtRoot / subPath).toString
+      if !(← dirIsEmpty ⟨wtSubDir⟩) then continue
+      let some subSha ← lookupGitlinkSha superGitCommonDir treeSha subPath | continue
+      let some subGitDir ← findLocalSubmoduleGitDir superGitCommonDir superGitDir liveRoot subName subPath subSha | continue
+      let (filterArgs, filterEnv) ← match ← disableFilterOverrides subGitDir (isGitDir := true) with
+        | .ok x    => pure x
+        | .error e => return .error e
+      try IO.FS.removeFile ⟨tmpIdxPath⟩ catch _ => pure ()
+      let idxEnv := filterEnv ++ #[("GIT_INDEX_FILE", tmpIdxPath)]
+      let rtRes ← runGit (#["--git-dir", subGitDir, "--work-tree", wtSubDir,
+                            "read-tree", "--no-sparse-checkout", subSha]) wtSubDir 30000 idxEnv
+      if !rtRes.succeeded then
+        return .error s!"failed to read submodule '{subPath}' at {subSha.take 7}: {rtRes.errSummary}"
+      let coRes ← runGit (filterArgs ++ #["--git-dir", subGitDir, "--work-tree", wtSubDir,
+                                          "checkout-index", "--ignore-skip-worktree-bits", "-a", "-f"])
+                    wtSubDir 60000 idxEnv
+      try IO.FS.removeFile ⟨tmpIdxPath⟩ catch _ => pure ()
+      if !coRes.succeeded then
+        return .error s!"failed to populate submodule '{subPath}' at {subSha.take 7}: {coRes.errSummary}"
+      if fuel > 0 && (← lstatType? (System.FilePath.mk wtSubDir / ".gitmodules")) == some .file then
+        let nextLive :=
+          if !liveRoot.isEmpty && (← verifyContainedDir liveRoot subPath) then
+            (System.FilePath.mk liveRoot / subPath).toString
+          else ""
+        let nextGitCommon := (← resolveGitCommonDir subGitDir (isGitDir := true)).getD subGitDir
+        if let .error e := ← populateSubmodulesRec fuel nextGitCommon subGitDir nextLive wtSubDir subSha tmpIdxPath then
+          return .error e
+    return .ok ()
+
 private def removeWorktreeForce (repoRoot wtPath : String) (allowChmod : Bool := true) : IO Bool := do
   let r1 ← runGit #["worktree", "remove", "--force", "--force", "--", wtPath] repoRoot 30000
   if r1.succeeded then return true
@@ -291,15 +536,36 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
         let tmpDir ← IO.FS.realPath rawTmpDir
         let createdWtsRef ← IO.mkRef (#[] : Array String)
         let createdLinksRef ← IO.mkRef (#[] : Array (String × String))
+        let repoGitDirsRef ← IO.mkRef (none : Option (String × String))
+        let (wtFilterArgs, wtFilterEnv) ← match ← disableFilterOverrides repoRoot (isGitDir := false) with
+          | .ok x    => pure x
+          | .error e => return .error e
         try
           let addDetached (slot sha : String) : IO (Except String String) := do
             let wtPath := (tmpDir / slot).toString
             -- Register before `worktree add` so partial checkout/timeout failures still get removed and pruned.
             createdWtsRef.modify (·.push wtPath)
-            let addRes ← runGit #["worktree", "add", "--detach", "--", wtPath, sha] repoRoot 60000
+            let addRes ← runGit (wtFilterArgs ++ #["worktree", "add", "--detach", "--", wtPath, sha])
+                           repoRoot 60000 wtFilterEnv
             if !addRes.succeeded then
               needPruneRef.set true
               return .error s!"failed to create git worktree for '{sha.take 7}': {addRes.errSummary}"
+            if (← lstatType? (System.FilePath.mk wtPath / ".gitmodules")) == some .file then
+              let dirs? ← match ← repoGitDirsRef.get with
+                | some cached => pure (some cached)
+                | none =>
+                  match ← resolveGitCommonDir repoRoot, ← resolveGitDir repoRoot with
+                  | some gc, some gd =>
+                    repoGitDirsRef.set (some (gc, gd))
+                    pure (some (gc, gd))
+                  | some gc, none =>
+                    repoGitDirsRef.set (some (gc, gc))
+                    pure (some (gc, gc))
+                  | none, _ => pure none
+              if let some (gitCommon, gitDir) := dirs? then
+                let tmpIdxPath := (tmpDir / s!"sub_{slot}.index").toString
+                if let .error e := ← populateSubmodulesRec 8 gitCommon gitDir repoRoot wtPath sha tmpIdxPath then
+                  return .error e
             if shareCaches then
               if let some relLink ← linkLakePackagesIfCompatible wtPath repoRoot wtPath "" then
                 createdLinksRef.modify (·.push (wtPath, relLink))

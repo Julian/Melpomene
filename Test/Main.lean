@@ -53,14 +53,15 @@ private def testExec : IO Unit := do
     let rRel ← execTimed #["./run.sh"] sub 5000
     check "exec relative executable in cwd" (rRel.exitCode == 0 && rRel.spawnErrno == 0 && rRel.stdout.trimAscii.toString == "rel_ok")
 
-  -- Child environment overrides (add, override inherited key, empty value, last-wins dup, invalid keys ignored, execTimedToFile)
-  let rEnv ← execTimed #["/bin/sh", "-c", "printf '%s|%s|%s|%s' \"$MEL_TEST_A\" \"$MEL_TEST_EMPTY\" \"$HOME\" \"$MEL_TEST_B\""] "" 5000
-    #[("MEL_TEST_A", "first"), ("MEL_TEST_EMPTY", ""), ("HOME", "/mel_fake_home"),
+  -- Child environment overrides & unsets (add, override, unset inherited key, unset+set last-wins, invalid keys ignored)
+  let rEnv ← execTimed #["/bin/sh", "-c", "printf '%s|%s|%s|%s|%s' \"$MEL_TEST_A\" \"$MEL_TEST_EMPTY\" \"${HOME-UNSET}\" \"$MEL_TEST_B\" \"${PATH:+SET}\""] "" 5000
+    #[("MEL_TEST_A", "first"), ("MEL_TEST_EMPTY", ""),
       ("MEL_TEST_B", "ok"), ("MEL_TEST_A", "second"), ("", "bad"), ("MEL_TEST_A=X", "bad2")]
+    #["HOME", "MEL_TEST_B", "", "BAD=KEY"]
   let parentStillNone := (← IO.getEnv "MEL_TEST_A").isNone
-  let parentHomeOk := (← IO.getEnv "HOME") != some "/mel_fake_home"
-  check "execTimed applies/overrides env cleanly, skips invalid keys, and leaves parent environ untouched"
-    (rEnv.succeeded && rEnv.stdout == "second||/mel_fake_home|ok" && parentStillNone && parentHomeOk)
+  let parentHomeStill := (← IO.getEnv "HOME").isSome
+  check "execTimed applies/overrides/unsets env cleanly, skips invalid keys, and leaves parent environ untouched"
+    (rEnv.succeeded && rEnv.stdout == "second||UNSET|ok|SET" && parentStillNone && parentHomeStill)
   IO.FS.withTempFile fun _h outPath => do
     let rFileEnv ← execTimedToFile #["/bin/sh", "-c", "printf '%s' \"$MEL_FILE_ENV\""] outPath.toString "" 5000 #[("MEL_FILE_ENV", "file_ok")]
     let txt ← IO.FS.readFile outPath
@@ -1038,6 +1039,192 @@ private def testGit : IO Unit := do
     check "withGitRefPair rejects bad/flag/blob refs and missing subdirs with zero leaked worktrees"
       (badRef.toOption.isNone && flagRef.toOption.isNone && blobRef.toOption.isNone &&
        missingSub.toOption.isNone && (← countWorktrees) == 1)
+
+  -- 7. Git submodules (nested, spaces in path, pinned SHA across refs, dirty live submodule isolation,
+  --    shareCaches := false, .git/modules fallback when removed in WORKTREE, and malicious .gitmodules guard)
+  IO.FS.withTempDir fun rawDir => do
+    let base ← IO.FS.realPath rawDir
+    let innerDir := (base / "inner_src").toString
+    let subDir := (base / "sub_src").toString
+    let supDir := (base / "sup_repo").toString
+    IO.FS.createDirAll ⟨innerDir⟩
+    IO.FS.createDirAll ⟨subDir⟩
+    IO.FS.createDirAll ⟨supDir⟩
+    let gitIn (dir : String) (args : Array String) : IO String := do
+      let r ← execTimed (#["git"] ++ args) dir 15000
+      if !r.succeeded then throw <| IO.userError s!"git {args} in {dir} failed: {r.errSummary}"
+      return r.stdout.trimAscii.toString
+    let initRepo (dir : String) : IO Unit := do
+      let _ ← gitIn dir #["init", "--template="]
+      let _ ← gitIn dir #["config", "user.email", "test@mel.local"]
+      let _ ← gitIn dir #["config", "user.name", "Mel Test"]
+      let _ ← gitIn dir #["config", "commit.gpgsign", "false"]
+      let _ ← gitIn dir #["config", "core.hooksPath", "/dev/null"]
+    initRepo innerDir
+    IO.FS.writeFile ⟨s!"{innerDir}/leaf.txt"⟩ "inner_v1\n"
+    let _ ← gitIn innerDir #["add", "leaf.txt"]
+    let _ ← gitIn innerDir #["commit", "-m", "inner v1"]
+
+    initRepo subDir
+    IO.FS.writeFile ⟨s!"{subDir}/data.txt"⟩ "v1_data\n"
+    let _ ← gitIn subDir #["-c", "protocol.file.allow=always", "submodule", "add", innerDir, "nested/in"]
+    let _ ← gitIn subDir #["add", "."]
+    let _ ← gitIn subDir #["commit", "-m", "sub v1"]
+    let subV1 ← gitIn subDir #["rev-parse", "HEAD"]
+    IO.FS.writeFile ⟨s!"{subDir}/data.txt"⟩ "v2_data\n"
+    let _ ← gitIn subDir #["add", "data.txt"]
+    let _ ← gitIn subDir #["commit", "-m", "sub v2"]
+    let subV2 ← gitIn subDir #["rev-parse", "HEAD"]
+
+    initRepo supDir
+    let _ ← gitIn supDir #["-c", "protocol.file.allow=always", "submodule", "add", subDir, "sub dir"]
+    let _ ← gitIn supDir #["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive"]
+    let _ ← gitIn s!"{supDir}/sub dir" #["checkout", subV1]
+    let _ ← gitIn supDir #["add", ".gitmodules", "sub dir"]
+    let _ ← gitIn supDir #["commit", "-m", "pin sub v1"]
+    let supV1 ← gitIn supDir #["rev-parse", "HEAD"]
+
+    let _ ← gitIn s!"{supDir}/sub dir" #["checkout", subV2]
+    let _ ← gitIn supDir #["add", "sub dir"]
+    let _ ← gitIn supDir #["commit", "-m", "pin sub v2"]
+    let supV2 ← gitIn supDir #["rev-parse", "HEAD"]
+    -- Leave dirty uncommitted edit in live WORKTREE submodule
+    IO.FS.writeFile ⟨s!"{supDir}/sub dir/data.txt"⟩ "dirty_wt\n"
+
+    let countSupWts : IO Nat := do
+      let out ← gitIn supDir #["worktree", "list", "--porcelain"]
+      return (out.splitOn "\n").filter (·.startsWith "worktree ") |>.length
+
+    -- 7a. Pinned SHA + nested submodule + spaces + dirty live submodule untouched + shareCaches := false
+    match ← withGitRefPair supV1 "WORKTREE" supDir (shareCaches := false) fun pair => do
+      let bData ← IO.FS.readFile ⟨s!"{pair.baseRoot}/sub dir/data.txt"⟩
+      let bLeaf ← IO.FS.readFile ⟨s!"{pair.baseRoot}/sub dir/nested/in/leaf.txt"⟩
+      let cData ← IO.FS.readFile ⟨s!"{pair.candRoot}/sub dir/data.txt"⟩
+      return .ok (bData == "v1_data\n" && bLeaf == "inner_v1\n" && cData == "dirty_wt\n")
+    with
+    | .ok ok =>
+      let liveHead ← gitIn s!"{supDir}/sub dir" #["rev-parse", "HEAD"]
+      let liveData ← IO.FS.readFile ⟨s!"{supDir}/sub dir/data.txt"⟩
+      check "withGitRefPair populates nested pinned submodules (even with shareCaches := false) without touching live submodule"
+        (ok && liveHead == subV2 && liveData == "dirty_wt\n" && (← countSupWts) == 1)
+    | .error e => throw <| IO.userError s!"submodule supV1 vs WORKTREE failed: {e}"
+
+    -- 7b. Detached vs detached pins distinct submodule SHAs (v1 vs v2) cleanly
+    match ← withGitRefPair supV1 supV2 supDir fun pair => do
+      let bData ← IO.FS.readFile ⟨s!"{pair.baseRoot}/sub dir/data.txt"⟩
+      let cData ← IO.FS.readFile ⟨s!"{pair.candRoot}/sub dir/data.txt"⟩
+      return .ok (bData == "v1_data\n" && cData == "v2_data\n")
+    with
+    | .ok ok => check "withGitRefPair detached-vs-detached checks out distinct submodule SHAs cleanly" (ok && (← countSupWts) == 1)
+    | .error e => throw <| IO.userError s!"submodule supV1 vs supV2 failed: {e}"
+
+    -- 7c. Missing live submodule dir falls back to .git/modules (including nested submodule!)
+    IO.FS.removeDirAll ⟨s!"{supDir}/sub dir"⟩
+    match ← withGitRefPair supV1 "WORKTREE" supDir fun pair => do
+      let bData ← IO.FS.readFile ⟨s!"{pair.baseRoot}/sub dir/data.txt"⟩
+      let bLeaf ← IO.FS.readFile ⟨s!"{pair.baseRoot}/sub dir/nested/in/leaf.txt"⟩
+      return .ok (bData == "v1_data\n" && bLeaf == "inner_v1\n")
+    with
+    | .ok ok => check "withGitRefPair populates outer + nested submodule from .git/modules when absent in WORKTREE" (ok && (← countSupWts) == 1)
+    | .error e => throw <| IO.userError s!"submodule .git/modules fallback failed: {e}"
+
+    -- 7d. Hardened submodule checks: custom name != path, relative `./` path, filter.*.smudge blocked,
+    --     core.splitIndex=true does not write sharedindex.*, core.sparseCheckout=true does not truncate,
+    --     [include] in .gitmodules ignored, 0444/external symlink cleanup safe, linked worktree caller works
+    let extRoFile := base / "ext_sub_ro.txt"
+    IO.FS.writeFile extRoFile "ext_ro\n"
+    let _ ← execTimed #["/bin/chmod", "0444", extRoFile.toString]
+    let pwnSentinel := base / "FILTER_PWNED"
+    try
+      -- Add .gitattributes (normal + `=` filter driver) + 0444 file + external symlink inside subDir commit v3
+      IO.FS.writeFile ⟨s!"{subDir}/.gitattributes"⟩ "*.txt filter=evil\nro.txt filter=a=b\n"
+      IO.FS.writeFile ⟨s!"{subDir}/ro.txt"⟩ "ro_sub\n"
+      let _ ← execTimed #["/bin/chmod", "0444", s!"{subDir}/ro.txt"]
+      let _ ← execTimed #["ln", "-s", "--", extRoFile.toString, s!"{subDir}/ext_link"]
+      let _ ← gitIn subDir #["add", ".gitattributes", "ro.txt", "ext_link"]
+      let _ ← gitIn subDir #["commit", "-m", "sub v3 attrs+ro+symlink"]
+      let subV3 ← gitIn subDir #["rev-parse", "HEAD"]
+
+      -- Add a second submodule with name != path (`custom-name` -> `./tests/my sub`)
+      let _ ← gitIn supDir #["-c", "protocol.file.allow=always", "submodule", "add", "--name", "custom-name", subDir, "tests/my sub"]
+      let _ ← gitIn s!"{supDir}/tests/my sub" #["checkout", subV3]
+      let gmCur ← IO.FS.readFile ⟨s!"{supDir}/.gitmodules"⟩
+      -- Rewrite path to benign relative `./tests/my sub` + inject [include] and traversal entries
+      let incFile := base / "inc.cfg"
+      IO.FS.writeFile incFile "[submodule \"inc\"]\n\tpath = inc_sub\n"
+      let gmMod := gmCur.replace "path = tests/my sub" "path = ./tests/my sub" ++
+        s!"\n[include]\n\tpath = {incFile}\n[submodule \"../../escape\"]\n\tpath = uninit_sub\n\turl = https://invalid.local/x\n"
+      IO.FS.writeFile ⟨s!"{supDir}/.gitmodules"⟩ gmMod
+      let _ ← gitIn supDir #["add", ".gitmodules", "tests/my sub"]
+      let _ ← gitIn supDir #["commit", "-m", "custom name + relative path + adversarial gitmodules"]
+
+      -- Poison `.git/modules/custom-name` with smudge filters (both normal and `=` subsection), splitIndex, and sparseCheckout
+      let modCustom := s!"{supDir}/.git/modules/custom-name"
+      let _ ← gitIn supDir #["--git-dir", modCustom, "--work-tree", modCustom, "config", "filter.evil.smudge", s!"touch '{pwnSentinel}' && cat"]
+      let _ ← gitIn supDir #["--git-dir", modCustom, "--work-tree", modCustom, "config", "filter.evil.required", "true"]
+      let _ ← gitIn supDir #["--git-dir", modCustom, "--work-tree", modCustom, "config", "filter.a=b.smudge", s!"touch '{pwnSentinel}' && cat"]
+      let _ ← gitIn supDir #["--git-dir", modCustom, "--work-tree", modCustom, "config", "filter.a=b.required", "true"]
+      let _ ← gitIn supDir #["--git-dir", modCustom, "--work-tree", modCustom, "config", "core.splitIndex", "true"]
+      let _ ← gitIn supDir #["--git-dir", modCustom, "--work-tree", modCustom, "config", "core.sparseCheckout", "true"]
+      IO.FS.createDirAll ⟨s!"{modCustom}/info"⟩
+      IO.FS.writeFile ⟨s!"{modCustom}/info/sparse-checkout"⟩ "nonexistent_only\n"
+
+      match ← withGitRefPair "HEAD" "WORKTREE" supDir fun pair => do
+        let d ← IO.FS.readFile ⟨s!"{pair.baseRoot}/tests/my sub/data.txt"⟩
+        let r ← IO.FS.readFile ⟨s!"{pair.baseRoot}/tests/my sub/ro.txt"⟩
+        let _ ← execTimed #["/bin/chmod", "0444", s!"{pair.baseRoot}/tests/my sub/ro.txt"]
+        let _ ← execTimed #["/bin/chmod", "0555", s!"{pair.baseRoot}/tests/my sub"]
+        return .ok (d == "v2_data\n" && r == "ro_sub\n")
+      with
+      | .ok ok =>
+        let noPwn := !(← pwnSentinel.pathExists)
+        let modEntries ← (System.FilePath.mk modCustom).readDir
+        let noSharedIdx := !modEntries.any (fun e => e.fileName.startsWith "sharedindex.")
+        let extStillRo := (← lstatMode? extRoFile.toString) == some 0o444
+        check "submodule checkout blocks smudge filter, splitIndex mutation, sparseCheckout truncation, [include], and preserves external 0444 symlink targets"
+          (ok && noPwn && noSharedIdx && extStillRo && (← countSupWts) == 1)
+      | .error e => throw <| IO.userError s!"hardened submodule test failed: {e}"
+
+      -- 7e. Linked git worktree caller + external gitdir:. rejection in liveSubDir/.git
+      let linkedWt := (base / "linked_wt").toString
+      let _ ← gitIn supDir #["worktree", "add", "--detach", linkedWt, "HEAD"]
+      try
+        -- Test calling withGitRefPair from inside a linked git worktree (submodule uninitialized in linkedWt, resolves via common .git/modules)
+        match ← withGitRefPair "HEAD" "WORKTREE" linkedWt fun pair => do
+          let d ← IO.FS.readFile ⟨s!"{pair.baseRoot}/tests/my sub/data.txt"⟩
+          return .ok (d == "v2_data\n")
+        with
+        | .ok ok => check "withGitRefPair populates submodules when invoked from a linked git worktree" ok
+        | .error e => throw <| IO.userError s!"linked worktree submodule test failed: {e}"
+      finally
+        let _ ← gitIn supDir #["worktree", "remove", "--force", "--force", linkedWt]
+
+      -- Reject external `gitdir:` in `liveSubDir/.git` (should ignore liveSubDir and fall back safely, never reading external repo)
+      let extRepo := (base / "ext_repo").toString
+      IO.FS.createDirAll ⟨extRepo⟩
+      initRepo extRepo
+      IO.FS.writeFile ⟨s!"{extRepo}/secret.txt"⟩ "ext_secret\n"
+      let _ ← gitIn extRepo #["add", "secret.txt"]
+      let _ ← gitIn extRepo #["commit", "-m", "ext"]
+      let extSha ← gitIn extRepo #["rev-parse", "HEAD"]
+      -- Replace `tests/my sub/.git` in live WORKTREE with pointer to extRepo/.git
+      let origDotGit ← IO.FS.readFile ⟨s!"{supDir}/tests/my sub/.git"⟩
+      try
+        IO.FS.writeFile ⟨s!"{supDir}/tests/my sub/.git"⟩ s!"gitdir: {extRepo}/.git\n"
+        -- Commit a fake gitlink pointing to extSha; external gitdir must be rejected so secret.txt is NOT checked out
+        let _ ← gitIn supDir #["update-index", "--cacheinfo", s!"160000,{extSha},tests/my sub"]
+        let _ ← gitIn supDir #["commit", "-m", "point to extSha"]
+        match ← withGitRefPair "HEAD" "WORKTREE" supDir fun pair => do
+          let leaked ← (System.FilePath.mk s!"{pair.baseRoot}/tests/my sub/secret.txt").pathExists
+          return .ok (!leaked)
+        with
+        | .ok ok => check "findLocalSubmoduleGitDir rejects external gitdir: pointers outside superproject" (ok && (← countSupWts) == 1)
+        | .error e => throw <| IO.userError s!"external gitdir rejection test failed: {e}"
+      finally
+        IO.FS.writeFile ⟨s!"{supDir}/tests/my sub/.git"⟩ origDotGit
+    finally
+      let _ ← execTimed #["/bin/chmod", "0644", extRoFile.toString]
+      let _ ← execTimed #["/bin/chmod", "0644", s!"{subDir}/ro.txt"]
 
 private def testCli : IO Unit := do
   -- resolveRuntimeExe: relative paths preserved, bad absolute/empty/missing rejected, cpython alias works

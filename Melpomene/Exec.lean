@@ -87,20 +87,24 @@ private def decodeWire (w : ExecWire) : ExecResult :=
 private def clampTimeoutMs (timeoutMs : Nat) : UInt64 :=
   (min timeoutMs (UInt64.size - 1)).toUInt64
 
-private def encodeEnv (env : Array (String × String)) : Array String :=
-  env.filterMap fun (k, v) =>
-    if k.isEmpty || k.contains '=' || k.contains '\x00' then none
-    else some s!"{k}={v}"
+private def isValidEnvKey (k : String) : Bool :=
+  !k.isEmpty && !k.contains '=' && !k.contains '\x00'
+
+private def encodeEnv (env : Array (String × String)) (unsetEnv : Array String := #[]) : Array String :=
+  let unsets := unsetEnv.filter isValidEnvKey
+  let sets := env.filterMap fun (k, v) =>
+    if isValidEnvKey k && !v.contains '\x00' then some s!"{k}={v}" else none
+  unsets ++ sets
 
 def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000)
-    (env : Array (String × String) := #[]) : IO ExecResult :=
-  decodeWire <$> execRaw argv cwd "" (encodeEnv env) (clampTimeoutMs timeoutMs)
+    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[]) : IO ExecResult :=
+  decodeWire <$> execRaw argv cwd "" (encodeEnv env unsetEnv) (clampTimeoutMs timeoutMs)
 
 /-- Execute `argv` streaming stdout directly to `outPath` (bypassing the 4 MiB pipe capture cap).
     Relative `outPath` resolves against the caller's working directory (not `cwd`). -/
 def execTimedToFile (argv : Array String) (outPath : String)
     (cwd : String := "") (timeoutMs : Nat := 120000)
-    (env : Array (String × String) := #[]) : IO ExecResult := do
+    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[]) : IO ExecResult := do
   if outPath.isEmpty then
     return {
       exitCode := -1, timedOut := false, spawnErrno := 22,
@@ -108,7 +112,7 @@ def execTimedToFile (argv : Array String) (outPath : String)
       stdoutTruncated := false, stderrTruncated := false,
       stdoutBytes := ByteArray.empty, stdout := "", stderr := "empty output path"
     }
-  decodeWire <$> execRaw argv cwd outPath (encodeEnv env) (clampTimeoutMs timeoutMs)
+  decodeWire <$> execRaw argv cwd outPath (encodeEnv env unsetEnv) (clampTimeoutMs timeoutMs)
 
 /-- Split a command string into argv tokens, respecting single/double quotes and backslash escapes. -/
 def splitArgv (template : String) : Array String := Id.run do
