@@ -131,7 +131,7 @@ def deepestOwnedAncestor (ir : ProfileIR) (nodeIdx : Nat) : Option Nat :=
           else match nd.parentId with | none => none | some p => go fuel' p
         | none =>
           match nd.parentId with | none => none | some p => go fuel' p
-  go (nodeIdx + 1) nodeIdx
+  go ir.cctNodes.size nodeIdx
 
 def addBucketArr (buckets : Array Nat) (sid cost : Nat) : Array Nat :=
   if h : sid < buckets.size then buckets.set sid (buckets[sid] + cost) h else buckets
@@ -255,6 +255,7 @@ def wallTimeAmdahlCeiling (wallNs cpuTotalNs sampleTotal regionOnCpu : Nat) : Am
 
 structure McKenneyEntry where
   symbol : String
+  file   : Option String := none
   costA  : Nat
   costB  : Nat
   delta  : Int
@@ -263,27 +264,52 @@ structure McKenneyEntry where
 def mckenneyDelta (costA costB : Nat) : Int :=
   (costB : Int) - (costA : Int)
 
-def diffOwnedProfiles (irA irB : ProfileIR) : Array McKenneyEntry × Int := Id.run do
-  let toCostMap (ir : ProfileIR) (a : OwnedAttribution) : Std.HashMap String Nat := Id.run do
-    let mut m : Std.HashMap String Nat := {}
+private def normDiffFile (root? : Option String) (file? : Option String) : Option String :=
+  file?.map fun f =>
+    let nf := normMacAliasPath f
+    match root? with
+    | none => nf
+    | some r =>
+      let clean := (r.dropEndWhile (· == '/')).toString
+      if clean.isEmpty then nf
+      else
+        let pfx := normMacAliasPath (clean ++ "/")
+        if nf.startsWith pfx then (nf.drop pfx.length).toString else nf
+
+/-- Diff owned symbol attributions between two profiles keyed by `(isExternal, symbolName, normalizedFile)`
+    so functions sharing a name (e.g. `__init__`, `<module>`, `<listcomp>`) across different files do
+    not collide. Optional `rootA?`/`rootB?` strip distinct worktree roots so identical repo files
+    still align across detached worktrees. -/
+def diffOwnedProfiles (irA irB : ProfileIR)
+    (rootA? : Option String := none) (rootB? : Option String := none) : Array McKenneyEntry × Int := Id.run do
+  let toCostMap (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String) :
+      Std.HashMap (Bool × String × Option String) Nat := Id.run do
+    let mut m : Std.HashMap (Bool × String × Option String) Nat := {}
     for (sid, c) in a.ownedCosts do
-      let nm := (ir.symbols[sid]?.map Symbol.name).getD s!"sym_{sid}"
-      m := m.insert nm (m.getD nm 0 + c)
+      let sym? := ir.symbols[sid]?
+      let nm := (sym?.map Symbol.name).getD s!"sym_{sid}"
+      let f? := normDiffFile root? (sym?.bind Symbol.file)
+      let key := (false, nm, f?)
+      m := m.insert key (m.getD key 0 + c)
     if a.externalCost > 0 then
-      m := m.insert "<external>" (m.getD "<external>" 0 + a.externalCost)
+      let extKey : Bool × String × Option String := (true, "<external>", none)
+      m := m.insert extKey (m.getD extKey 0 + a.externalCost)
     return m
   let aA := computeOwnedAttribution irA
   let aB := computeOwnedAttribution irB
-  let mapA := toCostMap irA aA
-  let mapB := toCostMap irB aB
+  let mapA := toCostMap irA aA rootA?
+  let mapB := toCostMap irB aB rootB?
   let mut out : Array McKenneyEntry := Array.mkEmpty (mapA.size + mapB.size)
-  for (nm, ca) in mapA do
-    let cb := mapB.getD nm 0
-    out := out.push { symbol := nm, costA := ca, costB := cb, delta := mckenneyDelta ca cb }
-  for (nm, cb) in mapB do
-    if !mapA.contains nm then
-      out := out.push { symbol := nm, costA := 0, costB := cb, delta := mckenneyDelta 0 cb }
-  let sorted := out.qsort (fun x y => x.delta.natAbs > y.delta.natAbs)
+  for (key, ca) in mapA do
+    let cb := mapB.getD key 0
+    out := out.push { symbol := key.2.1, file := key.2.2, costA := ca, costB := cb, delta := mckenneyDelta ca cb }
+  for (key, cb) in mapB do
+    if !mapA.contains key then
+      out := out.push { symbol := key.2.1, file := key.2.2, costA := 0, costB := cb, delta := mckenneyDelta 0 cb }
+  let sorted := out.qsort fun x y =>
+    if x.delta.natAbs != y.delta.natAbs then x.delta.natAbs > y.delta.natAbs
+    else if x.symbol != y.symbol then x.symbol < y.symbol
+    else x.file.getD "" < y.file.getD ""
   return (sorted, mckenneyDelta aA.totalCost aB.totalCost)
 
 /-! ### CCT Builder & Importers -/
@@ -1055,7 +1081,7 @@ def ProfilerOpt.asStr : ProfilerOpt → String
 
 inductive LiveCaptureResult where
   | captured (profiler : ProfilerOpt) (ir : ProfileIR) (note? : Option String := none)
-      (pyUsedTachyon? : Option Bool := none)
+      (pyUsedTachyon? : Option Bool := none) (steadyScoped : Bool := false)
   | unavailable (reason : String)
   | failed (err : String)
 
@@ -1115,34 +1141,107 @@ private def parsePythonInvocation (cmdArgv : Array String) : Option PyInvocation
 
 /-- Pure-stdlib Python `ITIMER_PROF` CPU sampler (single-thread main-frame sampling) emitting
     Firefox Profiler JSON calibrated to `time.process_time()` so sample weights reflect true
-    CPU milliseconds on both macOS (~325 Hz kernel tick) and Linux (~1000 Hz) unprivileged. -/
+    CPU milliseconds on both macOS (~325 Hz kernel tick) and Linux (~1000 Hz) unprivileged.
+    When `MEL_PY_PROF_TIMING=1` is set, exposes an inheritable in-process `MEL_TIMING_FD` pipe
+    and scopes emitted samples + CPU calibration strictly to the `[READY, DONE]` steady-state
+    window (polled lazily in `SIGPROF` ticks with re-entrancy protection and inode-checked close). -/
 private def melPyProfScript : String :=
   "import atexit, json, os, runpy, signal, sys, time, types\n" ++
   "_out = os.environ.pop('MEL_PY_PROF_OUT')\n" ++
+  "_timing = os.environ.pop('MEL_PY_PROF_TIMING', '') == '1'\n" ++
+  "_scoped_out = os.environ.pop('MEL_PY_PROF_SCOPED_OUT', '')\n" ++
   "_self = os.path.abspath(__file__)\n" ++
-  "_counts = {}\n" ++
-  "_total = 0\n" ++
-  "_flushed = False\n" ++
+  "_counts, _total = {}, 0\n" ++
+  "_scounts, _stotal = {}, 0\n" ++
+  "_flushed = _in_handler = False\n" ++
   "_t0 = time.process_time()\n" ++
-  "def _handler(_sig, frame):\n" ++
-  "    global _total\n" ++
-  "    if _flushed:\n" ++
+  "_r_fd = _w_fd = _r_orig = _w_orig = -1\n" ++
+  "_r_id = _w_id = None\n" ++
+  "_ctl_buf = bytearray()\n" ++
+  "_ctl_over = False\n" ++
+  "_saw_ready = _saw_done = False\n" ++
+  "_t_ready = _t_done = None\n" ++
+  "def _fd_id(fd):\n" ++
+  "    try:\n" ++
+  "        st = os.fstat(fd)\n" ++
+  "        return (st.st_dev, st.st_ino)\n" ++
+  "    except OSError:\n" ++
+  "        return None\n" ++
+  "if _timing:\n" ++
+  "    _r_fd, _w_fd = os.pipe()\n" ++
+  "    _r_orig, _w_orig = _r_fd, _w_fd\n" ++
+  "    _r_id, _w_id = _fd_id(_r_orig), _fd_id(_w_orig)\n" ++
+  "    os.set_blocking(_r_fd, False)\n" ++
+  "    os.set_inheritable(_w_fd, True)\n" ++
+  "    os.environ['MEL_TIMING_FD'] = str(_w_fd)\n" ++
+  "def _drain_ctl():\n" ++
+  "    global _r_fd, _ctl_over, _saw_ready, _saw_done, _t_ready, _t_done\n" ++
+  "    if _r_fd < 0:\n" ++
   "        return\n" ++
-  "    _total += 1\n" ++
-  "    stk = []\n" ++
-  "    f = frame\n" ++
-  "    while f is not None:\n" ++
-  "        c = f.f_code\n" ++
-  "        fn = c.co_filename\n" ++
-  "        if fn != _self:\n" ++
-  "            nm = getattr(c, 'co_qualname', None) or c.co_name\n" ++
-  "            stk.append((nm, fn, f.f_lineno))\n" ++
-  "        f = f.f_back\n" ++
-  "    while stk and (stk[-1][1] == '<frozen runpy>' or stk[-1][1].endswith('/runpy.py') or stk[-1][1].endswith('\\\\runpy.py')):\n" ++
-  "        stk.pop()\n" ++
-  "    if stk:\n" ++
-  "        k = tuple(reversed(stk))\n" ++
-  "        _counts[k] = _counts.get(k, 0) + 1\n" ++
+  "    rem = 65536\n" ++
+  "    while rem > 0:\n" ++
+  "        try:\n" ++
+  "            chunk = os.read(_r_fd, 256)\n" ++
+  "        except BlockingIOError:\n" ++
+  "            return\n" ++
+  "        except OSError:\n" ++
+  "            _r_fd = -1\n" ++
+  "            return\n" ++
+  "        if not chunk:\n" ++
+  "            _r_fd = -1\n" ++
+  "            return\n" ++
+  "        rem -= len(chunk)\n" ++
+  "        now = time.process_time()\n" ++
+  "        for b in chunk:\n" ++
+  "            if b == 10:\n" ++
+  "                if not _ctl_over:\n" ++
+  "                    line = bytes(_ctl_buf).rstrip(b'\\r')\n" ++
+  "                    if not _saw_ready and line == b'READY':\n" ++
+  "                        _t_ready = now\n" ++
+  "                        _saw_ready = True\n" ++
+  "                    elif _saw_ready and not _saw_done and line == b'DONE':\n" ++
+  "                        _t_done = now\n" ++
+  "                        _saw_done = True\n" ++
+  "                _ctl_buf.clear()\n" ++
+  "                _ctl_over = False\n" ++
+  "            elif len(_ctl_buf) < 64:\n" ++
+  "                _ctl_buf.append(b)\n" ++
+  "            else:\n" ++
+  "                _ctl_over = True\n" ++
+  "def _handler(_sig, frame):\n" ++
+  "    global _total, _stotal, _in_handler\n" ++
+  "    if _flushed or _in_handler:\n" ++
+  "        return\n" ++
+  "    _in_handler = True\n" ++
+  "    try:\n" ++
+  "        if _timing:\n" ++
+  "            _drain_ctl()\n" ++
+  "            if _saw_done:\n" ++
+  "                signal.setitimer(signal.ITIMER_PROF, 0)\n" ++
+  "                return\n" ++
+  "        stk = []\n" ++
+  "        f = frame\n" ++
+  "        while f is not None:\n" ++
+  "            c = f.f_code\n" ++
+  "            fn = c.co_filename\n" ++
+  "            if fn != _self:\n" ++
+  "                nm = getattr(c, 'co_qualname', None) or c.co_name\n" ++
+  "                stk.append((nm, fn, f.f_lineno))\n" ++
+  "            f = f.f_back\n" ++
+  "        while stk and (stk[-1][1] == '<frozen runpy>' or stk[-1][1].endswith('/runpy.py') or stk[-1][1].endswith('\\\\runpy.py')):\n" ++
+  "            stk.pop()\n" ++
+  "        if _timing and _saw_ready:\n" ++
+  "            _stotal += 1\n" ++
+  "            if stk:\n" ++
+  "                k = tuple(reversed(stk))\n" ++
+  "                _scounts[k] = _scounts.get(k, 0) + 1\n" ++
+  "        else:\n" ++
+  "            _total += 1\n" ++
+  "            if stk:\n" ++
+  "                k = tuple(reversed(stk))\n" ++
+  "                _counts[k] = _counts.get(k, 0) + 1\n" ++
+  "    finally:\n" ++
+  "        _in_handler = False\n" ++
   "def _flush():\n" ++
   "    global _flushed\n" ++
   "    if _flushed:\n" ++
@@ -1150,8 +1249,21 @@ private def melPyProfScript : String :=
   "    _flushed = True\n" ++
   "    signal.setitimer(signal.ITIMER_PROF, 0)\n" ++
   "    signal.signal(signal.SIGPROF, signal.SIG_IGN)\n" ++
-  "    cpu_ms = max(0.001, (time.process_time() - _t0) * 1000.0)\n" ++
-  "    interval_ms = (cpu_ms / _total) if _total > 0 else 1.0\n" ++
+  "    if _timing:\n" ++
+  "        _drain_ctl()\n" ++
+  "        for fd, fid in ((_r_orig, _r_id), (_w_orig, _w_id)):\n" ++
+  "            if fd >= 0 and fid is not None and _fd_id(fd) == fid:\n" ++
+  "                try: os.close(fd)\n" ++
+  "                except OSError: pass\n" ++
+  "    use_steady = _timing and _saw_ready\n" ++
+  "    if use_steady:\n" ++
+  "        t_end = _t_done if _t_done is not None else time.process_time()\n" ++
+  "        cpu_ms = max(0.001, (t_end - _t_ready) * 1000.0)\n" ++
+  "        use_counts, use_total = _scounts, _stotal\n" ++
+  "    else:\n" ++
+  "        cpu_ms = max(0.001, (time.process_time() - _t0) * 1000.0)\n" ++
+  "        use_counts, use_total = _counts, _total\n" ++
+  "    interval_ms = (cpu_ms / use_total) if use_total > 0 else 1.0\n" ++
   "    strs, str_idx = [], {}\n" ++
   "    def istr(s):\n" ++
   "        i = str_idx.get(s)\n" ++
@@ -1162,7 +1274,7 @@ private def melPyProfScript : String :=
   "    frame_idx, fr_func, fr_line = {}, [], []\n" ++
   "    stack_idx, st_frame, st_pref = {}, [], []\n" ++
   "    s_stack, s_weight = [], []\n" ++
-  "    for stk, w in _counts.items():\n" ++
+  "    for stk, w in use_counts.items():\n" ++
   "        pref = None\n" ++
   "        for nm, fn, ln in stk:\n" ++
   "            fk = (nm, fn)\n" ++
@@ -1195,6 +1307,9 @@ private def melPyProfScript : String :=
   "    }\n" ++
   "    with open(_out, 'w', encoding='utf-8') as fh:\n" ++
   "        json.dump(payload, fh)\n" ++
+  "    if use_steady and _scoped_out:\n" ++
+  "        with open(_scoped_out, 'w', encoding='utf-8') as sf:\n" ++
+  "            sf.write('1')\n" ++
   "_mode, _target, _args = sys.argv[1], sys.argv[2], sys.argv[3:]\n" ++
   "if sys.path and os.path.abspath(sys.path[0]) == os.path.dirname(_self):\n" ++
   "    sys.path.pop(0)\n" ++
@@ -1229,11 +1344,13 @@ private abbrev LiveCaptureFn :=
   String → Array String → (String → Option String → Bool) → Nat → String → Array (String × String) →
     IO (Except String (ProfileIR × Option String))
 
-/-- `pyLock?`: `none` tries Tachyon then falls back to `ITIMER_PROF`; `some true` requires Tachyon;
-    `some false` runs `ITIMER_PROF` directly so multi-rep and base/cand captures never mix modes. -/
+/-- `pyLock?`: `none` tries Tachyon (unless `timingScope` is active, where in-process `ITIMER_PROF`
+    can scope samples to `[READY, DONE]`) then falls back to `ITIMER_PROF`; `some true` requires
+    Tachyon; `some false` runs `ITIMER_PROF` directly so multi-rep and base/cand never mix modes. -/
 private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → Option String → Bool)
     (timeoutMs : Nat) (cwd : String) (env : Array (String × String))
-    (pyLock? : Option Bool := none) : IO (Except String (ProfileIR × Option String × Bool)) := do
+    (pyLock? : Option Bool := none) (timingScope : Bool := false) :
+    IO (Except String (ProfileIR × Option String × Bool × Bool)) := do
   let some inv := parsePythonInvocation cmdArgv
     | return .error "python profiler requires a Python command (<python> [flags] <script|-m mod|-c code> ...)"
   try
@@ -1241,10 +1358,13 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
       let tmpAbs ← IO.FS.realPath tmpDir
       let tachPath := (tmpAbs / "tachyon_profile.json").toString
       let itimerPath := (tmpAbs / "itimer_profile.json").toString
-      -- Tachyon `profiling.sampling run` does not forward interpreter flags (`-O`, `-P`, `-X`, ...)
-      -- to the target subprocess, so only use it when `inv.pyFlags` is empty.
+      let scopedPath := (tmpAbs / "steady.scoped").toString
+      -- Tachyon `profiling.sampling run` spawns a child process without forwarding interpreter flags
+      -- or our in-process `MEL_TIMING_FD` pipe, so use in-process `ITIMER_PROF` when `timingScope`
+      -- is active unless explicitly locked to Tachyon.
       let canTachyon := inv.pyFlags.isEmpty && (inv.mode == "script" || inv.mode == "module")
-      if pyLock? != some false && canTachyon then
+      let tryTachyon := (pyLock? == some true) || (pyLock? != some false && !timingScope && canTachyon)
+      if tryTachyon && canTachyon then
         let tachArgv :=
           #[inv.pyExe, "-m", "profiling.sampling", "run", "--gecko", "--native", "-r", "5khz", "-o", tachPath] ++
           (if inv.mode == "module" then #["-m", inv.target] else #[inv.target]) ++ inv.targetArgs
@@ -1257,7 +1377,7 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
                 if totalSelfNs ir.cctNodes == 0 then
                   some "python tachyon captured 0 samples (command may have exited faster than the sampling interval)"
                 else none
-              return .ok (ir, note?, true)
+              return .ok (ir, note?, true, false)
           | .error e =>
             if pyLock? == some true then
               return .error s!"failed to load python tachyon profile: {e}"
@@ -1268,18 +1388,30 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
       let scriptPath := (tmpAbs / "mel_py_prof.py").toString
       IO.FS.writeFile ⟨scriptPath⟩ melPyProfScript
       let itimerArgv := #[inv.pyExe] ++ inv.pyFlags ++ #[scriptPath, inv.mode, inv.target] ++ inv.targetArgs
-      let r ← execTimed itimerArgv cwd timeoutMs (env.push ("MEL_PY_PROF_OUT", itimerPath))
+      let cleanEnv := env.filter fun (k, _) =>
+        k != "MEL_PY_PROF_OUT" && k != "MEL_PY_PROF_TIMING" && k != "MEL_PY_PROF_SCOPED_OUT"
+      let pyEnv :=
+        let e1 := cleanEnv.push ("MEL_PY_PROF_OUT", itimerPath)
+        if timingScope then
+          e1.push ("MEL_PY_PROF_TIMING", "1") |>.push ("MEL_PY_PROF_SCOPED_OUT", scopedPath)
+        else e1
+      let pyUnset := if timingScope then #[] else #["MEL_PY_PROF_TIMING", "MEL_PY_PROF_SCOPED_OUT"]
+      let r ← execTimed itimerArgv cwd timeoutMs pyEnv pyUnset
       if !r.succeeded then
         return .error s!"python profile capture failed {r.errSummary}"
       if !(← System.FilePath.pathExists ⟨itimerPath⟩) then
         return .error s!"python profiler exited cleanly but did not write '{itimerPath}'"
+      let wasScoped ← System.FilePath.pathExists ⟨scopedPath⟩
       match ← loadProfileFile itimerPath isOwnedFn with
       | .ok ir =>
         let note? :=
           if totalSelfNs ir.cctNodes == 0 then
-            some "python sampler captured 0 samples (command may have exited faster than the sampling interval)"
+            if wasScoped then
+              some "python sampler captured 0 samples in [READY, DONE] window (steady-state window may be shorter than the 1 ms sampling interval)"
+            else
+              some "python sampler captured 0 samples (command may have exited faster than the sampling interval)"
           else none
-        return .ok (ir, note?, false)
+        return .ok (ir, note?, false, wasScoped)
       | .error e => return .error s!"failed to load python profile: {e}"
   catch e =>
     return .error s!"python profiler workspace error: {e}"
@@ -1317,7 +1449,7 @@ private def captureWithPerf : LiveCaptureFn := fun perfBin cmdArgv isOwnedFn tim
       let tmpAbs ← IO.FS.realPath tmpDir
       let perfData := (tmpAbs / "perf.data").toString
       let scriptOut := (tmpAbs / "perf.script").toString
-      let r ← execTimed (#[perfBin, "record", "-F", "999", "-g", "-o", perfData, "--"] ++ cmdArgv) cwd timeoutMs env
+      let r ← execTimed (#[perfBin, "record", "-e", "cpu-clock", "-F", "999", "-g", "-o", perfData, "--"] ++ cmdArgv) cwd timeoutMs env
       if !r.succeeded then
         return .error s!"perf record failed {r.errSummary}"
       let scr ← execTimedToFile #[perfBin, "script", "-i", perfData, "-F", "comm,pid,time,period,event,ip,sym,dso"] scriptOut "" timeoutMs
@@ -1398,7 +1530,8 @@ private def captureNativeAuto (cmdArgv : Array String) (isOwnedFn : String → O
 def captureLiveProfile (cmdArgv : Array String)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
     (backend : ProfilerOpt := .auto) (timeoutMs : Nat := 120000) (cwd : String := "")
-    (env : Array (String × String) := #[]) (pyLock? : Option Bool := none) : IO LiveCaptureResult := do
+    (env : Array (String × String) := #[]) (pyLock? : Option Bool := none)
+    (timingScope : Bool := false) : IO LiveCaptureResult := do
   if cmdArgv.isEmpty then
     return .failed "cannot profile empty command"
   let runOne (opt : ProfilerOpt) (fn : LiveCaptureFn) : IO LiveCaptureResult := do
@@ -1407,23 +1540,23 @@ def captureLiveProfile (cmdArgv : Array String)
     | none => return .failed s!"profiler '{name}' not found in PATH"
     | some bin =>
       match ← fn bin cmdArgv isOwnedFn timeoutMs cwd env with
-      | .ok (ir, note?) => return .captured opt ir note? none
+      | .ok (ir, note?) => return .captured opt ir note? none false
       | .error err      => return .failed err
   match backend with
   | .none    => return .unavailable "live profiling disabled"
   | .python  =>
-    match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? with
-    | .ok (ir, note?, usedTach) => return .captured .python ir note? (some usedTach)
-    | .error err                => return .failed err
+    match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope with
+    | .ok (ir, note?, usedTach, isScoped) => return .captured .python ir note? (some usedTach) isScoped
+    | .error err                          => return .failed err
   | .samply  => runOne .samply captureWithSamply
   | .perf    => runOne .perf captureWithPerf
   | .xctrace => runOne .xctrace captureWithXctrace
   | .auto =>
     let mut errs : Array String := #[]
     if isPythonCommand cmdArgv then
-      match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? with
-      | .ok (ir, note?, usedTach) => return .captured .python ir note? (some usedTach)
-      | .error err                => errs := errs.push err
+      match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope with
+      | .ok (ir, note?, usedTach, isScoped) => return .captured .python ir note? (some usedTach) isScoped
+      | .error err                          => errs := errs.push err
     captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env errs
 
 private def filterMergedNote (merged : ProfileIR) (note? : Option String) : Option String :=
@@ -1435,29 +1568,31 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
     (backend : ProfilerOpt := .auto) (reps : Nat := 1) (timeoutMs : Nat := 120000)
     (cwd : String := "") (env : Array (String × String) := #[])
-    (pyLock? : Option Bool := none) : IO LiveCaptureResult := do
+    (pyLock? : Option Bool := none) (timingScope : Bool := false) : IO LiveCaptureResult := do
   let n := max 1 reps
   if n == 1 then
-    return ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock?
+    return ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope
   let tryPyFirst := backend == .python || (backend == .auto && isPythonCommand cmdArgv)
   let mut pyErrs : Array String := #[]
   if tryPyFirst then
-    match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? with
-    | .ok (ir0, note0, usedTachyon) =>
+    match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope with
+    | .ok (ir0, note0, usedTachyon, scoped0) =>
       let mut irs : Array ProfileIR := #[ir0]
       let mut lastNote := note0
+      let mut allScoped := scoped0
       for _ in [1:n] do
-        match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env (some usedTachyon) with
-        | .ok (irK, noteK, _) =>
+        match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env (some usedTachyon) timingScope with
+        | .ok (irK, noteK, _, scopedK) =>
           irs := irs.push irK
           if noteK.isSome then lastNote := noteK
+          allScoped := allScoped && scopedK
         | .error err =>
           if backend == .auto then
             return .captured .python (scaleProfileIR (mergeProfileIRs irs) irs.size)
-              (some s!"stopped after {irs.size}/{n} captures: {err}") (some usedTachyon)
+              (some s!"stopped after {irs.size}/{n} captures: {err}") (some usedTachyon) allScoped
           return .failed err
       let merged := scaleProfileIR (mergeProfileIRs irs) irs.size
-      return .captured .python merged (filterMergedNote merged lastNote) (some usedTachyon)
+      return .captured .python merged (filterMergedNote merged lastNote) (some usedTachyon) allScoped
     | .error err =>
       if backend == .python then return .failed err
       pyErrs := pyErrs.push err
@@ -1465,27 +1600,29 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     if backend == .auto && tryPyFirst then
       captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env pyErrs
     else
-      captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock?
+      captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope
   match firstRes with
   | .unavailable r => return .unavailable r
   | .failed e      => return .failed e
-  | .captured opt ir0 note0 usedTach? =>
+  | .captured opt ir0 note0 usedTach? scoped0 =>
     let mut irs : Array ProfileIR := #[ir0]
     let mut lastNote := note0
+    let mut allScoped := scoped0
     for _ in [1:n] do
-      match ← captureLiveProfile cmdArgv isOwnedFn opt timeoutMs cwd env usedTach? with
-      | .captured _ irK noteK _ =>
+      match ← captureLiveProfile cmdArgv isOwnedFn opt timeoutMs cwd env usedTach? timingScope with
+      | .captured _ irK noteK _ scopedK =>
         irs := irs.push irK
         if noteK.isSome then lastNote := noteK
+        allScoped := allScoped && scopedK
       | .failed err =>
         if backend == .auto then
           return .captured opt (scaleProfileIR (mergeProfileIRs irs) irs.size)
-            (some s!"stopped after {irs.size}/{n} captures: {err}") usedTach?
+            (some s!"stopped after {irs.size}/{n} captures: {err}") usedTach? allScoped
         return .failed err
       | .unavailable r =>
         return .captured opt (scaleProfileIR (mergeProfileIRs irs) irs.size)
-          (some s!"stopped after {irs.size}/{n} captures: {r}") usedTach?
+          (some s!"stopped after {irs.size}/{n} captures: {r}") usedTach? allScoped
     let merged := scaleProfileIR (mergeProfileIRs irs) irs.size
-    return .captured opt merged (filterMergedNote merged lastNote) usedTach?
+    return .captured opt merged (filterMergedNote merged lastNote) usedTach? allScoped
 
 end Melpomene.Profile

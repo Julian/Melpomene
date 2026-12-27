@@ -541,7 +541,7 @@ theorem deepestOwnedAncestor_is_owned (ir : ProfileIR) (idx sid : Nat)
     ∃ sym, ir.symbols[sid]? = some sym ∧ sym.isOwned = true := by
   unfold deepestOwnedAncestor at h
   suffices ∀ fuel cur, deepestOwnedAncestor.go ir fuel cur = some sid →
-      ∃ sym, ir.symbols[sid]? = some sym ∧ sym.isOwned = true from this (idx + 1) idx h
+      ∃ sym, ir.symbols[sid]? = some sym ∧ sym.isOwned = true from this ir.cctNodes.size idx h
   intro fuel; induction fuel with
   | zero => intro cur hc; simp [deepestOwnedAncestor.go] at hc
   | succ f ih =>
@@ -968,7 +968,7 @@ private theorem collectHotCallPathsLoop_owner_in_frames (ir : ProfileIR) :
       · exact hAcc p hInAcc sid hOwn
       · unfold cctNodePath
         unfold deepestOwnedAncestor at hOwn
-        rcases exists_min_go ir i sid (i + 1) hOwn with ⟨m, hmLe, hmGo, hmMin⟩
+        rcases exists_min_go ir i sid ir.cctNodes.size hOwn with ⟨m, hmLe, hmGo, hmMin⟩
         exact cctNodePath_go_contains_owner ir sid m ir.cctNodes.size i [] [] hmGo hmMin (by omega) (by simp)
 
 /-- Pre-sort hot-path invariant: every attributed `ownerSid` appears in its reconstructed `frames`. -/

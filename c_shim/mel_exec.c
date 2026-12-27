@@ -723,7 +723,6 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         goto close_pipes;
     }
 
-    uint64_t start_ns = mono_ns();
     pid_t pid = fork();
     if (pid < 0) {
         ints[2] = errno;
@@ -759,6 +758,18 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
                 if (d3 < 0) write_errno_and_exit(exec_p[1], errno);
             }
         }
+        int dn;
+        do { dn = open("/dev/null", O_RDONLY | O_CLOEXEC); } while (dn < 0 && errno == EINTR);
+        if (dn < 0) write_errno_and_exit(exec_p[1], errno);
+        if (dn == STDIN_FILENO) {
+            if (fcntl(STDIN_FILENO, F_SETFD, 0) != 0)
+                write_errno_and_exit(exec_p[1], errno);
+        } else {
+            int d0;
+            do { d0 = dup2(dn, STDIN_FILENO); } while (d0 < 0 && errno == EINTR);
+            if (d0 < 0) write_errno_and_exit(exec_p[1], errno);
+            close(dn);
+        }
         execvp(argv[0], argv);
         write_errno_and_exit(exec_p[1], errno);
     }
@@ -770,19 +781,32 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     close(err_p[1]); err_p[1] = -1;
     close(exec_p[1]); exec_p[1] = -1;
     if (ctl_p[1] >= 0) { close(ctl_p[1]); ctl_p[1] = -1; }
+
+    /* Synchronize start_ns with execvp(2): exec_p[1] has FD_CLOEXEC so EOF fires right at execve,
+       or sizeof(int) bytes arrive immediately on pre-exec failure. */
+    int child_err = 0;
+    size_t err_got = 0;
+    while (err_got < sizeof(child_err)) {
+        ssize_t er = read(exec_p[0], ((char *)&child_err) + err_got, sizeof(child_err) - err_got);
+        if (er > 0) err_got += (size_t)er;
+        else if (er == 0) break;
+        else if (errno != EINTR) break;
+    }
+    if (err_got == sizeof(child_err)) ints[2] = child_err;
+    uint64_t start_ns = mono_ns();
+
     if (out_p[0] >= 0) (void)fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
     (void)fcntl(err_p[0], F_SETFL, fcntl(err_p[0], F_GETFL, 0) | O_NONBLOCK);
-    (void)fcntl(exec_p[0], F_SETFL, fcntl(exec_p[0], F_GETFL, 0) | O_NONBLOCK);
     if (ctl_p[0] >= 0) (void)fcntl(ctl_p[0], F_SETFL, fcntl(ctl_p[0], F_GETFL, 0) | O_NONBLOCK);
 
     int out_open = (out_p[0] >= 0) ? 1 : 0, err_open = 1, ctl_open = (ctl_p[0] >= 0) ? 1 : 0;
-    int exited = 0;
-    uint64_t end_ns = 0;
+    int exited = (ints[2] != 0) ? 1 : 0;
+    uint64_t end_ns = exited ? start_ns : 0;
     ctl_t ctl;
     memset(&ctl, 0, sizeof(ctl));
 
 #if defined(__APPLE__)
-    int kq = kqueue();
+    int kq = exited ? -1 : kqueue();
     if (kq >= 0) {
         (void)fcntl(kq, F_SETFD, FD_CLOEXEC);
         struct kevent evs[4];
@@ -868,11 +892,6 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         nats[5] = r_ns - start_ns;
     }
 
-    int child_err = 0;
-    ssize_t er;
-    do { er = read(exec_p[0], &child_err, sizeof(child_err)); } while (er < 0 && errno == EINTR);
-    if (er == (ssize_t)sizeof(child_err)) ints[2] = child_err;
-
 #if defined(__APPLE__)
     struct rusage_info_v4 ri; memset(&ri, 0, sizeof(ri));
     if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
@@ -881,6 +900,10 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         nats[3] = ri.ri_lifetime_max_phys_footprint;
     }
 #endif
+
+    /* Kill any detached grandchildren still in the child's process group before reaping `pid`
+       (while `pid` is still a zombie so its pgid cannot be recycled). */
+    (void)kill(-pid, SIGKILL);
 
     int st = 0; struct rusage ru; memset(&ru, 0, sizeof(ru));
     pid_t wr;

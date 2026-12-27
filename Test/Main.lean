@@ -39,9 +39,25 @@ private def testExec : IO Unit := do
   let rTo ← execTimed #["/bin/sleep", "5"] "" 120
   check "exec timeout killpg" (rTo.timedOut && rTo.exitCode < 0 && rTo.wallNs < 2000000000)
 
-  -- Detached grandchild holding stdout open does not hang
-  let rGc ← execTimed #["/bin/sh", "-c", "(/bin/sleep 3) & echo done"] "" 2000
-  check "exec does not hang on grandchild holding stdout" (rGc.exitCode == 0 && !rGc.timedOut && rGc.wallNs < 1500000000)
+  -- Detached grandchild holding stdout open does not hang AND is killed when child exits
+  let rGc ← execTimed #["/bin/sh", "-c", "/bin/sleep 10 & echo $!; echo done"] "" 2000
+  let gcLines := rGc.stdout.trimAscii.toString.splitOn "\n"
+  let gcPid := gcLines.headD ""
+  let mut gcGone := false
+  if !gcPid.isEmpty && gcPid.all Char.isDigit then
+    for _ in [0:40] do
+      let chk ← execTimed #["/bin/sh", "-c", s!"kill -0 {gcPid} 2>/dev/null"] "" 2000
+      if chk.exitCode != 0 then
+        gcGone := true
+        break
+      IO.sleep 25
+  check "exec does not hang on grandchild holding stdout and kills orphaned pgid on exit"
+    (rGc.exitCode == 0 && !rGc.timedOut && rGc.wallNs < 1500000000 && gcGone)
+
+  -- Child stdin is redirected to /dev/null so stdin-reading commands return EOF immediately
+  let rStdin ← execTimed #["/bin/cat"] "" 2000
+  check "exec redirects child stdin to /dev/null (cat exits immediately on EOF)"
+    (rStdin.succeeded && !rStdin.timedOut && rStdin.stdout.isEmpty && rStdin.wallNs < 1000000000)
 
   -- Relative cwd + relative executable (`./run.sh` inside `sub`)
   IO.FS.withTempDir fun tmp => do
@@ -335,14 +351,29 @@ private def testConfig : IO Unit := do
     "[[verify]]\ncommand = \"pytest\"\ntimeout_seconds = 0\n",
     "[[verify]]\ncommand = \"pytest\"\ntimeout_seconds = \"60\"\n",
     "[[verify]]\ncommand = \"pytest\"\nenv = { A = 1 }\n",
-    "[[verify]]\nname = 42\ncommand = \"pytest\"\n"
+    "[[verify]]\nname = 42\ncommand = \"pytest\"\n",
+    "owned_prefix = [\"app::\"]\n",
+    "build = \"make\"\n",
+    "owned_prefixes = \"app::\"\n",
+    "owned_prefixes = [123]\n",
+    "owned_prefixes = [\"  \"]\n",
+    "objectives = \"bad\"\n",
+    "[objectives]\nrope_pct = 1.0\n",
+    "[objectives]\nrope_percent = -1.0\n",
+    "[objectives]\nrope_percent = 1.0e20\n",
+    "[objectives]\nblocks = 0\n",
+    "[objectives]\nblocks = \"32\"\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"./run\"\nextra_typo = 1\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"./run\"\nscales = [-5]\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"./run\"\nscales = [\"\"]\n",
+    "[[verify]]\ncommand = \"pytest\"\ntimeout = 60\n"
   ]
   let mut badAllRejected := true
   for t in badRuntimes do
     match ← parseTomlString t with
     | .error _ => pure ()
     | .ok _    => badAllRejected := false
-  check "parseTomlString rejects malformed/duplicate benchmarks, runtimes, jit, and [[verify]] configs" badAllRejected
+  check "parseTomlString rejects unknown keys and malformed/duplicate benchmarks, objectives, runtimes, jit, and [[verify]] configs" badAllRejected
 
   -- runtimeLooksLikeJit & BenchmarkSpec.isJitFor
   let bAuto : BenchmarkSpec := { id := "a", command := "{runtime} bench.py" }
@@ -574,11 +605,50 @@ private def testProfile : IO Unit := do
       totalSelfNs ir7.cctNodes == 1000000)
   | _, _, _, _, _, _, _ => throw <| IO.userError "Firefox Pass-1 edge weight tests failed to parse"
 
-  -- McKenney diff conservation
+  -- McKenney diff conservation + (symbol, file) disambiguation + worktree root normalization
   let irB := importFoldedStacks "main;app::parse;libc::malloc 30\nmain;runtime_gc 20\n" 1000000 defaultSymbolIsOwned
   let (diffs, totDelta) := diffOwnedProfiles ir irB
   let sumD := diffs.foldl (fun a e => a + e.delta) 0
   check "McKenney owned profile diff conserves total delta (-50ms)" (totDelta == -50000000 && sumD == totDelta)
+
+  let mkTwoInitIr (root : String) (c1 c2 : Nat) : ProfileIR := {
+    symbols := #[
+      { name := "<root>", isOwned := false },
+      { name := "__init__", file := some s!"{root}/pkg/a.py", isOwned := true },
+      { name := "__init__", file := some s!"{root}/pkg/b.py", isOwned := true }
+    ]
+    cctNodes := #[
+      { parentId := none, symbolId := 0, selfNs := 0 },
+      { parentId := some 0, symbolId := 1, selfNs := c1 },
+      { parentId := some 0, symbolId := 2, selfNs := c2 }
+    ]
+  }
+  let irInitA := mkTwoInitIr "/private/tmp/wt-base" 40000000 10000000
+  let irInitB := mkTwoInitIr "/var/tmp/wt-cand" 20000000 35000000
+  let (initDiffs, initTot) := diffOwnedProfiles irInitA irInitB (some "/tmp/wt-base//") (some "/private/var/tmp/wt-cand")
+  let hasA := initDiffs.any fun e => e.symbol == "__init__" && e.file == some "pkg/a.py" && e.delta == -20000000
+  let hasB := initDiffs.any fun e => e.symbol == "__init__" && e.file == some "pkg/b.py" && e.delta == 25000000
+  let (rootSlashDiffs, _) := diffOwnedProfiles irInitA irInitA (some "/") (some "")
+  let rootSlashSafe := rootSlashDiffs.all fun e => e.delta == 0 && (e.file.map (·.startsWith "/") |>.getD false)
+  check "diffOwnedProfiles separates same-named symbols across files while aligning worktree roots"
+    (initDiffs.size == 2 && initTot == 5000000 && hasA && hasB && rootSlashSafe)
+
+  -- Non-topological CCT: external leaf at index 0 with owned parent at index 2 must still attribute to owner
+  let nonTopoDeepIr : ProfileIR := {
+    symbols := #[
+      { name := "<root>", isOwned := false },
+      { name := "libc::memcpy", isOwned := false },
+      { name := "app::owner", isOwned := true }
+    ]
+    cctNodes := #[
+      { parentId := some 2, symbolId := 1, selfNs := 50000000 },
+      { parentId := none,   symbolId := 0, selfNs := 0 },
+      { parentId := some 1, symbolId := 2, selfNs := 0 }
+    ]
+  }
+  let ntAttr := computeOwnedAttribution nonTopoDeepIr
+  check "deepestOwnedAncestor attributes external node at lower index than its owned parent"
+    (deepestOwnedAncestor nonTopoDeepIr 0 == some 2 && ntAttr.externalCost == 0 && ntAttr.ownedCosts == #[(2, 50000000)])
 
   -- > 4 MiB decompressed .gz profile succeeds in-process via Zip.Native.GzipDecode
   IO.FS.withTempDir fun tmpDir => do
@@ -824,18 +894,50 @@ private def testProfile : IO Unit := do
         "import sys\ndef burn(n):\n    return sum(i * i for i in range(n))\ndef main():\n    total = 0\n    for _ in range(120): total += burn(10000)\n    print(total)\n    sys.exit(0)\nmain()\n"
       match ← captureLiveProfileMulti #[pyBin, "-O", "--check-hash-based-pycs", "always", pyScript]
           (makeOwnershipFn ["py_hot.py"] [tmpAbs.toString]) .python 2 30000 with
-      | .captured .python pyIr _ _ =>
+      | .captured .python pyIr _ _ _ =>
         let pyAttr := computeOwnedAttribution pyIr
         let sawBurn := pyIr.symbols.any fun s => s.name == "burn" && s.isOwned
         check "captureLiveProfileMulti .python captures script with flags, sys.exit(0), file:line, and ownership"
           (pyAttr.totalCost > 0 && sawBurn)
-      | .captured other _ _ _ => throw <| IO.userError s!"expected .python backend, got {other.asStr}"
+      | .captured other _ _ _ _ => throw <| IO.userError s!"expected .python backend, got {other.asStr}"
       | .unavailable r => throw <| IO.userError s!"python capture unavailable: {r}"
       | .failed e => throw <| IO.userError s!"python capture failed: {e}"
+      -- Steady-state [READY, DONE] scoping inside Python ITIMER_PROF sampler excludes startup & teardown
+      let steadyScript := (tmpAbs / "steady_burn.py").toString
+      IO.FS.writeFile ⟨steadyScript⟩ (
+        "import os, time\n" ++
+        "def burn_ms(ms):\n" ++
+        "    end = time.process_time() + ms / 1000.0\n" ++
+        "    acc = 0\n" ++
+        "    while time.process_time() < end:\n" ++
+        "        acc += sum(range(200))\n" ++
+        "    return acc\n" ++
+        "def startup_noise(): return burn_ms(120)\n" ++
+        "def steady_work(): return burn_ms(140)\n" ++
+        "def teardown_noise(): return burn_ms(120)\n" ++
+        "startup_noise()\n" ++
+        "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
+        "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
+        "steady_work()\n" ++
+        "if fd >= 0: os.write(fd, b'DONE\\n')\n" ++
+        "teardown_noise()\n"
+      )
+      match ← captureLiveProfile #[pyBin, steadyScript]
+          (makeOwnershipFn ["steady_burn.py"] [tmpAbs.toString]) .python 30000 "" #[] none true with
+      | .captured .python stIr _ _ isScoped =>
+        let stAttr := computeOwnedAttribution stIr
+        let hasSteady := stIr.symbols.any fun s => s.name == "steady_work" && s.isOwned
+        let hasStartup := stIr.symbols.any (·.name == "startup_noise")
+        let hasTeardown := stIr.symbols.any (·.name == "teardown_noise")
+        check "captureLiveProfile .python (timingScope := true) scopes ITIMER_PROF samples strictly to [READY, DONE]"
+          (isScoped && stAttr.totalCost > 0 && hasSteady && !hasStartup && !hasTeardown)
+      | .captured other _ _ _ _ => throw <| IO.userError s!"expected .python steady capture, got {other.asStr}"
+      | .unavailable r => throw <| IO.userError s!"python steady capture unavailable: {r}"
+      | .failed e => throw <| IO.userError s!"python steady capture failed: {e}"
       -- -c mode preserves sys.modules['__main__'] and honors -P
       match ← captureLiveProfile #[pyBin, "-P", "-c", "import sys, typing\nclass C:\n    x: int\nassert typing.get_type_hints(C)['x'] is int\nassert sum(i*i for i in range(40000)) > 0\n"] defaultSymbolIsOwned .python 30000 with
-      | .captured .python _ _ _ => check "captureLiveProfile .python -P -c preserves __main__ module" true
-      | .captured other _ _ _ => throw <| IO.userError s!"expected .python, got {other.asStr}"
+      | .captured .python _ _ _ _ => check "captureLiveProfile .python -P -c preserves __main__ module" true
+      | .captured other _ _ _ _ => throw <| IO.userError s!"expected .python, got {other.asStr}"
       | .unavailable r => throw <| IO.userError s!"python -c unavailable: {r}"
       | .failed e => throw <| IO.userError s!"python -c failed: {e}"
       -- Non-zero target exit fails hard under .python

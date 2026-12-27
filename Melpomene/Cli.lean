@@ -571,6 +571,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let mut prof? : Option ProfileIR := none
   let mut profilerUsed : String := "none"
   let mut profileNote? : Option String := none
+  let mut profileSteadyScoped : Bool := false
   match profilePath? with
   | some fp =>
     match ← loadProfileFile fp isOwned symsPath? with
@@ -579,18 +580,24 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   | none =>
     if !cmdArgv.isEmpty && profilerOpt != .none then
       let profReps := chooseProfileReps bd.wallNs (repsFlag? == some 1) profilerOpt (isPythonCommand cmdArgv)
-      match ← captureLiveProfileMulti cmdArgv isOwned profilerOpt profReps 120000 "" diagEnv with
-      | .captured backend ir note? _ =>
-        prof? := some ir; profilerUsed := backend.asStr
+      match ← captureLiveProfileMulti cmdArgv isOwned profilerOpt profReps 120000 "" diagEnv none steadyWallNs?.isSome with
+      | .captured backend ir note? _ steadyScoped =>
+        prof? := some ir; profilerUsed := backend.asStr; profileSteadyScoped := steadyScoped
         let steadyNote? :=
           if steadyWallNs?.isSome then
-            some "live profile captures whole-process execution (startup/teardown included)"
+            if steadyScoped then
+              some "live profile scoped to steady-state [READY, DONE]"
+            else
+              some "live profile captures whole-process execution (startup/teardown included)"
           else none
         let notes := [note?, steadyNote?].filterMap id
         if !notes.isEmpty then profileNote? := some (String.intercalate "; " notes)
       | .unavailable reason          => profileNote? := some reason
       | .failed err                  => IO.eprintln s!"error: {err}"; return 1
   let cpuTotal := bd.userNs + bd.sysNs
+  let wallCeilFor (totalCost cost : Nat) : AmdahlCeiling :=
+    if profileSteadyScoped then .unavailable "steady-state profile (whole-process rusage)"
+    else wallTimeAmdahlCeiling bd.wallNs cpuTotal totalCost cost
   let attr? := prof?.map fun ir =>
     let attr := computeOwnedAttribution ir
     let (pathsByOwner, extPaths) := groupTopHotPaths ir 3
@@ -607,7 +614,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         let sym? := ir.symbols[sid]?
         let nm := (sym?.map Symbol.name).getD s!"sym_{sid}"
         let onCpu := amdahlCeiling attr.totalCost cost
-        let wallC := wallTimeAmdahlCeiling bd.wallNs cpuTotal attr.totalCost cost
+        let wallC := wallCeilFor attr.totalCost cost
         let shareBps := if attr.totalCost == 0 then 0 else (cost * 10000) / attr.totalCost
         let hps := (pathsByOwner.getD sid #[]).map (hotPathToJson ir attr.totalCost)
         let mut fields : List (String × Json) := [
@@ -646,7 +653,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       IO.println s!"  Top Owned Hotspots{srcTag} (external={if attr.totalCost == 0 then 0 else (attr.externalCost * 100) / attr.totalCost}%):"
       for (sid, cost) in attr.ownedCosts.extract 0 10 do
         let onCpu := amdahlCeiling attr.totalCost cost
-        let wallC := wallTimeAmdahlCeiling bd.wallNs cpuTotal attr.totalCost cost
+        let wallC := wallCeilFor attr.totalCost cost
         let pct := if attr.totalCost == 0 then 0 else (cost * 10000) / attr.totalCost
         IO.println s!"    {fmtSymLoc ir.symbols[sid]? sid}: {fmtFixed2 pct}% (wall {fmtCeil wallC}, on-CPU {fmtCeil onCpu})"
         for hp in (pathsByOwner.getD sid #[]).extract 0 2 do
@@ -1328,6 +1335,15 @@ private def runCompare (p : Parsed) : IO UInt32 := do
   | .ok rc   => return rc
   | .error e => IO.eprintln s!"error: {e}"; return 1
 
+private def fmtMcKenneySym (e : McKenneyEntry) : String :=
+  match e.file with | some f => s!"{e.symbol} ({f})" | none => e.symbol
+
+private def mcKenneyEntryToJson (e : McKenneyEntry) : Json :=
+  let base : List (String × Json) := [
+    ("symbol", e.symbol), ("cost_a", e.costA), ("cost_b", e.costB), ("delta", e.delta)
+  ]
+  Json.mkObj (match e.file with | some f => base ++ [("file", Json.str f)] | none => base)
+
 private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt : ProfilerOpt)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (gitMeta? : Option (GitRefPair × Option String)) (runtime? : Option String := none)
@@ -1411,28 +1427,35 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   if profilerOpt != .none then
     let profReps := chooseProfileReps (max medBFull medCFull) (reps == 1) profilerOpt
       (isPythonCommand argvB || isPythonCommand argvC)
-    match ← captureLiveProfileMulti argvB isOwnedB profilerOpt profReps 120000 cwdB envB with
+    match ← captureLiveProfileMulti argvB isOwnedB profilerOpt profReps 120000 cwdB envB none useSteady with
     | .unavailable reason => profileNote? := some reason
     | .failed err         => return .error s!"{baseTag} profile capture failed: {err}"
-    | .captured pB irB nB pyLock? =>
+    | .captured pB irB nB pyLock? scopedB =>
       -- Lock candidate capture to the same backend `pB`, Python sub-backend `pyLock?`, and `profReps`.
       -- In `auto` mode, degrade candidate capture failures to a note rather than discarding timings.
-      match ← captureLiveProfileMulti argvC isOwnedC pB profReps 120000 cwdC envC pyLock? with
+      match ← captureLiveProfileMulti argvC isOwnedC pB profReps 120000 cwdC envC pyLock? useSteady with
       | .unavailable reason => profileNote? := some s!"{candTag} profile unavailable: {reason}"
       | .failed err =>
         if profilerOpt == .auto then
           profileNote? := some s!"{candTag} profile capture skipped ({pB.asStr}): {err}"
         else
           return .error s!"{candTag} profile capture failed: {err}"
-      | .captured _ irC nC _ =>
+      | .captured _ irC nC _ scopedC =>
         profilerUsed := pB.asStr
         let steadyNote? :=
           if useSteady then
-            some "live profile captures whole-process execution (startup/teardown included)"
+            if scopedB && scopedC then
+              some "live profile scoped to steady-state [READY, DONE]"
+            else if scopedB != scopedC then
+              some "live profile steady-state scoping differed between baseline and candidate"
+            else
+              some "live profile captures whole-process execution (startup/teardown included)"
           else none
         let notes := [nB.map (s!"baseline: " ++ ·), nC.map (s!"candidate: " ++ ·), steadyNote?].filterMap id
         if !notes.isEmpty then profileNote? := some (String.intercalate "; " notes)
-        diffs? := some (diffOwnedProfiles irB irC)
+        let rootB? := gitMeta?.map (·.1.baseRoot) <|> (if cwdB.isEmpty then none else some cwdB)
+        let rootC? := gitMeta?.map (·.1.candRoot) <|> (if cwdC.isEmpty then none else some cwdC)
+        diffs? := some (diffOwnedProfiles irB irC rootB? rootC?)
 
   if jsonMode then
     let coreFields : List (String × Json) := [
@@ -1450,9 +1473,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     let mut fields : List (String × Json) := coreFields ++ steadyFields ++ gitJsonFields
     if let some note := profileNote? then fields := fields ++ [("profile_note", Json.str note)]
     if let some (diffs, totDelta) := diffs? then
-      let arr := diffs.map fun e => Json.mkObj [
-        ("symbol", e.symbol), ("cost_a", e.costA), ("cost_b", e.costB), ("delta", e.delta)
-      ]
+      let arr := diffs.map mcKenneyEntryToJson
       fields := fields ++ [("total_delta_ns", toJson totDelta), ("diffs", Json.arr arr)]
     IO.println <| (Json.mkObj fields).pretty
   else
@@ -1464,7 +1485,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     if let some (diffs, totDelta) := diffs? then
       IO.println s!"  Owned-Code McKenney Diff [{profilerUsed}] (total delta = {fmtSignedMs totDelta}):"
       for e in diffs.extract 0 15 do
-        IO.println s!"    {e.symbol}: {fmtSignedMs e.delta} ({fmtMs e.costA} -> {fmtMs e.costB})"
+        IO.println s!"    {fmtMcKenneySym e}: {fmtSignedMs e.delta} ({fmtMs e.costA} -> {fmtMs e.costB})"
   return .ok 0
 
 private def runProbe (p : Parsed) : IO UInt32 := do
@@ -1522,12 +1543,12 @@ private def runDiffProfiles (p : Parsed) : IO UInt32 := do
   let irB ← match ← loadProfileFile pB isOwned with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
   let (diffs, totDelta) := diffOwnedProfiles irA irB
   if jsonMode then
-    let arr := diffs.map fun e => Json.mkObj [("symbol", e.symbol), ("cost_a", e.costA), ("cost_b", e.costB), ("delta", e.delta)]
+    let arr := diffs.map mcKenneyEntryToJson
     IO.println <| (Json.mkObj [("command", "diff-profiles"), ("total_delta", totDelta), ("diffs", Json.arr arr)]).pretty
   else
     IO.println s!"Owned-Code McKenney Profile Diff (total delta = {totDelta} ns):"
     for e in diffs.extract 0 15 do
-      IO.println s!"  {e.symbol}: {e.delta} ns ({e.costA} -> {e.costB})"
+      IO.println s!"  {fmtMcKenneySym e}: {e.delta} ns ({e.costA} -> {e.costB})"
   return 0
 
 private def runScale (p : Parsed) : IO UInt32 := do

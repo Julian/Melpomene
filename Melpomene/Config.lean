@@ -76,23 +76,58 @@ private def asNat? : Value → Option Nat
   | .integer _ n => if n >= 0 then some n.toNat else none | _ => none
 
 private def asBps? : Value → Option Nat
-  | .float _ f   => if !f.isNaN && !f.isInf && f >= 0.0 then some (f * 100.0 + 0.5).toUInt64.toNat else none
+  | .float _ f   =>
+    if !f.isNaN && !f.isInf && f >= 0.0 && f <= 1.0e14 then some (f * 100.0 + 0.5).toUInt64.toNat else none
   | .integer _ n => if n >= 0 then some (n.toNat * 100) else none
   | _            => none
 
-private def asStrList (v : Value) : List String :=
-  match v with
-  | .array _ xs => xs.toList.filterMap asStr?
-  | _           => []
+private def checkAllowedKeys (fileName ctx : String) (tbl : Table) (allowed : List String) :
+    Except String Unit := do
+  for (rawKey, _) in tbl.items do
+    let k := match rawKey with
+      | .str .anonymous s => s
+      | other             => toString other
+    if !allowed.contains k then
+      throw s!"{fileName}: unknown key '{k}' in {ctx} (allowed: {String.intercalate ", " allowed})"
 
-private def asScaleList (v : Value) : List String :=
-  match v with
-  | .array _ xs =>
-    xs.toList.filterMap fun
-      | .string _ s  => some s
-      | .integer _ n => if n >= 0 then some (toString n) else none
-      | _            => none
-  | _ => []
+private def parseStrListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
+  let .array _ xs := v
+    | throw s!"{fileName}: '{fieldName}' must be an array of strings"
+  let mut out : Array String := Array.mkEmpty xs.size
+  for x in xs do
+    let some s := asStr? x
+      | throw s!"{fileName}: '{fieldName}' elements must be strings"
+    let trimmed := s.trimAscii.toString
+    if trimmed.isEmpty then
+      throw s!"{fileName}: '{fieldName}' cannot contain empty strings"
+    out := out.push trimmed
+  return out.toList
+
+private def parseScaleListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
+  let .array _ xs := v
+    | throw s!"{fileName}: '{fieldName}' must be an array of strings or non-negative integers"
+  let mut out : Array String := Array.mkEmpty xs.size
+  for x in xs do
+    match x with
+    | .string _ s  =>
+      let trimmed := s.trimAscii.toString
+      if trimmed.isEmpty then
+        throw s!"{fileName}: '{fieldName}' cannot contain empty strings"
+      out := out.push trimmed
+    | .integer _ n =>
+      if n >= 0 then out := out.push (toString n)
+      else throw s!"{fileName}: '{fieldName}' integers must be non-negative"
+    | _ => throw s!"{fileName}: '{fieldName}' elements must be strings or non-negative integers"
+  return out.toList
+
+private def parseBpsField (fileName fieldName : String) (tbl : Table) (key : String) (default : Nat) :
+    Except String Nat := do
+  match tblGet tbl key with
+  | none   => return default
+  | some v =>
+    match asBps? v with
+    | some bps => return bps
+    | none     => throw s!"{fileName}: '{fieldName}.{key}' must be a non-negative number"
 
 private def asTable? : Value → Option Table
   | .table _ t => some t | _ => none
@@ -151,6 +186,9 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     let msgs ← log.toList.mapM (·.toString)
     return .error (String.intercalate "; " msgs)
   | .ok t =>
+    if let .error e := checkAllowedKeys fileName "top-level config" t
+        ["build_cmd", "share_caches", "owned_prefixes", "runtimes", "env", "objectives", "benchmarks", "verify"] then
+      return .error e
     let buildCmd ← match tblGet t "build_cmd" with
       | none                   => pure defaultBuild
       | some (.string _ s)     => pure (if s.trimAscii.toString.isEmpty then none else some s)
@@ -160,7 +198,12 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       | none                => pure true
       | some (.boolean _ b) => pure b
       | some _              => return .error s!"{fileName}: 'share_caches' must be a boolean"
-    let owned := (tblGet t "owned_prefixes").map asStrList |>.getD []
+    let owned ← match tblGet t "owned_prefixes" with
+      | none   => pure ([] : List String)
+      | some v =>
+        match parseStrListStrict fileName "owned_prefixes" v with
+        | .ok xs   => pure xs
+        | .error e => return .error e
     let runtimeAliases ← match tblGet t "runtimes" with
       | none => pure ([] : List (String × String))
       | some rv =>
@@ -173,12 +216,31 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         match parseStringTable fileName "env" ev (allowEmptyVal := true) (isEnv := true) with
         | .ok xs   => pure xs
         | .error e => return .error e
-    let objTbl := tblGet t "objectives" >>= asTable?
-    let ropeBps := (objTbl >>= (tblGet · "rope_percent") >>= asBps?).getD 100
-    let regBps := (objTbl >>= (tblGet · "max_regression_percent") >>= asBps?).getD 200
-    let floorBps := (objTbl >>= (tblGet · "layout_floor_percent") >>= asBps?).getD defaultFloorBps
-    let maxMemBps := (objTbl >>= (tblGet · "max_memory_regression_pct") >>= asBps?).getD 2500
-    let blocks := (objTbl >>= (tblGet · "blocks") >>= asNat?).getD 32
+    let (ropeBps, regBps, floorBps, maxMemBps, blocks) ← match tblGet t "objectives" with
+      | none => pure (100, 200, defaultFloorBps, 2500, 32)
+      | some ov =>
+        let some objTbl := asTable? ov
+          | return .error s!"{fileName}: 'objectives' must be a table"
+        if let .error e := checkAllowedKeys fileName "[objectives]" objTbl
+            ["rope_percent", "max_regression_percent", "layout_floor_percent", "max_memory_regression_pct", "blocks"] then
+          return .error e
+        let rope ← match parseBpsField fileName "objectives" objTbl "rope_percent" 100 with
+          | .ok x => pure x | .error e => return .error e
+        let reg ← match parseBpsField fileName "objectives" objTbl "max_regression_percent" 200 with
+          | .ok x => pure x | .error e => return .error e
+        let flr ← match parseBpsField fileName "objectives" objTbl "layout_floor_percent" defaultFloorBps with
+          | .ok x => pure x | .error e => return .error e
+        let mem ← match parseBpsField fileName "objectives" objTbl "max_memory_regression_pct" 2500 with
+          | .ok x => pure x | .error e => return .error e
+        let blks ← match tblGet objTbl "blocks" with
+          | none => pure 32
+          | some bv =>
+            match asNat? bv with
+            | some n =>
+              if n > 0 then pure n
+              else return .error s!"{fileName}: 'objectives.blocks' must be a positive integer"
+            | none => return .error s!"{fileName}: 'objectives.blocks' must be a positive integer"
+        pure (rope, reg, flr, mem, blks)
     let mut benches : Array BenchmarkSpec := #[]
     match tblGet t "benchmarks" with
     | none => pure ()
@@ -186,6 +248,9 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       for v in xs do
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
+        if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
+            ["id", "command", "scales", "runtimes", "jit", "env"] then
+          return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
         let id := rawId.trimAscii.toString
@@ -197,7 +262,12 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           | return .error s!"{fileName}: [[benchmarks]] entry '{id}' missing string 'command'"
         if cmd.trimAscii.toString.isEmpty then
           return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'command' must be non-empty"
-        let scales := (tblGet bt "scales").map asScaleList |>.getD []
+        let scales ← match tblGet bt "scales" with
+          | none => pure ([] : List String)
+          | some sv =>
+            match parseScaleListStrict fileName s!"benchmarks.{id}.scales" sv with
+            | .ok xs   => pure xs
+            | .error e => return .error e
         let runtimes ← match tblGet bt "runtimes" with
           | none => pure ([] : List String)
           | some (.array _ rxs) =>
@@ -235,6 +305,9 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       for vv in vxs do
         let some vt := asTable? vv
           | return .error s!"{fileName}: each [[verify]] entry must be a table"
+        if let .error e := checkAllowedKeys fileName "[[verify]]" vt
+            ["name", "command", "timeout_seconds", "env"] then
+          return .error e
         let some vcmd := tblGet vt "command" >>= asStr?
           | return .error s!"{fileName}: [[verify]] entry missing string 'command'"
         if vcmd.trimAscii.toString.isEmpty then
