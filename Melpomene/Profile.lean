@@ -116,6 +116,28 @@ def aggregateAssignmentsArr (nSyms : Nat) (assigns : List (Option Nat × Nat)) :
       else (acc.1, acc.2 + p.2)
     | none => (acc.1, acc.2 + p.2)) (Array.replicate nSyms 0, 0)
 
+/-- Single-pass zero-allocation owned-cost aggregation over `ir.cctNodes`, skipping zero-weight
+    nodes without walking `deepestOwnedAncestor` or materializing an assignment list. -/
+def aggregateCctLoop (ir : ProfileIR) (i : Nat) (buckets : Array Nat) (ext : Nat) : Array Nat × Nat :=
+  if h : i < ir.cctNodes.size then
+    let nd := ir.cctNodes[i]
+    if nd.selfNs == 0 then
+      aggregateCctLoop ir (i + 1) buckets ext
+    else
+      match deepestOwnedAncestor ir i with
+      | some sid =>
+        if sid < buckets.size then
+          aggregateCctLoop ir (i + 1) (addBucketArr buckets sid nd.selfNs) ext
+        else
+          aggregateCctLoop ir (i + 1) buckets (ext + nd.selfNs)
+      | none =>
+        aggregateCctLoop ir (i + 1) buckets (ext + nd.selfNs)
+  else (buckets, ext)
+termination_by ir.cctNodes.size - i
+
+def aggregateCctArr (ir : ProfileIR) : Array Nat × Nat :=
+  aggregateCctLoop ir 0 (Array.replicate ir.symbols.size 0) 0
+
 structure OwnedAttribution where
   ownedCosts   : Array (Nat × Nat)
   externalCost : Nat
@@ -123,7 +145,7 @@ structure OwnedAttribution where
   deriving Repr, BEq
 
 def computeOwnedAttribution (ir : ProfileIR) : OwnedAttribution :=
-  let (buckets, ext) := aggregateAssignmentsArr ir.symbols.size (attributionAssignments ir)
+  let (buckets, ext) := aggregateCctArr ir
   let nonZero := Id.run do
     let mut out : Array (Nat × Nat) := #[]
     for i in [0:buckets.size] do

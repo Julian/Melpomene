@@ -345,6 +345,66 @@ private theorem aggregateAssignmentsArr_sum (nSyms : Nat) (assigns : List (Optio
     | succ k ih => rw [List.replicate_succ, List.foldl_cons, Nat.zero_add]; exact ih
   rw [hZ, Nat.zero_add, Nat.zero_add] at h; exact h
 
+private theorem addBucketArr_zero (a : Array Nat) (sid : Nat) :
+    addBucketArr a sid 0 = a := by
+  unfold addBucketArr
+  split
+  · simp [Nat.add_zero]
+  · rfl
+
+private theorem aggregateCctLoop_eq_foldl (ir : ProfileIR) :
+    ∀ (k : Nat) (i : Nat) (buckets : Array Nat) (ext : Nat),
+      ir.cctNodes.size - i = k →
+      aggregateCctLoop ir i buckets ext =
+      ((List.range' i k).map fun j =>
+        let cost := match ir.cctNodes[j]? with | some nd => nd.selfNs | none => 0
+        (deepestOwnedAncestor ir j, cost)).foldl (fun (acc : Array Nat × Nat) (p : Option Nat × Nat) =>
+        match p.1 with
+        | some sid =>
+          if sid < acc.1.size then (addBucketArr acc.1 sid p.2, acc.2)
+          else (acc.1, acc.2 + p.2)
+        | none => (acc.1, acc.2 + p.2)) (buckets, ext) := by
+  intro k; induction k with
+  | zero =>
+    intro i buckets ext hk
+    have hNotLt : ¬ (i < ir.cctNodes.size) := by omega
+    unfold aggregateCctLoop
+    simp [hNotLt]
+  | succ k' ih =>
+    intro i buckets ext hk
+    have hLt : i < ir.cctNodes.size := by omega
+    have hk' : ir.cctNodes.size - (i + 1) = k' := by omega
+    rw [List.range'_succ, List.map_cons, List.foldl_cons]
+    simp only [Array.getElem?_eq_getElem hLt]
+    unfold aggregateCctLoop
+    simp only [hLt, ↓reduceDIte]
+    by_cases hZero : ir.cctNodes[i].selfNs = 0
+    · simp only [hZero, beq_self_eq_true, ↓reduceIte]
+      rw [ih (i + 1) buckets ext hk']
+      cases deepestOwnedAncestor ir i with
+      | none => simp
+      | some sid =>
+        by_cases hSid : sid < buckets.size
+        · simp [hSid, addBucketArr_zero]
+        · simp [hSid]
+    · have hBeq : (ir.cctNodes[i].selfNs == 0) = false := beq_false_of_ne hZero
+      simp only [hBeq, Bool.false_eq_true, ↓reduceIte]
+      cases deepestOwnedAncestor ir i with
+      | none => exact ih (i + 1) buckets (ext + ir.cctNodes[i].selfNs) hk'
+      | some sid =>
+        by_cases hSid : sid < buckets.size
+        · simp only [hSid, ↓reduceIte]
+          exact ih (i + 1) (addBucketArr buckets sid ir.cctNodes[i].selfNs) ext hk'
+        · simp only [hSid, ↓reduceIte]
+          exact ih (i + 1) buckets (ext + ir.cctNodes[i].selfNs) hk'
+
+/-- The zero-allocation `aggregateCctArr` loop is extensionally identical to `aggregateAssignmentsArr`. -/
+theorem aggregateCctArr_eq_spec (ir : ProfileIR) :
+    aggregateCctArr ir = aggregateAssignmentsArr ir.symbols.size (attributionAssignments ir) := by
+  unfold aggregateCctArr aggregateAssignmentsArr attributionAssignments
+  have h := aggregateCctLoop_eq_foldl ir ir.cctNodes.size 0 (Array.replicate ir.symbols.size 0) 0 (Nat.sub_zero _)
+  rw [h, List.range_eq_range']; rfl
+
 theorem computeOwnedAttribution_exact_conservation (ir : ProfileIR) :
     (computeOwnedAttribution ir).totalCost = totalSelfNs ir.cctNodes := by
   have hRange : ((List.range ir.cctNodes.size).map (fun i =>
@@ -375,6 +435,7 @@ theorem computeOwnedAttribution_exact_conservation (ir : ProfileIR) :
     unfold attributionAssignments; rw [List.map_map]; rfl
   rw [hMapEq, hRange] at hAgg
   unfold computeOwnedAttribution; dsimp only
+  rw [aggregateCctArr_eq_spec]
   rw [← Array.foldl_toList, listFoldl_add_shift]
   have hS : (aggregateAssignmentsArr ir.symbols.size (attributionAssignments ir)).1.toList.foldl (· + ·) 0 =
       arraySum (aggregateAssignmentsArr ir.symbols.size (attributionAssignments ir)).1 := by
@@ -522,6 +583,7 @@ run_cmd do
     ``johnsonLowerMean_ge_meanRat,
     ``rejectLowerTailExact_conservative_vs_studentT,
     ``deepestOwnedAncestor_is_owned,
+    ``aggregateCctArr_eq_spec,
     ``computeOwnedAttribution_exact_conservation,
     ``amdahl_speedup_upper_bound,
     ``wallTime_amdahl_le_onCpu_amdahl,

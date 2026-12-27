@@ -411,6 +411,48 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
   let mut baseMems : Array Nat := #[]
   let mut candMems : Array Nat := #[]
 
+  let checkParity (resB resC : ExecResult) (blocksUsed : Nat) : IO Bool := do
+    if !resB.stdoutTruncated && !resC.stdoutTruncated && resB.stdoutBytes == resC.stdoutBytes then
+      return true
+    let reason :=
+      if resB.stdoutTruncated || resC.stdoutTruncated then "stdout truncated (>4 MiB)"
+      else "stdout differs between baseline and candidate"
+    if jsonMode then
+      let fields := [("command", Json.str "compare"), ("verdict", Json.str Verdict.parityMismatch.name),
+                     ("blocks_used", toJson blocksUsed),
+                     ("reason", Json.str reason)] ++ gitJsonFields
+      IO.println <| (Json.mkObj fields).pretty
+    else
+      IO.println s!"{headerPrefix} — Verdict: PARITY_MISMATCH ({reason})"
+    return false
+
+  -- Run one randomized, discarded warmup pair so both refs start with symmetric warm page caches
+  -- and macOS Gatekeeper verification (crucial when `HEAD` was freshly compiled in a worktree).
+  let warmFlip := (← IO.rand 0 1) == 1
+  let (warmB, warmC) ←
+    if warmFlip then
+      let c ← execTimed argvC cwdC
+      if !c.succeeded then
+        IO.eprintln s!"error: {candTag} command failed during warmup {c.errSummary}"
+        return 1
+      let b ← execTimed argvB cwdB
+      if !b.succeeded then
+        IO.eprintln s!"error: {baseTag} command failed during warmup {b.errSummary}"
+        return 1
+      pure (b, c)
+    else
+      let b ← execTimed argvB cwdB
+      if !b.succeeded then
+        IO.eprintln s!"error: {baseTag} command failed during warmup {b.errSummary}"
+        return 1
+      let c ← execTimed argvC cwdC
+      if !c.succeeded then
+        IO.eprintln s!"error: {candTag} command failed during warmup {c.errSummary}"
+        return 1
+      pure (b, c)
+  if !(← checkParity warmB warmC 0) then
+    return Verdict.parityMismatch.exitCode
+
   for _ in [0:uMax] do
     let flip := (← IO.rand 0 1) == 1
     let (resB, resC) ←
@@ -422,17 +464,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax minWin : Nat)
     if !resC.succeeded then
       IO.eprintln s!"error: {candTag} command failed {resC.errSummary}"
       return 1
-    if resB.stdoutTruncated || resC.stdoutTruncated || resB.stdoutBytes != resC.stdoutBytes then
-      let reason :=
-        if resB.stdoutTruncated || resC.stdoutTruncated then "stdout truncated (>4 MiB)"
-        else "stdout differs between baseline and candidate"
-      if jsonMode then
-        let fields := [("command", Json.str "compare"), ("verdict", Json.str Verdict.parityMismatch.name),
-                       ("blocks_used", toJson (baseNs.length + 1)),
-                       ("reason", Json.str reason)] ++ gitJsonFields
-        IO.println <| (Json.mkObj fields).pretty
-      else
-        IO.println s!"{headerPrefix} — Verdict: PARITY_MISMATCH ({reason})"
+    if !(← checkParity resB resC (baseNs.length + 1)) then
       return Verdict.parityMismatch.exitCode
     baseNs := baseNs ++ [resB.wallNs]
     candNs := candNs ++ [resC.wallNs]
