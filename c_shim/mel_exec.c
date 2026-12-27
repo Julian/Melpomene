@@ -30,6 +30,7 @@
 #include <mach/mach_time.h>
 #include <sys/attr.h>
 #include <sys/event.h>
+#include <sys/sysctl.h>
 #define MEL_ENVIRON (*_NSGetEnviron())
 #else
 extern char **environ;
@@ -39,10 +40,13 @@ extern char **environ;
 #if defined(__linux__)
 #include <linux/fs.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #endif
 
 #define MAX_CAPTURE_BYTES (4u * 1024u * 1024u)
 #define MAX_CTL_DRAIN_PER_CALL (64u * 1024u)
+#define MEL_WIRE_INTS 7
+#define MEL_WIRE_NATS 10
 #define MEL_STR_IMPL(x) #x
 #define MEL_STR(x) MEL_STR_IMPL(x)
 #define MEL_TIMING_CHILD_FD 3
@@ -65,14 +69,29 @@ static uint64_t mono_ns(void) {
 #if defined(__APPLE__)
 static pthread_once_t g_tb_once = PTHREAD_ONCE_INIT;
 static mach_timebase_info_data_t g_tb = {1, 1};
+#if defined(RUSAGE_INFO_V6)
+static int g_hetero_cores = 0;
+#endif
 static void init_tb(void) {
     mach_timebase_info(&g_tb);
     if (g_tb.denom == 0) { g_tb.numer = 1; g_tb.denom = 1; }
+#if defined(RUSAGE_INFO_V6)
+    int nlevels = 0;
+    size_t sz = sizeof(nlevels);
+    if (sysctlbyname("hw.nperflevels", &nlevels, &sz, NULL, 0) == 0 && nlevels > 1)
+        g_hetero_cores = 1;
+#endif
 }
 static uint64_t mach_to_ns(uint64_t ticks) {
     (void)pthread_once(&g_tb_once, init_tb);
     return (uint64_t)(((__uint128_t)ticks * g_tb.numer) / g_tb.denom);
 }
+#if defined(RUSAGE_INFO_V6)
+static int is_hetero_cores(void) {
+    (void)pthread_once(&g_tb_once, init_tb);
+    return g_hetero_cores;
+}
+#endif
 #endif
 
 static int make_pipe_cloexec(int p[2]) {
@@ -190,11 +209,11 @@ static lean_object *mk_byte_array(const char *data, size_t len) {
     return ba;
 }
 
-static lean_obj_res mk_wire(int64_t ints[6], uint64_t nats[6], buf_t *ob, buf_t *eb) {
-    lean_object *ia = lean_alloc_array(6, 6);
-    for (size_t i = 0; i < 6; i++) lean_array_set_core(ia, i, lean_int64_to_int(ints[i]));
-    lean_object *na = lean_alloc_array(6, 6);
-    for (size_t i = 0; i < 6; i++) lean_array_set_core(na, i, lean_uint64_to_nat(nats[i]));
+static lean_obj_res mk_wire(int64_t ints[MEL_WIRE_INTS], uint64_t nats[MEL_WIRE_NATS], buf_t *ob, buf_t *eb) {
+    lean_object *ia = lean_alloc_array(MEL_WIRE_INTS, MEL_WIRE_INTS);
+    for (size_t i = 0; i < MEL_WIRE_INTS; i++) lean_array_set_core(ia, i, lean_int64_to_int(ints[i]));
+    lean_object *na = lean_alloc_array(MEL_WIRE_NATS, MEL_WIRE_NATS);
+    for (size_t i = 0; i < MEL_WIRE_NATS; i++) lean_array_set_core(na, i, lean_uint64_to_nat(nats[i]));
     lean_object *wire = lean_alloc_ctor(0, 4, 0);
     lean_ctor_set(wire, 0, ia);
     lean_ctor_set(wire, 1, na);
@@ -666,8 +685,11 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     uint64_t timeout_ms,
     uint8_t enable_timing
 ) {
-    int64_t ints[6] = {-1, 0, 0, 0, 0, 0};      /* exitCode, timedOut, spawnErrno, outTrunc, errTrunc, sawReady */
-    uint64_t nats[6] = {0, 0, 0, 0, 0, 0};      /* wallNs, userNs, sysNs, peakMemBytes, steadyWallNs, startupWallNs */
+    /* ints: exitCode, timedOut, spawnErrno, outTrunc, errTrunc, sawReady, hasPCoreCounters */
+    int64_t ints[MEL_WIRE_INTS] = {-1, 0, 0, 0, 0, 0, 0};
+    /* nats: wallNs, userNs, sysNs, peakMemBytes, steadyWallNs, startupWallNs,
+             instructions, cycles, pCoreInstructions, pCoreCycles */
+    uint64_t nats[MEL_WIRE_NATS] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     buf_t ob = {0}, eb = {0};
 
     size_t argc = lean_array_size(argv_arr);
@@ -858,23 +880,52 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     }
     if (kq >= 0) close(kq);
 #else
+    int pidfd = -1;
+#if defined(__linux__) && defined(SYS_pidfd_open)
+    if (!exited) {
+        pidfd = (int)syscall(SYS_pidfd_open, pid, 0u);
+        if (pidfd >= 0) {
+            int fl = fcntl(pidfd, F_GETFD, 0);
+            if (fl >= 0) (void)fcntl(pidfd, F_SETFD, fl | FD_CLOEXEC);
+        }
+    }
+#endif
     while (!exited) {
         if (handle_timeout(pid, start_ns, timeout_ms, &ints[1], &exited, &end_ns)) break;
-        struct pollfd pfds[3]; int nfds = 0;
+        struct pollfd pfds[4]; int nfds = 0;
+        int pidfd_idx = -1;
+        if (pidfd >= 0) { pidfd_idx = nfds; pfds[nfds].fd = pidfd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (ctl_open) { pfds[nfds].fd = ctl_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (out_open) { pfds[nfds].fd = out_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (err_open) { pfds[nfds].fd = err_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (nfds > 0) {
-            if (poll(pfds, (nfds_t)nfds, 10) > 0) {
+            int poll_ms = (pidfd >= 0) ? 100 : 10;
+            if (pidfd >= 0 && timeout_ms > 0 && !ints[1]) {
+                uint64_t now = mono_ns();
+                uint64_t elapsed_ms = (now >= start_ns) ? ((now - start_ns) / 1000000ull) : 0;
+                if (elapsed_ms >= timeout_ms) poll_ms = 0;
+                else {
+                    uint64_t rem = timeout_ms - elapsed_ms;
+                    if (rem < (uint64_t)poll_ms) poll_ms = (int)rem;
+                }
+            }
+            if (poll(pfds, (nfds_t)nfds, poll_ms) > 0) {
+                /* Process timing control events first so stdout bursts do not delay READY/DONE timestamps. */
                 drain_ctl_nb(ctl_p[0], &ctl, &ctl_open);
+                if (pidfd_idx >= 0 && pfds[pidfd_idx].revents != 0) {
+                    if (!check_exited(pid, &exited, &end_ns)) {
+                        close(pidfd); pidfd = -1;
+                    }
+                }
                 drain_nb(out_p[0], &ob, &out_open);
                 drain_nb(err_p[0], &eb, &err_open);
             }
         } else {
             struct timespec sl = {0, 100000}; nanosleep(&sl, NULL);
         }
-        (void)check_exited(pid, &exited, &end_ns);
+        if (!exited && pidfd < 0) (void)check_exited(pid, &exited, &end_ns);
     }
+    if (pidfd >= 0) close(pidfd);
 #endif
     drain_ctl_nb(ctl_p[0], &ctl, &ctl_open);
     drain_nb(out_p[0], &ob, &out_open);
@@ -893,11 +944,34 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     }
 
 #if defined(__APPLE__)
-    struct rusage_info_v4 ri; memset(&ri, 0, sizeof(ri));
-    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
-        nats[1] = mach_to_ns(ri.ri_user_time + ri.ri_child_user_time);
-        nats[2] = mach_to_ns(ri.ri_system_time + ri.ri_child_system_time);
-        nats[3] = ri.ri_lifetime_max_phys_footprint;
+#if defined(RUSAGE_INFO_V6)
+    struct rusage_info_v6 ri6; memset(&ri6, 0, sizeof(ri6));
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V6, (rusage_info_t *)&ri6) == 0) {
+        nats[1] = mach_to_ns(ri6.ri_user_time + ri6.ri_child_user_time);
+        nats[2] = mach_to_ns(ri6.ri_system_time + ri6.ri_child_system_time);
+        nats[3] = ri6.ri_lifetime_max_phys_footprint;
+        if (ints[2] == 0) {
+            nats[6] = ri6.ri_instructions;
+            nats[7] = ri6.ri_cycles;
+            if (is_hetero_cores()) {
+                ints[6] = 1;
+                nats[8] = ri6.ri_pinstructions;
+                nats[9] = ri6.ri_pcycles;
+            }
+        }
+    } else
+#endif
+    {
+        struct rusage_info_v4 ri; memset(&ri, 0, sizeof(ri));
+        if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+            nats[1] = mach_to_ns(ri.ri_user_time + ri.ri_child_user_time);
+            nats[2] = mach_to_ns(ri.ri_system_time + ri.ri_child_system_time);
+            nats[3] = ri.ri_lifetime_max_phys_footprint;
+            if (ints[2] == 0) {
+                nats[6] = ri.ri_instructions;
+                nats[7] = ri.ri_cycles;
+            }
+        }
     }
 #endif
 

@@ -92,7 +92,15 @@ private def testExec : IO Unit := do
   -- execTimedToFile reports open errno cleanly without spawning and rejects empty outPath
   let rBadOut ← execTimedToFile #["/bin/echo", "x"] "/nonexistent_mel_dir_999/out.txt" "" 5000
   let rEmptyOut ← execTimedToFile #["/bin/echo", "x"] "" "" 5000
-  check "execTimedToFile returns spawnErrno on unwritable or empty output path" (rBadOut.spawnErrno != 0 && rEmptyOut.spawnErrno == 22)
+  check "execTimedToFile returns spawnErrno on unwritable or empty output path with empty telemetry"
+    (rBadOut.spawnErrno != 0 && rEmptyOut.spawnErrno == 22 &&
+     rBadOut.instructions.isNone && rEmptyOut.instructions.isNone &&
+     rBadOut.pCoreShareBps.isNone && rEmptyOut.pCoreShareBps.isNone)
+
+  -- Early stdout/stderr close before process exit must still wait cleanly for child exit
+  let rEarlyClose ← execTimed #["/bin/sh", "-c", "exec >&- 2>&-; /bin/sleep 0.05"] "" 5000
+  check "execTimed waits cleanly after child closes stdout/stderr before exiting"
+    (rEarlyClose.succeeded && !rEarlyClose.timedOut && rEarlyClose.wallNs >= 35000000)
 
   -- MEL_TIMING_FD steady-state READY/DONE timing pipe
   let rNoPipe ← execTimed #["/bin/sh", "-c", "printf '%s' \"${MEL_TIMING_FD-UNSET}\""] "" 5000
@@ -149,6 +157,42 @@ private def testExec : IO Unit := do
       | _, _ => false
     check "execTimed handles oversized junk lines, partial CRLF READY writes, duplicate READY, and exit-as-DONE"
       (rPartial.succeeded && rPartial.stdout.trimAscii.toString == "p_ok" && partOk)
+
+  -- Hardware counter helpers (IPC + Apple Silicon P-core share clamping + live check on macOS arm64)
+  let mkDummyExec (inst? cyc? pCyc? : Option Nat) : ExecResult := {
+    exitCode := 0, timedOut := false, spawnErrno := 0, wallNs := 1, userNs := 1, sysNs := 0,
+    peakMemBytes := 0, instructions := inst?, cycles := cyc?, pCoreCycles := pCyc?,
+    stdoutTruncated := false, stderrTruncated := false, stdoutBytes := ByteArray.empty, stdout := "", stderr := ""
+  }
+  check "ExecResult.ipcX100 and pCoreShareBps handle zero/missing/E-core counters and clamp to 10000 bps" (
+    (mkDummyExec (some 2500) (some 1000) (some 950)).ipcX100 == some 250 &&
+    (mkDummyExec (some 2500) (some 1000) (some 950)).pCoreShareBps == some 9500 &&
+    (mkDummyExec (some 2500) (some 1000) (some 0)).pCoreShareBps == some 0 &&
+    (mkDummyExec (some 2500) (some 1000) (some 1200)).pCoreShareBps == some 10000 &&
+    (mkDummyExec (some 0) (some 1000) (some 500)).ipcX100 == none &&
+    (mkDummyExec (some 2500) (some 0) (some 0)).ipcX100 == none &&
+    (mkDummyExec (some 2500) (some 0) (some 0)).pCoreShareBps == none &&
+    (mkDummyExec none (some 1000) none).ipcX100 == none &&
+    (mkDummyExec (some 2500) (some 1000) none).pCoreShareBps == none)
+  let rSpawnFail ← execTimed #["/nonexistent_mel_exec_999"] "" 5000
+  check "pre-exec spawn failure omits hardware counters"
+    (rSpawnFail.spawnErrno != 0 && rSpawnFail.instructions.isNone && rSpawnFail.cycles.isNone && rSpawnFail.pCoreShareBps.isNone)
+  let rUname ← execTimed #["/usr/bin/uname", "-sm"] "" 5000
+  if rUname.succeeded && rUname.stdout.trimAscii.toString == "Darwin arm64" then
+    let rVmm ← execTimed #["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"] "" 5000
+    let isVm := rVmm.succeeded && rVmm.stdout.trimAscii.toString == "1"
+    if !isVm then
+      let rPerf ← execTimed #["/usr/sbin/sysctl", "-n", "hw.nperflevels"] "" 5000
+      let nLevels := (rPerf.stdout.trimAscii.toString.toNat?).getD 0
+      let rCpu ← execTimed #["/bin/sh", "-c", "i=0; while [ $i -lt 200 ]; do i=$((i+1)); done"] "" 5000
+      let pOk :=
+        if nLevels > 1 then
+          rCpu.pCoreInstructions.isSome &&
+          (match rCpu.pCoreShareBps with | some p => p <= 10000 | none => false)
+        else
+          rCpu.pCoreShareBps.isNone
+      check "bare-metal macOS Apple Silicon RUSAGE_INFO_V6 populates instructions, cycles, IPC, and P-core share"
+        (rCpu.succeeded && rCpu.instructions.isSome && rCpu.cycles.isSome && rCpu.ipcX100.isSome && pOk)
 
   -- isExecutable distinguishes executable files from non-executable files and directories
   IO.FS.withTempDir fun d => do

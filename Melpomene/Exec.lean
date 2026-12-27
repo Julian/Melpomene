@@ -35,25 +35,45 @@ def lstatMode? (path : String) : IO (Option UInt32) := do
   let m ← lstatModeRaw path
   return if m == 0xFFFFFFFF then none else some m
 
+/-- Process execution outcome and resource telemetry. On macOS, `instructions`/`cycles` and
+    `pCore*` counters come from `proc_pid_rusage` (`RUSAGE_INFO_V6`/`V4`) and track the direct
+    child task (whereas `userNs`/`sysNs` include reaped descendants). -/
 structure ExecResult where
-  exitCode        : Int
-  timedOut        : Bool
-  spawnErrno      : Int
-  wallNs          : Nat
-  steadyWallNs    : Option Nat := none
-  startupWallNs   : Option Nat := none
-  userNs          : Nat
-  sysNs           : Nat
-  peakMemBytes    : Nat
-  stdoutTruncated : Bool
-  stderrTruncated : Bool
-  stdoutBytes     : ByteArray
-  stdout          : String
-  stderr          : String
+  exitCode          : Int
+  timedOut          : Bool
+  spawnErrno        : Int
+  wallNs            : Nat
+  steadyWallNs      : Option Nat := none
+  startupWallNs     : Option Nat := none
+  userNs            : Nat
+  sysNs             : Nat
+  peakMemBytes      : Nat
+  instructions      : Option Nat := none
+  cycles            : Option Nat := none
+  pCoreInstructions : Option Nat := none
+  pCoreCycles       : Option Nat := none
+  stdoutTruncated   : Bool
+  stderrTruncated   : Bool
+  stdoutBytes       : ByteArray
+  stdout            : String
+  stderr            : String
   deriving BEq
 
 def ExecResult.effectiveWallNs (r : ExecResult) : Nat :=
   r.steadyWallNs.getD r.wallNs
+
+/-- Instructions per cycle scaled by 100 (e.g. `246` = `2.46 IPC`), when hardware counters are available. -/
+def ExecResult.ipcX100 (r : ExecResult) : Option Nat :=
+  match r.instructions, r.cycles with
+  | some inst, some cyc => if inst > 0 && cyc > 0 then some ((inst * 100) / cyc) else none
+  | _, _                => none
+
+/-- Percentage of CPU cycles executed on Performance cores in basis points (`0..10000`),
+    populated on heterogeneous Apple Silicon hosts via `RUSAGE_INFO_V6`. -/
+def ExecResult.pCoreShareBps (r : ExecResult) : Option Nat :=
+  match r.pCoreCycles, r.cycles with
+  | some pCyc, some cyc => if cyc > 0 then some (min 10000 ((pCyc * 10000) / cyc)) else none
+  | _, _                => none
 
 def ExecResult.succeeded (r : ExecResult) : Bool :=
   r.spawnErrno == 0 && !r.timedOut && r.exitCode == 0
@@ -75,21 +95,28 @@ private def decodeWire (w : ExecWire) : ExecResult :=
   let gi (i : Nat) : Int := w.ints[i]?.getD 0
   let gn (i : Nat) : Nat := w.nats[i]?.getD 0
   let sawReady := gi 5 != 0
+  let hasPCore := gi 6 != 0
+  let inst := gn 6
+  let cyc  := gn 7
   {
-    exitCode        := gi 0
-    timedOut        := gi 1 != 0
-    spawnErrno      := gi 2
-    stdoutTruncated := gi 3 != 0
-    stderrTruncated := gi 4 != 0
-    wallNs          := gn 0
-    steadyWallNs    := if sawReady then some (gn 4) else none
-    startupWallNs   := if sawReady then some (gn 5) else none
-    userNs          := gn 1
-    sysNs           := gn 2
-    peakMemBytes    := gn 3
-    stdoutBytes     := w.stdout
-    stdout          := String.fromUTF8Lossy w.stdout
-    stderr          := String.fromUTF8Lossy w.stderr
+    exitCode          := gi 0
+    timedOut          := gi 1 != 0
+    spawnErrno        := gi 2
+    stdoutTruncated   := gi 3 != 0
+    stderrTruncated   := gi 4 != 0
+    wallNs            := gn 0
+    steadyWallNs      := if sawReady then some (gn 4) else none
+    startupWallNs     := if sawReady then some (gn 5) else none
+    userNs            := gn 1
+    sysNs             := gn 2
+    peakMemBytes      := gn 3
+    instructions      := if inst > 0 then some inst else none
+    cycles            := if cyc > 0 then some cyc else none
+    pCoreInstructions := if hasPCore && inst > 0 then some (gn 8) else none
+    pCoreCycles       := if hasPCore && cyc > 0 then some (gn 9) else none
+    stdoutBytes       := w.stdout
+    stdout            := String.fromUTF8Lossy w.stdout
+    stderr            := String.fromUTF8Lossy w.stderr
   }
 
 private def clampTimeoutMs (timeoutMs : Nat) : UInt64 :=

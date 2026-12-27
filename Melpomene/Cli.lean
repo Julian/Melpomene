@@ -25,6 +25,12 @@ private def fmtSignedMs (ns : Int) : String :=
   let sign := if ns < 0 then "-" else "+"
   s!"{sign}{fmtMs ns.natAbs}"
 
+private def fmtCountShort (n : Nat) : String :=
+  if n >= 1000000000 then s!"{fmtFixed2 (n / 10000000)}B"
+  else if n >= 1000000 then s!"{fmtFixed2 (n / 10000)}M"
+  else if n >= 1000 then s!"{fmtFixed2 (n / 10)}K"
+  else toString n
+
 private def fmtBps (bps : Int) : String :=
   let sign := if bps < 0 then "-" else "+"
   s!"{sign}{fmtFixed2 bps.natAbs}%"
@@ -103,6 +109,9 @@ private def loadCfgFor (p : Parsed) : IO (Except String Config) :=
 
 private def medianNat (xs : Array Nat) : Nat :=
   if xs.isEmpty then 0 else (xs.qsort (· < ·))[xs.size / 2]!
+
+private def meanNat (xs : Array Nat) : Nat :=
+  if xs.isEmpty then 0 else xs.foldl (· + ·) 0 / xs.size
 
 private def fmtSymLoc (sym? : Option Symbol) (sid : Nat) : String :=
   match sym? with
@@ -504,6 +513,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let mut peakMem : Nat := 0
   let mut steadyWallNs? : Option Nat := none
   let mut startupWallNs? : Option Nat := none
+  let mut medExec? : Option ExecResult := none
   if !cmdArgv.isEmpty then
     match repsFlag? with
     | some 1 =>
@@ -511,10 +521,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       if !res.succeeded then
         IO.eprintln s!"error: command failed {res.errSummary}"
         return 1
-      bd := WallTimeBreakdown.fromExec res
-      peakMem := res.peakMemBytes
-      steadyWallNs? := res.steadyWallNs
-      startupWallNs? := res.startupWallNs
+      medExec? := some res
     | some n =>
       let mut runs : Array ExecResult := Array.mkEmpty n
       let mut expectedSteady? : Option Bool := none
@@ -531,11 +538,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
             return 1
         runs := runs.push res
       let sorted := runs.qsort (fun a b => a.effectiveWallNs < b.effectiveWallNs)
-      if let some med := sorted[sorted.size / 2]? then
-        bd := WallTimeBreakdown.fromExec med
-        peakMem := med.peakMemBytes
-        steadyWallNs? := med.steadyWallNs
-        startupWallNs? := med.startupWallNs
+      medExec? := sorted[sorted.size / 2]?
     | none =>
       -- Warm up once to absorb cold-cache and macOS Gatekeeper stalls, then decide extra reps
       -- from the first post-warmup measurement (`r0`) rather than the cold warmup duration.
@@ -563,11 +566,12 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
             return 1
           runs := runs.push res
       let sorted := runs.qsort (fun a b => a.effectiveWallNs < b.effectiveWallNs)
-      let med := (sorted[sorted.size / 2]?).getD r0
-      bd := WallTimeBreakdown.fromExec med
-      peakMem := med.peakMemBytes
-      steadyWallNs? := med.steadyWallNs
-      startupWallNs? := med.startupWallNs
+      medExec? := some ((sorted[sorted.size / 2]?).getD r0)
+  if let some med := medExec? then
+    bd := WallTimeBreakdown.fromExec med
+    peakMem := med.peakMemBytes
+    steadyWallNs? := med.steadyWallNs
+    startupWallNs? := med.startupWallNs
   let mut prof? : Option ProfileIR := none
   let mut profilerUsed : String := "none"
   let mut profileNote? : Option String := none
@@ -634,6 +638,15 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     if let some sNs := steadyWallNs? then
       fields := fields ++ [("timing_mode", Json.str "steady_state"), ("steady_wall_ns", toJson sNs)]
     if let some stNs := startupWallNs? then fields := fields ++ [("startup_wall_ns", toJson stNs)]
+    if let some med := medExec? then
+      if let some inst := med.instructions then fields := fields ++ [("instructions", toJson inst)]
+      if let some cyc := med.cycles then fields := fields ++ [("cycles", toJson cyc)]
+      if let some ipc := med.ipcX100 then
+        fields := fields ++ [("ipc", Json.num ⟨(ipc : Int), 2⟩)]
+      if let some pBps := med.pCoreShareBps then
+        fields := fields ++ [("p_core_share_bps", toJson pBps)]
+        if pBps < 9000 then
+          fields := fields ++ [("p_core_warning", Json.str s!"P-core share {fmtFixed2 pBps}% (macOS may have scheduled run on E-cores)")]
     if let some bid := diagBenchId? then fields := fields ++ [("benchmark_id", Json.str bid)]
     if let some rt := diagRuntime? then fields := fields ++ [("runtime", Json.str rt)]
     if !extPathsJson.isEmpty then fields := fields ++ [("external_hot_paths", Json.arr extPathsJson)]
@@ -646,6 +659,16 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     if let some sNs := steadyWallNs? then
       let stPart := match startupWallNs? with | some st => s!" (startup {fmtMs st})" | none => ""
       IO.println s!"  Steady-state: {fmtMs sNs}{stPart}"
+    if let some med := medExec? then
+      match med.instructions, med.cycles, med.ipcX100 with
+      | some inst, some cyc, some ipc =>
+        let pPart := match med.pCoreShareBps with
+          | some pBps =>
+            let warn := if pBps < 9000 then " [E-core scheduling detected]" else ""
+            s!" | P-core {fmtFixed2 pBps}%{warn}"
+          | none => ""
+        IO.println s!"  CPU: IPC {fmtFixed2 ipc}{pPart} ({fmtCountShort inst} inst, {fmtCountShort cyc} cyc)"
+      | _, _, _ => pure ()
     if let some note := profileNote? then
       IO.println s!"  Note: {note}"
     if let some (ir, attr, pathsByOwner, extPaths) := attr? then
@@ -981,6 +1004,27 @@ private def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
       return .error s!"benchmark '{label}': {e}"
   return .ok cells
 
+private def pCoreSkewWarning? (basePCore? candPCore? : Option Nat) : Option String :=
+  match basePCore?, candPCore? with
+  | some bp, some cp =>
+    let diff := if bp >= cp then bp - cp else cp - bp
+    if bp < 9000 || cp < 9000 || diff >= 500 then
+      some s!"P-core share {fmtFixed2 bp}% -> {fmtFixed2 cp}% (macOS may have scheduled runs on E-cores)"
+    else none
+  | some bp, none =>
+    if bp < 9000 then some s!"baseline P-core share {fmtFixed2 bp}% (macOS may have scheduled runs on E-cores)"
+    else none
+  | none, some cp =>
+    if cp < 9000 then some s!"candidate P-core share {fmtFixed2 cp}% (macOS may have scheduled runs on E-cores)"
+    else none
+  | none, none => none
+
+private def pCoreJsonFields (basePCore? candPCore? : Option Nat) (pCoreWarn? : Option String) :
+    List (String × Json) :=
+  (match basePCore? with | some bp => [("base_p_core_share_bps", toJson bp)] | none => []) ++
+  (match candPCore? with | some cp => [("cand_p_core_share_bps", toJson cp)] | none => []) ++
+  (match pCoreWarn? with | some w => [("p_core_warning", Json.str w)] | none => [])
+
 private structure CompareOutcome where
   verdict          : Verdict
   blocksUsed       : Nat
@@ -995,6 +1039,7 @@ private structure CompareOutcome where
   steadyState      : Bool := false
   baseStartupNs    : Nat := 0
   candStartupNs    : Nat := 0
+  pCoreWarning?    : Option String := none
   reason?          : Option String
   headerPrefix     : String
   jsonFields       : List (String × Json)
@@ -1015,6 +1060,8 @@ private def printCompareOutcome (o : CompareOutcome) : IO Unit := do
     let timingTag := if o.steadyState then s!" (steady-state; startup {fmtMs o.baseStartupNs} -> {fmtMs o.candStartupNs})" else ""
     IO.println s!"{o.headerPrefix} ({o.blocksUsed} blocks, {o.looksEvaluated} looks) — Verdict: {vLabel}"
     IO.println s!"  Wall: {fmtMs o.baseMeanNs} -> {fmtMs o.candMeanNs} ({fmtBps o.speedupBps}{ciPart}){timingTag} | Peak RSS: {o.basePeakMemBytes / 1024} KiB -> {o.candPeakMemBytes / 1024} KiB ({fmtBps o.memDeltaBps})"
+    if let some w := o.pCoreWarning? then
+      IO.println s!"  Warning: {w}"
 
 private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd : String)
     (anchorDir : String := ".") :
@@ -1083,6 +1130,8 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   let mut candMems : Array Nat := Array.mkEmpty uMax
   let mut baseStartups : Array Nat := Array.mkEmpty uMax
   let mut candStartups : Array Nat := Array.mkEmpty uMax
+  let mut basePCores : Array Nat := Array.mkEmpty uMax
+  let mut candPCores : Array Nat := Array.mkEmpty uMax
 
   let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta? extraEnv
   -- Discard randomized warmup pair(s) so OS page cache, .pyc bytecode cache, Gatekeeper, and CPU
@@ -1121,6 +1170,8 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     if useSteady then
       baseStartups := baseStartups.push (resB.startupWallNs.getD 0)
       candStartups := candStartups.push (resC.startupWallNs.getD 0)
+    if let some bp := resB.pCoreShareBps then basePCores := basePCores.push bp
+    if let some cp := resC.pCoreShareBps then candPCores := candPCores.push cp
 
     if lookIdx < plans.size then
       let plan := plans[lookIdx]!
@@ -1139,8 +1190,6 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   let dec0 := match earlyDec? with
     | some d => d
     | none   => finalizeDecision lastEv lookIdx minWin
-  let meanNat (xs : Array Nat) : Nat :=
-    if xs.isEmpty then 0 else xs.foldl (· + ·) 0 / xs.size
   let baseMeanNs := meanNat baseNs
   let candMeanNs := meanNat candNs
   let speedupCi? :=
@@ -1150,6 +1199,9 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   let medCMem := medianNat candMems
   let medBStart := medianNat baseStartups
   let medCStart := medianNat candStartups
+  let basePCore? : Option Nat := if basePCores.isEmpty then none else some (meanNat basePCores)
+  let candPCore? : Option Nat := if candPCores.isEmpty then none else some (meanNat candPCores)
+  let pCoreWarn? := pCoreSkewWarning? basePCore? candPCore?
   let memDeltaBps : Int :=
     if medBMem == 0 then 0 else (((mkRat medCMem medBMem) - 1) * 10000).floor
   let verdict :=
@@ -1165,6 +1217,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
       [("timing_mode", Json.str "steady_state"),
        ("base_startup_ns", toJson medBStart), ("cand_startup_ns", toJson medCStart)]
     else []
+  let pCoreFields := pCoreJsonFields basePCore? candPCore? pCoreWarn?
   let ciJsonFields : List (String × Json) := match speedupCi? with
     | some (lo, hi) => [("speedup_ci_low_bps", toJson lo), ("speedup_ci_high_bps", toJson hi)]
     | none          => []
@@ -1177,14 +1230,14 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     ("drift_blocked", dec0.driftBlocked),
     ("base_peak_mem_bytes", medBMem), ("cand_peak_mem_bytes", medCMem), ("mem_delta_bps", memDeltaBps)
   ]
-  let fields := baseFields ++ ciJsonFields ++ gitJsonFields ++ jitJsonFields ++ steadyJsonFields ++
+  let fields := baseFields ++ ciJsonFields ++ pCoreFields ++ gitJsonFields ++ jitJsonFields ++ steadyJsonFields ++
     (match reasonOpt with | some r => [("reason", Json.str r)] | none => [])
   return .ok {
     verdict, blocksUsed := dec0.blocksUsed, looksEvaluated := dec0.looksEvaluated,
     speedupBps := dec0.speedupBps, baseMeanNs, candMeanNs, speedupCi?,
     basePeakMemBytes := medBMem, candPeakMemBytes := medCMem,
     memDeltaBps, steadyState := useSteady, baseStartupNs := medBStart, candStartupNs := medCStart,
-    reason? := reasonOpt, headerPrefix, jsonFields := fields
+    pCoreWarning? := pCoreWarn?, reason? := reasonOpt, headerPrefix, jsonFields := fields
   }
 
 private def runCompare (p : Parsed) : IO UInt32 := do
@@ -1406,6 +1459,8 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   let mut candFullWalls : Array Nat := Array.mkEmpty reps
   let mut baseStartups : Array Nat := Array.mkEmpty reps
   let mut candStartups : Array Nat := Array.mkEmpty reps
+  let mut basePCores : Array Nat := Array.mkEmpty reps
+  let mut candPCores : Array Nat := Array.mkEmpty reps
   let mut baseMems : Array Nat := Array.mkEmpty reps
   let mut candMems : Array Nat := Array.mkEmpty reps
   for _ in [0:reps] do
@@ -1423,6 +1478,8 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     if useSteady then
       baseStartups := baseStartups.push (resB.startupWallNs.getD 0)
       candStartups := candStartups.push (resC.startupWallNs.getD 0)
+    if let some bp := resB.pCoreShareBps then basePCores := basePCores.push bp
+    if let some cp := resC.pCoreShareBps then candPCores := candPCores.push cp
     baseMems := baseMems.push resB.peakMemBytes
     candMems := candMems.push resC.peakMemBytes
 
@@ -1432,6 +1489,9 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   let medCFull := medianNat candFullWalls
   let medBStart := medianNat baseStartups
   let medCStart := medianNat candStartups
+  let basePCore? : Option Nat := if basePCores.isEmpty then none else some (meanNat basePCores)
+  let candPCore? : Option Nat := if candPCores.isEmpty then none else some (meanNat candPCores)
+  let pCoreWarn? := pCoreSkewWarning? basePCore? candPCore?
   let speedupBps : Int :=
     if medBWall == 0 then 0 else ((1 - mkRat medCWall medBWall) * 10000).floor
   let medBMem := medianNat baseMems
@@ -1488,7 +1548,8 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
          ("base_startup_ns", medBStart), ("cand_startup_ns", medCStart),
          ("base_full_wall_ns", medBFull), ("cand_full_wall_ns", medCFull)]
       else []
-    let mut fields : List (String × Json) := coreFields ++ steadyFields ++ gitJsonFields
+    let mut fields : List (String × Json) :=
+      coreFields ++ steadyFields ++ pCoreJsonFields basePCore? candPCore? pCoreWarn? ++ gitJsonFields
     if let some note := profileNote? then fields := fields ++ [("profile_note", Json.str note)]
     if let some (diffs, totDelta) := diffs? then
       let arr := diffs.map mcKenneyEntryToJson
@@ -1498,6 +1559,8 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     let timingTag := if useSteady then s!" (steady-state; startup {fmtMs medBStart} -> {fmtMs medCStart})" else ""
     IO.println s!"{headerPrefix} ({reps} reps)"
     IO.println s!"  Wall: {fmtMs medBWall} -> {fmtMs medCWall} ({fmtBps speedupBps}){timingTag} | Peak RSS: {medBMem / 1024} KiB -> {medCMem / 1024} KiB ({fmtBps memDeltaBps})"
+    if let some w := pCoreWarn? then
+      IO.println s!"  Warning: {w}"
     if let some note := profileNote? then
       IO.println s!"  Note: {note}"
     if let some (diffs, totDelta) := diffs? then
