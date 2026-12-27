@@ -266,6 +266,34 @@ private def testProfile : IO Unit := do
     check "Firefox JSON preserves ';' and SourceLoc and rolls malloc up" (hasLoc && ffAttr.totalCost == 35000000 && ffAttr.externalCost == 0)
   | .error e => throw <| IO.userError s!"Firefox JSON failed: {e}"
 
+  -- Firefox Profiler JSON Pass-1 weight paths: integer fast-path, exactUnitNs=0 slow path,
+  -- sub-1ns interval, >2^52 fallback & saturation & 1e400 (+Inf), truncated weights, empty stackTable, and idle CPU deltas
+  let ffEdge := "{\"meta\":{\"interval\":0.5},\"threads\":[{\"stringArray\":[\"app::a\"],\"funcTable\":{\"name\":[0]},\"frameTable\":{\"func\":[0]},\"stackTable\":{\"frame\":[0],\"prefix\":[null]},\"samples\":{\"stack\":[0,0,0,0,0,0,0,0,0,0,null,-1,1.0,99],\"weight\":[2,1.5,0,-3,null,-0,0.0,-0.5,1.0]}}]}"
+  let ffFracNsExp := "{\"meta\":{\"interval\":0.0000015},\"threads\":[{\"stringArray\":[\"app::b\"],\"funcTable\":{\"name\":[0]},\"frameTable\":{\"func\":[0]},\"stackTable\":{\"frame\":[0],\"prefix\":[null]},\"samples\":{\"stack\":[0,0,0],\"weight\":[1,2,1e2]}}]}"
+  let ffFracNsDef := "{\"meta\":{\"interval\":0.0000015},\"threads\":[{\"stringArray\":[\"app::b\"],\"funcTable\":{\"name\":[0]},\"frameTable\":{\"func\":[0]},\"stackTable\":{\"frame\":[0],\"prefix\":[null]},\"samples\":{\"stack\":[0]}}]}"
+  let ffSub1Ns := "{\"meta\":{\"interval\":0.0000004},\"threads\":[{\"stringArray\":[\"app::b\"],\"funcTable\":{\"name\":[0]},\"frameTable\":{\"func\":[0]},\"stackTable\":{\"frame\":[0],\"prefix\":[null]},\"samples\":{\"stack\":[0]}}]}"
+  let ffHuge := "{\"meta\":{\"interval\":1.0},\"threads\":[{\"stringArray\":[\"app::c\"],\"funcTable\":{\"name\":[0]},\"frameTable\":{\"func\":[0]},\"stackTable\":{\"frame\":[0],\"prefix\":[null]},\"samples\":{\"weightType\":\"bytes\",\"stack\":[0,0,0,0],\"weight\":[4503599627370495,4503599627370497,100000000000000000000,1e400]}}]}"
+  let ffEmptyStacks := "{\"meta\":{\"interval\":1.0},\"threads\":[{\"stringArray\":[],\"funcTable\":{\"name\":[]},\"frameTable\":{\"func\":[]},\"stackTable\":{\"frame\":[],\"prefix\":[]},\"samples\":{\"stack\":[0,0],\"weight\":[5,5]}}]}"
+  let ffIdleMix := "{\"meta\":{\"interval\":1.0},\"threads\":[{\"stringArray\":[\"app::d\"],\"funcTable\":{\"name\":[0]},\"frameTable\":{\"func\":[0]},\"stackTable\":{\"frame\":[0],\"prefix\":[null]},\"samples\":{\"stack\":[0,0,0,0,0],\"threadCPUDelta\":[0,-5,1.5,null,100]}}]}"
+  match importFirefoxProfilerJson ffEdge defaultSymbolIsOwned,
+        importFirefoxProfilerJson ffFracNsExp defaultSymbolIsOwned,
+        importFirefoxProfilerJson ffFracNsDef defaultSymbolIsOwned,
+        importFirefoxProfilerJson ffSub1Ns defaultSymbolIsOwned,
+        importFirefoxProfilerJson ffHuge defaultSymbolIsOwned,
+        importFirefoxProfilerJson ffEmptyStacks defaultSymbolIsOwned,
+        importFirefoxProfilerJson ffIdleMix defaultSymbolIsOwned with
+  | .ok ir1, .ok ir2, .ok ir3, .ok ir4, .ok ir5, .ok ir6, .ok ir7 =>
+    let hugeExp := 4503599627370495 + 4503599627370498 + (UInt64.size - 1)
+    check "Firefox JSON covers fast-path, non-integer nsPerUnit, sub-1ns, >2^52/sat/+Inf, truncated/bad stacks, empty stackTable, and mixed threadCPUDelta" (
+      totalSelfNs ir1.cctNodes == 2250000 &&
+      totalSelfNs ir2.cctNodes == 155 &&
+      totalSelfNs ir3.cctNodes == 2 &&
+      totalSelfNs ir4.cctNodes == 0 &&
+      totalSelfNs ir5.cctNodes == hugeExp &&
+      totalSelfNs ir6.cctNodes == 0 &&
+      totalSelfNs ir7.cctNodes == 1000000)
+  | _, _, _, _, _, _, _ => throw <| IO.userError "Firefox Pass-1 edge weight tests failed to parse"
+
   -- McKenney diff conservation
   let irB := importFoldedStacks "main;app::parse;libc::malloc 30\nmain;runtime_gc 20\n" 1000000 defaultSymbolIsOwned
   let (diffs, totDelta) := diffOwnedProfiles ir irB

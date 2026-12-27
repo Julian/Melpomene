@@ -355,16 +355,22 @@ def importFoldedStacks (text : String) (nsPerSample : Nat := 1000000)
   return b.toIR
 
 private def jField? (j : Json) (k : String) : Option Json :=
-  match j.getObjVal? k with | .ok v => some v | .error _ => none
+  match j with
+  | .obj kvs => kvs.get? k
+  | _        => none
 
-private def jArr (j : Option Json) : Array Json :=
+@[inline] private def jArr (j : Option Json) : Array Json :=
   match j with | some (.arr a) => a | _ => #[]
 
-private def jNat? (j : Json) : Option Nat :=
-  match j.getNat? with | .ok n => some n | .error _ => none
+@[inline] private def jNat? (j : Json) : Option Nat :=
+  match j with
+  | .num n => if n.exponent == 0 && n.mantissa >= 0 then some n.mantissa.natAbs else none
+  | _      => none
 
-private def jStr? (j : Json) : Option String :=
-  match j.getStr? with | .ok s => some s | .error _ => none
+@[inline] private def jStr? (j : Json) : Option String :=
+  match j with
+  | .str s => some s
+  | _      => none
 
 private def jFloat? (j : Json) : Option Float :=
   match j with
@@ -372,6 +378,34 @@ private def jFloat? (j : Json) : Option Float :=
     let f := n.toFloat
     if f.isFinite then some f else none
   | _ => none
+
+/-- Largest integer `k` for which `k + 0.5` is exactly representable in IEEE-754 double (`2^52 - 1`). -/
+private def maxExactHalfUpNat : Nat := 4503599627370495
+
+private def scaledFloatToNs (scaled : Float) : Nat :=
+  if !scaled.isFinite || scaled < 1.0 then 0
+  else if scaled >= Float.ofNat (UInt64.size - 1) then UInt64.size - 1
+  else scaled.toUInt64.toNat
+
+private def jsonNumWeightSlowToNs (n : JsonNumber) (nsPerUnit : Float) : Nat :=
+  let wUnits := n.toFloat
+  if !wUnits.isFinite || wUnits <= 0.0 then 0
+  else scaledFloatToNs (wUnits * nsPerUnit + 0.5)
+
+/-- Convert a Firefox Profiler sample weight JSON value to integer nanoseconds, taking a
+    zero-allocation integer fast path whenever `unitNs > 0` is exact and `w ≤ maxExactW`
+    (so `w * unitNs + 0.5 ≤ 2^52 - 0.5` is exact in IEEE-754 double). -/
+@[inline] private def sampleWeightToNs (v : Json) (nsPerUnit : Float) (unitNs maxExactW : Nat) : Nat :=
+  match v with
+  | .num n =>
+    if n.exponent == 0 then
+      if n.mantissa <= 0 then 0
+      else
+        let w := n.mantissa.natAbs
+        if unitNs > 0 && w <= maxExactW then w * unitNs
+        else jsonNumWeightSlowToNs n nsPerUnit
+    else jsonNumWeightSlowToNs n nsPerUnit
+  | _ => 0
 
 /-- Normalize Breakpad / debug / code IDs by stripping dashes and lowercasing ASCII. -/
 private def normDebugId (s : String) : String :=
@@ -614,20 +648,38 @@ private def importFirefoxProfilerJsonValue (root : Json)
       !hasWeightArr && cpuDeltas.size == sampleStacks.size &&
       cpuDeltas.any fun v => (jNat? v).getD 0 > 0
     -- Pass 1 (`O(samples)`): aggregate weights per unique `stackId`.
+    let exactUnitNs : Nat :=
+      if nsPerUnit.isFinite && nsPerUnit >= 1.0 && nsPerUnit <= Float.ofNat maxExactHalfUpNat then
+        let u := nsPerUnit.toUInt64.toNat
+        if u > 0 && Float.ofNat u == nsPerUnit then u else 0
+      else 0
+    let maxExactW : Nat := if exactUnitNs > 0 then maxExactHalfUpNat / exactUnitNs else 0
+    let defaultWeightNs : Nat :=
+      if exactUnitNs > 0 then exactUnitNs else scaledFloatToNs (nsPerUnit + 0.5)
     let nStacks := stackFrames.size
     let mut stackWeights : Array Nat := Array.replicate nStacks 0
-    for idx in [0:sampleStacks.size] do
-      let some stId := sampleStacks[idx]? >>= jNat? | continue
-      if stId >= nStacks then continue
-      if filterIdleCpu && (cpuDeltas[idx]? >>= jNat?).getD 0 == 0 then continue
-      let wUnits : Float :=
-        if hasWeightArr then (sampleWeights[idx]? >>= jFloat?).getD 0.0
-        else 1.0
-      if !wUnits.isFinite || wUnits <= 0.0 then continue
-      let scaled := wUnits * nsPerUnit + 0.5
-      if !scaled.isFinite || scaled < 1.0 then continue
-      let wNs := if scaled >= Float.ofNat (UInt64.size - 1) then UInt64.size - 1 else scaled.toUInt64.toNat
-      stackWeights := stackWeights.modify stId (· + wNs)
+    if nStacks > 0 then
+      let nSamples := sampleStacks.size
+      let nWeights := sampleWeights.size
+      for hIdx : idx in [0:nSamples] do
+        match sampleStacks[idx] with
+        | .num sn =>
+          if sn.exponent == 0 && sn.mantissa >= 0 then
+            let stId := sn.mantissa.natAbs
+            if hSt : stId < stackWeights.size then
+              if filterIdleCpu then
+                match cpuDeltas[idx]? with
+                | some (.num cn) => if cn.exponent != 0 || cn.mantissa <= 0 then continue
+                | _              => continue
+              let wNs : Nat :=
+                if hasWeightArr then
+                  if hW : idx < nWeights then
+                    sampleWeightToNs sampleWeights[idx] nsPerUnit exactUnitNs maxExactW
+                  else 0
+                else defaultWeightNs
+              if wNs > 0 then
+                stackWeights := stackWeights.set stId (stackWeights[stId] + wNs) hSt
+        | _ => pure ()
     -- Pass 2 (`O(stackTable)`): memoize `stackId -> cctNodeId` so each unique stack is inserted once.
     let mut stackCct : Array (Option Nat) := Array.replicate nStacks none
     let mut seenStamp : Array Nat := Array.replicate nStacks 0
@@ -838,11 +890,7 @@ private def importXctraceShowJsonValue (root : Json)
     parents := parents.push (jField? nd "parentIndex" >>= jNat?)
     names := names.push ((jField? nd "name" >>= jStr?).getD s!"node_{idx}")
     let rawW := (jField? nd "columns" >>= (jField? · "Self Weight") >>= (jField? · "value") >>= jFloat?).getD 0.0
-    let scaled := rawW * unitMul + 0.5
-    let wNs :=
-      if !rawW.isFinite || rawW <= 0.0 || !scaled.isFinite || scaled < 1.0 then 0
-      else if scaled >= Float.ofNat (UInt64.size - 1) then UInt64.size - 1
-      else scaled.toUInt64.toNat
+    let wNs := if !rawW.isFinite || rawW <= 0.0 then 0 else scaledFloatToNs (rawW * unitMul + 0.5)
     selfWeights := selfWeights.push wNs
   let mut b : CctBuilder := {}
   let mut nodeCct : Array (Option Nat) := Array.replicate nNodes none
