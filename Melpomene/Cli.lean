@@ -87,7 +87,7 @@ private def parseOwnedPrefixes (p : Parsed) (cfg : Config) : List String :=
 private def parseBlockParams (p : Parsed) (cfg : Config) : Except String (Nat × Nat) := do
   let blocks := (p.flag? "blocks" |>.map (·.as! Nat)).getD cfg.blocks
   let uMax := max 4 blocks
-  let minWin := (p.flag? "min-win-blocks" |>.map (·.as! Nat)).getD (min uMax 32)
+  let minWin := (p.flag? "min-win-blocks" |>.map (·.as! Nat)).getD (min uMax 16)
   if minWin > uMax then
     throw s!"--min-win-blocks ({minWin}) cannot exceed --blocks ({uMax})"
   return (uMax, minWin)
@@ -181,7 +181,8 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
     (bd : WallTimeBreakdown) (peakMem : Nat) (medExec? : Option ExecResult)
     (steadyWallNs? startupWallNs? : Option Nat) (prof? : Option ProfileIR)
     (profilerUsed : String) (profileNote? : Option String) (profileSteadyScoped : Bool)
-    (suiteCases? : Option (Array (String × String × Nat × Nat × Nat) × Array SuiteCaseSample) := none) :
+    (suiteCases? : Option (Array (String × String × Nat × Nat × Nat) × Array SuiteCaseSample) := none)
+    (verbose : Bool := false) :
     IO Unit := do
   let cpuTotal := bd.userNs + bd.sysNs
   let wallCeilFor (totalCost cost : Nat) : AmdahlCeiling :=
@@ -284,14 +285,20 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
           IO.println s!"    path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames none}"
     if let some (sortedCases, skippedCases) := suiteCases? then
       IO.println s!"  Suite Cases ({sortedCases.size} active, slowest per-iter first):"
-      for (cid, _, iters, _, perIter) in sortedCases.extract 0 15 do
+      let shownCases := if verbose then sortedCases else sortedCases.extract 0 15
+      for (cid, _, iters, _, perIter) in shownCases do
         IO.println s!"    {cid}: {fmtDurationNs perIter}/iter (iters={iters})"
-      if sortedCases.size > 15 then
+      if !verbose && sortedCases.size > 15 then
         IO.println s!"    ... and {sortedCases.size - 15} more"
       if !skippedCases.isEmpty then
-        let shown := String.intercalate ", " ((skippedCases.extract 0 5).toList.map (·.id))
-        let more := if skippedCases.size > 5 then s!", ... (+{skippedCases.size - 5})" else ""
-        IO.println s!"  Skipped ({skippedCases.size}): {shown}{more}"
+        if verbose then
+          IO.println s!"  Skipped ({skippedCases.size}):"
+          for s in skippedCases do
+            IO.println s!"    {s.id}: {s.skipped.getD "skipped"}"
+        else
+          let shown := String.intercalate ", " ((skippedCases.extract 0 5).toList.map (·.id))
+          let more := if skippedCases.size > 5 then s!", ... (+{skippedCases.size - 5})" else ""
+          IO.println s!"  Skipped ({skippedCases.size}): {shown}{more}"
 
 private def runDiagnose (p : Parsed) : IO UInt32 := do
   let cfg ← match ← loadCfgFor p with
@@ -452,6 +459,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       let sortedCases := caseSummaries.qsort (fun a b => a.2.2.2.2 > b.2.2.2.2)
       renderDiagnoseOutput jsonMode diagBenchId? diagRuntime? bd peakMem medExec? none none
         prof? profilerUsed profileNote? profileSteadyScoped (some (sortedCases, skippedCases))
+        (verbose := p.hasFlag "verbose")
       return (0 : UInt32)
     return rc
   let mut bd : WallTimeBreakdown := { wallNs := 0, userNs := 0, sysNs := 0, offCpuWaitNs := 0 }
@@ -570,7 +578,7 @@ private structure CompareOutcome where
 private def CompareOutcome.jsonObj (o : CompareOutcome) : Json :=
   Json.mkObj o.jsonFields
 
-private def printCompareOutcome (o : CompareOutcome) : IO Unit := do
+private def printCompareOutcome (o : CompareOutcome) (verbose : Bool := false) : IO Unit := do
   match o.verdict with
   | .parityMismatch =>
     let r := o.reason?.getD "stdout differs between baseline and candidate"
@@ -580,7 +588,7 @@ private def printCompareOutcome (o : CompareOutcome) : IO Unit := do
     IO.println s!"{o.headerPrefix} ({o.blocksUsed} blocks, {o.looksEvaluated} looks) — Verdict: {vLabel}"
     match o.suiteSummary? with
     | some ss =>
-      printSuiteSummary ss o.speedupCi? (showCerts := true)
+      printSuiteSummary ss o.speedupCi? (showCerts := true) (verbose := verbose)
       IO.println s!"  Peak RSS: {o.basePeakMemBytes / 1024} KiB -> {o.candPeakMemBytes / 1024} KiB ({fmtBps o.memDeltaBps})"
     | none =>
       let ciPart := match o.speedupCi? with
@@ -890,7 +898,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
               earlyDec? := some {
                 verdict := v, blocksUsed := aggEv.blocksUsed, looksEvaluated := lookIdx,
                 speedupBps := aggEv.speedupBps, rhoCorr := aggEv.rhoCorr,
-                dfEff := aggEv.dfEff, driftBlocked := aggEv.driftBlocked || cEvals.any (·.driftBlocked)
+                dfEff := aggEv.dfEff, driftBlocked := suiteHasDrift aggEv cEvals cfg.regBps
               }
               break
 
@@ -898,7 +906,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       | some d => d
       | none   =>
         if m == 1 then finalizeDecision lastAggEv lookIdx minWin
-        else finalizeSuiteDecision lastAggEv lastCaseEvals lookIdx minWin ropeBps floorBps
+        else finalizeSuiteDecision lastAggEv lastCaseEvals lookIdx minWin ropeBps cfg.regBps floorBps
     let aggCi? :=
       if dec0.driftBlocked || dec0.dfEff.isNone then none
       else speedupCi95Bps aggBaseNs.toList aggCandNs.toList
@@ -918,27 +926,37 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       let denom := max 1 (bArr.size * iters)
       let bPerIter := bSum / denom
       let cPerIter := cSum / denom
+      let bMedPerIter := medianNat bArr / iters
+      let cMedPerIter := medianNat cArr / iters
+      let bIqrPerIter := iqrNat bArr / iters
+      let cIqrPerIter := iqrNat cArr / iters
+      let bMinPerIter := minNat bArr / iters
+      let cMinPerIter := minNat cArr / iters
       let fac := if bSum > 0 && cSum > 0 then Float.ofNat bSum / Float.ofNat cSum else 1.0
       if bSum > 0 && cSum > 0 then
         gmPairs := gmPairs.push (bSum, cSum)
         grpItems := grpItems.push (metaCase.group, bSum, cSum)
         minFac? := some (match minFac? with | some cur => min cur fac | none => fac)
         maxFac? := some (match maxFac? with | some cur => max cur fac | none => fac)
-      let (spdBps, winCert, regCert, cDrift) :=
+      let (spdBps, rhoCorr?, dfEff?, winCert, regCert, regWarn, cDrift) :=
         if m == 1 then
-          (dec0.speedupBps,
+          (dec0.speedupBps, some (ratToFloat dec0.rhoCorr), dec0.dfEff,
            dec0.verdict == .dominantWin || dec0.verdict == .provisionalWin,
-           dec0.verdict == .regression,
-           dec0.driftBlocked)
+           dec0.verdict == .regression, false, dec0.driftBlocked)
         else
           let ce := lastCaseEvals[i]!
-          (ce.speedupBps, ce.winCert, ce.regCert, ce.driftBlocked)
-      let cCi? := if cDrift then none else speedupCi95Bps bArr.toList cArr.toList
+          (ce.speedupBps, some (ratToFloat ce.rhoCorr), ce.dfEff,
+           ce.winCert, ce.regCert, ce.regWarn, ce.driftBlocked)
+      let cCi? := if cDrift || dfEff?.isNone then none else speedupCi95Bps bArr.toList cArr.toList
       caseReports := caseReports.push {
         id := metaCase.id, group := metaCase.group, iters,
         basePerIterNs := bPerIter, candPerIterNs := cPerIter,
+        baseMedianPerIterNs? := some bMedPerIter, candMedianPerIterNs? := some cMedPerIter,
+        baseIqrPerIterNs? := some bIqrPerIter, candIqrPerIterNs? := some cIqrPerIter,
+        baseMinPerIterNs? := some bMinPerIter, candMinPerIterNs? := some cMinPerIter,
         speedupBps := spdBps, factor := fac, ci95? := cCi?,
-        winCert, regCert, driftBlocked := cDrift
+        rhoCorr? := rhoCorr?, dfEff? := dfEff?,
+        winCert, regCert, regWarn, driftBlocked := cDrift
       }
 
     let overallGeo? := geoMeanFactor gmPairs.toList
@@ -999,6 +1017,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
 
 private def runCompare (p : Parsed) : IO UInt32 := do
   let jsonMode := isJsonMode p
+  let verbose := p.hasFlag "verbose"
   let allMode := p.hasFlag "all"
   let suiteFlag := p.hasFlag "suite"
   let filter? ← match parseFilterFlag p with
@@ -1027,7 +1046,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
     match res with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok o =>
-      if jsonMode then IO.println o.jsonObj.pretty else printCompareOutcome o
+      if jsonMode then IO.println o.jsonObj.pretty else printCompareOutcome o verbose
       return o.verdict.exitCode
   | .ok none => pure ()
 
@@ -1169,7 +1188,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
         ] ++ makeGitJsonFields (some (pair, none)) ++ extra
         IO.println <| (Json.mkObj fields).pretty
       else
-        for o in outcomes do printCompareOutcome o
+        for o in outcomes do printCompareOutcome o verbose
         printVerifyOutcomes verifyOutcomes
         let reasonStr := match suiteReason? with | some r => s!" ({r})" | none => ""
         let cellWord := if outcomes.size == 1 then "cell" else "cells"
@@ -1197,7 +1216,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
             (if !verifyOutcomes.isEmpty then [("verify", Json.arr (verifyOutcomes.map verifyOutcomeToJson))] else [])
           IO.println <| (Json.mkObj updatedFields).pretty
         else
-          printCompareOutcome { o with verdict := finalVerdict, reason? := finalReason? }
+          printCompareOutcome { o with verdict := finalVerdict, reason? := finalReason? } verbose
           printVerifyOutcomes verifyOutcomes
         return .ok finalVerdict.exitCode
   with
@@ -1444,8 +1463,10 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
     let mut maxFac? : Option Float := none
     for i in [0:m] do
       let metaCase := baseAct0[i]!
-      let medB := medianNat baseCaseNs[i]!
-      let medC := medianNat candCaseNs[i]!
+      let bArr := baseCaseNs[i]!
+      let cArr := candCaseNs[i]!
+      let medB := medianNat bArr
+      let medC := medianNat cArr
       let iters := max 1 metaCase.iters
       let spdBps : Int := if medB == 0 then 0 else ((1 - mkRat medC medB) * 10000).floor
       let fac := if medB > 0 && medC > 0 then Float.ofNat medB / Float.ofNat medC else 1.0
@@ -1457,6 +1478,9 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       caseReports := caseReports.push {
         id := metaCase.id, group := metaCase.group, iters,
         basePerIterNs := medB / iters, candPerIterNs := medC / iters,
+        baseMedianPerIterNs? := some (medB / iters), candMedianPerIterNs? := some (medC / iters),
+        baseIqrPerIterNs? := some (iqrNat bArr / iters), candIqrPerIterNs? := some (iqrNat cArr / iters),
+        baseMinPerIterNs? := some (minNat bArr / iters), candMinPerIterNs? := some (minNat cArr / iters),
         speedupBps := spdBps, factor := fac
       }
     let overallGeo? := geoMeanFactor gmPairs.toList
@@ -1535,7 +1559,7 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       IO.println <| (Json.mkObj fields).pretty
     else
       IO.println s!"{headerPrefix} ({reps} reps, suite: {m} cases)"
-      printSuiteSummary suiteSummary none (showCerts := false)
+      printSuiteSummary suiteSummary none (showCerts := false) (verbose := p.hasFlag "verbose")
       IO.println s!"  Peak RSS: {medBMem / 1024} KiB -> {medCMem / 1024} KiB ({fmtBps memDeltaBps})"
       if let some w := pCoreWarn? then IO.println s!"  Warning: {w}"
       if let some note := profileNote? then IO.println s!"  Note: {note}"
@@ -1747,6 +1771,7 @@ private def diagnoseCmd : Cmd := `[Cli|
     syms : String;           "Explicit .syms.json sidecar for a Firefox Profiler JSON profile."
     profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, or none)."
     "owned-prefix" : String; "Comma-separated symbol/file prefixes treated as owned code."
+    v, verbose;              "Print full per-case suite table."
     format : OutputFormat;   "Output format (text or json)."
     json;                    "Shorthand for --format json."
     config : String;         "Path to melpomene.toml."
@@ -1774,6 +1799,7 @@ private def compareCmd : Cmd := `[Cli|
     "min-win-blocks" : Nat;      "Minimum blocks before certifying a win."
     rope : PercentBps;           "Region of practical equivalence (percent, e.g. 1.0)."
     "layout-floor" : PercentBps; "Minimum speedup floor for DOMINANT_WIN (percent)."
+    v, verbose;                  "Print full per-case suite table with medians, IQRs, rho, and df."
     format : OutputFormat;       "Output format (text or json)."
     json;                        "Shorthand for --format json."
     config : String;             "Path to melpomene.toml."
@@ -1798,6 +1824,7 @@ private def probeCmd : Cmd := `[Cli|
     reps : Nat;              "Paired timing repetitions after warmup (default: 3)."
     profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, or none)."
     "owned-prefix" : String; "Comma-separated symbol/file prefixes treated as owned code."
+    v, verbose;              "Print full per-case suite table."
     format : OutputFormat;   "Output format (text or json)."
     json;                    "Shorthand for --format json."
     config : String;         "Path to melpomene.toml."

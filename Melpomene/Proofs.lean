@@ -206,29 +206,325 @@ theorem kimDeMets_batch_fwer_bound {Event : Type} (P : SubAdditiveProb Event)
   rw [hEq] at h2
   exact Rat.le_trans h1 h2
 
-theorem dfEffOpt_ge_three (xs : List Rat) (df : Nat) (h : dfEffOpt xs = some df) : 3 ≤ df := by
-  unfold dfEffOpt at h
-  by_cases hLt : xs.length < 4
+theorem clampRho_bounds (rho : Rat) : 0 ≤ clampRho rho ∧ clampRho rho ≤ mkRat 3 4 := by
+  unfold clampRho
+  have h1 : (0 : Rat) ≤ max 0 rho := by
+    change 0 ≤ if 0 ≤ rho then rho else 0
+    split
+    · assumption
+    · exact Rat.le_refl
+  have h34 : (0 : Rat) ≤ mkRat 3 4 := by decide
+  constructor
+  · change 0 ≤ if mkRat 3 4 ≤ max 0 rho then mkRat 3 4 else max 0 rho
+    split <;> assumption
+  · change (if mkRat 3 4 ≤ max 0 rho then mkRat 3 4 else max 0 rho) ≤ mkRat 3 4
+    split
+    · exact Rat.le_refl
+    · rename_i hNot; exact Rat.le_of_lt (Rat.not_le.mp hNot)
+
+theorem dfEffFromRho_bounds (n : Nat) (rho : Rat) (df : Nat) (h : dfEffFromRho n rho = some df) :
+    3 ≤ df ∧ df ≤ n - 1 := by
+  unfold dfEffFromRho at h
+  by_cases hLt : n < 4
   · simp [hLt] at h
   · simp only [hLt, ↓reduceIte] at h
-    by_cases hFl : (((xs.length : Rat) * ((1 - marriottPopeRho xs) / (1 + marriottPopeRho xs))).floor < 4)
+    by_cases hFl : (((n : Rat) * ((1 - clampRho rho) / (1 + clampRho rho))).floor < 4)
     · simp [hFl] at h
-    · simp only [hFl, ↓reduceIte, Option.some.injEq] at h; omega
+    · simp only [hFl, ↓reduceIte, Option.some.injEq] at h
+      have hGe3 : 3 ≤ df := by omega
+      have hCr0 : 0 ≤ clampRho rho := (clampRho_bounds rho).1
+      have hDenPos : (0 : Rat) < 1 + clampRho rho := by
+        have := Rat.add_le_add_left (c := (1 : Rat)).mpr hCr0
+        have h1 : (0 : Rat) < 1 := by decide
+        rw [Rat.add_zero] at this
+        exact Std.lt_of_lt_of_le h1 this
+      have hNumLe : 1 - clampRho rho ≤ 1 + clampRho rho := by
+        have hSub := Rat.add_le_add_left (c := (1 : Rat)).mpr (rat_neg_le_neg hCr0)
+        have hAdd := Rat.add_le_add_left (c := (1 : Rat)).mpr hCr0
+        have hEq1 : (1 : Rat) + -clampRho rho = 1 - clampRho rho := by grind
+        rw [Rat.add_zero] at hAdd
+        have hEq2 : (1 : Rat) + -0 = 1 := by grind
+        rw [hEq1, hEq2] at hSub
+        exact Rat.le_trans hSub hAdd
+      have hFracLe1 : (1 - clampRho rho) / (1 + clampRho rho) ≤ 1 := by
+        rw [Rat.div_def]
+        have hMul := Rat.mul_le_mul_of_nonneg_right hNumLe (Rat.le_of_lt (Rat.inv_pos.mpr hDenPos))
+        have hNz : (1 + clampRho rho) ≠ 0 := Rat.ne_of_gt hDenPos
+        have hOne : (1 + clampRho rho) * (1 + clampRho rho)⁻¹ = 1 := by grind
+        rw [hOne] at hMul
+        exact hMul
+      have hProdLe : (n : Rat) * ((1 - clampRho rho) / (1 + clampRho rho)) ≤ (n : Rat) := by
+        simpa [Rat.mul_one] using Rat.mul_le_mul_of_nonneg_left hFracLe1 (Rat.natCast_nonneg (a := n))
+      have hFloorLe : ((n : Rat) * ((1 - clampRho rho) / (1 + clampRho rho))).floor ≤ (n : Int) := by
+        generalize hqEq : (n : Rat) * ((1 - clampRho rho) / (1 + clampRho rho)) = q at hProdLe ⊢
+        have hDenPos : 0 < q.den := Nat.pos_of_ne_zero q.den_nz
+        have hDenIntPos : (0 : Int) < (q.den : Int) := Int.natCast_pos.mpr hDenPos
+        have hMul := Rat.mul_le_mul_of_nonneg_right hProdLe (Rat.natCast_nonneg (a := q.den))
+        have hQ : q = (q.num : Rat) / (q.den : Rat) := by
+          rw [← Rat.mkRat_eq_div]
+          apply Rat.ext <;> simp
+        have hL : q * (q.den : Rat) = (q.num : Rat) := by
+          conv => lhs; rw [hQ]
+          rw [Rat.div_def]
+          have hNz : (q.den : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr hDenPos)
+          grind
+        have hR : (n : Rat) * (q.den : Rat) = (((n : Int) * (q.den : Int) : Int) : Rat) := by
+          push_cast; rfl
+        rw [hL, hR] at hMul
+        have hNumLe : q.num ≤ (n : Int) * (q.den : Int) := Rat.intCast_le_intCast.mp hMul
+        unfold Rat.floor
+        split
+        · rename_i hD1; rw [hD1] at hNumLe; omega
+        · exact Int.ediv_le_of_le_mul hDenIntPos (by omega)
+      exact ⟨hGe3, by omega⟩
+
+theorem dfEffFromRho_ge_three (n : Nat) (rho : Rat) (df : Nat) (h : dfEffFromRho n rho = some df) :
+    3 ≤ df := (dfEffFromRho_bounds n rho df h).1
+
+theorem dfEffOpt_ge_three (xs : List Rat) (df : Nat) (h : dfEffOpt xs = some df) : 3 ≤ df :=
+  dfEffFromRho_ge_three xs.length (marriottPopeRho xs) df h
+
+theorem guardedRejectLowerWithRho_sound (xs : List Rat) (rho alpha : Rat)
+    (h : guardedRejectLowerWithRho xs rho alpha = true) :
+    0 < alpha ∧ isDriftRho rho = false ∧ ∃ df, dfEffFromRho xs.length rho = some df ∧ 3 ≤ df ∧ df ≤ xs.length - 1 := by
+  unfold guardedRejectLowerWithRho at h
+  by_cases hA : alpha ≤ 0
+  · simp [hA] at h
+  · have hPos : 0 < alpha := Rat.not_le.mp hA
+    cases hD : isDriftRho rho with
+    | true => simp [hD] at h
+    | false =>
+      simp only [hA, decide_false, hD, Bool.or_false, Bool.false_eq_true, ↓reduceIte] at h
+      cases hDf : dfEffFromRho xs.length rho with
+      | none => simp [hDf] at h
+      | some df =>
+        have hb := dfEffFromRho_bounds xs.length rho df hDf
+        exact ⟨hPos, rfl, df, rfl, hb.1, hb.2⟩
+
+theorem guardedRejectUpperWithRho_sound (xs : List Rat) (rho alpha : Rat)
+    (h : guardedRejectUpperWithRho xs rho alpha = true) :
+    0 < alpha ∧ isDriftRho rho = false ∧ ∃ df, dfEffFromRho xs.length rho = some df ∧ 3 ≤ df ∧ df ≤ xs.length - 1 := by
+  have hL := guardedRejectLowerWithRho_sound (xs.map (- ·)) rho alpha h
+  simpa [List.length_map] using hL
 
 theorem guardedRejectLower_sound (xs : List Rat) (alpha : Rat)
     (h : guardedRejectLower xs alpha = true) :
     0 < alpha ∧ hasDifferentialDrift xs = false ∧ ∃ df, dfEffOpt xs = some df ∧ 3 ≤ df := by
-  unfold guardedRejectLower at h
-  by_cases hA : alpha ≤ 0
-  · simp [hA] at h
-  · have hPos : 0 < alpha := Rat.not_le.mp hA
-    cases hD : hasDifferentialDrift xs with
-    | true => simp [hD] at h
-    | false =>
-      simp only [hA, decide_false, hD, Bool.or_false, Bool.false_eq_true, ↓reduceIte] at h
-      cases hDf : dfEffOpt xs with
-      | none => simp [hDf] at h
-      | some df => exact ⟨hPos, rfl, df, rfl, dfEffOpt_ge_three xs df hDf⟩
+  rcases guardedRejectLowerWithRho_sound xs (marriottPopeRho xs) alpha h with ⟨h1, h2, df, h3, h4, _⟩
+  exact ⟨h1, h2, df, h3, h4⟩
+
+private theorem sumRat_map_mul (k : Rat) (xs : List Rat) :
+    sumRat (xs.map (k * ·)) = k * sumRat xs := by
+  induction xs with
+  | nil => simp [sumRat]
+  | cons h t ih => rw [List.map_cons, sumRat_cons, sumRat_cons, ih]; grind
+
+private theorem meanRat_map_mul (k : Rat) (xs : List Rat) :
+    meanRat (xs.map (k * ·)) = k * meanRat xs := by
+  unfold meanRat; cases xs with
+  | nil => simp
+  | cons h t =>
+    simp only [List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.length_map, sumRat_map_mul]
+    rw [Rat.div_def, Rat.div_def]; grind
+
+private theorem sampleVarRat_map_mul (k : Rat) (xs : List Rat) :
+    sampleVarRat (xs.map (k * ·)) = (k * k) * sampleVarRat xs := by
+  unfold sampleVarRat; dsimp only; simp only [List.length_map, meanRat_map_mul]
+  split
+  · simp
+  · have hFold : ∀ (l : List Rat) (mu acc : Rat),
+        (l.map (k * ·)).foldl (fun a x => let d := x - k * mu; a + d * d) (k * k * acc) =
+        (k * k) * l.foldl (fun a x => let d := x - mu; a + d * d) acc := by
+      intro l; induction l with
+      | nil => intro _ _; rfl
+      | cons h t ih =>
+        intro mu acc; simp only [List.map_cons, List.foldl_cons]
+        have hEq : k * k * acc + (k * h - k * mu) * (k * h - k * mu) =
+            k * k * (acc + (h - mu) * (h - mu)) := by grind
+        rw [hEq]; exact ih mu _
+    have h0 := hFold xs (meanRat xs) 0
+    rw [Rat.mul_zero] at h0
+    rw [h0, Rat.div_def, Rat.div_def]; grind
+
+private theorem lag1AutocovRat_map_mul (k : Rat) (xs : List Rat) :
+    lag1AutocovRat (xs.map (k * ·)) = (k * k) * lag1AutocovRat xs := by
+  unfold lag1AutocovRat; dsimp only; simp only [List.length_map, meanRat_map_mul]
+  split
+  · simp
+  · have hGo : ∀ (l : List Rat) (mu acc : Rat),
+        lag1AutocovRat.go (k * mu) (l.map (k * ·)) (k * k * acc) =
+        (k * k) * lag1AutocovRat.go mu l acc := by
+      intro l; induction l with
+      | nil => intro _ _; rfl
+      | cons h t ih =>
+        intro mu acc
+        cases t with
+        | nil => rfl
+        | cons h2 t2 =>
+          simp only [List.map_cons, lag1AutocovRat.go]
+          have hEq : k * k * acc + (k * h2 - k * mu) * (k * h - k * mu) =
+              k * k * (acc + (h2 - mu) * (h - mu)) := by grind
+          rw [hEq]; exact ih mu _
+    have h0 := hGo xs (meanRat xs) 0
+    rw [Rat.mul_zero] at h0
+    rw [h0, Rat.div_def, Rat.div_def]; grind
+
+/-- Exact positive-scaling invariance of `marriottPopeRho` for all series (zero or non-zero). -/
+theorem marriottPopeRho_scale_pos (xs : List Rat) (k : Rat) (hk : 0 < k) :
+    marriottPopeRho (xs.map (k * ·)) = marriottPopeRho xs := by
+  have hkNe : k ≠ 0 := Rat.ne_of_gt hk
+  have hk2Ne : k * k ≠ 0 := by
+    intro h; exact hkNe (by cases Rat.mul_eq_zero.mp h <;> assumption)
+  unfold marriottPopeRho; dsimp only
+  simp only [List.length_map, sampleVarRat_map_mul, lag1AutocovRat_map_mul]
+  by_cases hG0 : sampleVarRat xs = 0
+  · simp [hG0]
+  · have hScaledNe : k * k * sampleVarRat xs ≠ 0 := by
+      intro h; cases Rat.mul_eq_zero.mp h with | inl h1 => exact hk2Ne h1 | inr h2 => exact hG0 h2
+    simp only [beq_false_of_ne hG0, beq_false_of_ne hScaledNe, Bool.or_false]
+    by_cases hLen : xs.length < 4
+    · simp [hLen]
+    · simp only [hLen, decide_false, Bool.false_eq_true, ↓reduceIte]
+      have hDiv : k * k * lag1AutocovRat xs / (k * k * sampleVarRat xs) =
+          lag1AutocovRat xs / sampleVarRat xs := by
+        rw [Rat.div_def, Rat.div_def]; grind
+      rw [hDiv]
+
+/-- Exact equivalence between integer-scaled `pairedResiduals` and rational `linearPairedDiffs`
+    at `r̂ = sum(cand) / sum(base)` for ALL inputs with positive baseline sum (both zero-drift
+    and non-zero differential drift). -/
+theorem marriottPopeRho_pairedResiduals_eq (base cand : List Nat)
+    (hPos : 0 < (base.take (min base.length cand.length)).foldl (· + ·) 0) :
+    let n := min base.length cand.length
+    let b := base.take n; let c := cand.take n
+    let sb : Nat := b.foldl (· + ·) 0; let sc : Nat := c.foldl (· + ·) 0
+    marriottPopeRho (pairedResiduals base cand) =
+    marriottPopeRho (linearPairedDiffs b c (mkRat (sc : Int) sb)) := by
+  dsimp only
+  let n := min base.length cand.length
+  let b := base.take n; let c := cand.take n
+  let sb : Nat := b.foldl (· + ·) 0; let sc : Nat := c.foldl (· + ·) 0
+  have hSbNe : sb ≠ 0 := Nat.ne_of_gt hPos
+  have hSbPos : (0 : Rat) < (sb : Rat) := Rat.natCast_pos.mpr hPos
+  have hSbRatNe : (sb : Rat) ≠ 0 := Rat.ne_of_gt hSbPos
+  have hScaleEq : pairedResiduals base cand =
+      (linearPairedDiffs b c (mkRat (sc : Int) sb)).map ((sb : Rat) * ·) := by
+    unfold pairedResiduals linearPairedDiffs
+    dsimp only
+    change (if (sb == 0) = true then c.map fun (ci : Nat) => (ci : Rat)
+            else (b.zip c).map fun (bi, ci) => (((sb : Int) * (ci : Int) - (sc : Int) * (bi : Int)) : Rat)) =
+           ((b.zip c).map fun (bi, ci) => (ci : Rat) - mkRat (sc : Int) sb * (bi : Rat)).map ((sb : Rat) * ·)
+    simp only [beq_false_of_ne hSbNe, Bool.false_eq_true, ↓reduceIte, List.map_map]
+    apply List.map_congr_left
+    intro p _
+    rcases p with ⟨bi, ci⟩
+    simp only [Function.comp_apply]
+    rw [Rat.mkRat_eq_div]
+    have hC1 : (((sb : Int) * (ci : Int) - (sc : Int) * (bi : Int)) : Rat) =
+        (sb : Rat) * (ci : Rat) - (sc : Rat) * (bi : Rat) := by push_cast; rfl
+    have hC2 : ((sc : Int) : Rat) = (sc : Rat) := Rat.intCast_natCast sc
+    rw [hC1, hC2, Rat.div_def]; grind
+  rw [hScaleEq]
+  exact marriottPopeRho_scale_pos _ (sb : Rat) hSbPos
+
+private theorem sum_nat_mul_ratio (r : Rat) :
+    ∀ (b c : List Nat), b.length = c.length →
+      (∀ (i : Nat) (hb : i < b.length) (hc : i < c.length), (c[i] : Rat) = r * (b[i] : Rat)) →
+      ((c.foldl (· + ·) 0 : Nat) : Rat) = r * ((b.foldl (· + ·) 0 : Nat) : Rat) := by
+  intro b; induction b with
+  | nil =>
+    intro c hLen _
+    cases c with
+    | nil => simp
+    | cons _ _ => simp at hLen
+  | cons bh bt ih =>
+    intro c hLen hEq
+    cases c with
+    | nil => simp at hLen
+    | cons ch ct =>
+      simp only [List.foldl_cons, Nat.zero_add]
+      rw [listFoldl_add_nat_shift ct ch, listFoldl_add_nat_shift bt bh]
+      have h0 : (ch : Rat) = r * (bh : Rat) := hEq 0 (Nat.zero_lt_succ _) (Nat.zero_lt_succ _)
+      have hT := ih ct (Nat.succ.inj hLen) (fun i hb hc =>
+        hEq (i + 1) (Nat.succ_lt_succ hb) (Nat.succ_lt_succ hc))
+      push_cast; rw [h0, hT]; grind
+
+private theorem scaledResiduals_all_zero (r : Rat) (sb sc : Nat) (hRatio : (sc : Rat) = r * (sb : Rat)) :
+    ∀ (b c : List Nat), b.length = c.length →
+      (∀ (i : Nat) (hb : i < b.length) (hc : i < c.length), (c[i] : Rat) = r * (b[i] : Rat)) →
+      ∀ x ∈ (b.zip c).map (fun (bi, ci) => (((sb : Int) * (ci : Int) - (sc : Int) * (bi : Int)) : Rat)), x = 0 := by
+  intro b; induction b with
+  | nil => intro c _ _ x hx; simp at hx
+  | cons bh bt ih =>
+    intro c hLen hEq x hx
+    cases c with
+    | nil => simp at hLen
+    | cons ch ct =>
+      simp only [List.zip_cons_cons, List.map_cons, List.mem_cons] at hx
+      rcases hx with rfl | hTl
+      · have h0 : (ch : Rat) = r * (bh : Rat) := hEq 0 (Nat.zero_lt_succ _) (Nat.zero_lt_succ _)
+        have hCast : (((sb : Int) * (ch : Int) - (sc : Int) * (bh : Int)) : Rat) =
+            (sb : Rat) * (ch : Rat) - (sc : Rat) * (bh : Rat) := by push_cast; rfl
+        rw [hCast, h0, hRatio]; grind
+      · exact ih ct (Nat.succ.inj hLen)
+          (fun i hb hc => hEq (i + 1) (Nat.succ_lt_succ hb) (Nat.succ_lt_succ hc)) x hTl
+
+private theorem all_zero_sumRat (xs : List Rat) (hz : ∀ x ∈ xs, x = 0) : sumRat xs = 0 := by
+  induction xs with
+  | nil => rfl
+  | cons h t ih =>
+    rw [sumRat_cons, hz h List.mem_cons_self, ih (fun y hy => hz y (List.mem_cons_of_mem h hy))]
+    exact Rat.zero_add 0
+
+private theorem all_zero_meanRat (xs : List Rat) (hz : ∀ x ∈ xs, x = 0) : meanRat xs = 0 := by
+  unfold meanRat; split
+  · rfl
+  · rw [all_zero_sumRat xs hz, Rat.div_def, Rat.zero_mul]
+
+private theorem all_zero_sampleVarRat (xs : List Rat) (hz : ∀ x ∈ xs, x = 0) : sampleVarRat xs = 0 := by
+  unfold sampleVarRat; dsimp only; split
+  · rfl
+  · rw [all_zero_meanRat xs hz]
+    have hFold : ∀ (l : List Rat), (∀ x ∈ l, x = 0) →
+        l.foldl (fun acc x => let d := x - 0; acc + d * d) 0 = 0 := by
+      intro l; induction l with
+      | nil => intro _; rfl
+      | cons h t ih =>
+        intro hzl
+        have h0 : (0 : Rat) + (0 - 0) * (0 - 0) = 0 := by grind
+        simp only [List.foldl_cons, hzl h List.mem_cons_self, h0]
+        exact ih (fun y hy => hzl y (List.mem_cons_of_mem h hy))
+    rw [hFold xs hz, Rat.div_def, Rat.zero_mul]
+
+/-- Scale-invariance of `pairedResiduals` under arbitrary multiplicative common-mode drift:
+    when `candᵢ = r · baseᵢ` for any positive `base` sum (e.g. a thermal ramp scaling both sides
+    identically), all residuals vanish identically so `marriottPopeRho = 0` and
+    `hasDifferentialDrift = false`. -/
+theorem pairedResiduals_common_mode_zero (base cand : List Nat) (r : Rat)
+    (hLen : base.length = cand.length)
+    (hPos : 0 < base.foldl (· + ·) 0)
+    (hProp : ∀ (i : Nat) (hb : i < base.length) (hc : i < cand.length), (cand[i] : Rat) = r * (base[i] : Rat)) :
+    (∀ x ∈ pairedResiduals base cand, x = 0) ∧
+    marriottPopeRho (pairedResiduals base cand) = 0 ∧
+    hasDifferentialDrift (pairedResiduals base cand) = false := by
+  have hMin : min base.length cand.length = base.length := by omega
+  have hB : base.take (min base.length cand.length) = base := by rw [hMin]; exact List.take_length
+  have hC : cand.take (min base.length cand.length) = cand := by rw [hMin, hLen]; exact List.take_length
+  have hSumEq := sum_nat_mul_ratio r base cand hLen hProp
+  have hSbNe : base.foldl (· + ·) 0 ≠ 0 := Nat.ne_of_gt hPos
+  have hResidEq : pairedResiduals base cand =
+      (base.zip cand).map (fun (bi, ci) =>
+        ((((base.foldl (· + ·) 0 : Nat) : Int) * (ci : Int) - ((cand.foldl (· + ·) 0 : Nat) : Int) * (bi : Int)) : Rat)) := by
+    unfold pairedResiduals
+    simp only [hB, hC, beq_false_of_ne hSbNe, Bool.false_eq_true, ↓reduceIte]
+  have hAllZero : ∀ x ∈ pairedResiduals base cand, x = 0 := by
+    rw [hResidEq]
+    exact scaledResiduals_all_zero r (base.foldl (· + ·) 0) (cand.foldl (· + ·) 0) hSumEq base cand hLen hProp
+  have hVarZero : sampleVarRat (pairedResiduals base cand) = 0 := all_zero_sampleVarRat _ hAllZero
+  have hRhoZero : marriottPopeRho (pairedResiduals base cand) = 0 := by
+    unfold marriottPopeRho; simp [hVarZero]
+  refine ⟨hAllZero, hRhoZero, ?_⟩
+  unfold hasDifferentialDrift isDriftRho; rw [hRhoZero]; decide
 
 private theorem sumRat_map_neg (xs : List Rat) : sumRat (xs.map (- ·)) = -sumRat xs := by
   induction xs with
@@ -317,27 +613,32 @@ theorem johnsonLowerMean_ge_meanRat (xs : List Rat) (tCritSq seSq : Rat) :
         (thirdCentralMomentRat xs * (tCritSq * seSq)) / (3 * sampleVarRat xs * sampleVarRat xs) := by grind
     rw [Rat.add_zero, hEq] at hStep; exact hStep
 
-theorem rejectLowerTailExact_conservative_vs_studentT (xs : List Rat) (tCritSq : Rat)
-    (hNz : seEffSqRat xs ≠ 0) (hRej : rejectLowerTailExact xs tCritSq = true) :
-    meanRat xs < 0 ∧ tCritSq * seEffSqRat xs ≤ meanRat xs * meanRat xs := by
-  unfold rejectLowerTailExact at hRej; dsimp only at hRej
+theorem rejectLowerTailWithRho_conservative_vs_studentT (xs : List Rat) (rho tCritSq : Rat)
+    (hNz : seEffSqWithRho xs rho ≠ 0) (hRej : rejectLowerTailWithRho xs rho tCritSq = true) :
+    meanRat xs < 0 ∧ tCritSq * seEffSqWithRho xs rho ≤ meanRat xs * meanRat xs := by
+  unfold rejectLowerTailWithRho at hRej; dsimp only at hRej
   split at hRej
   · simp at hRej
-  · have hBeq : (seEffSqRat xs == 0) = false := beq_false_of_ne hNz
+  · have hBeq : (seEffSqWithRho xs rho == 0) = false := beq_false_of_ne hNz
     simp only [hBeq, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hRej
     rcases hRej with ⟨⟨hMuNeg, hEffNeg⟩, hGe⟩
     refine ⟨hMuNeg, ?_⟩
-    have hNegLe := rat_neg_le_neg (johnsonLowerMean_ge_meanRat xs tCritSq (seEffSqRat xs))
-    have hEffPos : 0 ≤ -(johnsonLowerMean xs tCritSq (seEffSqRat xs)) := by
+    have hNegLe := rat_neg_le_neg (johnsonLowerMean_ge_meanRat xs tCritSq (seEffSqWithRho xs rho))
+    have hEffPos : 0 ≤ -(johnsonLowerMean xs tCritSq (seEffSqWithRho xs rho)) := by
       simpa using rat_neg_le_neg (Rat.le_of_lt hEffNeg)
     have hMuPos : 0 ≤ -(meanRat xs) := Rat.le_trans hEffPos hNegLe
     have hSq := Rat.le_trans (Rat.mul_le_mul_of_nonneg_left hNegLe hEffPos)
                              (Rat.mul_le_mul_of_nonneg_right hNegLe hMuPos)
-    have h1 : (-(johnsonLowerMean xs tCritSq (seEffSqRat xs))) * (-(johnsonLowerMean xs tCritSq (seEffSqRat xs))) =
-              johnsonLowerMean xs tCritSq (seEffSqRat xs) * johnsonLowerMean xs tCritSq (seEffSqRat xs) := by grind
+    have h1 : (-(johnsonLowerMean xs tCritSq (seEffSqWithRho xs rho))) * (-(johnsonLowerMean xs tCritSq (seEffSqWithRho xs rho))) =
+              johnsonLowerMean xs tCritSq (seEffSqWithRho xs rho) * johnsonLowerMean xs tCritSq (seEffSqWithRho xs rho) := by grind
     have h2 : (-(meanRat xs)) * (-(meanRat xs)) = meanRat xs * meanRat xs := by grind
     rw [h1, h2] at hSq
     exact Rat.le_trans hGe hSq
+
+theorem rejectLowerTailExact_conservative_vs_studentT (xs : List Rat) (tCritSq : Rat)
+    (hNz : seEffSqRat xs ≠ 0) (hRej : rejectLowerTailExact xs tCritSq = true) :
+    meanRat xs < 0 ∧ tCritSq * seEffSqRat xs ≤ meanRat xs * meanRat xs :=
+  rejectLowerTailWithRho_conservative_vs_studentT xs (marriottPopeRho xs) tCritSq hNz hRej
 
 private theorem maxMemRegression?_from_some (vs : List Verdict) (x : Int) :
     ∃ m, maxMemRegression? vs (some x) = some m ∧ x ≤ m := by
@@ -1145,31 +1446,80 @@ theorem buildSuiteLookPlan_fwer_budget (uMax minWin : Nat) (alpha : Rat) (batchK
     exact hComb
 
 theorem finalizeSuiteDecision_regression_fail_closed (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looks minWin ropeBps floorBps : Nat)
+    (looks minWin ropeBps regBps floorBps : Nat)
     (hReg : agg.regCert = true ∨ caseEvals.any (·.regCert) = true) :
-    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict = .regression := by
+    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict = .regression := by
   unfold finalizeSuiteDecision
   have hOr : (agg.regCert || caseEvals.any (·.regCert)) = true := by
     rcases hReg with h | h <;> simp [h]
   simp [hOr]
 
 theorem finalizeSuiteDecision_drift_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looks minWin ropeBps floorBps : Nat)
-    (hDrift : agg.driftBlocked = true ∨ caseEvals.any (·.driftBlocked) = true) :
-    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict
+    (looks minWin ropeBps regBps floorBps : Nat) (reason : String)
+    (hUntest : suiteUntestableReason? agg caseEvals regBps = some reason) :
+    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
     v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
   unfold finalizeSuiteDecision
   dsimp only
-  have hDriftOr : (agg.driftBlocked || caseEvals.any (·.driftBlocked)) = true := by
-    rcases hDrift with h | h <;> simp [h]
   by_cases hReg : (agg.regCert || caseEvals.any (·.regCert)) = true
   · simp [hReg]
-  · simp [hReg, hDriftOr]
+  · simp [hReg, hUntest]
+
+theorem finalizeSuiteDecision_agg_untestable_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
+    (looks minWin ropeBps regBps floorBps : Nat)
+    (hAgg : agg.driftBlocked = true ∨ agg.dfEff = none) :
+    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
+    v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
+  have hSome : ∃ r, suiteUntestableReason? agg caseEvals regBps = some r := by
+    unfold suiteUntestableReason?; dsimp only
+    rcases hAgg with hD | hN
+    · exact ⟨"differential_drift", by simp [hD]⟩
+    · split
+      · exact ⟨"differential_drift", rfl⟩
+      · exact ⟨"insufficient_df_eff", by simp [hN]⟩
+  rcases hSome with ⟨r, hr⟩
+  exact finalizeSuiteDecision_drift_blocks_win agg caseEvals looks minWin ropeBps regBps floorBps r hr
+
+theorem finalizeSuiteDecision_slow_untestable_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
+    (looks minWin ropeBps regBps floorBps : Nat)
+    (hSlow : caseEvals.any (fun c => (c.driftBlocked || c.dfEff.isNone) && c.speedupBps < -(regBps : Int)) = true) :
+    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
+    v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
+  have hSome : ∃ r, suiteUntestableReason? agg caseEvals regBps = some r := by
+    rw [Array.any_eq_true] at hSlow
+    rcases hSlow with ⟨i, hi, hc⟩
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hc
+    rcases hc with ⟨hU, hLt⟩
+    unfold suiteUntestableReason?; dsimp only
+    rcases hU with hD | hN
+    · have hAnyD : caseEvals.any (fun c => c.driftBlocked && decide (c.speedupBps < -(regBps : Int))) = true :=
+        Array.any_eq_true.mpr ⟨i, hi, by simp [hD, hLt]⟩
+      exact ⟨"differential_drift", by simp [hAnyD]⟩
+    · have hAnyN : caseEvals.any (fun c => c.dfEff.isNone && decide (c.speedupBps < -(regBps : Int))) = true :=
+        Array.any_eq_true.mpr ⟨i, hi, by simp [hN, hLt]⟩
+      split
+      · exact ⟨"differential_drift", rfl⟩
+      · exact ⟨"insufficient_df_eff", by simp [hAnyN]⟩
+  rcases hSome with ⟨r, hr⟩
+  exact finalizeSuiteDecision_drift_blocks_win agg caseEvals looks minWin ropeBps regBps floorBps r hr
+
+theorem finalizeSuiteDecision_regWarn_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
+    (looks minWin ropeBps regBps floorBps : Nat)
+    (hWarn : caseEvals.any (·.regWarn) = true) :
+    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
+    v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
+  unfold finalizeSuiteDecision
+  dsimp only
+  by_cases hReg : (agg.regCert || caseEvals.any (·.regCert)) = true
+  · simp [hReg]
+  · cases hU : suiteUntestableReason? agg caseEvals regBps with
+    | some r => simp [hReg]
+    | none   => simp [hReg, hWarn]
 
 theorem suiteEarlyStopVerdict_consistent_with_finalize (agg : LookEval) (caseEvals : Array SuiteCaseEval)
     (looks minWin ropeBps regBps floorBps : Nat) (v : Verdict)
     (hStop : suiteEarlyStopVerdict agg caseEvals minWin regBps floorBps = some v) :
-    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict = v := by
+    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict = v := by
   unfold suiteEarlyStopVerdict at hStop
   unfold finalizeSuiteDecision
   dsimp only
@@ -1177,12 +1527,13 @@ theorem suiteEarlyStopVerdict_consistent_with_finalize (agg : LookEval) (caseEva
   · simp [hReg] at hStop ⊢
     cases hStop; rfl
   · simp only [hReg, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
-    by_cases hDrift : (agg.driftBlocked || caseEvals.any (·.driftBlocked)) = true
-    · simp [hDrift] at hStop
-    · simp only [hDrift, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
-      by_cases hDf : (agg.dfEff.isNone || caseEvals.any (·.dfEff.isNone)) = true
-      · simp [hDf] at hStop
-      · simp only [hDf, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
+    cases hU : suiteUntestableReason? agg caseEvals regBps with
+    | some r => simp [hU] at hStop
+    | none =>
+      simp only [hU, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
+      by_cases hWarn : caseEvals.any (·.regWarn) = true
+      · simp [hWarn] at hStop
+      · simp only [hWarn, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
         split at hStop
         · rename_i hCond
           cases hStop
@@ -1923,10 +2274,19 @@ run_cmd do
     ``kimDeMetsSchedule_sum,
     ``kimDeMets_anytime_fwer_bound,
     ``kimDeMets_batch_fwer_bound,
+    ``clampRho_bounds,
+    ``dfEffFromRho_bounds,
+    ``dfEffFromRho_ge_three,
     ``dfEffOpt_ge_three,
+    ``guardedRejectLowerWithRho_sound,
+    ``guardedRejectUpperWithRho_sound,
     ``guardedRejectLower_sound,
     ``guardedRejectUpper_sound,
+    ``marriottPopeRho_scale_pos,
+    ``marriottPopeRho_pairedResiduals_eq,
+    ``pairedResiduals_common_mode_zero,
     ``johnsonLowerMean_ge_meanRat,
+    ``rejectLowerTailWithRho_conservative_vs_studentT,
     ``rejectLowerTailExact_conservative_vs_studentT,
     ``aggregateSuiteVerdict_singleton,
     ``aggregateSuiteVerdict_parity_fail_closed,
@@ -1948,6 +2308,9 @@ run_cmd do
     ``buildSuiteLookPlan_fwer_budget,
     ``finalizeSuiteDecision_regression_fail_closed,
     ``finalizeSuiteDecision_drift_blocks_win,
+    ``finalizeSuiteDecision_agg_untestable_blocks_win,
+    ``finalizeSuiteDecision_slow_untestable_blocks_win,
+    ``finalizeSuiteDecision_regWarn_blocks_win,
     ``suiteEarlyStopVerdict_consistent_with_finalize,
     ``deepestOwnedAncestor_is_owned,
     ``aggregateCctArr_eq_spec,

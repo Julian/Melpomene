@@ -75,6 +75,11 @@ def lag1AutocovRat (xs : List Rat) : Rat :=
       | _, acc => acc
     go xs 0 / ((n - 1 : Nat) : Rat)
 
+/-- Clamp a lag-1 autocorrelation estimate into `[0, 3/4]` so public `*WithRho` helpers can never
+    deflate standard errors or inflate `dfEff` above `n - 1` on negative/out-of-range inputs. -/
+def clampRho (rho : Rat) : Rat :=
+  min (mkRat 3 4) (max 0 rho)
+
 /-- Guarded Marriott–Pope lag-1 autocorrelation clamped to `[0, 3/4]`. -/
 def marriottPopeRho (xs : List Rat) : Rat :=
   let n := xs.length
@@ -82,26 +87,35 @@ def marriottPopeRho (xs : List Rat) : Rat :=
   if n < 4 || g0 == 0 then 0
   else
     let raw := ((n : Rat) * (lag1AutocovRat xs / g0) + 1) / ((n - 3 : Nat) : Rat)
-    min (mkRat 3 4) (max 0 raw)
+    clampRho raw
 
-def seEffSqRat (xs : List Rat) : Rat :=
+def seEffSqWithRho (xs : List Rat) (rho : Rat) : Rat :=
   let n := xs.length
   if n < 2 then 0
   else
-    let rho := marriottPopeRho xs
-    (sampleVarRat xs / (n : Rat)) * ((1 + rho) / (1 - rho))
+    let r := clampRho rho
+    (sampleVarRat xs / (n : Rat)) * ((1 + r) / (1 - r))
+
+def seEffSqRat (xs : List Rat) : Rat :=
+  seEffSqWithRho xs (marriottPopeRho xs)
+
+/-- Conservative Zwiers–von Storch effective degrees of freedom from precomputed `rho` (`none` if `< 3`). -/
+def dfEffFromRho (n : Nat) (rho : Rat) : Option Nat :=
+  if n < 4 then none
+  else
+    let r := clampRho rho
+    let nEff : Int := ((n : Rat) * ((1 - r) / (1 + r))).floor
+    if nEff < 4 then none else some (nEff.toNat - 1)
 
 /-- Conservative Zwiers–von Storch effective degrees of freedom (`none` if `< 3`). -/
 def dfEffOpt (xs : List Rat) : Option Nat :=
-  let n := xs.length
-  if n < 4 then none
-  else
-    let rho := marriottPopeRho xs
-    let nEff : Int := ((n : Rat) * ((1 - rho) / (1 + rho))).floor
-    if nEff < 4 then none else some (nEff.toNat - 1)
+  dfEffFromRho xs.length (marriottPopeRho xs)
+
+def isDriftRho (rho : Rat) : Bool :=
+  clampRho rho > mkRat 9 20
 
 def hasDifferentialDrift (xs : List Rat) : Bool :=
-  marriottPopeRho xs > mkRat 9 20
+  isDriftRho (marriottPopeRho xs)
 
 /-- Exact `Rat` Kim–DeMets cubic α-spending budget for look `(uPrev, uCurr]` out of `uMax`. -/
 def kimDeMetsSpend (alpha : Rat) (batchK : PosNat) (uPrev uCurr uMax : Nat) : Rat :=
@@ -122,6 +136,19 @@ def kimDeMetsSchedule (alpha : Rat) (batchK : PosNat) (looks : List Nat) (uMax :
 def linearPairedDiffs (base cand : List Nat) (ratio : Rat) : List Rat :=
   (base.zip cand).map fun (b, c) => (c : Rat) - ratio * (b : Rat)
 
+/-- Scale-invariant paired residuals `Eᵢ = sum(base) · candᵢ - sum(cand) · baseᵢ` (exact integer
+    multiple `sum(base) · (candᵢ - r̂ · baseᵢ)` when `sum(base) > 0`, keeping `den = 1` with zero
+    per-element GCD overhead while yielding identical `marriottPopeRho`). Cancels arbitrary
+    multiplicative common-mode drift (`candᵢ = r · baseᵢ`) identically so thermal ramps never
+    trigger differential-drift vetoes while true ratio drift still triggers. -/
+def pairedResiduals (base cand : List Nat) : List Rat :=
+  let n := min base.length cand.length
+  let b := base.take n; let c := cand.take n
+  let sb : Nat := b.foldl (· + ·) 0
+  let sc : Nat := c.foldl (· + ·) 0
+  if sb == 0 then c.map fun (ci : Nat) => (ci : Rat)
+  else (b.zip c).map fun (bi, ci) => (((sb : Int) * (ci : Int) - (sc : Int) * (bi : Int)) : Rat)
+
 /-- Convert an arbitrary-precision `Rat` to `Float` without intermediate `DBL_MAX` overflow on
     large numerators/denominators (shifts into ~57-bit mantissas and rescales via `scaleB`). -/
 def ratToFloat (r : Rat) : Float :=
@@ -135,40 +162,48 @@ def ratToFloat (r : Rat) : Float :=
     let mag := if sa == sd then q else Float.scaleB q ((sa : Int) - (sd : Int))
     if r.num < 0 then -mag else mag
 
+private def piFloat : Float := 3.14159265358979323846
+private def twoPiFloat : Float := 2.0 * piFloat
+private def lanczosCoeffs : Array Float := #[
+  0.99999999999980993, 676.5203681218851, -1259.1392167224028,
+  771.32342877765313, -176.61502916214059, 12.507343278686905,
+  -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7
+]
+private def betacfTiny : Float := 1.0e-30
+private def betacfEps : Float := 3.0e-13
+private def tCritMinAlpha : Float := 1.0e-12
+private def tCritSafetyMul : Float := 1.0 + 1.0e-9
+private def tCritSqCap : Float := 1.0e12
+private def tCritSqScale : Float := 1000000.0
+
 private partial def logGamma (x : Float) : Float := Id.run do
-  let pi := 3.14159265358979323846
   if x < 0.5 then
-    return Float.log pi - Float.log (Float.sin (pi * x)) - logGamma (1.0 - x)
-  let p := #[
-    0.99999999999980993, 676.5203681218851, -1259.1392167224028,
-    771.32342877765313, -176.61502916214059, 12.507343278686905,
-    -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7
-  ]
+    return Float.log piFloat - Float.log (Float.sin (piFloat * x)) - logGamma (1.0 - x)
   let z := x - 1.0
-  let mut acc := p[0]!
-  for i in [1:p.size] do acc := acc + p[i]! / (z + Float.ofNat i)
+  let mut acc := lanczosCoeffs[0]!
+  for i in [1:lanczosCoeffs.size] do acc := acc + lanczosCoeffs[i]! / (z + Float.ofNat i)
   let t := z + 7.5
-  return 0.5 * Float.log (2.0 * pi) + (z + 0.5) * Float.log t - t + Float.log acc
+  return 0.5 * Float.log twoPiFloat + (z + 0.5) * Float.log t - t + Float.log acc
 
 private def betacf (a b x : Float) : Float := Id.run do
   let qab := a + b; let qap := a + 1.0; let qam := a - 1.0
   let mut c := 1.0
   let mut d := 1.0 - qab * x / qap
-  if Float.abs d < 1.0e-30 then d := 1.0e-30
+  if Float.abs d < betacfTiny then d := betacfTiny
   d := 1.0 / d
   let mut h := d
   for m in [1:251] do
     let mf := Float.ofNat m; let m2 := 2.0 * mf
     let aa1 := mf * (b - mf) * x / ((qam + m2) * (a + m2))
-    d := 1.0 + aa1 * d; if Float.abs d < 1.0e-30 then d := 1.0e-30
-    c := 1.0 + aa1 / c; if Float.abs c < 1.0e-30 then c := 1.0e-30
+    d := 1.0 + aa1 * d; if Float.abs d < betacfTiny then d := betacfTiny
+    c := 1.0 + aa1 / c; if Float.abs c < betacfTiny then c := betacfTiny
     d := 1.0 / d; h := h * d * c
     let aa2 := -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2))
-    d := 1.0 + aa2 * d; if Float.abs d < 1.0e-30 then d := 1.0e-30
-    c := 1.0 + aa2 / c; if Float.abs c < 1.0e-30 then c := 1.0e-30
+    d := 1.0 + aa2 * d; if Float.abs d < betacfTiny then d := betacfTiny
+    c := 1.0 + aa2 / c; if Float.abs c < betacfTiny then c := betacfTiny
     d := 1.0 / d
     let del := d * c; h := h * del
-    if Float.abs (del - 1.0) < 3.0e-13 then break
+    if Float.abs (del - 1.0) < betacfEps then break
   return h
 
 def regIncBeta (a b x : Float) : Float :=
@@ -190,7 +225,7 @@ def studentTUpperPVal (tObs : Float) (df : Nat) : Float :=
 def tCritFloat (alpha : Float) (df : Nat) : Float := Id.run do
   let dfUse := max 1 df
   if alpha >= 0.5 then return 0.0
-  let a := if alpha <= 1.0e-12 then 1.0e-12 else alpha
+  let a := if alpha <= tCritMinAlpha then tCritMinAlpha else alpha
   let mut lo := 0.0
   let mut hi := 1.0
   for _ in [0:60] do
@@ -200,12 +235,12 @@ def tCritFloat (alpha : Float) (df : Nat) : Float := Id.run do
     let mid := 0.5 * (lo + hi)
     if mid == lo || mid == hi then break
     if studentTUpperPVal mid dfUse > a then lo := mid else hi := mid
-  return hi * (1.0 + 1.0e-9)
+  return hi * tCritSafetyMul
 
 def tCritSqRat (alpha : Rat) (df : Nat) : Rat :=
   let tc := tCritFloat (ratToFloat alpha) df
-  let sq := min 1.0e12 (tc * tc)
-  mkRat (sq * 1000000.0 + 1.0).toUInt64.toNat 1000000
+  let sq := min tCritSqCap (tc * tc)
+  mkRat (sq * tCritSqScale + 1.0).toUInt64.toNat 1000000
 
 /-- Conservative monotone skewness-adjusted mean for lower-tail test (`H₁: E[X] < 0`). -/
 def johnsonLowerMean (xs : List Rat) (tCritSq seSq : Rat) : Rat :=
@@ -213,20 +248,31 @@ def johnsonLowerMean (xs : List Rat) (tCritSq seSq : Rat) : Rat :=
   if xs.length < 3 || g0 <= 0 || mu3 <= 0 || tCritSq < 0 || seSq < 0 then mu
   else mu + mu3 / (6 * g0 * (xs.length : Rat)) + (mu3 * (tCritSq * seSq)) / (3 * g0 * g0)
 
-def rejectLowerTailExact (xs : List Rat) (tCritSq : Rat) : Bool :=
+def rejectLowerTailWithRho (xs : List Rat) (rho tCritSq : Rat) : Bool :=
   if xs.length < 2 then false
   else
-    let mu := meanRat xs; let seSq := seEffSqRat xs
+    let mu := meanRat xs; let seSq := seEffSqWithRho xs rho
     if seSq == 0 then mu < 0
     else
       let eff := johnsonLowerMean xs tCritSq seSq
       mu < 0 && eff < 0 && (eff * eff >= tCritSq * seSq)
 
-def guardedRejectLower (xs : List Rat) (alpha : Rat) : Bool :=
-  if alpha <= 0 || hasDifferentialDrift xs then false
-  else match dfEffOpt xs with
+def rejectLowerTailExact (xs : List Rat) (tCritSq : Rat) : Bool :=
+  rejectLowerTailWithRho xs (marriottPopeRho xs) tCritSq
+
+def guardedRejectLowerWithRho (xs : List Rat) (rho alpha : Rat) : Bool :=
+  if alpha <= 0 || isDriftRho rho then false
+  else match dfEffFromRho xs.length rho with
     | none    => false
-    | some df => rejectLowerTailExact xs (tCritSqRat alpha df)
+    | some df => rejectLowerTailWithRho xs rho (tCritSqRat alpha df)
+
+def guardedRejectLower (xs : List Rat) (alpha : Rat) : Bool :=
+  guardedRejectLowerWithRho xs (marriottPopeRho xs) alpha
+
+/-- Upper-tail test (`H₁: E[X] > 0`) via exact negation into `guardedRejectLowerWithRho`,
+    inheriting all lower-tail skewness, drift, and effective-df guarantees. -/
+def guardedRejectUpperWithRho (xs : List Rat) (rho alpha : Rat) : Bool :=
+  guardedRejectLowerWithRho (xs.map (- ·)) rho alpha
 
 /-- Upper-tail test (`H₁: E[X] > 0`) via exact negation into `guardedRejectLower`,
     inheriting all lower-tail skewness, drift, and effective-df guarantees. -/
@@ -295,12 +341,14 @@ def speedupCi95Bps (base cand : List Nat) : Option (Int × Int) :=
       let ratio : Rat := mkRat sc sb
       let spdRat : Rat := (1 - ratio) * 10000
       let spdFloor : Int := spdRat.floor
-      let resid := linearPairedDiffs b c ratio
-      if hasDifferentialDrift resid then none
-      else match dfEffOpt resid with
+      let resid := pairedResiduals b c
+      let rho := marriottPopeRho resid
+      if isDriftRho rho then none
+      else match dfEffFromRho n rho with
       | none => none
       | some df =>
-        let seSq := seEffSqRat resid
+        let sbRat : Rat := (sb : Rat)
+        let seSq := seEffSqWithRho resid rho / (sbRat * sbRat)
         if seSq <= 0 then
           let hi : Int := if spdRat > (spdFloor : Rat) then spdFloor + 1 else spdFloor
           some (spdFloor, hi)
@@ -338,19 +386,22 @@ def evalLook (base cand : List Nat) (plan : LookPlan) (ropeBps regBps : Nat) : L
   let sc : Nat := c.foldl (· + ·) 0
   let ratio : Rat := if sb == 0 then 1 else mkRat sc sb
   let spdBps : Int := ((1 - ratio) * 10000).floor
+  let resid := pairedResiduals b c
+  let rho := marriottPopeRho resid
+  let dfEff := dfEffFromRho n rho
+  let driftBlocked := isDriftRho rho
   let zSpeed := linearPairedDiffs b c (1 - mkRat ropeBps 10000)
   let zReg   := linearPairedDiffs b c (1 + mkRat regBps 10000)
   let zEqHi  := linearPairedDiffs b c (1 + mkRat ropeBps 10000)
   let speedOk := match plan.alphaWin? with
-    | some aWin => guardedRejectLower zSpeed aWin
+    | some aWin => guardedRejectLowerWithRho zSpeed rho aWin
     | none      => false
-  let regOk   := guardedRejectUpper zReg plan.alphaReg
+  let regOk   := guardedRejectUpperWithRho zReg rho plan.alphaReg
   let eqOk    := match plan.alphaWin? with
-    | some aEq => guardedRejectUpper zSpeed aEq && guardedRejectLower zEqHi aEq
+    | some aEq => guardedRejectUpperWithRho zSpeed rho aEq && guardedRejectLowerWithRho zEqHi rho aEq
     | none     => false
-  { blocksUsed := n, speedupBps := spdBps, rhoCorr := marriottPopeRho zSpeed,
-    dfEff := dfEffOpt zSpeed, driftBlocked := hasDifferentialDrift zSpeed,
-    speedCert := speedOk, regCert := regOk, equivCert := eqOk }
+  { blocksUsed := n, speedupBps := spdBps, rhoCorr := rho,
+    dfEff, driftBlocked, speedCert := speedOk, regCert := regOk, equivCert := eqOk }
 
 def earlyStopVerdict (ev : LookEval) (minWin layoutFloorBps : Nat) : Option Verdict :=
   if ev.regCert then some .regression
@@ -512,6 +563,7 @@ structure SuiteCaseEval where
   driftBlocked : Bool
   winCert      : Bool
   regCert      : Bool
+  regWarn      : Bool := false
   deriving Repr, Inhabited
 
 private structure CaseTailCache where
@@ -524,41 +576,63 @@ private structure CaseTailCache where
   driftBlocked : Bool
   deriving Inhabited
 
-private def mkCaseTailCache (xs : List Rat) : CaseTailCache :=
+private def mkCaseTailCacheWithRho (xs : List Rat) (rho : Rat) (dfEff : Option Nat)
+    (driftBlocked : Bool) : CaseTailCache :=
   { len := xs.length
     mu := meanRat xs
     g0 := sampleVarRat xs
     mu3 := thirdCentralMomentRat xs
-    seSq := seEffSqRat xs
-    dfEff := dfEffOpt xs
-    driftBlocked := hasDifferentialDrift xs }
+    seSq := seEffSqWithRho xs rho
+    dfEff
+    driftBlocked }
 
 private def rejectLowerCached (c : CaseTailCache) (alpha : Rat) : Bool :=
-  if alpha <= 0 || c.driftBlocked || c.len < 2 then false
+  if alpha <= 0 || c.driftBlocked || c.len < 2 || c.mu >= 0 then false
   else match c.dfEff with
     | none => false
     | some df =>
-      if c.seSq == 0 then c.mu < 0
+      if c.seSq == 0 then true
       else
         let tCritSq := tCritSqRat alpha df
         let eff :=
           if c.len < 3 || c.g0 <= 0 || c.mu3 <= 0 || tCritSq < 0 || c.seSq < 0 then c.mu
           else c.mu + c.mu3 / (6 * c.g0 * (c.len : Rat)) +
                (c.mu3 * (tCritSq * c.seSq)) / (3 * c.g0 * c.g0)
-        c.mu < 0 && eff < 0 && (eff * eff >= tCritSq * c.seSq)
+        eff < 0 && (eff * eff >= tCritSq * c.seSq)
+
+private def rejectLowerCachedPlain (c : CaseTailCache) (alpha : Rat) : Bool :=
+  if alpha <= 0 || c.driftBlocked || c.len < 2 || c.mu >= 0 then false
+  else match c.dfEff with
+    | none => false
+    | some df =>
+      if c.seSq == 0 then true
+      else c.mu * c.mu >= tCritSqRat alpha df * c.seSq
 
 /-- Evaluate all active cases in a multi-case suite at one sequential look using exact-`Rat`
-    Holm–Bonferroni step-down separately for regressions (`plan.alphaReg`) and wins (`plan.alphaWin?`).
-    Per-case summary statistics are computed once before Holm iteration. -/
+    Holm–Bonferroni step-down separately for regressions (`plan.alphaReg`) and wins (`plan.alphaWin?`),
+    with lag-1 autocorrelation (`rhoCorr`), `dfEff`, and `driftBlocked` computed once per case on
+    scale-invariant residuals `Eᵢ = sum(base) · candᵢ - sum(cand) · baseᵢ`. Also computes a Tier-2
+    per-case regression screen (`regWarn`) against `1 + min(ropeBps, regBps)/10000` at plain Student-t
+    `min(0.05, 0.25 / m)` to guard positive certifications (`DOMINANT_WIN`, `PROVISIONAL_WIN`,
+    `EQUIVALENT`) against underpowered per-case regressions and offsetting shifts without inflating
+    `REGRESSION` (exit 3) FWER. -/
 def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan)
     (ropeBps regBps : Nat) : Array SuiteCaseEval := Id.run do
   let m := min baseCases.size candCases.size
   let regRatio := 1 + mkRat regBps 10000
   let winRatio := 1 - mkRat ropeBps 10000
+  let warnBps := if ropeBps == 0 then regBps else min ropeBps regBps
+  let warnRatio := 1 + mkRat warnBps 10000
+  let warnAlpha :=
+    if warnBps == 0 then mkRat 1 20 / (max 1 m : Rat)
+    else min (mkRat 1 20) (mkRat 1 4 / (max 1 m : Rat))
   let mut regCaches : Array CaseTailCache := Array.mkEmpty m
   let mut winCaches : Array CaseTailCache := Array.mkEmpty m
+  let mut warnFlags : Array Bool := Array.mkEmpty m
   let mut spds : Array Int := Array.mkEmpty m
   let mut rhos : Array Rat := Array.mkEmpty m
+  let mut dfs : Array (Option Nat) := Array.mkEmpty m
+  let mut drifts : Array Bool := Array.mkEmpty m
   for i in [0:m] do
     let b := baseCases[i]!; let c := candCases[i]!
     let n := min b.length c.length
@@ -567,11 +641,20 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
     let sc : Nat := ct.foldl (· + ·) 0
     let ratio : Rat := if sb == 0 then 1 else mkRat sc sb
     spds := spds.push ((1 - ratio) * 10000).floor
+    let resid := pairedResiduals bt ct
+    let rho := marriottPopeRho resid
+    let dfEff := dfEffFromRho n rho
+    let drift := isDriftRho rho
+    rhos := rhos.push rho
+    dfs := dfs.push dfEff
+    drifts := drifts.push drift
     let zSpeed := linearPairedDiffs bt ct winRatio
     let zRegNeg := (linearPairedDiffs bt ct regRatio).map (- ·)
-    rhos := rhos.push (marriottPopeRho zSpeed)
-    winCaches := winCaches.push (mkCaseTailCache zSpeed)
-    regCaches := regCaches.push (mkCaseTailCache zRegNeg)
+    let zWarnNeg := (linearPairedDiffs bt ct warnRatio).map (- ·)
+    winCaches := winCaches.push (mkCaseTailCacheWithRho zSpeed rho dfEff drift)
+    regCaches := regCaches.push (mkCaseTailCacheWithRho zRegNeg rho dfEff drift)
+    let wc := mkCaseTailCacheWithRho zWarnNeg rho dfEff drift
+    warnFlags := warnFlags.push (rejectLowerCachedPlain wc warnAlpha)
   let regRej := holmStepDown m plan.alphaReg fun i a => rejectLowerCached regCaches[i]! a
   let winRej := match plan.alphaWin? with
     | some aWin => holmStepDown m aWin fun i a => rejectLowerCached winCaches[i]! a
@@ -580,30 +663,60 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
   let winArr := winRej.toArray
   let mut out : Array SuiteCaseEval := Array.mkEmpty m
   for i in [0:m] do
-    let wc := winCaches[i]!
-    let rc := regCaches[i]!
+    let regC := regArr.getD i false
     out := out.push {
       speedupBps := spds[i]!
       rhoCorr := rhos[i]!
-      dfEff := match wc.dfEff, rc.dfEff with
-        | some d1, some d2 => some (min d1 d2)
-        | _, _             => none
-      driftBlocked := wc.driftBlocked || rc.driftBlocked
+      dfEff := dfs[i]!
+      driftBlocked := drifts[i]!
       winCert := winArr.getD i false
-      regCert := regArr.getD i false
+      regCert := regC
+      regWarn := !regC && warnFlags.getD i false
     }
   return out
 
+/-- Maximum isolated non-slowing untestable (drifted or low-`dfEff`) cases tolerated in a suite
+    of size `m` (`0` for `m < 12`, `⌊m / 12⌋` for larger suites), avoiding 50%–87% white-noise
+    multiplicity vetoes on 100-case suites while failing closed on any untestable case in small
+    suites (`m < 12`) and any systemic (> ~8%) drift/low-df across large suites. -/
+def suiteDriftThreshold (m : Nat) : Nat :=
+  m / 12
+
+def caseUntestable (c : SuiteCaseEval) : Bool :=
+  c.driftBlocked || c.dfEff.isNone
+
+/-- Fail-closed suite-level testability check combining `driftBlocked` and `dfEff.isNone` so
+    disjoint drifted and low-`dfEff` cases are counted together and any untestable case slowing
+    down beyond `regBps` immediately blocks positive certifications (`DOMINANT_WIN`,
+    `PROVISIONAL_WIN`, `EQUIVALENT`). Returns `some "differential_drift"` or
+    `some "insufficient_df_eff"` when blocked, or `none` when testable. -/
+def suiteUntestableReason? (agg : LookEval) (caseEvals : Array SuiteCaseEval) (regBps : Nat) :
+    Option String :=
+  let slowThr : Int := -(regBps : Int)
+  let slowDrifted := caseEvals.any fun c => c.driftBlocked && c.speedupBps < slowThr
+  let slowMissing := caseEvals.any fun c => c.dfEff.isNone && c.speedupBps < slowThr
+  let untestableCnt := (caseEvals.filter caseUntestable).size
+  let systemic := untestableCnt > suiteDriftThreshold caseEvals.size
+  let anyCaseDrift := caseEvals.any (·.driftBlocked)
+  if agg.driftBlocked || slowDrifted || (systemic && anyCaseDrift) then
+    some "differential_drift"
+  else if agg.dfEff.isNone || slowMissing || systemic then
+    some "insufficient_df_eff"
+  else none
+
+def suiteHasDrift (agg : LookEval) (caseEvals : Array SuiteCaseEval) (regBps : Nat) : Bool :=
+  suiteUntestableReason? agg caseEvals regBps == some "differential_drift"
+
 /-- Early-stopping rule for multi-case suites (`m ≥ 2`): stop immediately on any certified
     regression (aggregate or per-case Holm), or stop on a clean aggregate dominant win once
-    `blocksUsed ≥ minWin` with no case drifted, missing `dfEff`, or showing a raw slowdown
-    beyond `regBps`. Equivalence and targeted single-case wins always run to full `uMax` so
-    subtle per-case regressions retain full detection power. -/
+    `blocksUsed ≥ minWin` with no suite-level drift/low-`dfEff`, suspected case regression
+    (`regWarn`), or raw case slowdown beyond `regBps`. Equivalence and targeted single-case wins
+    always run to full `uMax` so subtle per-case regressions retain full detection power. -/
 def suiteEarlyStopVerdict (agg : LookEval) (caseEvals : Array SuiteCaseEval)
     (minWin regBps layoutFloorBps : Nat) : Option Verdict :=
   if agg.regCert || caseEvals.any (·.regCert) then some .regression
-  else if agg.driftBlocked || caseEvals.any (·.driftBlocked) then none
-  else if agg.dfEff.isNone || caseEvals.any (·.dfEff.isNone) then none
+  else if (suiteUntestableReason? agg caseEvals regBps).isSome then none
+  else if caseEvals.any (·.regWarn) then none
   else if agg.blocksUsed >= minWin && agg.speedCert &&
       agg.speedupBps >= (layoutFloorBps : Int) &&
       caseEvals.all (fun c => c.speedupBps >= -(regBps : Int)) then
@@ -612,13 +725,13 @@ def suiteEarlyStopVerdict (agg : LookEval) (caseEvals : Array SuiteCaseEval)
 
 /-- Fail-closed final verdict for a multi-case suite combining equal-weighted aggregate evaluation
     and per-case Holm–Bonferroni outcomes. Any certified regression fails closed first; any
-    aggregate or per-case drift or missing `dfEff` blocks wins and equivalence so untestable
-    cases can never mask regressions. -/
+    suite-level untestable drift/low-`dfEff` or Tier-2 suspected case regression (`regWarn`)
+    blocks positive certifications (`DOMINANT_WIN`, `PROVISIONAL_WIN`, `EQUIVALENT`). -/
 def finalizeSuiteDecision (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looksEvaluated minWin ropeBps layoutFloorBps : Nat) : CompareDecision :=
+    (looksEvaluated minWin ropeBps regBps layoutFloorBps : Nat) : CompareDecision :=
   let anyReg := agg.regCert || caseEvals.any (·.regCert)
-  let anyDrift := agg.driftBlocked || caseEvals.any (·.driftBlocked)
-  let anyMissingDf := agg.dfEff.isNone || caseEvals.any (·.dfEff.isNone)
+  let untest? := suiteUntestableReason? agg caseEvals regBps
+  let anyRegWarn := caseEvals.any (·.regWarn)
   let maxCaseWinSpd? : Option Int := caseEvals.foldl (fun acc c =>
     if c.winCert then
       match acc with
@@ -627,22 +740,24 @@ def finalizeSuiteDecision (agg : LookEval) (caseEvals : Array SuiteCaseEval)
     else acc) none
   let v :=
     if anyReg then .regression
-    else if anyDrift then .inconclusive "differential_drift"
-    else if anyMissingDf then .inconclusive "insufficient_df_eff"
-    else if agg.blocksUsed >= minWin && agg.speedCert then
-      if agg.speedupBps >= (layoutFloorBps : Int) then .dominantWin else .provisionalWin
-    else match maxCaseWinSpd? with
-      | some maxSpd =>
-        if agg.blocksUsed >= minWin then
-          if agg.speedupBps < -(ropeBps : Int) then .inconclusive "mixed_shifts"
-          else if maxSpd >= (layoutFloorBps : Int) then .dominantWin else .provisionalWin
-        else .inconclusive "underpowered"
+    else match untest? with
+      | some reason => .inconclusive reason
       | none =>
-        if agg.blocksUsed >= minWin && agg.equivCert then .equivalent
-        else .inconclusive "underpowered"
+        if anyRegWarn then .inconclusive "suspected_case_regression"
+        else if agg.blocksUsed >= minWin && agg.speedCert then
+          if agg.speedupBps >= (layoutFloorBps : Int) then .dominantWin else .provisionalWin
+        else match maxCaseWinSpd? with
+          | some maxSpd =>
+            if agg.blocksUsed >= minWin then
+              if agg.speedupBps < -(ropeBps : Int) then .inconclusive "mixed_shifts"
+              else if maxSpd >= (layoutFloorBps : Int) then .dominantWin else .provisionalWin
+            else .inconclusive "underpowered"
+          | none =>
+            if agg.blocksUsed >= minWin && agg.equivCert then .equivalent
+            else .inconclusive "underpowered"
   { verdict := v, blocksUsed := agg.blocksUsed, looksEvaluated,
     speedupBps := agg.speedupBps, rhoCorr := agg.rhoCorr,
-    dfEff := agg.dfEff, driftBlocked := anyDrift }
+    dfEff := agg.dfEff, driftBlocked := untest? == some "differential_drift" }
 
 structure SuiteGroupSummary where
   group         : String

@@ -691,22 +691,73 @@ private def testStats : IO Unit := do
     esRegAgg && esRegCase && esDomWin && esBlockedFloor && esBlockedMinWin &&
     esBlockedDrift && esBlockedDf && esBlockedRawReg && esNoEarlyEq && esNoEarlyTargeted)
 
-  -- finalizeSuiteDecision tests (broad win, provisional win, targeted win/provisional, reg, drift, dfEff=none, mixed, equiv, underpowered)
-  check "evalSuiteCasesHolm and finalizeSuiteDecision cover noisy Holm, drift, dfEff=none, provisional, mixed, equiv, and underpowered" (
+  -- Common-mode multiplicative thermal ramp (10% monotonic ramp) must cancel out of residuals:
+  -- 5x regression -> REGRESSION (not drift_blocked!), 10x speedup -> DOMINANT_WIN, while true
+  -- differential drift is still blocked.
+  let rampBase : List Nat := (List.range 32).map fun i => 100000 + i * 320
+  let rampReg5x : List Nat := rampBase.map (· * 5)
+  let rampWin10x : List Nat := rampBase.map (· / 10)
+  let rampDiffDrift : List Nat := (List.range 32).map fun i => 100000 + i * 1000
+  let decRampReg := compareSamples rampBase rampReg5x 100 200 0 8
+  let decRampWin := compareSamples rampBase rampWin10x 100 200 0 8
+  let decDiffDrift := compareSamples (List.replicate 32 100000) rampDiffDrift 100 200 0 8
+  check "scale-invariant residuals cancel common-mode thermal ramp on 5x reg & 10x win while blocking true differential drift" (
+    decRampReg.verdict == .regression && !decRampReg.driftBlocked &&
+    decRampWin.verdict == .dominantWin && !decRampWin.driftBlocked &&
+    decDiffDrift.verdict == .inconclusive "differential_drift" && decDiffDrift.driftBlocked)
+
+  -- clampRho guards public *WithRho helpers against negative or >= 1 rho inputs
+  check "clampRho prevents negative rho from inflating dfEff above n-1 or deflating SE, and prevents rho >= 1 div-by-zero" (
+    dfEffFromRho 4 (-mkRat 1 2) == some 3 &&
+    dfEffFromRho 16 (-mkRat 1 2) == some 15 &&
+    seEffSqWithRho [1, 2, 3, 4] (-mkRat 1 2) == seEffSqWithRho [1, 2, 3, 4] 0 &&
+    seEffSqWithRho [1, 2, 3, 4] 1 == seEffSqWithRho [1, 2, 3, 4] (mkRat 3 4) &&
+    isDriftRho 1 && !isDriftRho (-1))
+
+  -- finalizeSuiteDecision tests (broad win, provisional win, targeted win/provisional, reg, drift, regWarn, dfEff=none, mixed, equiv, underpowered)
+  -- For small suites (m < 12), suiteDriftThreshold m = 0 so ANY single untestable case blocks win/equiv.
+  -- For large suites (m >= 12), 1 isolated non-slowing drifted case does NOT poison the suite, while ANY
+  -- drifted/low-df case slowing beyond regBps (even -250 bps) or > m/12 combined untestable cases DO block.
+  let m12Clean : Array SuiteCaseEval :=
+    #[evalsWin[0]!] ++ Array.replicate 11 evalsEq[1]!
+  let m12OneNonSlowDrift := m12Clean.set! 11 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }
+  let m12OneSlowDrift := m12Clean.set! 11 { evalsEq[1]! with driftBlocked := true, speedupBps := -250 }
+  let m12Disjoint2 := (m12Clean.set! 10 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }).set! 11
+    { evalsEq[1]! with dfEff := none, speedupBps := 10 }
+  let smallSuiteSingleDriftBlocked :=
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, speedupBps := -380 }] 1 16 100 200 0).verdict == .inconclusive "differential_drift" &&
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }] 1 16 100 200 0).verdict == .inconclusive "differential_drift"
+  let largeSuiteIsolatedDriftOk :=
+    (finalizeSuiteDecision aggWin m12OneNonSlowDrift 1 16 100 200 0).verdict == .dominantWin
+  let largeSuiteSlowDriftBlocked :=
+    (finalizeSuiteDecision aggWin m12OneSlowDrift 1 16 100 200 0).verdict == .inconclusive "differential_drift"
+  let largeSuiteDisjointUntestableBlocked :=
+    (finalizeSuiteDecision aggWin m12Disjoint2 1 16 100 200 0).verdict == .inconclusive "differential_drift"
+  let regWarnBlocksWin :=
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with regWarn := true, speedupBps := -400 }] 1 16 100 200 0).verdict == .inconclusive "suspected_case_regression"
+  let regWarnBlocksEquiv :=
+    (finalizeSuiteDecision aggEq #[evalsEq[0]!, { evalsEq[1]! with regWarn := true, speedupBps := -400 }] 1 16 100 200 0).verdict == .inconclusive "suspected_case_regression"
+  -- ropeBps = 0 must use regBps (not 0) for regWarn so untouched cases do not false-warn
+  let evalsRope0 := evalSuiteCasesHolm #[bNoisy16, bNoisy16] #[cFast16, cEq16] sPlan 0 200
+  check "evalSuiteCasesHolm and finalizeSuiteDecision cover noisy Holm, small/large drift scoping, disjoint untestable, rope=0 regWarn, dfEff=none, provisional, mixed, equiv, and underpowered" (
     evalsWin.size == 2 && evalsWin[0]!.winCert && !evalsWin[1]!.winCert &&
     !evalsNoWin[0]!.winCert && evalsReg[1]!.regCert && evalsDrift[1]!.driftBlocked &&
-    (finalizeSuiteDecision aggWin evalsWin 1 16 100 0).verdict == .dominantWin &&
-    (finalizeSuiteDecision aggWin evalsWin 1 16 100 5000).verdict == .provisionalWin &&
-    (finalizeSuiteDecision aggEq evalsWin 1 16 100 0).verdict == .dominantWin &&
-    (finalizeSuiteDecision aggEq evalsWin 1 16 100 5000).verdict == .provisionalWin &&
-    (finalizeSuiteDecision aggWin evalsReg 1 16 100 0).verdict == .regression &&
-    (finalizeSuiteDecision aggDrift evalsWin 1 16 100 0).verdict == .inconclusive "differential_drift" &&
-    (finalizeSuiteDecision aggWin evalsDrift 1 16 100 0).verdict == .inconclusive "differential_drift" &&
-    (finalizeSuiteDecision aggNoDf evalsWin 1 16 100 0).verdict == .inconclusive "insufficient_df_eff" &&
-    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with dfEff := none }] 1 16 100 0).verdict == .inconclusive "insufficient_df_eff" &&
-    (finalizeSuiteDecision { aggEq with speedupBps := -250 } evalsWin 1 16 100 0).verdict == .inconclusive "mixed_shifts" &&
-    (finalizeSuiteDecision aggEq evalsEq 1 16 100 0).verdict == .equivalent &&
-    (finalizeSuiteDecision aggShort evalsWin 1 16 100 0).verdict == .inconclusive "underpowered")
+    !evalsRope0[1]!.regWarn &&
+    smallSuiteSingleDriftBlocked && largeSuiteIsolatedDriftOk &&
+    largeSuiteSlowDriftBlocked && largeSuiteDisjointUntestableBlocked &&
+    regWarnBlocksWin && regWarnBlocksEquiv &&
+    (finalizeSuiteDecision aggWin evalsWin 1 16 100 200 0).verdict == .dominantWin &&
+    (finalizeSuiteDecision aggWin evalsWin 1 16 100 200 5000).verdict == .provisionalWin &&
+    (finalizeSuiteDecision aggEq evalsWin 1 16 100 200 0).verdict == .dominantWin &&
+    (finalizeSuiteDecision aggEq evalsWin 1 16 100 200 5000).verdict == .provisionalWin &&
+    (finalizeSuiteDecision aggWin evalsReg 1 16 100 200 0).verdict == .regression &&
+    (finalizeSuiteDecision aggDrift evalsWin 1 16 100 200 0).verdict == .inconclusive "differential_drift" &&
+    (finalizeSuiteDecision aggWin evalsDrift 1 16 100 200 0).verdict == .inconclusive "differential_drift" &&
+    (finalizeSuiteDecision aggNoDf evalsWin 1 16 100 200 0).verdict == .inconclusive "insufficient_df_eff" &&
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with dfEff := none, speedupBps := -250 }] 1 16 100 200 0).verdict == .inconclusive "insufficient_df_eff" &&
+    (finalizeSuiteDecision { aggEq with speedupBps := -250 } evalsWin 1 16 100 200 0).verdict == .inconclusive "mixed_shifts" &&
+    (finalizeSuiteDecision aggEq evalsEq 1 16 100 200 0).verdict == .equivalent &&
+    (finalizeSuiteDecision aggShort evalsWin 1 16 100 200 0).verdict == .inconclusive "underpowered")
 
   let gmOpt := geoMeanFactor [(200, 100), (100, 200)]
   let gmFast := geoMeanFactor [(200, 100), (400, 200)]
@@ -1208,6 +1259,36 @@ private def testScaling : IO Unit := do
     (n, (n : Rat) + ((n * n : Nat) : Rat) / 8000)
   check "mixed linear+quadratic detected as .mixedQuadratic" (
     match (classifyScaling mixQ).cls with | .mixedQuadratic _ => true | _ => false)
+  -- Exponential O(2^N), O(1.5^N), O(1.1^N), jittered/dup/overflow-scale 2^N, cubic/quartic, and cache-cliff N^2
+  let expSmall : List (Nat × Rat) := [1, 2, 3, 4].map fun n => (n, ((1 <<< n : Nat) : Rat))
+  let expDoubling : List (Nat × Rat) := [1, 2, 4, 8].map fun n => (n, ((1 <<< n : Nat) : Rat))
+  let exp4 : List (Nat × Rat) := [1, 4, 7, 10].map fun n => (n, ((1 <<< n : Nat) : Rat))
+  let exp5 : List (Nat × Rat) := [1, 4, 7, 10, 13].map fun n => (n, ((1 <<< n : Nat) : Rat))
+  let exp10 : List (Nat × Rat) := (List.range 10).map fun i => (i + 1, ((1 <<< (i + 1) : Nat) : Rat))
+  let exp5Shifted := exp5.map fun (n, t) => (n, t + 500000000)
+  let expJitter : List (Nat × Rat) :=
+    (1, 10000102) :: ([5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45].map fun n => (n, ((10000000 + (1 <<< n) : Nat) : Rat)))
+  let expDup : List (Nat × Rat) := (1, 2) :: ((List.range 30).map fun i => (i + 1, ((1 <<< (i + 1) : Nat) : Rat)))
+  let expHuge : List (Nat × Rat) := [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100].map fun n =>
+    (n, ((1 <<< n : Nat) : Rat))
+  let cacheCliffQuad : List (Nat × Rat) := [(10, 100), (20, 400), (30, 900), (40, 2200), (50, 5500)]
+  let cubic : List (Nat × Rat) := [10, 20, 40, 80].map fun n => (n, ((n * n * n : Nat) : Rat))
+  let quartic : List (Nat × Rat) := [10, 20, 40, 80].map fun n => (n, ((n * n * n * n : Nat) : Rat))
+  check "O(2^N) (small, doubling, offset, small-N jitter, duplicate-N, huge 2^1100) -> .exponential; O(N^3)/O(N^4)/cache-cliff N^2 -> .superlinear" (
+    (classifyScaling expSmall).cls == .exponential &&
+    (classifyScaling expDoubling).cls == .exponential &&
+    (classifyScaling exp4).cls == .exponential &&
+    (classifyScaling exp5).cls == .exponential &&
+    (classifyScaling exp10).cls == .exponential &&
+    (classifyScaling expJitter).cls == .exponential &&
+    (classifyScaling expDup).cls == .exponential &&
+    (classifyScaling expHuge).cls == .exponential &&
+    classifyScaling exp5 == classifyScaling exp5Shifted &&
+    (classifyScaling cacheCliffQuad).cls != .exponential &&
+    (match (classifyScaling cacheCliffQuad).cls with | .superlinear _ => true | _ => false) &&
+    (match (classifyScaling cubic).cls with | .superlinear _ => true | _ => false) &&
+    (match (classifyScaling quartic).cls with | .superlinear _ => true | _ => false))
+
   -- Edge cases: noisy linear, concave sqrt(N), N=0 mixed with positive scales, duplicate N, unsorted N log N, negative y
   let noisyLin : List (Nat × Rat) := [(1000, 1010), (2000, 1980), (4000, 4040), (8000, 7960)]
   let concave : List (Nat × Rat) := [(100, 1000), (400, 2000), (1600, 4000), (6400, 8000)]
