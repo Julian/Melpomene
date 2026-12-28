@@ -724,18 +724,34 @@ private def testStats : IO Unit := do
     isDriftRho 1 && !isDriftRho (-1))
 
   -- finalizeSuiteDecision tests (broad win, provisional win, targeted win/provisional, reg, drift, regWarn, dfEff=none, mixed, equiv, underpowered)
-  -- For small suites (m < 12), suiteDriftThreshold m = 0 so ANY single untestable case blocks win/equiv.
-  -- For large suites (m >= 12), 1 isolated non-slowing drifted case does NOT poison the suite, while ANY
-  -- drifted/low-df case slowing beyond regBps (even -250 bps) or > m/12 combined untestable cases DO block.
+  -- suiteDriftThreshold m = m / 10 (0 for m < 10; 1 for m = 10..19; > 10% untestable fails closed).
+  -- Any untestable case with `slowUntestable = true` (e.g. step/cliff regression via `evalSuiteCasesHolm`)
+  -- immediately blocks positive certifications even when isolated.
   let m12Clean : Array SuiteCaseEval :=
     #[evalsWin[0]!] ++ Array.replicate 11 evalsEq[1]!
   let m12OneNonSlowDrift := m12Clean.set! 11 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }
-  let m12OneSlowDrift := m12Clean.set! 11 { evalsEq[1]! with driftBlocked := true, speedupBps := -250 }
+  let m12OneSlowDrift := m12Clean.set! 11 { evalsEq[1]! with driftBlocked := true, slowUntestable := true, speedupBps := -250 }
   let m12Disjoint2 := (m12Clean.set! 10 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }).set! 11
     { evalsEq[1]! with dfEff := none, speedupBps := 10 }
   let smallSuiteSingleDriftBlocked :=
-    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, speedupBps := -380 }] 1 16 100 200 0).verdict == .inconclusive "differential_drift" &&
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, slowUntestable := true, speedupBps := -380 }] 1 16 100 200 0).verdict == .inconclusive "differential_drift" &&
     (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }] 1 16 100 200 0).verdict == .inconclusive "differential_drift"
+  -- Direct end-to-end evalSuiteCasesHolm test: half-step regression (-10%) on case 3 of a 4-case suite
+  -- must trigger slowUntestable = true (not mask behind 7x inflated seEffSq) and block DOMINANT_WIN.
+  let b32 : List Nat := List.replicate 32 1000
+  let cFast32 : List Nat := (List.range 32).map fun i => if i % 2 == 0 then 800 else 920
+  let cStepReg32 : List Nat := List.replicate 16 1000 ++ List.replicate 16 1200
+  let (_, casePlans32) := buildSuiteLookPlan 32 16 (mkRat 1 20)
+  let plan32 := casePlans32.getLast!
+  let evalsStep := evalSuiteCasesHolm #[b32, b32, b32, b32] #[cFast32, cFast32, cFast32, cStepReg32] plan32 100 200
+  let stepRegBlocked :=
+    evalsStep[3]!.driftBlocked && evalsStep[3]!.slowUntestable &&
+    (finalizeSuiteDecision aggWin evalsStep 1 16 100 200 0).verdict == .inconclusive "differential_drift"
+  -- Direct end-to-end evalSuiteCasesHolm test: underpowered -3% regression triggers regWarn (not regCert)
+  let cWarn32 : List Nat := (List.range 32).map fun i => if i % 2 == 0 then 990 else 1070
+  let evalsWarn := evalSuiteCasesHolm #[b32, b32] #[cFast32, cWarn32] plan32 100 200
+  let directRegWarnOk := !evalsWarn[1]!.regCert && evalsWarn[1]!.regWarn
+  let threshBoundaryOk := suiteDriftThreshold 9 == 0 && suiteDriftThreshold 10 == 1 && suiteDriftThreshold 100 == 10
   let largeSuiteIsolatedDriftOk :=
     (finalizeSuiteDecision aggWin m12OneNonSlowDrift 1 16 100 200 0).verdict == .dominantWin
   let largeSuiteSlowDriftBlocked :=
@@ -748,10 +764,10 @@ private def testStats : IO Unit := do
     (finalizeSuiteDecision aggEq #[evalsEq[0]!, { evalsEq[1]! with regWarn := true, speedupBps := -400 }] 1 16 100 200 0).verdict == .inconclusive "suspected_case_regression"
   -- ropeBps = 0 must use regBps (not 0) for regWarn so untouched cases do not false-warn
   let evalsRope0 := evalSuiteCasesHolm #[bNoisy16, bNoisy16] #[cFast16, cEq16] sPlan 0 200
-  check "evalSuiteCasesHolm and finalizeSuiteDecision cover noisy Holm, small/large drift scoping, disjoint untestable, rope=0 regWarn, dfEff=none, provisional, mixed, equiv, and underpowered" (
+  check "evalSuiteCasesHolm and finalizeSuiteDecision cover noisy Holm, step-regression slowUntestable, direct regWarn, m=9/10 threshold, disjoint untestable, rope=0 regWarn, dfEff=none, provisional, mixed, equiv, and underpowered" (
     evalsWin.size == 2 && evalsWin[0]!.winCert && !evalsWin[1]!.winCert &&
     !evalsNoWin[0]!.winCert && evalsReg[1]!.regCert && evalsDrift[1]!.driftBlocked &&
-    !evalsRope0[1]!.regWarn &&
+    !evalsRope0[1]!.regWarn && stepRegBlocked && directRegWarnOk && threshBoundaryOk &&
     smallSuiteSingleDriftBlocked && largeSuiteIsolatedDriftOk &&
     largeSuiteSlowDriftBlocked && largeSuiteDisjointUntestableBlocked &&
     regWarnBlocksWin && regWarnBlocksEquiv &&
@@ -763,7 +779,7 @@ private def testStats : IO Unit := do
     (finalizeSuiteDecision aggDrift evalsWin 1 16 100 200 0).verdict == .inconclusive "differential_drift" &&
     (finalizeSuiteDecision aggWin evalsDrift 1 16 100 200 0).verdict == .inconclusive "differential_drift" &&
     (finalizeSuiteDecision aggNoDf evalsWin 1 16 100 200 0).verdict == .inconclusive "insufficient_df_eff" &&
-    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with dfEff := none, speedupBps := -250 }] 1 16 100 200 0).verdict == .inconclusive "insufficient_df_eff" &&
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with dfEff := none, slowUntestable := true, speedupBps := -250 }] 1 16 100 200 0).verdict == .inconclusive "insufficient_df_eff" &&
     (finalizeSuiteDecision { aggEq with speedupBps := -250 } evalsWin 1 16 100 200 0).verdict == .inconclusive "mixed_shifts" &&
     (finalizeSuiteDecision aggEq evalsEq 1 16 100 200 0).verdict == .equivalent &&
     (finalizeSuiteDecision aggShort evalsWin 1 16 100 200 0).verdict == .inconclusive "underpowered")
@@ -1300,9 +1316,14 @@ private def testScaling : IO Unit := do
     (n, (n : Rat) + ((n * n : Nat) : Rat) / 8000)
   check "mixed linear+quadratic detected as .mixedQuadratic" (
     match (classifyScaling mixQ).cls with | .mixedQuadratic _ => true | _ => false)
-  -- Exponential O(2^N), O(1.5^N), O(1.1^N), jittered/dup/overflow-scale 2^N, cubic/quartic, and cache-cliff N^2
+  -- Exponential O(2^N), shrinking-step grids, O(1.1^N), O(phi^N), jittered/dup/overflow-scale 2^N, cubic/quartic, and cache-cliff N^2
   let expSmall : List (Nat × Rat) := [1, 2, 3, 4].map fun n => (n, ((1 <<< n : Nat) : Rat))
   let expDoubling : List (Nat × Rat) := [1, 2, 4, 8].map fun n => (n, ((1 <<< n : Nat) : Rat))
+  let expShrink : List (Nat × Rat) := [10, 15, 20, 22].map fun n => (n, ((1 <<< n : Nat) : Rat))
+  let exp11 : List (Nat × Rat) := [10, 20, 30, 40].map fun n =>
+    (n, mkRat (Float.pow 1.1 (Float.ofNat n) * 100000.0 + 0.5).toUInt64.toNat 100000)
+  let expPhi : List (Nat × Rat) := [2, 4, 6, 8].map fun n =>
+    (n, mkRat (Float.pow 1.618033988749895 (Float.ofNat n) * 100000.0 + 0.5).toUInt64.toNat 100000)
   let exp4 : List (Nat × Rat) := [1, 4, 7, 10].map fun n => (n, ((1 <<< n : Nat) : Rat))
   let exp5 : List (Nat × Rat) := [1, 4, 7, 10, 13].map fun n => (n, ((1 <<< n : Nat) : Rat))
   let exp10 : List (Nat × Rat) := (List.range 10).map fun i => (i + 1, ((1 <<< (i + 1) : Nat) : Rat))
@@ -1313,11 +1334,18 @@ private def testScaling : IO Unit := do
   let expHuge : List (Nat × Rat) := [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100].map fun n =>
     (n, ((1 <<< n : Nat) : Rat))
   let cacheCliffQuad : List (Nat × Rat) := [(10, 100), (20, 400), (30, 900), (40, 2200), (50, 5500)]
+  let noisyQuad : List (Nat × Rat) := [(10, 10000), (20, 40906), (30, 88323), (40, 161112)]
+  let polyDeg6Zero : List (Nat × Rat) := [0, 100, 110, 120].map fun n => (n, ((n ^ 6 : Nat) : Rat))
+  let polyDeg8 : List (Nat × Rat) := [1, 10, 11, 12].map fun n => (n, ((n ^ 8 : Nat) : Rat))
   let cubic : List (Nat × Rat) := [10, 20, 40, 80].map fun n => (n, ((n * n * n : Nat) : Rat))
+  let cubicShrink : List (Nat × Rat) := [10, 15, 20, 22].map fun n => (n, ((n * n * n : Nat) : Rat))
   let quartic : List (Nat × Rat) := [10, 20, 40, 80].map fun n => (n, ((n * n * n * n : Nat) : Rat))
-  check "O(2^N) (small, doubling, offset, small-N jitter, duplicate-N, huge 2^1100) -> .exponential; O(N^3)/O(N^4)/cache-cliff N^2 -> .superlinear" (
+  check "O(2^N) (small, doubling, shrinking grid, 1.1^N, phi^N, offset, jitter, dup, 2^1100) -> .exponential; noisy O(N^2)/O(N^3..N^8)/N=0 poly/cache-cliff -> .superlinear" (
     (classifyScaling expSmall).cls == .exponential &&
     (classifyScaling expDoubling).cls == .exponential &&
+    (classifyScaling expShrink).cls == .exponential &&
+    (classifyScaling exp11).cls == .exponential &&
+    (classifyScaling expPhi).cls == .exponential &&
     (classifyScaling exp4).cls == .exponential &&
     (classifyScaling exp5).cls == .exponential &&
     (classifyScaling exp10).cls == .exponential &&
@@ -1327,7 +1355,11 @@ private def testScaling : IO Unit := do
     classifyScaling exp5 == classifyScaling exp5Shifted &&
     (classifyScaling cacheCliffQuad).cls != .exponential &&
     (match (classifyScaling cacheCliffQuad).cls with | .superlinear _ => true | _ => false) &&
+    (match (classifyScaling noisyQuad).cls with | .superlinear _ => true | _ => false) &&
+    (match (classifyScaling polyDeg6Zero).cls with | .superlinear _ => true | _ => false) &&
+    (match (classifyScaling polyDeg8).cls with | .superlinear _ => true | _ => false) &&
     (match (classifyScaling cubic).cls with | .superlinear _ => true | _ => false) &&
+    (match (classifyScaling cubicShrink).cls with | .superlinear _ => true | _ => false) &&
     (match (classifyScaling quartic).cls with | .superlinear _ => true | _ => false))
 
   -- Edge cases: noisy linear, concave sqrt(N), N=0 mixed with positive scales, duplicate N, unsorted N log N, negative y
@@ -1571,38 +1603,82 @@ private def testGit : IO Unit := do
       let noExtLake := !(← (extTarget / "b" / ".lake").pathExists)
       check "withGitRefPair blocks intermediate & direct tracked-symlink escape from subdirs"
         (escRes.toOption.isNone && escDirectRes.toOption.isNone && noExtVenv && noExtLake && (← countWorktrees) == 1)
-      -- Parent-symlink swap inside action: commit real `swap_sub/pyproject.toml`, share a file symlink
-      -- via `sharePaths`, then swap `swap_sub` -> read-only extDir before cleanup runs.
+      -- CoW .venv shebang rewriting + isolated regular-file `sharePaths` copy + parent-symlink swap cleanup
       IO.FS.createDirAll ⟨s!"{repoDir}/swap_sub"⟩
       IO.FS.writeFile ⟨s!"{repoDir}/swap_sub/pyproject.toml"⟩ "[project]\nname = \"swap\"\n"
-      let _ ← runGit #["add", "swap_sub/pyproject.toml"]
+      IO.FS.writeFile ⟨s!"{repoDir}/swap_sub/lake-manifest.json"⟩ "{\"version\": \"1.1.0\", \"packages\": []}\n"
+      let _ ← runGit #["add", "swap_sub/pyproject.toml", "swap_sub/lake-manifest.json"]
       let _ ← runGit #["commit", "-m", "real swap_sub"]
-      IO.FS.createDirAll ⟨s!"{repoDir}/swap_sub/.venv"⟩
+      IO.FS.createDirAll ⟨s!"{repoDir}/swap_sub/.venv/bin"⟩
+      IO.FS.createDirAll ⟨s!"{repoDir}/swap_sub/.lake/packages"⟩
+      let liveToolPath := s!"{repoDir}/swap_sub/.venv/bin/mytool"
+      let liveTrampPath := s!"{repoDir}/swap_sub/.venv/bin/mytramp"
+      let liveVenvReal ← IO.FS.realPath ⟨s!"{repoDir}/swap_sub/.venv"⟩
+      IO.FS.writeFile ⟨liveToolPath⟩ s!"#!{liveVenvReal}/bin/python\nprint('ok')\n"
+      IO.FS.writeFile ⟨liveTrampPath⟩ s!"#!/bin/sh\n'''exec' '{liveVenvReal}/bin/python' \"$0\" \"$@\"\n' '''\nprint('tramp')\n"
+      let _ ← execTimed #["/bin/chmod", "+x", liveToolPath, liveTrampPath] "" 5000
       IO.FS.writeFile ⟨s!"{repoDir}/swap_sub/shared_file.txt"⟩ "keep\n"
-      -- Read-only real parent `swap_sub` still unlinks shared symlink safely via `unlinkSymlinkSafeInDir`
       let roVenvRes ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" (sharePaths := ["shared_file.txt"]) fun pair => do
-        let isSym := (← (System.FilePath.mk s!"{pair.baseRoot}/swap_sub/shared_file.txt").symlinkMetadata).type == .symlink
-        let _ ← execTimed #["/bin/chmod", "0555", s!"{pair.baseRoot}/swap_sub"] "" 5000
-        return (.ok isSym : Except String Bool)
-      check "read-only nested parent unlinks shared symlink safely without touching caller files"
-        (roVenvRes.toOption == some true && (← System.FilePath.pathExists ⟨s!"{repoDir}/swap_sub/shared_file.txt"⟩) && (← countWorktrees) == 1)
+        -- Regular `share_paths` file is copied/CoW-cloned (not a writable symlink to live file)
+        let wtShared := System.FilePath.mk s!"{pair.baseRoot}/swap_sub/shared_file.txt"
+        let sharedNotSym := (← wtShared.symlinkMetadata).type == .file
+        IO.FS.writeFile wtShared "mutated_in_wt\n"
+        -- `.lake/packages` is shared (CoW-cloned on APFS or symlinked) and read-only parent cleans safely
+        let lakeType := (← (System.FilePath.mk s!"{pair.baseRoot}/swap_sub/.lake/packages").symlinkMetadata).type
+        let lakeShared := lakeType == .dir || lakeType == .symlink
+        -- CoW-cloned `.venv/bin/*` rewrites both single-line `#!` and multi-line `'''exec'` trampolines
+        let wtVenvMeta ← (System.FilePath.mk s!"{pair.baseRoot}/swap_sub/.venv").symlinkMetadata
+        let shebangOk ←
+          if wtVenvMeta.type == .dir then
+            let wtTool := s!"{pair.baseRoot}/swap_sub/.venv/bin/mytool"
+            let wtTramp := s!"{pair.baseRoot}/swap_sub/.venv/bin/mytramp"
+            let txt ← IO.FS.readFile ⟨wtTool⟩
+            let trampTxt ← IO.FS.readFile ⟨wtTramp⟩
+            let wtVenvReal ← IO.FS.realPath ⟨s!"{pair.baseRoot}/swap_sub/.venv"⟩
+            let toolRewritten :=
+              (txt.startsWith s!"#!{wtVenvReal}/bin/python\n" ||
+               (txt.startsWith "#!/bin/sh\n'''exec' " && txt.contains s!"{wtVenvReal}/bin/python")) &&
+              !txt.contains liveVenvReal.toString
+            let trampRewritten :=
+              trampTxt.contains s!"'{wtVenvReal}/bin/python'" && !trampTxt.contains liveVenvReal.toString
+            pure (toolRewritten && trampRewritten && (← isExecutable wtTool) && (← isExecutable wtTramp))
+          else pure true
+        let _ ← execTimed #["/bin/chmod", "0555", s!"{pair.baseRoot}/swap_sub/.lake"] "" 5000
+        return (.ok (sharedNotSym && lakeShared && shebangOk) : Except String Bool)
+      let liveSharedUntouched := (← IO.FS.readFile ⟨s!"{repoDir}/swap_sub/shared_file.txt"⟩) == "keep\n"
+      let liveToolUntouched := (← IO.FS.readFile ⟨liveToolPath⟩).startsWith s!"#!{liveVenvReal}/bin/python\n"
+      let liveTrampUntouched := (← IO.FS.readFile ⟨liveTrampPath⟩).contains s!"'{liveVenvReal}/bin/python'"
+      -- Symlinked `.venv/bin -> extBin` must NEVER be traversed or rewritten in-place!
+      let extBin := extAbs / "ext_venv_bin"
+      IO.FS.createDirAll extBin
+      let extScript := extBin / "keep_tool"
+      IO.FS.writeFile extScript s!"#!{liveVenvReal}/bin/python\nprint('external')\n"
+      IO.FS.removeDirAll ⟨s!"{repoDir}/swap_sub/.venv/bin"⟩
+      let _ ← execTimed #["ln", "-s", "--", extBin.toString, s!"{repoDir}/swap_sub/.venv/bin"] "" 5000
+      let _ ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" fun _ => pure (.ok true)
+      let extScriptUntouched := (← IO.FS.readFile extScript) == s!"#!{liveVenvReal}/bin/python\nprint('external')\n"
+      IO.FS.removeFile ⟨s!"{repoDir}/swap_sub/.venv/bin"⟩
+      IO.FS.createDirAll ⟨s!"{repoDir}/swap_sub/.venv/bin"⟩
+      check "share_paths copies files safely, CoW .venv rewrites single & multi-line bin/* shebangs, never follows symlinked bin/, and cleans safely"
+        (roVenvRes.toOption == some true && liveSharedUntouched && liveToolUntouched &&
+         liveTrampUntouched && extScriptUntouched && (← countWorktrees) == 1)
       let extSwap := extAbs / "swap_victim"
-      IO.FS.createDirAll extSwap
-      let _ ← execTimed #["ln", "-s", "--", extAbs.toString, (extSwap / "shared_file.txt").toString] "" 5000
-      let _ ← execTimed #["/bin/chmod", "0555", extSwap.toString] "" 5000
+      IO.FS.createDirAll (extSwap / ".lake")
+      let _ ← execTimed #["ln", "-s", "--", extAbs.toString, (extSwap / ".lake" / "packages").toString] "" 5000
+      let _ ← execTimed #["/bin/chmod", "0555", (extSwap / ".lake").toString] "" 5000
       try
-        let swapRes ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" (sharePaths := ["shared_file.txt"]) fun pair => do
-          -- Replace `<wt>/swap_sub` with a symlink pointing to `extSwap` before cleanup runs
-          IO.FS.removeFile ⟨s!"{pair.baseRoot}/swap_sub/shared_file.txt"⟩
+        let swapRes ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" fun pair => do
+          -- Replace `<wt>/swap_sub` with a symlink pointing to `extSwap` and verify `unlinkSymlinkSafeInDir` refuses to follow it
           IO.FS.removeDirAll ⟨s!"{pair.baseRoot}/swap_sub"⟩
           let _ ← execTimed #["ln", "-s", "--", extSwap.toString, s!"{pair.baseRoot}/swap_sub"] "" 5000
-          return (.ok true : Except String Bool)
-        let victimLinkIntact := (← (extSwap / "shared_file.txt").symlinkMetadata).type == .symlink
-        let victimModeStill := (← lstatMode? extSwap.toString) == some 0o555
+          let blocked := !(← unlinkSymlinkSafeInDir pair.baseRoot "swap_sub/.lake/packages")
+          return (.ok blocked : Except String Bool)
+        let victimLinkIntact := (← (extSwap / ".lake" / "packages").symlinkMetadata).type == .symlink
+        let victimModeStill := (← lstatMode? (extSwap / ".lake").toString) == some 0o555
         check "finally cleanup blocks parent-symlink swap without chmodding or unlinking external target"
           (swapRes.toOption == some true && victimLinkIntact && victimModeStill && (← countWorktrees) == 1)
       finally
-        let _ ← execTimed #["/bin/chmod", "0755", extSwap.toString] "" 5000
+        let _ ← execTimed #["/bin/chmod", "0755", (extSwap / ".lake").toString] "" 5000
       IO.FS.removeDirAll ⟨s!"{repoDir}/esc_a"⟩
       let _ ← runGit #["checkout", "--", "esc_a"]
 
@@ -2046,9 +2122,9 @@ private def testSuite : IO Unit := do
     !hasEffectiveFilterTerms "!" && !hasEffectiveFilterTerms " , ! , + , " &&
     !defaultSymbolIsOwned "case" (some "/tmp/xyz/mel_py_suite.py") &&
     defaultSymbolIsOwned "validate" (some "/tmp/xyz/validator.py") &&
-    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1")] "/tmp/o.json" none none
+    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1")] "/tmp/o.json" none none
      e == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json")] &&
-     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER"]))
+     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER"]))
   check "Suite.deriveCaseGroup extracts bracket or :: prefix and falls back to full id" (
     deriveCaseGroup "bench_is_valid[fhir]" == "bench_is_valid" &&
     deriveCaseGroup "mod::fn" == "mod" &&
@@ -2074,8 +2150,11 @@ private def testSuite : IO Unit := do
   let expNested ← expandEnvAndRepoRoot "${MEL_UNSET_999:-{repo_root}/.cache/bench}" "/my/repo"
   let expDeepNested ← expandEnvAndRepoRoot "${MEL_UNSET_A:-${MEL_UNSET_B:-{repo_root}/deep}}" "/my repo/path"
   let expHome ← expandEnvAndRepoRoot "${HOME:-fallback}" "/my/repo"
+  -- Live env var values containing `{repo_root}` or `${OTHER}` must NOT be re-expanded!
+  let expNoReexpand ← expandEnvAndRepoRoot "{repo_root}/${LIVE_VAL}/end" "/my/repo" 16
+    (lookupEnv := fun k => pure (if k == "LIVE_VAL" then some "{repo_root}/${OTHER}" else none))
   let spArgv ← Melpomene.Runtime.resolveTemplateArgvIO "python3 {repo_root}/bench.py" [] none false none false [] "/my repo/with spaces"
-  check "Config parses suite, timeout_seconds, share_paths (rejecting abs/../.git/NUL), expands nested ${ENV:-default}, and preserves spaces in {repo_root} argv tokens" (
+  check "Config parses suite, timeout_seconds, share_paths (rejecting abs/../.git/NUL), expands nested ${ENV:-default} without re-expanding live env values, and preserves spaces in {repo_root} argv tokens" (
     (match cfgSuiteOk with
      | .ok c =>
        c.sharePaths == [".cache/benchmarks"] &&
@@ -2087,6 +2166,7 @@ private def testSuite : IO Unit := do
     expNested == "/my/repo/.cache/bench" &&
     expDeepNested == "/my repo/path/deep" &&
     !expHome.isEmpty && expHome != "fallback" &&
+    expNoReexpand == "/my/repo/{repo_root}/${OTHER}/end" &&
     (match spArgv with
      | .ok (a, _, _) => a == #["python3", "/my repo/with spaces/bench.py"]
      | .error _ => false))
@@ -2354,6 +2434,87 @@ private def testSuite : IO Unit := do
         "probe", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
         "--harness-from", "cand", "--reps", "1", "--profiler", "none", "--json"
       ]
+      -- Package-qualified helper import (`from mypkg.benches.helper import VAL`) added ONLY in WORKTREE
+      -- works under `--harness-from cand` while still importing `mypkg.core` from each ref's own worktree!
+      IO.FS.createDirAll ⟨s!"{repoDir}/mypkg/benches"⟩
+      IO.FS.createDirAll ⟨s!"{repoDir}/mypkg/sub"⟩
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/__init__.py"⟩ ""
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/core.py"⟩ "def calc(n): return n + 1\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/benches/__init__.py"⟩ ""
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/benches/bench_base_only.py"⟩ (
+        "import mypkg.core\n" ++
+        "def bench_base_only(b):\n" ++
+        "    b.case('c', mypkg.core.calc, 41, expect=42, iters=5, warmup=1)\n")
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/sub/__init__.py"⟩ ""
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/sub/lib.py"⟩ "def val(): return 10\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/sub/bench_coloc.py"⟩ (
+        "import mypkg.sub.lib\n" ++
+        "def bench_coloc(b):\n" ++
+        "    b.case('coloc', mypkg.sub.lib.val, parity=mypkg.sub.lib.val(), iters=5, warmup=1)\n")
+      -- Subdir config with `{repo_root}/benches` tests subdir-relative `{repo_root}` rewriting under `--harness-from base`
+      IO.FS.createDirAll ⟨s!"{repoDir}/subproj/benches"⟩
+      IO.FS.writeFile ⟨s!"{repoDir}/subproj/benches/bench_sub.py"⟩ (
+        "def bench_sub(b):\n" ++
+        "    b.case('s', lambda: 7, expect=7, iters=5, warmup=1)\n")
+      IO.FS.writeFile ⟨s!"{repoDir}/subproj/melpomene.toml"⟩ (
+        "build_cmd = false\n" ++
+        "[[benchmarks]]\nid = \"sub\"\ncommand = \"python3 {py_suite} {repo_root}/benches\"\nsuite = true\n")
+      let _ ← runGit #["add", "mypkg", "subproj"]
+      let _ ← runGit #["commit", "-m", "add mypkg and subproj base"]
+      let shaPkg ← runGit #["rev-parse", "HEAD"]
+      -- Add helper + bench in WORKTREE (and keep `mypkg.core` matching for rcPkgHarness, then diverge
+      -- `mypkg.core` and `mypkg.sub.lib` to prove BOTH load from each ref's own worktree without shadowing!).
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/benches/helper.py"⟩ "VAL = 41\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/benches/bench_pkg.py"⟩ (
+        "from mypkg.benches.helper import VAL\n" ++
+        "import mypkg.core\n" ++
+        "def bench_pkg(b):\n" ++
+        "    b.case('c', mypkg.core.calc, VAL, expect=42, iters=5, warmup=1)\n")
+      let pkgCfg := s!"{repoDir}/pkg_harness.toml"
+      IO.FS.writeFile ⟨pkgCfg⟩ (
+        "build_cmd = false\n" ++
+        "[[benchmarks]]\nid = \"pkg\"\ncommand = \"python3 {py_suite} {repo_root}/mypkg/benches\"\nsuite = true\n")
+      let rcPkgHarness ← Melpomene.Cli.runCli [
+        "compare", "--config", pkgCfg, "--base", shaPkg, "--cand", "WORKTREE",
+        "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      -- `--harness-from base` with `{repo_root}/mypkg/benches` must run `shaPkg`'s bench_base_only (ignoring bench_pkg added in WORKTREE)
+      let rcPkgHarnessBase ← Melpomene.Cli.runCli [
+        "compare", "--config", pkgCfg, "--base", shaPkg, "--cand", "WORKTREE",
+        "--harness-from", "base", "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      -- Subdir config (`subproj/melpomene.toml`) with `{repo_root}/benches` under `--harness-from base` must preserve `subproj/`!
+      IO.FS.writeFile ⟨s!"{repoDir}/subproj/benches/bench_sub.py"⟩ (
+        "def bench_sub(b):\n" ++
+        "    b.case('s', lambda: 7, expect=7, iters=5, warmup=1)\n" ++
+        "    b.case('extra_wt', lambda: 9, expect=9, iters=5, warmup=1)\n")
+      let rcSubprojHarnessBase ← Melpomene.Cli.runCli [
+        "compare", "--config", s!"{repoDir}/subproj/melpomene.toml", "--base", shaPkg, "--cand", "WORKTREE",
+        "--harness-from", "base", "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      -- Diverge `mypkg/core.py` AND colocated `mypkg/sub/lib.py` in WORKTREE: BOTH must return PARITY_MISMATCH (exit 5)
+      -- under `--harness-from cand`, proving neither `mypkg.core` nor colocated `mypkg.sub.lib` is shadowed!
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/core.py"⟩ "def calc(n): return n + 2\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/benches/bench_pkg.py"⟩ (
+        "from mypkg.benches.helper import VAL\n" ++
+        "import mypkg.core\n" ++
+        "def bench_pkg(b):\n" ++
+        "    b.case('c', mypkg.core.calc, VAL, parity=mypkg.core.calc(VAL), iters=5, warmup=1)\n")
+      let rcPkgCoreIsolated ← Melpomene.Cli.runCli [
+        "compare", "--config", pkgCfg, "--base", shaPkg, "--cand", "WORKTREE",
+        "--harness-from", "cand", "-k", "bench_pkg", "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/sub/lib.py"⟩ "def val(): return 99\n"
+      let colocCfg := s!"{repoDir}/coloc_harness.toml"
+      IO.FS.writeFile ⟨colocCfg⟩ (
+        "build_cmd = false\n" ++
+        "[[benchmarks]]\nid = \"coloc\"\ncommand = \"python3 {py_suite} {repo_root}/mypkg/sub\"\nsuite = true\n")
+      let rcColocIsolated ← Melpomene.Cli.runCli [
+        "compare", "--config", colocCfg, "--base", shaPkg, "--cand", "WORKTREE",
+        "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/core.py"⟩ "def calc(n): return n + 1\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/sub/lib.py"⟩ "def val(): return 10\n"
       -- Relative [[verify]] typo fails preflight BEFORE worktree creation
       let badVerifyCfg := s!"{repoDir}/bad_verify.toml"
       IO.FS.writeFile ⟨badVerifyCfg⟩ (
@@ -2394,6 +2555,8 @@ private def testSuite : IO Unit := do
          rcListDiag == 0 && rcListCmp == 0 && rcListProbe == 0 &&
          rcListBadBase == 1 && rcListMulti == 0 && rcBrokenMixed == 1 &&
          rcAddedFail == 5 && rcHarnessCand == 0 && rcProbeHarness == 0 &&
+         rcPkgHarness == 0 && rcPkgHarnessBase == 0 && rcSubprojHarnessBase == 0 &&
+         rcPkgCoreIsolated == 5 && rcColocIsolated == 5 &&
          rcBadVerifyPre == 1 && rcExtCfg == 0 &&
          rcEmptyFilt == 1 && rcDegenFilt == 1 && rcDiagProfSuite == 1 && rcDiagProfFilt == 1 && rcDiagProfList == 1 &&
          rcZeroCases == 1 && rcAllSuite == 1 && rcNonSuiteFilt == 1 &&
@@ -2405,17 +2568,40 @@ private def testSuite : IO Unit := do
       IO.FS.withTempDir fun wDir => do
         let bLambda := (wDir / "bench_lambda.py").toString
         IO.FS.writeFile ⟨bLambda⟩ (
+          "import functools\n" ++
           "def _kw_target(name='def'):\n" ++
           "    return name\n" ++
           "def bench_closures(b):\n" ++
           "    for k in (1, 2, 3):\n" ++
           "        b.case(f'k{k}', lambda: k * 10, expect=k * 10, iters=5, warmup=1)\n" ++
+          "        def _helper():\n" ++
+          "            return k * 2\n" ++
+          "        def _outer():\n" ++
+          "            return _helper()\n" ++
+          "        b.case(f'nested{k}', _outer, expect=k * 2, iters=5, warmup=1)\n" ++
+          "        def _pbase(add):\n" ++
+          "            return k * 10 + add\n" ++
+          "        b.case(f'part{k}', functools.partial(_pbase, 1), expect=k * 10 + 1, iters=5, warmup=1)\n" ++
+          "        def _even(m):\n" ++
+          "            return k if m == 0 else _odd(m - 1)\n" ++
+          "        def _odd(m):\n" ++
+          "            return -k if m == 0 else _even(m - 1)\n" ++
+          "        b.case(f'mut{k}', _even, 4, expect=k, iters=5, warmup=1)\n" ++
           "    b.case('kw', _kw_target, name='ok_kw', expect='ok_kw', iters=5, warmup=1)\n")
         let rcLambda ← Melpomene.Cli.runCli [
           "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
           "--cmd-base", s!"python3 \{py_suite} {bLambda}",
           "--cmd-cand", s!"python3 \{py_suite} {bLambda}"
         ]
+        -- Worker crashing before emitting RPC JSON must report real exit code (exit=7), NOT SIGKILL (-9)!
+        let bCrash := (wDir / "bench_crash.py").toString
+        IO.FS.writeFile ⟨bCrash⟩ "import os, sys\nsys.stderr.write('boom_trace\\n')\nsys.stderr.flush()\nos._exit(7)\n"
+        let crashRes ← withPySuiteArgv #["python3", "{py_suite}", bCrash] fun rArgv =>
+          listSuiteWorkerCases rArgv "" none #[] 15000
+        let crashExitOk := match crashRes with
+          | .error e => e.contains "exit=7" && e.contains "boom_trace" && !e.contains "exit=-9"
+          | .ok _    => false
+        check "worker init crash reports actual exit status and stderr traceback (no SIGKILL race)" crashExitOk
         -- Identical stdout-printing case with auto-calibration (iters=None) must NOT false-parity-fail during warmup
         let bStdSame := (wDir / "bench_std_same.py").toString
         IO.FS.writeFile ⟨bStdSame⟩ (
@@ -2479,20 +2665,50 @@ private def testSuite : IO Unit := do
           "--cmd-base", s!"python3 \{py_suite} {bSkip}",
           "--cmd-cand", s!"python3 \{py_suite} {bSkip}"
         ]
-        -- Worker SIGALRM timeout enforcement (timeoutMs = 1000 kills a 4s sleeper promptly)
+        -- Worker parent-enforced wall-clock timeout (even if child ignores SIGALRM or hangs in init/atexit!),
+        -- nested `def` closure snapshot in loops, and zero-execution `--list` (`MEL_SUITE_LIST=1`)
+        let bDefLoop := (wDir / "bench_defloop.py").toString
+        IO.FS.writeFile ⟨bDefLoop⟩ (
+          "def bench_defs(b):\n" ++
+          "    for k in (1, 2, 3):\n" ++
+          "        def run_k(): return k * 7\n" ++
+          "        b.case(f'd{k}', run_k, expect=k * 7, iters=3, warmup=1)\n")
+        let rcDefLoop ← Melpomene.Cli.runCli [
+          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 \{py_suite} {bDefLoop}",
+          "--cmd-cand", s!"python3 \{py_suite} {bDefLoop}"
+        ]
+        let bNoExecList := (wDir / "bench_noexec.py").toString
+        IO.FS.writeFile ⟨bNoExecList⟩ (
+          "def bench_ne(b):\n" ++
+          "    def boom(): raise RuntimeError('must_not_run_on_list')\n" ++
+          "    b.case('c1', boom, expect=1)\n")
+        let rcListNoExec ← Melpomene.Cli.runCli [
+          "diagnose", "--list", "--cmd", s!"python3 \{py_suite} {bNoExecList}"
+        ]
         let bSlow := (wDir / "bench_slow.py").toString
         IO.FS.writeFile ⟨bSlow⟩ (
-          "import time\n" ++
+          "import signal, time\n" ++
+          "signal.signal(signal.SIGALRM, signal.SIG_IGN)\n" ++
           "def bench_sl(b):\n" ++
-          "    b.case('hang', time.sleep, 4.0, iters=1, warmup=0)\n")
+          "    b.case('hang', time.sleep, 5.0, iters=1, warmup=0)\n")
         let t0 ← IO.monoNanosNow
         let slowRes ← withPySuiteArgv #["python3", "{py_suite}", bSlow] fun argv =>
-          runSingleSuiteWorker argv "" none #[] 1 1000
+          runSingleSuiteWorker argv "" none #[] 1 900
         let slowElapsed := (← IO.monoNanosNow) - t0
         let slowTimedOut := !slowRes.isOk && slowElapsed < 3500000000
-        check "Independent-wave {py_suite} worker snapshots lambda closures, avoids name/fn kwarg collision, passes identical stdout-printing cases, aligns reordered cases, detects init & per-case fd-1 stdout parity mismatch (exit 5), lists all-skipped suites cleanly while rejecting them on compare, and enforces SIGALRM timeouts"
-          (rcLambda == 0 && rcStdSame == 0 && rcReorder == 0 && rcStdCase == 5 && rcStdInit == 5 &&
-           rcListAllSkip == 0 && rcAllSkip == 1 && slowTimedOut)
+        -- Init-phase hang (before RPC loop) also terminates cleanly via parent timeout
+        let bInitHang := (wDir / "bench_inithang.py").toString
+        IO.FS.writeFile ⟨bInitHang⟩ "import time\ntime.sleep(5.0)\ndef bench_ih(b):\n    b.case('x', lambda: 1)\n"
+        let t1 ← IO.monoNanosNow
+        let initHangRes ← withPySuiteArgv #["python3", "{py_suite}", bInitHang] fun argv =>
+          runSingleSuiteWorker argv "" none #[] 1 900
+        let initHangElapsed := (← IO.monoNanosNow) - t1
+        let initHangTimedOut := !initHangRes.isOk && initHangElapsed < 3500000000
+        check "Independent-wave {py_suite} worker snapshots lambda & nested def closures, zero-executes --list, avoids kwarg collision, passes identical stdout-printing cases, aligns reordered cases, detects init & per-case fd-1 stdout parity mismatch (exit 5), lists all-skipped suites cleanly while rejecting them on compare, and enforces parent-side timeouts even against SIGALRM-ignoring and init-hanging children"
+          (rcLambda == 0 && rcDefLoop == 0 && rcListNoExec == 0 && rcStdSame == 0 && rcReorder == 0 &&
+           rcStdCase == 5 && rcStdInit == 5 && rcListAllSkip == 0 && rcAllSkip == 1 &&
+           slowTimedOut && initHangTimedOut)
 
 def main : IO Unit := do
   testExec

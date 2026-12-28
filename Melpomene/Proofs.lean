@@ -1454,9 +1454,24 @@ theorem finalizeSuiteDecision_regression_fail_closed (agg : LookEval) (caseEvals
     rcases hReg with h | h <;> simp [h]
   simp [hOr]
 
+theorem isSlowUntestable_of_two_se (zRegNeg : List Rat) (untestable : Bool)
+    (hUnt : untestable = true) (hLen : zRegNeg.length ≥ 2)
+    (hNeg : meanRat zRegNeg < 0)
+    (hSe : sampleVarRat zRegNeg / (zRegNeg.length : Rat) = 0 ∨
+           meanRat zRegNeg * meanRat zRegNeg ≥ 4 * (sampleVarRat zRegNeg / (zRegNeg.length : Rat))) :
+    isSlowUntestable zRegNeg untestable = true := by
+  unfold isSlowUntestable
+  have hNe0 : (zRegNeg.length == 0) = false := by
+    simp only [beq_eq_false_iff_ne]; omega
+  have hNe1 : (zRegNeg.length == 1) = false := by
+    simp only [beq_eq_false_iff_ne]; omega
+  simp only [hUnt, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hNe0, hNe1]
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq]
+  exact ⟨hNeg, hSe⟩
+
 theorem finalizeSuiteDecision_drift_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
     (looks minWin ropeBps regBps floorBps : Nat) (reason : String)
-    (hUntest : suiteUntestableReason? agg caseEvals regBps = some reason) :
+    (hUntest : suiteUntestableReason? agg caseEvals = some reason) :
     let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
     v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
   unfold finalizeSuiteDecision
@@ -1470,7 +1485,7 @@ theorem finalizeSuiteDecision_agg_untestable_blocks_win (agg : LookEval) (caseEv
     (hAgg : agg.driftBlocked = true ∨ agg.dfEff = none) :
     let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
     v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
-  have hSome : ∃ r, suiteUntestableReason? agg caseEvals regBps = some r := by
+  have hSome : ∃ r, suiteUntestableReason? agg caseEvals = some r := by
     unfold suiteUntestableReason?; dsimp only
     rcases hAgg with hD | hN
     · exact ⟨"differential_drift", by simp [hD]⟩
@@ -1482,21 +1497,21 @@ theorem finalizeSuiteDecision_agg_untestable_blocks_win (agg : LookEval) (caseEv
 
 theorem finalizeSuiteDecision_slow_untestable_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
     (looks minWin ropeBps regBps floorBps : Nat)
-    (hSlow : caseEvals.any (fun c => (c.driftBlocked || c.dfEff.isNone) && c.speedupBps < -(regBps : Int)) = true) :
+    (hSlow : caseEvals.any (fun c => (c.driftBlocked || c.dfEff.isNone) && c.slowUntestable) = true) :
     let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
     v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
-  have hSome : ∃ r, suiteUntestableReason? agg caseEvals regBps = some r := by
+  have hSome : ∃ r, suiteUntestableReason? agg caseEvals = some r := by
     rw [Array.any_eq_true] at hSlow
     rcases hSlow with ⟨i, hi, hc⟩
-    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hc
-    rcases hc with ⟨hU, hLt⟩
+    simp only [Bool.and_eq_true, Bool.or_eq_true] at hc
+    rcases hc with ⟨hU, hSlowU⟩
     unfold suiteUntestableReason?; dsimp only
     rcases hU with hD | hN
-    · have hAnyD : caseEvals.any (fun c => c.driftBlocked && decide (c.speedupBps < -(regBps : Int))) = true :=
-        Array.any_eq_true.mpr ⟨i, hi, by simp [hD, hLt]⟩
+    · have hAnyD : caseEvals.any (fun c => c.driftBlocked && c.slowUntestable) = true :=
+        Array.any_eq_true.mpr ⟨i, hi, by simp [hD, hSlowU]⟩
       exact ⟨"differential_drift", by simp [hAnyD]⟩
-    · have hAnyN : caseEvals.any (fun c => c.dfEff.isNone && decide (c.speedupBps < -(regBps : Int))) = true :=
-        Array.any_eq_true.mpr ⟨i, hi, by simp [hN, hLt]⟩
+    · have hAnyN : caseEvals.any (fun c => c.dfEff.isNone && c.slowUntestable) = true :=
+        Array.any_eq_true.mpr ⟨i, hi, by simp [hN, hSlowU]⟩
       split
       · exact ⟨"differential_drift", rfl⟩
       · exact ⟨"insufficient_df_eff", by simp [hAnyN]⟩
@@ -1512,7 +1527,7 @@ theorem finalizeSuiteDecision_regWarn_blocks_win (agg : LookEval) (caseEvals : A
   dsimp only
   by_cases hReg : (agg.regCert || caseEvals.any (·.regCert)) = true
   · simp [hReg]
-  · cases hU : suiteUntestableReason? agg caseEvals regBps with
+  · cases hU : suiteUntestableReason? agg caseEvals with
     | some r => simp [hReg]
     | none   => simp [hReg, hWarn]
 
@@ -1527,7 +1542,7 @@ theorem suiteEarlyStopVerdict_consistent_with_finalize (agg : LookEval) (caseEva
   · simp [hReg] at hStop ⊢
     cases hStop; rfl
   · simp only [hReg, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
-    cases hU : suiteUntestableReason? agg caseEvals regBps with
+    cases hU : suiteUntestableReason? agg caseEvals with
     | some r => simp [hU] at hStop
     | none =>
       simp only [hU, Option.isSome_none, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
@@ -2307,6 +2322,7 @@ run_cmd do
     ``holmStepDown_fwer_bound,
     ``buildSuiteLookPlan_fwer_budget,
     ``finalizeSuiteDecision_regression_fail_closed,
+    ``isSlowUntestable_of_two_se,
     ``finalizeSuiteDecision_drift_blocks_win,
     ``finalizeSuiteDecision_agg_untestable_blocks_win,
     ``finalizeSuiteDecision_slow_untestable_blocks_win,

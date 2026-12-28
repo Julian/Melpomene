@@ -206,15 +206,19 @@ private def isEnvVarName (s : String) : Bool :=
     (c.isAlpha || c == '_') && rest.all (fun x => x.isAlphanum || x == '_')
 
 /-- Expand brace-balanced `${VAR}` and `${VAR:-default}` references (including nested defaults like
-    `${A:-${B:-{repo_root}/x}}`) using the process environment without re-expanding live env values,
-    then substitute `{repo_root}` with `repoRoot`. -/
-def expandEnvAndRepoRoot (s : String) (repoRoot : String) (fuel : Nat := 16) : IO String := do
+    `${A:-${B:-{repo_root}/x}}`) and literal `{repo_root}` placeholders using the process
+    environment, without ever re-expanding `${...}` or `{repo_root}` inside live env var values. -/
+def expandEnvAndRepoRoot (s : String) (repoRoot : String) (fuel : Nat := 16)
+    (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO String := do
   match fuel with
   | 0 => return s.replace "{repo_root}" repoRoot
   | fuel' + 1 =>
     let chars := s.toList.toArray
     let n := chars.size
     let mut out : String := ""
+    let mut lit : String := ""
+    let flushLit (o l : String) : String :=
+      if l.isEmpty then o else o ++ l.replace "{repo_root}" repoRoot
     let mut i : Nat := 0
     while i < n do
       if i + 1 < n && chars[i]! == '$' && chars[i + 1]! == '{' then
@@ -231,28 +235,30 @@ def expandEnvAndRepoRoot (s : String) (repoRoot : String) (fuel : Nat := 16) : I
             | v :: rest :: more => (v, some (String.intercalate ":-" (rest :: more)), true)
             | _                 => (inner, none, false)
           if isEnvVarName varName then
-            let envVal? ← IO.getEnv varName
+            out := flushLit out lit
+            lit := ""
+            let envVal? ← lookupEnv varName
             let replacement ←
               if hasColonDash then
                 match envVal? with
                 | some v =>
-                  if v.isEmpty then expandEnvAndRepoRoot (defVal?.getD "") repoRoot fuel'
+                  if v.isEmpty then expandEnvAndRepoRoot (defVal?.getD "") repoRoot fuel' lookupEnv
                   else pure v
-                | none => expandEnvAndRepoRoot (defVal?.getD "") repoRoot fuel'
+                | none => expandEnvAndRepoRoot (defVal?.getD "") repoRoot fuel' lookupEnv
               else
                 pure (envVal?.getD "")
             out := out ++ replacement
             i := j + 1
           else
-            out := out.push chars[i]!
+            lit := lit.push chars[i]!
             i := i + 1
         else
-          out := out.push chars[i]!
+          lit := lit.push chars[i]!
           i := i + 1
       else
-        out := out.push chars[i]!
+        lit := lit.push chars[i]!
         i := i + 1
-    return out.replace "{repo_root}" repoRoot
+    return flushLit out lit
 
 /-- Expand `${ENV:-default}` + `{repo_root}` across `[runtimes]` and `[env]` values and record
     `repoRoot` on `Config` so `{repo_root}` inside `command`/`build_cmd`/`[[verify]]` expands

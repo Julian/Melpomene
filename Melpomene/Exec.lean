@@ -40,20 +40,59 @@ opaque stderrIsTty : IO Bool
 private opaque pidRusageRaw (pid : UInt32) : IO (Array Nat)
 
 structure PidRusage where
-  peakMemBytes : Nat := 0
-  cycles       : Nat := 0
-  pCoreCycles  : Nat := 0
-  hasPCore     : Bool := false
+  peakMemBytes      : Nat := 0
+  instructions      : Nat := 0
+  cycles            : Nat := 0
+  pCoreInstructions : Nat := 0
+  pCoreCycles       : Nat := 0
+  hasPCore          : Bool := false
   deriving Repr, BEq
 
 def pidRusage (pid : UInt32) : IO PidRusage := do
   let a ← pidRusageRaw pid
   return {
-    peakMemBytes := a[0]?.getD 0
-    cycles       := a[1]?.getD 0
-    pCoreCycles  := a[2]?.getD 0
-    hasPCore     := a[3]?.getD 0 != 0
+    peakMemBytes      := a[0]?.getD 0
+    instructions      := a[1]?.getD 0
+    cycles            := a[2]?.getD 0
+    pCoreInstructions := a[3]?.getD 0
+    pCoreCycles       := a[4]?.getD 0
+    hasPCore          := a[5]?.getD 0 != 0
   }
+
+private opaque WorkerHandlePointed : NonemptyType
+
+/-- Session-isolated POSIX worker process handle backed by `c_shim/mel_exec.c`, providing
+    macOS P-core QoS unthrottling, `setsid()` + `kill(-pid, SIGKILL)` process-group cleanup,
+    continuous bounded stderr draining, and parent-enforced wall-clock IPC timeouts. -/
+def WorkerHandle : Type := WorkerHandlePointed.type
+
+instance : Nonempty WorkerHandle := WorkerHandlePointed.property
+
+@[extern "lean_mel_worker_spawn"]
+private opaque workerSpawnRaw (argv : @& Array String) (cwd : @& String) (env : @& Array String) :
+  IO WorkerHandle
+
+@[extern "lean_mel_worker_pid"]
+opaque workerPid (w : @& WorkerHandle) : IO UInt32
+
+@[extern "lean_mel_worker_write_line"]
+private opaque workerWriteLineRaw (w : @& WorkerHandle) (line : @& String) (timeoutMs : UInt64) :
+  IO Bool
+
+@[extern "lean_mel_worker_read_line"]
+private opaque workerReadLineRaw (w : @& WorkerHandle) (timeoutMs : UInt64) :
+  IO (UInt32 × ByteArray)
+
+@[extern "lean_mel_worker_close"]
+private opaque workerCloseRaw (w : @& WorkerHandle) (graceMs : UInt64) :
+  IO (Int × ByteArray)
+
+inductive WorkerReadLine where
+  | line (text : String)
+  | eof
+  | timedOut
+  | lineTooLong
+  deriving Repr, BEq
 
 /-- Return POSIX permission bits (`st_mode & 0o7777`) via `lstat`, or `none` if absent/inaccessible. -/
 def lstatMode? (path : String) : IO (Option UInt32) := do
@@ -160,6 +199,30 @@ def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120
     (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
     (timingPipe : Bool := false) : IO ExecResult :=
   decodeWire <$> execRaw argv cwd "" (encodeEnv env unsetEnv) (clampTimeoutMs timeoutMs) timingPipe
+
+def workerSpawn (argv : Array String) (cwd : String := "")
+    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[]) :
+    IO (Except String WorkerHandle) := do
+  try
+    let h ← workerSpawnRaw argv cwd (encodeEnv env unsetEnv)
+    return .ok h
+  catch e =>
+    return .error (toString e)
+
+def workerWriteLine (w : WorkerHandle) (line : String) (timeoutMs : Nat := 30000) : IO Bool :=
+  workerWriteLineRaw w line (clampTimeoutMs timeoutMs)
+
+def workerReadLine (w : WorkerHandle) (timeoutMs : Nat := 300000) : IO WorkerReadLine := do
+  let (st, bytes) ← workerReadLineRaw w (clampTimeoutMs timeoutMs)
+  match st with
+  | 0 => return .line (String.fromUTF8Lossy bytes)
+  | 1 => return .eof
+  | 2 => return .timedOut
+  | _ => return .lineTooLong
+
+def workerClose (w : WorkerHandle) (graceMs : Nat := 2000) : IO (Int × String) := do
+  let (rc, errBytes) ← workerCloseRaw w (clampTimeoutMs graceMs)
+  return (rc, String.fromUTF8Lossy errBytes)
 
 /-- Execute `argv` streaming stdout directly to `outPath` (bypassing the 4 MiB pipe capture cap).
     Relative `outPath` resolves against the caller's working directory (not `cwd`). -/

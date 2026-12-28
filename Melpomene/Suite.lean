@@ -225,7 +225,7 @@ def writeCalibrationFile (path : String) (baseActive : Array SuiteCaseSample) : 
     and user env overrides so Melpomene retains authoritative control. -/
 def scrubSuiteEnvKeys : Array String :=
   #["MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER",
-    "MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT"]
+    "MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST"]
 
 /-- Strip Melpomene-managed suite keys from a user/config env array so `[env]` entries cannot
     override `unsetEnv` or Melpomene-injected suite paths. -/
@@ -234,8 +234,8 @@ def stripSuiteEnv (env : Array (String × String)) : Array (String × String) :=
 
 /-- Build `(env, unsetEnv)` for a suite execution (or suite live-profile capture), stripping any
     user-supplied `MEL_SUITE_*` entries and explicitly unsetting `MEL_SUITE_CALIBRATION`,
-    `MEL_SUITE_FILTER` (when `none`), and worker-mode keys so one-shot / profiler runs never
-    accidentally enter worker RPC mode. -/
+    `MEL_SUITE_FILTER` (when `none`), and worker/list-mode keys so one-shot / profiler runs never
+    accidentally enter worker RPC or list-only mode. -/
 def buildSuiteRunEnv (baseEnv : Array (String × String)) (outPath : String)
     (calPath? filter? : Option String) : Array (String × String) × Array String :=
   let clean := stripSuiteEnv baseEnv
@@ -243,7 +243,7 @@ def buildSuiteRunEnv (baseEnv : Array (String × String)) (outPath : String)
     (match calPath? with | some cp => #[("MEL_SUITE_CALIBRATION", cp)] | none => #[]) ++
     (match filter? with | some f => #[("MEL_SUITE_FILTER", f)] | none => #[])
   let unsetEnv :=
-    #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT"] ++
+    #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST"] ++
     (if calPath?.isNone then #["MEL_SUITE_CALIBRATION"] else #[]) ++
     (if filter?.isNone then #["MEL_SUITE_FILTER"] else #[])
   (env, unsetEnv)
@@ -256,7 +256,7 @@ def buildSuiteRunEnv (baseEnv : Array (String × String)) (outPath : String)
     freezes loaded fixtures out of cyclic GC (`gc.freeze()` on CPython); captures exact fd-1
     stdout hashes for parity; and enforces per-command `SIGALRM` timeouts. -/
 def melPySuiteScript : String :=
-  "import gc, hashlib, importlib.util, json, math, os, pathlib, resource, signal, sys, tempfile, time, traceback, types\n" ++
+  "import functools, gc, hashlib, importlib, importlib.machinery, importlib.util, json, math, os, pathlib, resource, signal, sys, tempfile, time, traceback, types\n" ++
   "try:\n" ++
   "    import pypyjit as _pypyjit\n" ++
   "except ImportError:\n" ++
@@ -287,20 +287,60 @@ def melPySuiteScript : String :=
   "def _peak_mem_bytes():\n" ++
   "    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n" ++
   "    return int(rss) if sys.platform == 'darwin' else int(rss) * 1024\n" ++
-  "def _clone_cell(c):\n" ++
-  "    try:\n" ++
-  "        return types.CellType(c.cell_contents)\n" ++
-  "    except ValueError:\n" ++
-  "        return types.CellType()\n" ++
-  "def _snapshot_lambda(fn):\n" ++
-  "    if getattr(fn, '__name__', None) == '<lambda>' and getattr(fn, '__closure__', None):\n" ++
+  "def _snapshot_closure(fn, memo=None, scope_globals=None):\n" ++
+  "    if memo is None:\n" ++
+  "        memo = {}\n" ++
+  "    if isinstance(fn, functools.partial):\n" ++
+  "        nf = _snapshot_closure(fn.func, memo, scope_globals)\n" ++
+  "        if nf is fn.func:\n" ++
+  "            return fn\n" ++
+  "        return functools.partial(nf, *fn.args, **fn.keywords)\n" ++
+  "    if isinstance(fn, types.MethodType):\n" ++
+  "        nf = _snapshot_closure(fn.__func__, memo, scope_globals)\n" ++
+  "        if nf is fn.__func__:\n" ++
+  "            return fn\n" ++
+  "        return types.MethodType(nf, fn.__self__)\n" ++
+  "    if isinstance(fn, types.FunctionType) and getattr(fn, '__closure__', None):\n" ++
+  "        if scope_globals is not None and fn.__globals__ is not scope_globals:\n" ++
+  "            return fn\n" ++
+  "        fid = id(fn)\n" ++
+  "        if fid in memo:\n" ++
+  "            return memo[fid]\n" ++
+  "        sg = fn.__globals__ if scope_globals is None else scope_globals\n" ++
   "        try:\n" ++
+  "            new_cells = []\n" ++
+  "            fill = []\n" ++
+  "            for c in fn.__closure__:\n" ++
+  "                try:\n" ++
+  "                    val = c.cell_contents\n" ++
+  "                except ValueError:\n" ++
+  "                    new_cells.append(c)\n" ++
+  "                    continue\n" ++
+  "                nc = types.CellType()\n" ++
+  "                new_cells.append(nc)\n" ++
+  "                fill.append((nc, val))\n" ++
   "            f2 = types.FunctionType(\n" ++
   "                fn.__code__, fn.__globals__, fn.__name__, fn.__defaults__,\n" ++
-  "                tuple(_clone_cell(c) for c in fn.__closure__),\n" ++
+  "                tuple(new_cells),\n" ++
   "            )\n" ++
+  "            memo[fid] = f2\n" ++
+  "            for nc, val in fill:\n" ++
+  "                if isinstance(val, (types.FunctionType, functools.partial, types.MethodType)):\n" ++
+  "                    nc.cell_contents = _snapshot_closure(val, memo, sg)\n" ++
+  "                else:\n" ++
+  "                    nc.cell_contents = val\n" ++
   "            if fn.__kwdefaults__ is not None:\n" ++
   "                f2.__kwdefaults__ = dict(fn.__kwdefaults__)\n" ++
+  "            if fn.__dict__:\n" ++
+  "                f2.__dict__.update(fn.__dict__)\n" ++
+  "            if getattr(fn, '__annotations__', None):\n" ++
+  "                f2.__annotations__ = dict(fn.__annotations__)\n" ++
+  "            tp = getattr(fn, '__type_params__', None)\n" ++
+  "            if tp is not None:\n" ++
+  "                try:\n" ++
+  "                    f2.__type_params__ = tp\n" ++
+  "                except (TypeError, AttributeError):\n" ++
+  "                    pass\n" ++
   "            return f2\n" ++
   "        except (TypeError, ValueError, AttributeError):\n" ++
   "            return fn\n" ++
@@ -324,12 +364,13 @@ def melPySuiteScript : String :=
   "    exec(compile(src, __file__, 'exec'), ns)\n" ++
   "    return ns['_run']\n" ++
   "class SuiteContext:\n" ++
-  "    def __init__(self, filter_str, cal_map, explicit_target_ns, max_warm_ns, register_only=False):\n" ++
+  "    def __init__(self, filter_str, cal_map, explicit_target_ns, max_warm_ns, register_only=False, list_only=False):\n" ++
   "        self._pos, self._neg = _parse_filter(filter_str)\n" ++
   "        self._cal = cal_map\n" ++
   "        self._explicit_target_ns = explicit_target_ns\n" ++
   "        self._max_warm_ns = max_warm_ns\n" ++
   "        self._register_only = register_only\n" ++
+  "        self._list_only = list_only\n" ++
   "        self._is_jit = (sys.implementation.name in ('pypy', 'graalpy', 'jython') or os.environ.get('MEL_SUITE_JIT', '') == '1')\n" ++
   "        self._default_group = 'default'\n" ++
   "        self.results = []\n" ++
@@ -337,6 +378,7 @@ def melPySuiteScript : String :=
   "        self._iters = {}\n" ++
   "        self._seen = set()\n" ++
   "        self._in_window = False\n" ++
+  "        self._jit_compiles_total = 0\n" ++
   "        tfd = os.environ.get('MEL_TIMING_FD', '')\n" ++
   "        try:\n" ++
   "            parsed_fd = int(tfd) if tfd else -1\n" ++
@@ -419,24 +461,22 @@ def melPySuiteScript : String :=
   "            t2 = time.perf_counter_ns()\n" ++
   "            self._check_expect(full_id, res, expect)\n" ++
   "            first_dt = t2 - w0\n" ++
-  "            if first_dt >= 300_000_000:\n" ++
-  "                if (t2 - w0) < self._max_warm_ns:\n" ++
-  "                    t3 = time.perf_counter_ns()\n" ++
-  "                    self._check_expect(full_id, run(1), expect)\n" ++
-  "                    return float(max(1, time.perf_counter_ns() - t3))\n" ++
+  "            if first_dt >= self._max_warm_ns:\n" ++
   "                return float(max(1, first_dt))\n" ++
-  "            t3 = time.perf_counter_ns()\n" ++
-  "            res = run(1)\n" ++
-  "            second_dt = time.perf_counter_ns() - t3\n" ++
-  "            if second_dt >= 150_000_000:\n" ++
-  "                self._check_expect(full_id, res, expect)\n" ++
-  "                return float(max(1, second_dt))\n" ++
-  "            wcalls = 2\n" ++
+  "            wcalls = 1\n" ++
   "            batch = 1\n" ++
   "            quiet = 0\n" ++
   "            rates = []\n" ++
-  "            last_rate = None\n" ++
-  "            while (time.perf_counter_ns() - w0) < self._max_warm_ns:\n" ++
+  "            last_rate = float(max(1, first_dt))\n" ++
+  "            while True:\n" ++
+  "                rem = self._max_warm_ns - (time.perf_counter_ns() - w0)\n" ++
+  "                if rem <= 0:\n" ++
+  "                    break\n" ++
+  "                if last_rate > 0:\n" ++
+  "                    if batch > 1 and last_rate * batch > rem:\n" ++
+  "                        batch = max(1, int(rem / last_rate))\n" ++
+  "                    if batch == 1 and wcalls >= 2 and last_rate > rem * 1.25:\n" ++
+  "                        break\n" ++
   "                c0 = ctr[0]\n" ++
   "                wt0 = time.perf_counter_ns()\n" ++
   "                res = run(batch)\n" ++
@@ -447,27 +487,40 @@ def melPySuiteScript : String :=
   "                if ctr[0] > c0:\n" ++
   "                    quiet = 0\n" ++
   "                    rates.clear()\n" ++
-  "                elif wdt >= 3_000_000 or batch >= 1_000_000:\n" ++
+  "                elif wdt >= 5_000_000 or batch >= 1_000_000:\n" ++
   "                    quiet += 1\n" ++
   "                    rates.append(wdt / batch if wdt > 0 else 1.0 / batch)\n" ++
   "                elapsed = time.perf_counter_ns() - w0\n" ++
-  "                if quiet >= 3 and (wcalls >= 2000 or elapsed >= 200_000_000):\n" ++
+  "                # On PyPy, wait for JIT compilation + settle, or crossing function_threshold (1619),\n" ++
+  "                # while avoiding 600ms/case stalls on slow cases or already-warmed shared traces.\n" ++
+  "                if _pypyjit is None:\n" ++
+  "                    ready_ok = (wcalls >= 2000 or elapsed >= 200_000_000)\n" ++
+  "                elif ctr[0] > 0:\n" ++
+  "                    ready_ok = (wcalls >= 1650 or elapsed >= 150_000_000)\n" ++
+  "                else:\n" ++
+  "                    est_to_1650 = last_rate * max(0, 1650 - wcalls)\n" ++
+  "                    ready_ok = (\n" ++
+  "                        wcalls >= 1650\n" ++
+  "                        or (self._jit_compiles_total > 0 and elapsed >= 150_000_000)\n" ++
+  "                        or (elapsed >= 200_000_000 and elapsed + est_to_1650 > self._max_warm_ns)\n" ++
+  "                        or elapsed >= 600_000_000\n" ++
+  "                    )\n" ++
+  "                if quiet >= 3 and ready_ok:\n" ++
   "                    tail = sorted(rates[-3:])\n" ++
   "                    if tail[1] > 0 and (tail[2] - tail[0]) <= tail[1] * 0.08:\n" ++
   "                        break\n" ++
-  "                if wdt < 5_000_000:\n" ++
+  "                if wdt < 6_000_000:\n" ++
   "                    if wdt <= 0:\n" ++
   "                        batch = min(1_000_000, batch * 8)\n" ++
   "                    else:\n" ++
-  "                        batch = min(1_000_000, max(batch + 1, int(batch * 6_000_000 / wdt)))\n" ++
-  "                elif wdt > 20_000_000 and batch > 1:\n" ++
+  "                        batch = min(1_000_000, max(batch + 1, int(batch * 8_000_000 / wdt)))\n" ++
+  "                elif wdt > 25_000_000 and batch > 1:\n" ++
   "                    batch = max(1, batch // 2)\n" ++
+  "            self._jit_compiles_total += ctr[0]\n" ++
   "            self._check_expect(full_id, res, expect)\n" ++
   "            if rates:\n" ++
   "                return float(rates[-1])\n" ++
-  "            if last_rate is not None:\n" ++
-  "                return float(last_rate)\n" ++
-  "            return float(max(1, second_dt if second_dt > 0 else first_dt))\n" ++
+  "            return float(max(1.0, last_rate))\n" ++
   "        finally:\n" ++
   "            if _pypyjit is not None:\n" ++
   "                _pypyjit.set_compile_hook(None)\n" ++
@@ -546,7 +599,10 @@ def melPySuiteScript : String :=
   "        if full_id in self._seen:\n" ++
   "            raise ValueError(f'duplicate suite case id: {full_id}')\n" ++
   "        self._seen.add(full_id)\n" ++
-  "        snap_fn = _snapshot_lambda(fn) if self._register_only else fn\n" ++
+  "        if self._list_only:\n" ++
+  "            self._specs.append(('case', (full_id, grp, None, _UNSET, _UNSET, iters, warmup, extra_info)))\n" ++
+  "            return None\n" ++
+  "        snap_fn = _snapshot_closure(fn) if self._register_only else fn\n" ++
   "        run = _make_case_runner(snap_fn, args, kwargs)\n" ++
   "        if self._register_only:\n" ++
   "            res = run(1)\n" ++
@@ -596,11 +652,15 @@ def melPySuiteScript : String :=
   "            else:\n" ++
   "                meta.append({'id': data[0], 'group': data[1], 'skipped': None})\n" ++
   "        return meta\n" ++
-  "    def worker_warm_case(self, idx, locked_iters):\n" ++
+  "    def worker_warm_case(self, idx, locked_iters, parity_only=False):\n" ++
   "        kind, data = self._specs[idx]\n" ++
   "        if kind != 'case':\n" ++
   "            raise ValueError(f'cannot warm skipped spec index {idx}')\n" ++
   "        full_id, _, run, expect, _, iters, warmup, _ = data\n" ++
+  "        if parity_only and locked_iters is not None:\n" ++
+  "            n = max(1, int(locked_iters))\n" ++
+  "            self._iters[idx] = n\n" ++
+  "            return n, 1, 1\n" ++
   "        active_cnt = sum(1 for k, _ in self._specs if k == 'case')\n" ++
   "        target_ns = self._target_ns(active_cnt)\n" ++
   "        warm_rate = self._warmup_case(full_id, run, expect, warmup, locked_iters=locked_iters)\n" ++
@@ -630,7 +690,16 @@ def melPySuiteScript : String :=
   "        return\n" ++
   "    try:\n" ++
   "        import ctypes\n" ++
-  "        fn = ctypes.CDLL(None).pthread_set_qos_class_self_np\n" ++
+  "        libc = ctypes.CDLL(None)\n" ++
+  "        gp = libc.getpriority\n" ++
+  "        gp.argtypes = [ctypes.c_int, ctypes.c_uint]\n" ++
+  "        gp.restype = ctypes.c_int\n" ++
+  "        sp = libc.setpriority\n" ++
+  "        sp.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_int]\n" ++
+  "        sp.restype = ctypes.c_int\n" ++
+  "        if gp(4, 0) > 0:\n" ++
+  "            sp(4, 0, 0)\n" ++
+  "        fn = libc.pthread_set_qos_class_self_np\n" ++
   "        fn.argtypes = [ctypes.c_uint, ctypes.c_int]\n" ++
   "        fn.restype = ctypes.c_int\n" ++
   "        fn(0x21, 0)\n" ++
@@ -652,16 +721,94 @@ def melPySuiteScript : String :=
   "        return insert_idx\n" ++
   "    sys.path.insert(insert_idx, dir_path)\n" ++
   "    return insert_idx + 1\n" ++
+  "_HARNESS_PKG_NAMES = frozenset(('bench', 'benches', 'benchmark', 'benchmarks', 'perf', 'perfs', 'harness', 'harnesses'))\n" ++
+  "class _HarnessSubpkgFinder:\n" ++
+  "    def __init__(self, prefix, root_dir):\n" ++
+  "        self._prefix = prefix\n" ++
+  "        self._root = pathlib.Path(root_dir)\n" ++
+  "    def find_spec(self, fullname, path=None, target=None):\n" ++
+  "        if fullname != self._prefix and not fullname.startswith(self._prefix + '.'):\n" ++
+  "            return None\n" ++
+  "        rel = fullname[len(self._prefix):].lstrip('.')\n" ++
+  "        parts = rel.split('.') if rel else []\n" ++
+  "        base = self._root.joinpath(*parts) if parts else self._root\n" ++
+  "        init_py = base / '__init__.py'\n" ++
+  "        if base.is_dir() and init_py.is_file():\n" ++
+  "            return importlib.util.spec_from_file_location(fullname, str(init_py), submodule_search_locations=[str(base)])\n" ++
+  "        mod_py = base.with_suffix('.py')\n" ++
+  "        if parts and mod_py.is_file():\n" ++
+  "            return importlib.util.spec_from_file_location(fullname, str(mod_py))\n" ++
+  "        if base.is_dir():\n" ++
+  "            spec = importlib.machinery.ModuleSpec(fullname, None, is_package=True)\n" ++
+  "            spec.submodule_search_locations = [str(base)]\n" ++
+  "            return spec\n" ++
+  "        return None\n" ++
+  "def _resolve_pkg_parts(b_real):\n" ++
+  "    parts = []\n" ++
+  "    cur = b_real\n" ++
+  "    if (cur / '__init__.py').is_file():\n" ++
+  "        while (cur / '__init__.py').is_file():\n" ++
+  "            parts.append(cur.name)\n" ++
+  "            if cur.parent == cur:\n" ++
+  "                break\n" ++
+  "            cur = cur.parent\n" ++
+  "    elif cur.parent != cur and (cur.parent / '__init__.py').is_file():\n" ++
+  "        parts.append(cur.name)\n" ++
+  "        cur = cur.parent\n" ++
+  "        while (cur / '__init__.py').is_file():\n" ++
+  "            parts.append(cur.name)\n" ++
+  "            if cur.parent == cur:\n" ++
+  "                break\n" ++
+  "            cur = cur.parent\n" ++
+  "    return list(reversed(parts))\n" ++
+  "def _install_harness_subpkg_finder(bench_dir, installed):\n" ++
+  "    try:\n" ++
+  "        cwd_real = pathlib.Path(os.getcwd()).resolve()\n" ++
+  "        b_real = pathlib.Path(bench_dir).resolve()\n" ++
+  "        parts = _resolve_pkg_parts(b_real)\n" ++
+  "        if not parts:\n" ++
+  "            return ''\n" ++
+  "        prefix = '.'.join(parts)\n" ++
+  "        # Only install external finder when harness lives outside os.getcwd() (i.e. --harness-from).\n" ++
+  "        try:\n" ++
+  "            b_real.relative_to(cwd_real)\n" ++
+  "            return prefix\n" ++
+  "        except ValueError:\n" ++
+  "            pass\n" ++
+  "        if prefix in installed:\n" ++
+  "            return prefix\n" ++
+  "        installed.add(prefix)\n" ++
+  "        finder = _HarnessSubpkgFinder(prefix, str(b_real))\n" ++
+  "        # Dedicated harness packages (`benchmarks`, `benches`, etc.) prepend ahead of sys.path so\n" ++
+  "        # updated harness helpers come from the harness ref; library-colocated subpackages append\n" ++
+  "        # as fallback-only so library modules under test always load from the target worktree.\n" ++
+  "        if any(p.lower() in _HARNESS_PKG_NAMES for p in parts):\n" ++
+  "            sys.meta_path.insert(0, finder)\n" ++
+  "        else:\n" ++
+  "            sys.meta_path.append(finder)\n" ++
+  "        return prefix\n" ++
+  "    except BaseException:\n" ++
+  "        return ''\n" ++
   "def _load_and_run_modules(files, ctx, insert_idx):\n" ++
   "    insert_idx = _insert_after_pythonpath(os.getcwd(), insert_idx)\n" ++
+  "    installed_pkgs = set()\n" ++
   "    for idx, path in enumerate(files):\n" ++
   "        parent = str(path.resolve().parent)\n" ++
+  "        pkg_prefix = _install_harness_subpkg_finder(parent, installed_pkgs)\n" ++
   "        insert_idx = _insert_after_pythonpath(parent, insert_idx)\n" ++
   "        mod_name = f'_mel_suite_{idx}_{path.stem}'\n" ++
+  "        if pkg_prefix:\n" ++
+  "            try:\n" ++
+  "                importlib.import_module(pkg_prefix)\n" ++
+  "                mod_name = f'{pkg_prefix}._mel_suite_{idx}_{path.stem}'\n" ++
+  "            except BaseException:\n" ++
+  "                pkg_prefix = ''\n" ++
   "        spec = importlib.util.spec_from_file_location(mod_name, str(path))\n" ++
   "        if spec is None or spec.loader is None:\n" ++
   "            raise RuntimeError(f'failed to load benchmark module: {path}')\n" ++
   "        mod = importlib.util.module_from_spec(spec)\n" ++
+  "        if pkg_prefix:\n" ++
+  "            mod.__package__ = pkg_prefix\n" ++
   "        sys.modules[mod_name] = mod\n" ++
   "        spec.loader.exec_module(mod)\n" ++
   "        fns = []\n" ++
@@ -691,30 +838,21 @@ def melPySuiteScript : String :=
   "    devnull_w_fd = os.open(os.devnull, os.O_WRONLY)\n" ++
   "    cap_f = tempfile.TemporaryFile()\n" ++
   "    os.dup2(cap_f.fileno(), 1)\n" ++
-  "    try:\n" ++
-  "        timeout_s = min(100_000_000, max(0, int(os.environ.get('MEL_SUITE_TIMEOUT_S', '300'))))\n" ++
-  "    except ValueError:\n" ++
-  "        timeout_s = 300\n" ++
-  "    def _arm():\n" ++
-  "        if timeout_s > 0 and hasattr(signal, 'alarm'):\n" ++
-  "            signal.signal(signal.SIGALRM, signal.SIG_DFL)\n" ++
-  "            signal.alarm(timeout_s)\n" ++
-  "    def _disarm():\n" ++
-  "        if hasattr(signal, 'alarm'):\n" ++
-  "            signal.alarm(0)\n" ++
+  "    list_only = os.environ.get('MEL_SUITE_LIST', '') == '1'\n" ++
   "    def _send(obj):\n" ++
   "        rpc_out.write(json.dumps(obj, allow_nan=False) + '\\n')\n" ++
   "        rpc_out.flush()\n" ++
   "    try:\n" ++
-  "        _arm()\n" ++
-  "        ctx = SuiteContext(filter_str, {}, explicit_target_ns, max_warm_ns, register_only=True)\n" ++
+  "        ctx = SuiteContext(filter_str, {}, explicit_target_ns, max_warm_ns, register_only=True, list_only=list_only)\n" ++
   "        _load_and_run_modules(files, ctx, insert_idx)\n" ++
-  "        gc.collect()\n" ++
-  "        if hasattr(gc, 'freeze'):\n" ++
-  "            gc.freeze()\n" ++
-  "        _disarm()\n" ++
+  "        if not list_only:\n" ++
+  "            gc.collect()\n" ++
+  "            if hasattr(gc, 'freeze'):\n" ++
+  "                gc.freeze()\n" ++
   "        ihash, ilen, iprev = _read_cap(cap_f)\n" ++
   "        _send({'ok': True, 'pid': os.getpid(), 'cases': ctx.worker_init_meta(), 'stdout_sha256': ihash, 'stdout_len': ilen, 'stdout_preview': iprev})\n" ++
+  "        if list_only:\n" ++
+  "            return\n" ++
   "        for raw_line in rpc_in:\n" ++
   "            line = raw_line.strip()\n" ++
   "            if not line:\n" ++
@@ -726,26 +864,21 @@ def melPySuiteScript : String :=
   "            if cmd == 'warm_case':\n" ++
   "                sys.stdout.flush()\n" ++
   "                os.dup2(devnull_w_fd, 1)\n" ++
-  "                _arm()\n" ++
   "                idx = int(req['idx'])\n" ++
-  "                n, rnds, est_wave_ns = ctx.worker_warm_case(idx, req.get('iters'))\n" ++
-  "                _disarm()\n" ++
+  "                n, rnds, est_wave_ns = ctx.worker_warm_case(idx, req.get('iters'), bool(req.get('parity_only', False)))\n" ++
   "                sys.stdout.flush()\n" ++
   "                os.dup2(cap_f.fileno(), 1)\n" ++
   "                _send({'ok': True, 'iters': int(n), 'rounds': int(rnds), 'est_ns': int(est_wave_ns)})\n" ++
   "            elif cmd == 'run_case':\n" ++
   "                os.dup2(cap_f.fileno(), 1)\n" ++
   "                _reset_cap(cap_f)\n" ++
-  "                _arm()\n" ++
   "                idx = int(req['idx'])\n" ++
   "                entry, u_ns, s_ns = ctx.worker_run_case(idx)\n" ++
-  "                _disarm()\n" ++
   "                ohash, olen, oprev = _read_cap(cap_f)\n" ++
   "                _send({'ok': True, 'case': entry, 'user_ns': u_ns, 'sys_ns': s_ns, 'peak_mem_bytes': _peak_mem_bytes(), 'stdout_sha256': ohash, 'stdout_len': olen, 'stdout_preview': oprev})\n" ++
   "            else:\n" ++
   "                raise ValueError(f'unknown worker command: {cmd!r}')\n" ++
   "    except BaseException as exc:\n" ++
-  "        _disarm()\n" ++
   "        if isinstance(exc, KeyboardInterrupt):\n" ++
   "            raise\n" ++
   "        tb = traceback.format_exc()\n" ++
@@ -906,17 +1039,15 @@ structure SuiteWorkerCaseMeta where
   deriving Repr, BEq, Inhabited
 
 private structure PendingSuiteWorker where
-  child      : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .piped }
-  stderrTask : Task (Except IO.Error String)
-  reaped     : IO.Ref Bool
-  tag        : String
+  handle    : WorkerHandle
+  tag       : String
+  timeoutMs : Nat
 
 structure SuiteWorker where
-  child          : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .piped }
-  stderrTask     : Task (Except IO.Error String)
-  reaped         : IO.Ref Bool
+  handle         : WorkerHandle
   pid            : UInt32
   tag            : String
+  timeoutMs      : Nat
   initCases      : Array SuiteWorkerCaseMeta
   initStdoutHash : String
   initStdoutLen  : Nat
@@ -939,6 +1070,7 @@ structure SuiteWaveCal where
   roundsById        : Std.HashMap String Nat
   weightBaseNs      : Array Nat
   singleRoundActive : Array SuiteCaseSample
+  skipped           : Array SuiteCaseSample
   template          : SuiteRunResult
 
 structure SuiteWaveResult where
@@ -954,63 +1086,33 @@ structure SuiteWaveResult where
   baseRoundNs    : Array (Array Nat)
   candRoundNs    : Array (Array Nat)
 
-private def drainHandleBounded (h : IO.FS.Handle) (cap : Nat := 16384) : IO String := do
-  let mut buf : ByteArray := ByteArray.empty
-  while true do
-    let chunk ← h.read 4096
-    if chunk.isEmpty then break
-    if buf.size < cap then
-      let take := min chunk.size (cap - buf.size)
-      buf := buf ++ chunk.extract 0 take
-  return String.fromUTF8Lossy buf
+structure SuiteSingleResult where
+  active            : Array SuiteCaseSample
+  skipped           : Array SuiteCaseSample
+  caseTotals        : Array (Array Nat)
+  wallNs            : Nat
+  userNs            : Nat
+  sysNs             : Nat
+  peakMemBytes      : Nat
+  instructions?     : Option Nat := none
+  cycles?           : Option Nat := none
+  pCoreInstructions? : Option Nat := none
+  pCoreCycles?      : Option Nat := none
 
-private def collectStderrBounded (t : Task (Except IO.Error String)) : IO String := do
-  for _ in [0:20] do
-    if ← IO.hasFinished t then break
-    IO.sleep 10
-  if ← IO.hasFinished t then
-    match t.get with
-    | .ok s    => return s.trimAscii.toString
-    | .error _ => return ""
-  return ""
-
-private def reapWorkerKill (child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .piped })
-    (reaped : IO.Ref Bool) : IO UInt32 := do
-  if ← reaped.get then return 1
-  reaped.set true
-  let _ ← try child.kill catch _ => pure ()
-  try child.wait catch _ => pure (1 : UInt32)
-
-private def pendingErrTail (p : PendingSuiteWorker) : IO String := do
-  let rc ← reapWorkerKill p.child p.reaped
-  let errTxt ← collectStderrBounded p.stderrTask
-  let tail := if errTxt.length <= 1200 then errTxt else "...\n" ++ (errTxt.drop (errTxt.length - 1200)).toString
-  if tail.isEmpty then return s!"(exit={rc})"
-  else return s!"(exit={rc}): {tail}"
-
-private def workerErrTail (w : SuiteWorker) : IO String :=
-  pendingErrTail { child := w.child, stderrTask := w.stderrTask, reaped := w.reaped, tag := w.tag }
+private def formatCloseTail (rc : Int) (errTxt : String) : String :=
+  let cleaned := errTxt.trimAscii.toString
+  let tail := if cleaned.length <= 1200 then cleaned else "...\n" ++ (cleaned.drop (cleaned.length - 1200)).toString
+  if tail.isEmpty then s!"(exit={rc})" else s!"(exit={rc}): {tail}"
 
 private def PendingSuiteWorker.abort (p : PendingSuiteWorker) : IO Unit := do
-  let _ ← reapWorkerKill p.child p.reaped
+  let _ ← workerClose p.handle 0
 
 def SuiteWorker.abort (w : SuiteWorker) : IO Unit := do
-  let _ ← reapWorkerKill w.child w.reaped
+  let _ ← workerClose w.handle 0
 
 def SuiteWorker.close (w : SuiteWorker) : IO Unit := do
-  if ← w.reaped.get then return
-  w.reaped.set true
-  try
-    w.child.stdin.putStr "{\"cmd\":\"quit\"}\n"
-    w.child.stdin.flush
-  catch _ => pure ()
-  try
-    let _ ← w.child.takeStdin
-    let _ ← w.child.wait
-  catch _ =>
-    try w.child.kill catch _ => pure ()
-    try let _ ← w.child.wait catch _ => pure ()
-  let _ ← collectStderrBounded w.stderrTask
+  let _ ← workerWriteLine w.handle "{\"cmd\":\"quit\"}" 2000
+  let _ ← workerClose w.handle 2000
 
 private def parseInitCases (doc : Json) (allowEmpty : Bool := false) :
     Except String (Array SuiteWorkerCaseMeta) := do
@@ -1056,47 +1158,42 @@ private def parseInitCases (doc : Json) (allowEmpty : Bool := false) :
   return out
 
 private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : Option String)
-    (baseEnv : Array (String × String)) (tag : String) (timeoutMs : Nat) (isJit : Bool := false) :
+    (baseEnv : Array (String × String)) (tag : String) (timeoutMs : Nat) (isJit : Bool := false)
+    (listOnly : Bool := false) :
     IO (Except String PendingSuiteWorker) := do
   if argv.isEmpty || argv[0]!.isEmpty then
     return .error s!"{tag}: empty worker command"
-  let timeoutSec := min 100000000 (max 1 ((timeoutMs + 999) / 1000))
   let clean := stripSuiteEnv baseEnv
-  let mut env : Array (String × Option String) := clean.map fun (k, v) => (k, some v)
-  env := env ++ #[
-    ("MEL_SUITE_OUT", none),
-    ("MEL_SUITE_CALIBRATION", none),
-    ("MEL_TIMING_FD", none),
-    ("MEL_SUITE_WORKER", some "1"),
-    ("MEL_SUITE_TIMEOUT_S", some (toString timeoutSec)),
-    ("MEL_SUITE_JIT", if isJit then some "1" else none)
-  ]
+  let mut setEnv : Array (String × String) := clean.push ("MEL_SUITE_WORKER", "1")
+  let mut unsetEnv : Array String := #["MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_TIMING_FD", "MEL_SUITE_TIMEOUT_S"]
+  if isJit then setEnv := setEnv.push ("MEL_SUITE_JIT", "1")
+  else unsetEnv := unsetEnv.push "MEL_SUITE_JIT"
+  if listOnly then setEnv := setEnv.push ("MEL_SUITE_LIST", "1")
+  else unsetEnv := unsetEnv.push "MEL_SUITE_LIST"
   match filter? with
-  | some f => env := env.push ("MEL_SUITE_FILTER", some f)
-  | none   => env := env.push ("MEL_SUITE_FILTER", none)
-  let child ← try
-    IO.Process.spawn {
-      cmd := argv[0]!
-      args := argv.extract 1 argv.size
-      cwd := if cwd.isEmpty then none else some ⟨cwd⟩
-      env := env
-      stdin := .piped
-      stdout := .piped
-      stderr := .piped
-    }
-  catch e =>
-    return .error s!"{tag} worker spawn failed: {e}"
-  let stderrTask ← IO.asTask (prio := .dedicated) (drainHandleBounded child.stderr)
-  let reaped ← IO.mkRef false
-  return .ok { child, stderrTask, reaped, tag }
+  | some f => setEnv := setEnv.push ("MEL_SUITE_FILTER", f)
+  | none   => unsetEnv := unsetEnv.push "MEL_SUITE_FILTER"
+  match ← workerSpawn argv cwd setEnv unsetEnv with
+  | .error e => return .error s!"{tag} worker spawn failed: {e}"
+  | .ok handle => return .ok { handle, tag, timeoutMs }
 
 private def finishPendingWorker (p : PendingSuiteWorker) (allowEmpty : Bool := false) :
     IO (Except String SuiteWorker) := do
-  let rawLine ← try p.child.stdout.getLine catch _ => pure ""
+  let rawLine ← match ← workerReadLine p.handle p.timeoutMs with
+    | .line s => pure s
+    | .timedOut =>
+      let (rc, errTxt) ← workerClose p.handle 0
+      return .error s!"{p.tag} worker timed out during init after {p.timeoutMs} ms {formatCloseTail rc errTxt}"
+    | .lineTooLong =>
+      p.abort
+      return .error s!"{p.tag} worker init output exceeded 4 MiB line cap"
+    | .eof =>
+      let (rc, errTxt) ← workerClose p.handle 500
+      return .error s!"{p.tag} worker failed during init {formatCloseTail rc errTxt}"
   let trimmed := rawLine.trimAscii.toString
   if trimmed.isEmpty then
-    let tail ← pendingErrTail p
-    return .error s!"{p.tag} worker failed during init {tail}"
+    let (rc, errTxt) ← workerClose p.handle 500
+    return .error s!"{p.tag} worker failed during init {formatCloseTail rc errTxt}"
   let doc ← match Json.parse trimmed with
     | .ok j => pure j
     | .error e =>
@@ -1111,41 +1208,50 @@ private def finishPendingWorker (p : PendingSuiteWorker) (allowEmpty : Bool := f
     | .error e =>
       p.abort
       return .error s!"{p.tag} suite init error: {e}"
-  let pid : UInt32 := match jsonObjField? doc "pid" >>= jsonAsNatStrict? with
-    | some n => UInt32.ofNat n
-    | none   => 0
+  let pid ← do
+    let pC ← workerPid p.handle
+    if pC > 0 then pure pC
+    else pure (match jsonObjField? doc "pid" >>= jsonAsNatStrict? with | some n => UInt32.ofNat n | none => 0)
   let ihash := match jsonObjField? doc "stdout_sha256" with | some (Json.str s) => s | _ => ""
   let ilen := (jsonObjField? doc "stdout_len" >>= jsonAsNatStrict?).getD 0
   return .ok {
-    child := p.child, stderrTask := p.stderrTask, reaped := p.reaped, pid, tag := p.tag,
+    handle := p.handle, pid, tag := p.tag, timeoutMs := p.timeoutMs,
     initCases, initStdoutHash := ihash, initStdoutLen := ilen
   }
 
 def SuiteWorker.spawn (argv : Array String) (cwd : String) (filter? : Option String)
     (baseEnv : Array (String × String)) (tag : String) (timeoutMs : Nat := 300000)
-    (isJit : Bool := false) (allowEmpty : Bool := false) :
+    (isJit : Bool := false) (allowEmpty : Bool := false) (listOnly : Bool := false) :
     IO (Except String SuiteWorker) := do
-  match ← spawnPendingWorker argv cwd filter? baseEnv tag timeoutMs isJit with
+  match ← spawnPendingWorker argv cwd filter? baseEnv tag timeoutMs isJit listOnly with
   | .error e => return .error e
   | .ok p    => finishPendingWorker p allowEmpty
 
 private def SuiteWorker.writeCmd (w : SuiteWorker) (req : Json) (phase : String) :
     IO (Except String Unit) := do
-  try
-    w.child.stdin.putStr (req.compress ++ "\n")
-    w.child.stdin.flush
-    return .ok ()
-  catch e =>
-    let tail ← workerErrTail w
-    return .error s!"{w.tag} worker write failed{phase}: {e} {tail}"
+  let ok ← workerWriteLine w.handle req.compress (min w.timeoutMs 30000)
+  if !ok then
+    let (rc, errTxt) ← workerClose w.handle 500
+    return .error s!"{w.tag} worker write failed{phase} {formatCloseTail rc errTxt}"
+  return .ok ()
 
 private def SuiteWorker.readReplyJson (w : SuiteWorker) (phase : String) :
     IO (Except String Json) := do
-  let rawLine ← try w.child.stdout.getLine catch _ => pure ""
+  let rawLine ← match ← workerReadLine w.handle w.timeoutMs with
+    | .line s => pure s
+    | .timedOut =>
+      let (rc, errTxt) ← workerClose w.handle 0
+      return .error s!"{w.tag} worker timed out{phase} after {w.timeoutMs} ms {formatCloseTail rc errTxt}"
+    | .lineTooLong =>
+      w.abort
+      return .error s!"{w.tag} worker reply exceeded 4 MiB line cap{phase}"
+    | .eof =>
+      let (rc, errTxt) ← workerClose w.handle 500
+      return .error s!"{w.tag} worker terminated unexpectedly{phase} {formatCloseTail rc errTxt}"
   let trimmed := rawLine.trimAscii.toString
   if trimmed.isEmpty then
-    let tail ← workerErrTail w
-    return .error s!"{w.tag} worker terminated unexpectedly{phase} {tail}"
+    let (rc, errTxt) ← workerClose w.handle 500
+    return .error s!"{w.tag} worker terminated unexpectedly{phase} {formatCloseTail rc errTxt}"
   let doc ← match Json.parse trimmed with
     | .ok j    => pure j
     | .error e => return .error s!"{w.tag} worker returned invalid JSON{phase}: {e}"
@@ -1154,10 +1260,14 @@ private def SuiteWorker.readReplyJson (w : SuiteWorker) (phase : String) :
     return .error s!"{w.tag} worker failed{phase}: {errMsg}"
   return .ok doc
 
-private def SuiteWorker.writeWarmCase (w : SuiteWorker) (idx : Nat) (iters? : Option Nat) :
+private def SuiteWorker.writeWarmCase (w : SuiteWorker) (idx : Nat) (iters? : Option Nat)
+    (parityOnly : Bool := false) :
     IO (Except String Unit) :=
   let itJson := match iters? with | some n => toJson n | none => Json.null
-  w.writeCmd (Json.mkObj [("cmd", Json.str "warm_case"), ("idx", toJson idx), ("iters", itJson)]) " during warmup"
+  w.writeCmd (Json.mkObj [
+    ("cmd", Json.str "warm_case"), ("idx", toJson idx),
+    ("iters", itJson), ("parity_only", Json.bool parityOnly)
+  ]) " during warmup"
 
 private def SuiteWorker.readWarmCase (w : SuiteWorker) : IO (Except String WarmCaseReply) := do
   let doc ← match ← w.readReplyJson " during warmup" with
@@ -1243,12 +1353,84 @@ private def alignWorkerInitCases (bCases cCases : Array SuiteWorkerCaseMeta)
     throw "suite produced 0 active cases"
   return (actPairs, skipped)
 
+/-- Separate Wave-0 calibration pass for paired `{py_suite}` comparisons: locks `iters`, `rounds`,
+    and independent `weightBaseNs` from baseline, verifies full init & per-case parity against
+    candidate up front, and discards the calibration wave so all `uMax` measured waves run with
+    symmetric parallel warmup and independent aggregate weights. -/
+def calibratePairedSuiteWave
+    (argvB : Array String) (cwdB : String) (envB0 : Array (String × String)) (baseTag : String)
+    (argvC : Array String) (cwdC : String) (envC0 : Array (String × String)) (candTag : String)
+    (filter? : Option String) (timeoutMs : Nat) (isJit : Bool := false)
+    (onCaseProgress : Nat → Nat → IO Unit := fun _ _ => pure ()) :
+    IO (Except String (Except String SuiteWaveCal)) := do
+  let (envB, envC) ← withPairedHashSeed envB0 envC0
+  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB baseTag timeoutMs isJit with
+    | .ok p    => pure p
+    | .error e => return .error e
+  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC candTag timeoutMs isJit with
+    | .ok p    => pure p
+    | .error e => pB.abort; return .error e
+  let wB ← match ← finishPendingWorker pB with
+    | .ok w    => pure w
+    | .error e => pC.abort; return .error e
+  let wC ← match ← finishPendingWorker pC with
+    | .ok w    => pure w
+    | .error e => wB.abort; return .error e
+  let mut cleanExit : Bool := false
+  try
+    if let .error rsn := checkDigestParity wB.initStdoutHash wB.initStdoutLen wC.initStdoutHash wC.initStdoutLen " during init" then
+      return .ok (.error rsn)
+    let (actPairs, skippedCases) ← match alignWorkerInitCases wB.initCases wC.initCases none with
+      | .ok x      => pure x
+      | .error rsn => return .ok (.error rsn)
+    let m := actPairs.size
+    let mut itersById : Std.HashMap String Nat := {}
+    let mut roundsById : Std.HashMap String Nat := {}
+    let mut weightBaseNs : Array Nat := Array.mkEmpty m
+    let mut singleRoundActive : Array SuiteCaseSample := Array.mkEmpty m
+    let mut waveTemplateActive : Array SuiteCaseSample := Array.mkEmpty m
+    for pos in [0:m] do
+      let (bIdx, cIdx, cm) := actPairs[pos]!
+      if let .error e := ← wB.writeWarmCase bIdx none false then return .error e
+      let rB ← match ← wB.readWarmCase with | .ok x => pure x | .error e => return .error e
+      if let .error e := ← wC.writeWarmCase cIdx (some rB.iters) true then return .error e
+      let _ ← match ← wC.readWarmCase with | .ok x => pure x | .error e => return .error e
+      let repB ← match ← wB.runCase bIdx with | .ok x => pure x | .error e => return .error e
+      let repC ← match ← wC.runCase cIdx with | .ok x => pure x | .error e => return .error e
+      if let .error rsn := checkDigestParity repB.stdoutSha256 repB.stdoutLen repC.stdoutSha256 repC.stdoutLen s!" in '{cm.id}'" then
+        return .ok (.error rsn)
+      let sB := repB.sample; let sC := repC.sample
+      if sB.iters != rB.iters || sC.iters != rB.iters then
+        return .ok (.error s!"suite case '{cm.id}' iteration count mismatch ({sB.iters} vs {sC.iters}, expected {rB.iters})")
+      if sB.parity != sC.parity then
+        return .ok (.error s!"suite case '{cm.id}' parity mismatch ({sB.parity.getD "null"} vs {sC.parity.getD "null"})")
+      if sB.extraInfo != sC.extraInfo then
+        return .ok (.error s!"suite case '{cm.id}' extra_info mismatch between baseline and candidate")
+      itersById := itersById.insert cm.id rB.iters
+      roundsById := roundsById.insert cm.id rB.rounds
+      weightBaseNs := weightBaseNs.push (max 1 (sB.totalNs * rB.rounds))
+      singleRoundActive := singleRoundActive.push { sB with iters := rB.iters }
+      waveTemplateActive := waveTemplateActive.push { sB with iters := rB.iters * rB.rounds }
+      onCaseProgress (pos + 1) m
+    let tmpl : SuiteRunResult := { cases := waveTemplateActive ++ skippedCases }
+    cleanExit := true
+    return .ok (.ok {
+      itersById, roundsById, weightBaseNs, singleRoundActive, skipped := skippedCases, template := tmpl
+    })
+  finally
+    if cleanExit then
+      wB.close
+      wC.close
+    else
+      wB.abort
+      wC.abort
+
 /-- Run one completely independent paired `{py_suite}` wave: spawns a fresh `(baseline, candidate)`
-    worker pair in parallel with a shared random `PYTHONHASHSEED`, warms each case (sequentially on
-    wave 0 to lock calibration, then in parallel across subsequent waves), runs `K` randomized
-    interleaved hot rounds per case while JIT traces and CPU caches remain hot, accumulates exact
-    unbiased wave sums (`total_ns`, `iters`) and timed-only Apple Silicon P-core deltas, and closes
-    both worker processes in `finally`. Parity failures return `.ok (.error reason)`. -/
+    worker pair in parallel with a shared random `PYTHONHASHSEED`, warms each case (in parallel
+    when calibration is locked), runs `K` randomized interleaved hot rounds per case while JIT
+    traces and CPU caches remain hot, accumulates exact unbiased wave sums (`total_ns`, `iters`)
+    and timed-only Apple Silicon P-core deltas, and closes both worker processes in `finally`.
+    Parity failures return `.ok (.error reason)`. -/
 def runPairedSuiteWave
     (argvB : Array String) (cwdB : String) (envB0 : Array (String × String)) (baseTag : String)
     (argvC : Array String) (cwdC : String) (envC0 : Array (String × String)) (candTag : String)
@@ -1401,7 +1583,7 @@ def runPairedSuiteWave
     let candPCore? := if hasPCoreC && dCycC > 0 then some (min 10000 ((dPCycC * 10000) / dCycC)) else none
     let cal : SuiteWaveCal := match prevCal? with
       | some c => c
-      | none   => { itersById, roundsById, weightBaseNs, singleRoundActive, template := baseSuite }
+      | none   => { itersById, roundsById, weightBaseNs, singleRoundActive, skipped := skippedCases, template := baseSuite }
     cleanExit := true
     return .ok (.ok {
       baseSuite, candSuite, baseWall := baseWallSum, candWall := candWallSum,
@@ -1418,10 +1600,11 @@ def runPairedSuiteWave
       wC.abort
 
 /-- Single-process `{py_suite}` worker session for `diagnose --suite`: warms each case once with
-    its monomorphic runner and immediately executes `reps` hot timed rounds per case. -/
+    its monomorphic runner, runs `reps` hot timed rounds per case, and captures timed-only hardware
+    instruction/cycle and Apple Silicon P-core deltas. -/
 def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option String)
     (env : Array (String × String)) (reps : Nat) (timeoutMs : Nat := 300000) (isJit : Bool := false) :
-    IO (Except String (Array SuiteCaseSample × Array SuiteCaseSample × Array (Array Nat) × Nat × Nat × Nat × Nat × Option (Nat × Nat))) := do
+    IO (Except String SuiteSingleResult) := do
   let w ← match ← SuiteWorker.spawn argv cwd filter? env "diagnose" timeoutMs isJit with
     | .ok x    => pure x
     | .error e => return .error e
@@ -1439,7 +1622,8 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
     let mut userSum : Nat := 0
     let mut sysSum : Nat := 0
     let mut peakMem : Nat := 0
-    let mut dCyc : Nat := 0; let mut dPCyc : Nat := 0; let mut hasPCore : Bool := false
+    let mut dInst : Nat := 0; let mut dCyc : Nat := 0
+    let mut dPInst : Nat := 0; let mut dPCyc : Nat := 0; let mut hasPCore : Bool := false
     let nReps := max 1 reps
     for (idx, cm) in activeMeta do
       if let .error e := ← w.writeWarmCase idx none then return .error e
@@ -1465,25 +1649,37 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
         peakMem := max peakMem rep.peakMemBytes
       let ru1 ← if w.pid > 0 then pidRusage w.pid else pure {}
       peakMem := max peakMem ru1.peakMemBytes
+      if ru1.instructions > ru0.instructions then
+        dInst := dInst + (ru1.instructions - ru0.instructions)
+      if ru1.cycles > ru0.cycles then
+        dCyc := dCyc + (ru1.cycles - ru0.cycles)
       if ru1.hasPCore && ru1.cycles > ru0.cycles && ru1.pCoreCycles >= ru0.pCoreCycles then
         hasPCore := true
-        dCyc := dCyc + (ru1.cycles - ru0.cycles)
         dPCyc := dPCyc + (ru1.pCoreCycles - ru0.pCoreCycles)
+        if ru1.pCoreInstructions >= ru0.pCoreInstructions then
+          dPInst := dPInst + (ru1.pCoreInstructions - ru0.pCoreInstructions)
       refActive := refActive.push (first?.getD { id := cm.id, group := cm.group, totalNs := 0, iters := warm.iters })
       caseTotals := caseTotals.push totals
-    let cycPair? := if hasPCore && dCyc > 0 then some (dCyc / nReps, dPCyc / nReps) else none
     cleanExit := true
-    return .ok (refActive, skipped, caseTotals, wallSum / nReps, userSum / nReps, sysSum / nReps, peakMem, cycPair?)
+    return .ok {
+      active := refActive, skipped, caseTotals,
+      wallNs := wallSum / nReps, userNs := userSum / nReps, sysNs := sysSum / nReps,
+      peakMemBytes := peakMem,
+      instructions? := if dInst > 0 then some (dInst / nReps) else none,
+      cycles? := if dCyc > 0 then some (dCyc / nReps) else none,
+      pCoreInstructions? := if hasPCore && dInst > 0 then some (dPInst / nReps) else none,
+      pCoreCycles? := if hasPCore && dCyc > 0 then some (dPCyc / nReps) else none
+    }
   finally
     if cleanExit then w.close else w.abort
 
-/-- List all matched active and skipped suite cases by running `{py_suite}` worker init only
-    (no warmup or timed execution). Allows zero active cases so `--list` can report skipped/empty
-    filter results and `--all -k` can distinguish zero matches from real worker/import errors. -/
+/-- List all matched active and skipped suite cases by running `{py_suite}` worker init in
+    zero-execution `MEL_SUITE_LIST=1` mode (never executes benchmark bodies or `gc.freeze()`). -/
 def listSuiteWorkerCases (argv : Array String) (cwd : String) (filter? : Option String)
     (env : Array (String × String)) (timeoutMs : Nat := 300000) :
     IO (Except String (Array SuiteWorkerCaseMeta)) := do
-  let w ← match ← SuiteWorker.spawn argv cwd filter? env "list" timeoutMs false (allowEmpty := true) with
+  let w ← match ← SuiteWorker.spawn argv cwd filter? env "list" timeoutMs false
+      (allowEmpty := true) (listOnly := true) with
     | .ok x    => pure x
     | .error e => return .error e
   let cases := w.initCases

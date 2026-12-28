@@ -232,10 +232,105 @@ def pythonManifestsMatch (dirA dirB : String) (requireAny : Bool := false) : IO 
     if !(← optFilesEqual a b) then return false
   return !requireAny || hasAny
 
+/-- Rewrite `#!` shebangs (including multi-line `#!/bin/sh` + `'''exec'` `uv`/`pip` trampolines)
+    in regular script wrappers under a CoW-cloned `<wtVenv>/bin/` so console entrypoints
+    (e.g. `pytest`, `virtue`) invoke the cloned worktree venv instead of `liveVenv`.
+    Refuses to follow a symlinked `wtVenv` or `bin/` directory outside `wtVenvReal`. -/
+private def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) : IO Unit := do
+  if (← lstatType? wtVenv) != some .dir then return
+  let wtVenvReal ← try IO.FS.realPath wtVenv catch _ => return
+  let binDir := wtVenv / "bin"
+  if (← lstatType? binDir) != some .dir then return
+  let binReal ← try IO.FS.realPath binDir catch _ => return
+  if !isPathContained wtVenvReal binReal then return
+  let oldReal := liveVenvReal.toString
+  let oldRaw := liveVenv.toString
+  let newRoot := wtVenvReal.toString
+  if oldReal == newRoot then return
+  let shQuote (s : String) : String := "'" ++ s.replace "'" "'\"'\"'" ++ "'"
+  let replaceRoot (s : String) (replacement : String) : String :=
+    let s1 := s.replace oldReal replacement
+    if oldRaw != oldReal then s1.replace oldRaw replacement else s1
+  let hasWs (s : String) : Bool := s.any fun c => c == ' ' || c == '\t' || c == '\r' || c == '\n'
+  let writeUpdated (p : System.FilePath) (data : ByteArray) : IO Unit := do
+    try
+      IO.FS.writeBinFile p data
+    catch _ =>
+      try
+        IO.setAccessRights p {
+          user := { read := true, write := true, execution := true }
+          group := { read := true, execution := true }
+          other := { read := true, execution := true }
+        }
+        IO.FS.writeBinFile p data
+      catch _ => pure ()
+  let entries ← try binDir.readDir catch _ => return
+  for entry in entries do
+    if (← lstatType? entry.path) != some .file then continue
+    let raw ← try IO.FS.readBinFile entry.path catch _ => continue
+    if raw.size < 3 || raw.get! 0 != 0x23 || raw.get! 1 != 0x21 then continue -- `#!`
+    -- Scan only the leading header (up to 4 KiB) so binary payloads after a shell stub stay intact.
+    let scanLim := min raw.size 4096
+    let mut nl1 := scanLim
+    for k in [2:scanLim] do
+      if raw.get! k == 0x0a then nl1 := k; break
+    let firstBytes := raw.extract 0 nl1
+    let some firstLine := String.fromUTF8? firstBytes | continue
+    let firstTrim := firstLine.trimAsciiEnd.toString
+    if (firstTrim == "#!/bin/sh" || firstTrim == "#!/usr/bin/env sh") && nl1 + 1 < scanLim then
+      -- Multi-line `uv`/`pip`/`distlib` trampoline: rewrite the quoted path on line 2 (`'''exec' ...`).
+      let mut nl2 := scanLim
+      for k in [nl1 + 1 : scanLim] do
+        if raw.get! k == 0x0a then nl2 := k; break
+      let some secondLine := String.fromUTF8? (raw.extract (nl1 + 1) nl2) | continue
+      if secondLine.startsWith "'''exec' " then
+        let newRootInSingleQuote := newRoot.replace "'" "'\"'\"'"
+        let rep2 := replaceRoot secondLine newRootInSingleQuote
+        if rep2 != secondLine then
+          let updated := firstBytes ++ ByteArray.mk #[0x0a] ++ rep2.toUTF8 ++ raw.extract nl2 raw.size
+          writeUpdated entry.path updated
+      continue
+    let replaced := replaceRoot firstLine newRoot
+    if replaced != firstLine then
+      let bodyNoCr := (firstLine.drop 2).trimAscii.toString
+      let updated :=
+        if hasWs newRoot || replaced.toUTF8.size > 125 then
+          -- Convert to POSIX `#!/bin/sh` + `'''exec'` trampoline when the rewritten `#!` line
+          -- contains whitespace or exceeds Linux `BINPRM_BUF_SIZE` (127 bytes).
+          let spIdx := (bodyNoCr.splitOn " ")
+          let (origInterp, origArgs) := match spIdx with
+            | []       => (bodyNoCr, "")
+            | h :: rest =>
+              let argsStr := String.intercalate " " (rest.filter (!·.isEmpty))
+              (h, if argsStr.isEmpty then "" else " " ++ argsStr)
+          let newInterp := replaceRoot origInterp newRoot
+          let tramp := s!"#!/bin/sh\n'''exec' {shQuote newInterp}{origArgs} \"$0\" \"$@\"\n' '''"
+          tramp.toUTF8 ++ raw.extract nl1 raw.size
+        else
+          replaced.toUTF8 ++ raw.extract nl1 raw.size
+      writeUpdated entry.path updated
+
+/-- Copy or CoW-clone a regular file into `dst` so worktree writes cannot mutate the live file. -/
+private def tryCloneOrCopyFile (srcReal dst : System.FilePath) : IO Bool := do
+  if System.Platform.isOSX then
+    let r1 ← execTimed #["/bin/cp", "-c", "-p", "--", srcReal.toString, dst.toString] "" 15000
+    if r1.succeeded then return true
+    if (← lstatType? dst).isSome then try IO.FS.removeFile dst catch _ => pure ()
+    let r2 ← execTimed #["/bin/cp", "-p", "--", srcReal.toString, dst.toString] "" 15000
+    if r2.succeeded then return true
+  else
+    let r1 ← execTimed #["cp", "--reflink=auto", "-p", "--", srcReal.toString, dst.toString] "" 15000
+    if r1.succeeded then return true
+    if (← lstatType? dst).isSome then try IO.FS.removeFile dst catch _ => pure ()
+    let r2 ← execTimed #["cp", "-p", "--", srcReal.toString, dst.toString] "" 15000
+    if r2.succeeded then return true
+  if (← lstatType? dst).isSome then try IO.FS.removeFile dst catch _ => pure ()
+  return false
+
 /-- Share `<liveProject>/.venv` into `<wtProject>/.venv` when Python manifests/lockfiles match
-    identically. Prefers an APFS/reflink Copy-on-Write clone for write isolation; falls back to
-    a symlink (returned as a `wtRoot`-relative path for safe `finally` unlinking) when CoW
-    cloning is unsupported. -/
+    identically. Prefers an APFS/reflink Copy-on-Write clone (rewriting `bin/*` shebangs to point
+    at the cloned worktree venv); falls back to a symlink (returned as a `wtRoot`-relative path
+    for safe `finally` unlinking) when CoW cloning is unsupported. -/
 private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix : String) :
     IO (Option String) := do
   let repoVenv := System.FilePath.mk liveProject / ".venv"
@@ -251,6 +346,7 @@ private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix :
   if !(← pythonManifestsMatch liveProject wtProject (requireAny := true)) then return none
   try
     if ← tryCowCloneDir repoVenvReal wtVenv then
+      rewriteClonedVenvShebangs repoVenv repoVenvReal wtVenv
       return none
     if (← lstatType? wtVenv).isSome then
       return none
@@ -265,8 +361,8 @@ private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix :
 
 /-- Share an explicit relative path from `liveProject` into `wtProject` (from `share_paths` in
     `melpomene.toml`). Validates every intermediate directory component to prevent tracked-symlink
-    escape, prefers Copy-on-Write clones for directories, and tracks any fallback symlinks for
-    kernel-enforced `O_DIRECTORY | O_NOFOLLOW` `finally` unlinking. -/
+    escape, prefers Copy-on-Write clones for directories and CoW/isolated copies for regular files,
+    and tracks any fallback symlinks for kernel-enforced `O_DIRECTORY | O_NOFOLLOW` `finally` unlinking. -/
 private def shareExtraPathIfPresent (wtRoot liveProject wtProject relPrefix relPath : String) :
     IO (Option String) := do
   if relPath.contains '\x00' then return none
@@ -294,11 +390,20 @@ private def shareExtraPathIfPresent (wtRoot liveProject wtProject relPrefix relP
   let dst := System.FilePath.mk wtProject / norm
   if (← lstatType? dst).isSome then return none
   try
-    if ← srcReal.isDir then
+    match ← lstatType? srcReal with
+    | some .dir =>
       if ← tryCowCloneDir srcReal dst then
         return none
       if (← lstatType? dst).isSome then
         return none
+    | some .file =>
+      if ← tryCloneOrCopyFile srcReal dst then
+        return none
+      if (← lstatType? dst).isSome then
+        return none
+    | _ =>
+      -- Never copy or symlink FIFOs, sockets, or device nodes into temp worktrees.
+      return none
     let r ← execTimed #["ln", "-s", "--", srcReal.toString, dst.toString] "" 5000
     if r.succeeded then
       return some (joinRel relPrefix norm)

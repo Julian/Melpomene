@@ -288,6 +288,12 @@ private def fmtRho (r : Float) : String :=
     let h := (Float.floor (clamped * 100.0 + 0.5)).toUInt64.toNat
     fmtFixed2 h
 
+private def padRight (s : String) (w : Nat) : String :=
+  if s.length >= w then s else s ++ String.ofList (List.replicate (w - s.length) ' ')
+
+private def padLeft (s : String) (w : Nat) : String :=
+  if s.length >= w then s else String.ofList (List.replicate (w - s.length) ' ') ++ s
+
 def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) := none)
     (showCerts : Bool := true) (verbose : Bool := false) : IO Unit := do
   if let some aggSpd := s.aggSpeedupBps? then
@@ -306,76 +312,83 @@ def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) :=
     IO.println "  By group:"
     for g in s.groups do
       IO.println (fmtGroupRollupLine g)
-  if !verbose then
-    if showCerts then
-      let regs := (s.cases.filter (·.regCert)).qsort (fun a b => a.speedupBps < b.speedupBps)
-      if !regs.isEmpty then
-        IO.println s!"  Certified regressions ({regs.size}):"
-        for c in regs do
-          IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
-      let warns := (s.cases.filter (·.regWarn)).qsort (fun a b => a.speedupBps < b.speedupBps)
-      if !warns.isEmpty then
-        IO.println s!"  Suspected regressions ({warns.size}):"
-        for c in warns.extract 0 10 do
-          IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
-        if warns.size > 10 then
-          IO.println s!"    ... and {warns.size - 10} more"
-      let drifted := (s.cases.filter fun c => c.driftBlocked || c.dfEff?.isNone).qsort
-        (fun a b => a.rhoCorr?.getD 0.0 > b.rhoCorr?.getD 0.0)
-      if !drifted.isEmpty then
-        let shown := String.intercalate ", " ((drifted.extract 0 5).toList.map fun c =>
-          let rhoStr := match c.rhoCorr? with | some r => s!"rho={fmtRho r}" | none => "rho=n/a"
-          let dfStr := if c.dfEff?.isNone then ", df=none" else ""
-          s!"{c.id} ({fmtBps c.speedupBps}, {rhoStr}{dfStr})")
-        let more := if drifted.size > 5 then s!", ... (+{drifted.size - 5})" else ""
-        IO.println s!"  Drifted / low-df cases ({drifted.size}): {shown}{more}"
-      let wins := (s.cases.filter (·.winCert)).qsort (fun a b => a.speedupBps > b.speedupBps)
-      if !wins.isEmpty then
-        IO.println s!"  Certified speedups ({wins.size}):"
-        for c in wins.extract 0 10 do
-          IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
-        if wins.size > 10 then
-          IO.println s!"    ... and {wins.size - 10} more"
-      let noisy := (s.cases.filter fun c =>
-        !c.regCert && !c.regWarn && !c.winCert && (c.speedupBps >= 500 || c.speedupBps <= -500)).qsort
-        (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
-      if !noisy.isEmpty then
-        let shown := String.intercalate ", " ((noisy.extract 0 5).toList.map fun c => s!"{c.id} ({fmtBps c.speedupBps})")
-        let more := if noisy.size > 5 then s!", ... (+{noisy.size - 5})" else ""
-        let shiftHdr :=
-          if s.earlyWinStop then s!"Top >5% shifts (stopped early on aggregate win, {noisy.size})"
-          else s!"Uncertified >5% shifts ({noisy.size})"
-        IO.println s!"  {shiftHdr}: {shown}{more}"
-    else
-      let shifts := (s.cases.filter fun c => c.speedupBps >= 300 || c.speedupBps <= -300).qsort
-        (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
-      if !shifts.isEmpty then
-        IO.println s!"  Largest shifts (top {min 10 shifts.size} of {shifts.size} >3%):"
-        for c in shifts.extract 0 10 do
-          IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
-  else if !s.cases.isEmpty then
+  -- Always print summary highlights (certified regressions/warnings/drifted/speedups); `-v` appends
+  -- the full aligned per-case table underneath rather than hiding highlights.
+  if showCerts then
+    let regs := (s.cases.filter (·.regCert)).qsort (fun a b => a.speedupBps < b.speedupBps)
+    if !regs.isEmpty then
+      IO.println s!"  Certified regressions ({regs.size}):"
+      for c in regs do
+        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
+    let warns := (s.cases.filter (·.regWarn)).qsort (fun a b => a.speedupBps < b.speedupBps)
+    if !warns.isEmpty then
+      IO.println s!"  Suspected regressions ({warns.size}):"
+      for c in warns.extract 0 10 do
+        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
+      if warns.size > 10 then
+        IO.println s!"    ... and {warns.size - 10} more"
+    let drifted := (s.cases.filter fun c => c.driftBlocked || c.dfEff?.isNone).qsort
+      (fun a b => a.rhoCorr?.getD 0.0 > b.rhoCorr?.getD 0.0)
+    if !drifted.isEmpty then
+      let shown := String.intercalate ", " ((drifted.extract 0 5).toList.map fun c =>
+        let rhoStr := match c.rhoCorr? with | some r => s!"rho={fmtRho r}" | none => "rho=n/a"
+        let dfStr := if c.dfEff?.isNone then ", df=none" else ""
+        s!"{c.id} ({fmtBps c.speedupBps}, {rhoStr}{dfStr})")
+      let more := if drifted.size > 5 then s!", ... (+{drifted.size - 5})" else ""
+      IO.println s!"  Drifted / low-df cases ({drifted.size}): {shown}{more}"
+    let wins := (s.cases.filter (·.winCert)).qsort (fun a b => a.speedupBps > b.speedupBps)
+    if !wins.isEmpty then
+      IO.println s!"  Certified speedups ({wins.size}):"
+      for c in wins.extract 0 10 do
+        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
+      if wins.size > 10 then
+        IO.println s!"    ... and {wins.size - 10} more"
+    let noisy := (s.cases.filter fun c =>
+      !c.regCert && !c.regWarn && !c.winCert && (c.speedupBps >= 500 || c.speedupBps <= -500)).qsort
+      (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
+    if !noisy.isEmpty then
+      let shown := String.intercalate ", " ((noisy.extract 0 5).toList.map fun c => s!"{c.id} ({fmtBps c.speedupBps})")
+      let more := if noisy.size > 5 then s!", ... (+{noisy.size - 5})" else ""
+      let shiftHdr :=
+        if s.earlyWinStop then s!"Top >5% shifts (stopped early on aggregate win, {noisy.size})"
+        else s!"Uncertified >5% shifts ({noisy.size})"
+      IO.println s!"  {shiftHdr}: {shown}{more}"
+  else
+    let shifts := (s.cases.filter fun c => c.speedupBps >= 300 || c.speedupBps <= -300).qsort
+      (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
+    if !shifts.isEmpty then
+      IO.println s!"  Largest shifts (top {min 10 shifts.size} of {shifts.size} >3%):"
+      for c in shifts.extract 0 10 do
+        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
+  if verbose && !s.cases.isEmpty then
     if showCerts && s.earlyWinStop then
       IO.println "  Note: stopped early on aggregate win (per-case win tests run only at final look)"
+    let idW := min 44 (max 12 (s.cases.foldl (fun m c => max m c.id.length) 0))
     IO.println s!"  All active cases ({s.cases.size}):"
+    let hdr := s!"    {padRight "Case" idW}  {padLeft "Base" 10}  {padLeft "Cand" 10}  {padLeft "Delta" 8}  {padLeft "Med(B/C)" 19}" ++
+      (if showCerts then "   Rho   Df Status" else "")
+    IO.println hdr
     for c in s.cases do
-      let distPart := match c.baseMedianPerIterNs?, c.candMedianPerIterNs?, c.baseIqrPerIterNs?, c.candIqrPerIterNs? with
-        | some bm, some cm, some bi, some ci =>
-          s!" [med {fmtDurationNs bm}->{fmtDurationNs cm}, iqr {fmtDurationNs bi}/{fmtDurationNs ci}]"
-        | _, _, _, _ => ""
-      let diagPart :=
+      let baseS := fmtDurationNs c.basePerIterNs
+      let candS := fmtDurationNs c.candPerIterNs
+      let dltS := fmtBps c.speedupBps
+      let medS := match c.baseMedianPerIterNs?, c.candMedianPerIterNs? with
+        | some bm, some cm => s!"{fmtDurationNs bm}/{fmtDurationNs cm}"
+        | _, _             => "-"
+      let diagS :=
         if showCerts then
-          let rhoS := match c.rhoCorr? with | some r => s!" rho={fmtRho r}" | none => ""
-          let dfS := match c.dfEff? with | some d => s!" df={d}" | none => " df=none"
+          let rhoS := match c.rhoCorr? with | some r => fmtRho r | none => "-"
+          let dfS := match c.dfEff? with | some d => toString d | none => "-"
           let tag :=
-            if c.regCert then " [REG]"
-            else if c.regWarn then " [WARN]"
-            else if c.driftBlocked then " [DRIFT]"
-            else if c.dfEff?.isNone then " [LOW-DF]"
-            else if c.winCert then " [WIN]"
+            if c.regCert then "[REG]"
+            else if c.regWarn then "[WARN]"
+            else if c.driftBlocked then "[DRIFT]"
+            else if c.dfEff?.isNone then "[LOW-DF]"
+            else if c.winCert then "[WIN]"
             else ""
-          s!"{rhoS}{dfS}{tag}"
+          s!"  {padLeft rhoS 5} {padLeft dfS 4} {tag}"
         else ""
-      IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor}){distPart}{diagPart}"
+      IO.println s!"    {padRight c.id idW}  {padLeft baseS 10}  {padLeft candS 10}  {padLeft dltS 8}  {padLeft medS 19}{diagS}"
   if !s.skippedCases.isEmpty then
     if verbose then
       IO.println s!"  Skipped ({s.skippedCases.size}):"

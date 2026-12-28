@@ -557,13 +557,14 @@ def buildSuiteLookPlan (uMax minWin : Nat) (alpha : Rat := mkRat 1 20)
   (aggPlans, casePlans)
 
 structure SuiteCaseEval where
-  speedupBps   : Int
-  rhoCorr      : Rat
-  dfEff        : Option Nat
-  driftBlocked : Bool
-  winCert      : Bool
-  regCert      : Bool
-  regWarn      : Bool := false
+  speedupBps     : Int
+  rhoCorr        : Rat
+  dfEff          : Option Nat
+  driftBlocked   : Bool
+  slowUntestable : Bool := false
+  winCert        : Bool
+  regCert        : Bool
+  regWarn        : Bool := false
   deriving Repr, Inhabited
 
 private structure CaseTailCache where
@@ -608,27 +609,42 @@ private def rejectLowerCachedPlain (c : CaseTailCache) (alpha : Rat) : Bool :=
       if c.seSq == 0 then true
       else c.mu * c.mu >= tCritSqRat alpha df * c.seSq
 
+/-- Flag an untestable (drifted or low-`dfEff`) case as `slowUntestable` when `zRegNeg` shows a
+    slowdown beyond `-regBps` exceeding 2 uninflated standard errors (`mu < 0` and
+    `mu² ≥ 4 · rawSeSq`, or `rawSeSq == 0`). Using uninflated `rawSeSq = s² / n` prevents
+    step/cliff/ramp regressions (which inflate `rho` to the `3/4` clamp) from masking themselves
+    behind a 7× inflated `seEffSq`, while keeping white-noise false positives negligible. -/
+def isSlowUntestable (zRegNeg : List Rat) (untestable : Bool) : Bool :=
+  if !untestable then false
+  else
+    let n := zRegNeg.length
+    if n == 0 then false
+    else
+      let mu := meanRat zRegNeg
+      if n == 1 then mu < 0
+      else
+        let rawSeSq := sampleVarRat zRegNeg / (n : Rat)
+        mu < 0 && (rawSeSq == 0 || mu * mu >= 4 * rawSeSq)
+
 /-- Evaluate all active cases in a multi-case suite at one sequential look using exact-`Rat`
     Holm–Bonferroni step-down separately for regressions (`plan.alphaReg`) and wins (`plan.alphaWin?`),
     with lag-1 autocorrelation (`rhoCorr`), `dfEff`, and `driftBlocked` computed once per case on
-    scale-invariant residuals `Eᵢ = sum(base) · candᵢ - sum(cand) · baseᵢ`. Also computes a Tier-2
-    per-case regression screen (`regWarn`) against `1 + min(ropeBps, regBps)/10000` at plain Student-t
-    `min(0.05, 0.25 / m)` to guard positive certifications (`DOMINANT_WIN`, `PROVISIONAL_WIN`,
-    `EQUIVALENT`) against underpowered per-case regressions and offsetting shifts without inflating
-    `REGRESSION` (exit 3) FWER. -/
+    scale-invariant residuals `Eᵢ = sum(base) · candᵢ - sum(cand) · baseᵢ`. Also computes:
+    - `slowUntestable`: `isSlowUntestable zRegNeg (drift || dfEff.isNone)`;
+    - `regWarn`: Tier-2 per-case regression screen (observed slowdown beyond `-regBps` AND neutral
+      `H₀: ratio ≤ 1` rejected at plain Student-t `0.05 / m`) guarding positive certifications
+      against underpowered regressions without inflating `REGRESSION` (exit 3) or `H₀` FWER. -/
 def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan)
     (ropeBps regBps : Nat) : Array SuiteCaseEval := Id.run do
   let m := min baseCases.size candCases.size
   let regRatio := 1 + mkRat regBps 10000
   let winRatio := 1 - mkRat ropeBps 10000
-  let warnBps := if ropeBps == 0 then regBps else min ropeBps regBps
-  let warnRatio := 1 + mkRat warnBps 10000
-  let warnAlpha :=
-    if warnBps == 0 then mkRat 1 20 / (max 1 m : Rat)
-    else min (mkRat 1 20) (mkRat 1 4 / (max 1 m : Rat))
+  let slowThr : Int := -(regBps : Int)
+  let warnAlpha := mkRat 1 20 / (max 1 m : Rat)
   let mut regCaches : Array CaseTailCache := Array.mkEmpty m
   let mut winCaches : Array CaseTailCache := Array.mkEmpty m
   let mut warnFlags : Array Bool := Array.mkEmpty m
+  let mut slowUntestFlags : Array Bool := Array.mkEmpty m
   let mut spds : Array Int := Array.mkEmpty m
   let mut rhos : Array Rat := Array.mkEmpty m
   let mut dfs : Array (Option Nat) := Array.mkEmpty m
@@ -640,7 +656,8 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
     let sb : Nat := bt.foldl (· + ·) 0
     let sc : Nat := ct.foldl (· + ·) 0
     let ratio : Rat := if sb == 0 then 1 else mkRat sc sb
-    spds := spds.push ((1 - ratio) * 10000).floor
+    let spd := ((1 - ratio) * 10000).floor
+    spds := spds.push spd
     let resid := pairedResiduals bt ct
     let rho := marriottPopeRho resid
     let dfEff := dfEffFromRho n rho
@@ -650,11 +667,13 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
     drifts := drifts.push drift
     let zSpeed := linearPairedDiffs bt ct winRatio
     let zRegNeg := (linearPairedDiffs bt ct regRatio).map (- ·)
-    let zWarnNeg := (linearPairedDiffs bt ct warnRatio).map (- ·)
+    let zZeroNeg := (linearPairedDiffs bt ct 1).map (- ·)
+    let rc := mkCaseTailCacheWithRho zRegNeg rho dfEff drift
+    slowUntestFlags := slowUntestFlags.push (isSlowUntestable zRegNeg (drift || dfEff.isNone))
     winCaches := winCaches.push (mkCaseTailCacheWithRho zSpeed rho dfEff drift)
-    regCaches := regCaches.push (mkCaseTailCacheWithRho zRegNeg rho dfEff drift)
-    let wc := mkCaseTailCacheWithRho zWarnNeg rho dfEff drift
-    warnFlags := warnFlags.push (rejectLowerCachedPlain wc warnAlpha)
+    regCaches := regCaches.push rc
+    let wc := mkCaseTailCacheWithRho zZeroNeg rho dfEff drift
+    warnFlags := warnFlags.push (spd < slowThr && rejectLowerCachedPlain wc warnAlpha)
   let regRej := holmStepDown m plan.alphaReg fun i a => rejectLowerCached regCaches[i]! a
   let winRej := match plan.alphaWin? with
     | some aWin => holmStepDown m aWin fun i a => rejectLowerCached winCaches[i]! a
@@ -669,6 +688,7 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
       rhoCorr := rhos[i]!
       dfEff := dfs[i]!
       driftBlocked := drifts[i]!
+      slowUntestable := slowUntestFlags[i]!
       winCert := winArr.getD i false
       regCert := regC
       regWarn := !regC && warnFlags.getD i false
@@ -676,25 +696,23 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
   return out
 
 /-- Maximum isolated non-slowing untestable (drifted or low-`dfEff`) cases tolerated in a suite
-    of size `m` (`0` for `m < 12`, `⌊m / 12⌋` for larger suites), avoiding 50%–87% white-noise
-    multiplicity vetoes on 100-case suites while failing closed on any untestable case in small
-    suites (`m < 12`) and any systemic (> ~8%) drift/low-df across large suites. -/
+    of size `m` (`⌊m / 10⌋`, i.e. `0` for `m < 10`), preventing white-noise multiplicity vetoes
+    on large suites while failing closed whenever `> 10%` of the suite is untestable. -/
 def suiteDriftThreshold (m : Nat) : Nat :=
-  m / 12
+  m / 10
 
 def caseUntestable (c : SuiteCaseEval) : Bool :=
   c.driftBlocked || c.dfEff.isNone
 
 /-- Fail-closed suite-level testability check combining `driftBlocked` and `dfEff.isNone` so
-    disjoint drifted and low-`dfEff` cases are counted together and any untestable case slowing
-    down beyond `regBps` immediately blocks positive certifications (`DOMINANT_WIN`,
-    `PROVISIONAL_WIN`, `EQUIVALENT`). Returns `some "differential_drift"` or
-    `some "insufficient_df_eff"` when blocked, or `none` when testable. -/
-def suiteUntestableReason? (agg : LookEval) (caseEvals : Array SuiteCaseEval) (regBps : Nat) :
+    disjoint drifted and low-`dfEff` cases are counted together and any untestable case with
+    `c.slowUntestable` (`isSlowUntestable`) immediately blocks positive certifications
+    (`DOMINANT_WIN`, `PROVISIONAL_WIN`, `EQUIVALENT`). Returns `some "differential_drift"` or
+    `some "insufficient_df_eff"` when blocked, or `none`. -/
+def suiteUntestableReason? (agg : LookEval) (caseEvals : Array SuiteCaseEval) :
     Option String :=
-  let slowThr : Int := -(regBps : Int)
-  let slowDrifted := caseEvals.any fun c => c.driftBlocked && c.speedupBps < slowThr
-  let slowMissing := caseEvals.any fun c => c.dfEff.isNone && c.speedupBps < slowThr
+  let slowDrifted := caseEvals.any fun c => c.driftBlocked && c.slowUntestable
+  let slowMissing := caseEvals.any fun c => c.dfEff.isNone && c.slowUntestable
   let untestableCnt := (caseEvals.filter caseUntestable).size
   let systemic := untestableCnt > suiteDriftThreshold caseEvals.size
   let anyCaseDrift := caseEvals.any (·.driftBlocked)
@@ -704,8 +722,8 @@ def suiteUntestableReason? (agg : LookEval) (caseEvals : Array SuiteCaseEval) (r
     some "insufficient_df_eff"
   else none
 
-def suiteHasDrift (agg : LookEval) (caseEvals : Array SuiteCaseEval) (regBps : Nat) : Bool :=
-  suiteUntestableReason? agg caseEvals regBps == some "differential_drift"
+def suiteHasDrift (agg : LookEval) (caseEvals : Array SuiteCaseEval) : Bool :=
+  suiteUntestableReason? agg caseEvals == some "differential_drift"
 
 /-- Early-stopping rule for multi-case suites (`m ≥ 2`): stop immediately on any certified
     regression (aggregate or per-case Holm), or stop on a clean aggregate dominant win once
@@ -715,7 +733,7 @@ def suiteHasDrift (agg : LookEval) (caseEvals : Array SuiteCaseEval) (regBps : N
 def suiteEarlyStopVerdict (agg : LookEval) (caseEvals : Array SuiteCaseEval)
     (minWin regBps layoutFloorBps : Nat) : Option Verdict :=
   if agg.regCert || caseEvals.any (·.regCert) then some .regression
-  else if (suiteUntestableReason? agg caseEvals regBps).isSome then none
+  else if (suiteUntestableReason? agg caseEvals).isSome then none
   else if caseEvals.any (·.regWarn) then none
   else if agg.blocksUsed >= minWin && agg.speedCert &&
       agg.speedupBps >= (layoutFloorBps : Int) &&
@@ -728,9 +746,9 @@ def suiteEarlyStopVerdict (agg : LookEval) (caseEvals : Array SuiteCaseEval)
     suite-level untestable drift/low-`dfEff` or Tier-2 suspected case regression (`regWarn`)
     blocks positive certifications (`DOMINANT_WIN`, `PROVISIONAL_WIN`, `EQUIVALENT`). -/
 def finalizeSuiteDecision (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looksEvaluated minWin ropeBps regBps layoutFloorBps : Nat) : CompareDecision :=
+    (looksEvaluated minWin ropeBps _regBps layoutFloorBps : Nat) : CompareDecision :=
   let anyReg := agg.regCert || caseEvals.any (·.regCert)
-  let untest? := suiteUntestableReason? agg caseEvals regBps
+  let untest? := suiteUntestableReason? agg caseEvals
   let anyRegWarn := caseEvals.any (·.regWarn)
   let maxCaseWinSpd? : Option Int := caseEvals.foldl (fun acc c =>
     if c.winCert then

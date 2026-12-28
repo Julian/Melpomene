@@ -1387,6 +1387,14 @@ private def melTachyonAttachScript : String :=
   "from profiling.sampling.sample import GeckoCollector, SampleProfiler\n" ++
   "out_path = os.environ.pop('MEL_TACHYON_OUT')\n" ++
   "scoped_path = os.environ.pop('MEL_TACHYON_SCOPED_OUT', '')\n" ++
+  "status_path = os.environ.pop('MEL_TACHYON_STATUS_OUT', '')\n" ++
+  "def _write_status(msg):\n" ++
+  "    if status_path:\n" ++
+  "        try:\n" ++
+  "            with open(status_path, 'w', encoding='utf-8') as sf:\n" ++
+  "                sf.write(msg)\n" ++
+  "        except OSError:\n" ++
+  "            pass\n" ++
   "cmd = sys.argv[1:]\n" ++
   "r_fd, w_fd = os.pipe()\n" ++
   "os.set_inheritable(w_fd, True)\n" ++
@@ -1435,6 +1443,14 @@ private def melTachyonAttachScript : String :=
   "t.start()\n" ++
   "profiler = None\n" ++
   "rc = 0\n" ++
+  "def _child_exiting():\n" ++
+  "    if proc.poll() is not None or state['eof']:\n" ++
+  "        return True\n" ++
+  "    try:\n" ++
+  "        proc.wait(timeout=0.15)\n" ++
+  "        return True\n" ++
+  "    except subprocess.TimeoutExpired:\n" ++
+  "        return False\n" ++
   "try:\n" ++
   "    while True:\n" ++
   "        with cond:\n" ++
@@ -1450,14 +1466,16 @@ private def melTachyonAttachScript : String :=
   "            try:\n" ++
   "                profiler = SampleProfiler(proc.pid, 200, all_threads=True, native=True)\n" ++
   "            except BaseException:\n" ++
-  "                if proc.poll() is not None or state['eof']:\n" ++
+  "                if _child_exiting():\n" ++
   "                    break\n" ++
+  "                _write_status('attach_failed')\n" ++
   "                raise\n" ++
   "        try:\n" ++
   "            profiler.sample(collector, duration_sec=None)\n" ++
   "        except (ProcessLookupError, RuntimeError, OSError, SystemExit):\n" ++
-  "            if proc.poll() is not None or state['eof']:\n" ++
+  "            if _child_exiting():\n" ++
   "                break\n" ++
+  "            _write_status('attach_failed')\n" ++
   "            raise\n" ++
   "except BaseException:\n" ++
   "    if proc.poll() is None:\n" ++
@@ -1474,8 +1492,10 @@ private def melTachyonAttachScript : String :=
   "    rc = proc.wait()\n" ++
   "    t.join(timeout=1.0)\n" ++
   "if rc != 0:\n" ++
+  "    _write_status(f'child_failed:{rc}')\n" ++
   "    raise SystemExit(rc)\n" ++
   "if not state['saw_ready']:\n" ++
+  "    _write_status('no_ready')\n" ++
   "    raise SystemExit(2)\n" ++
   "if collector.sample_count > 0 and state['active_ms'] > 0.0:\n" ++
   "    collector.last_sample_time = state['active_ms']\n" ++
@@ -1491,8 +1511,9 @@ private abbrev LiveCaptureFn :=
 
 /-- Fast (~40 ms) probe checking whether CPython 3.15 Tachyon (`profiling.sampling`) is both
     installed and permitted by OS memory-access policy (avoiding running a long suite twice on
-    unprivileged macOS where `task_for_pid` is denied). Runs in the target `cwd` so relative
-    interpreter paths resolve identically to the benchmark command. -/
+    unprivileged macOS where `task_for_pid` is denied, and letting us distinguish target crashes
+    from profiler unavailability). Runs in the target `cwd` so relative interpreter paths resolve
+    identically to the benchmark command. -/
 private def probeTachyonPermitted (pyExe : String) (tmpAbs : System.FilePath)
     (cwd : String) (env : Array (String × String)) (unsetEnv : Array String) : IO Bool := do
   let probeScript := (tmpAbs / "tach_probe.py").toString
@@ -1502,50 +1523,71 @@ private def probeTachyonPermitted (pyExe : String) (tmpAbs : System.FilePath)
                       "-r", "5khz", "-o", probeOut, probeScript] cwd 5000 env unsetEnv
   return r.succeeded && (← System.FilePath.pathExists ⟨probeOut⟩)
 
+/-- Distinguishes target benchmark failures/timeouts (never re-run under fallback backends)
+    from profiler unavailability. -/
+private inductive PyCaptureOutcome where
+  | captured (ir : ProfileIR) (note? : Option String) (usedTachyon : Bool) (wasScoped : Bool)
+  | targetFailed (err : String)
+  | unavailable (err : String)
+
 /-- `pyLock?`: `none` tries CPython 3.15 Tachyon (`--native --all-threads`, using steady-state
     `[READY, DONE]` attach when `timingScope` is active and OS permissions allow) then falls back
     to in-process `ITIMER_PROF` with repeatable `READY`/`DONE` toggling; `some true` requires
-    Tachyon; `some false` runs `ITIMER_PROF` directly so multi-rep and base/cand never mix modes. -/
+    Tachyon; `some false` runs `ITIMER_PROF` directly so multi-rep and base/cand never mix modes.
+    Never silently double-runs a benchmark whose target process itself exited non-zero or timed out. -/
 private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → Option String → Bool)
     (timeoutMs : Nat) (cwd : String) (env : Array (String × String))
     (pyLock? : Option Bool := none) (timingScope : Bool := false)
-    (unsetEnv : Array String := #[]) :
-    IO (Except String (ProfileIR × Option String × Bool × Bool)) := do
+    (unsetEnv : Array String := #[]) : IO PyCaptureOutcome := do
   let some inv := parsePythonInvocation cmdArgv
-    | return .error "python profiler requires a Python command (<python> [flags] <script|-m mod|-c code> ...)"
+    | return .unavailable "python profiler requires a Python command (<python> [flags] <script|-m mod|-c code> ...)"
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
       let tachPath := (tmpAbs / "tachyon_profile.json").toString
       let itimerPath := (tmpAbs / "itimer_profile.json").toString
       let scopedPath := (tmpAbs / "steady.scoped").toString
+      let statusPath := (tmpAbs / "tach.status").toString
       let canTachyon := inv.pyFlags.isEmpty && (inv.mode == "script" || inv.mode == "module")
       let tryTachyon := (pyLock? == some true) || (pyLock? != some false && canTachyon)
       if tryTachyon && canTachyon then
-        let permitted ← if timingScope then probeTachyonPermitted inv.pyExe tmpAbs cwd env unsetEnv else pure true
+        let permitted ← probeTachyonPermitted inv.pyExe tmpAbs cwd env unsetEnv
         if permitted then
           if timingScope then
             let attachScript := (tmpAbs / "mel_tachyon_attach.py").toString
             IO.FS.writeFile ⟨attachScript⟩ melTachyonAttachScript
             let tachArgv := #[inv.pyExe, attachScript] ++ cmdArgv
-            let cleanT := env.filter fun (k, _) => k != "MEL_TACHYON_OUT" && k != "MEL_TACHYON_SCOPED_OUT"
-            let tEnv := cleanT.push ("MEL_TACHYON_OUT", tachPath) |>.push ("MEL_TACHYON_SCOPED_OUT", scopedPath)
+            let cleanT := env.filter fun (k, _) =>
+              k != "MEL_TACHYON_OUT" && k != "MEL_TACHYON_SCOPED_OUT" && k != "MEL_TACHYON_STATUS_OUT"
+            let tEnv := cleanT.push ("MEL_TACHYON_OUT", tachPath)
+              |>.push ("MEL_TACHYON_SCOPED_OUT", scopedPath)
+              |>.push ("MEL_TACHYON_STATUS_OUT", statusPath)
             let rt ← execTimed tachArgv cwd timeoutMs tEnv unsetEnv
             if rt.succeeded && (← System.FilePath.pathExists ⟨tachPath⟩) then
               let wasScoped ← System.FilePath.pathExists ⟨scopedPath⟩
               match ← loadProfileFile tachPath isOwnedFn with
               | .ok ir =>
-                if totalSelfNs ir.cctNodes > 0 || pyLock? == some true then
-                  let note? :=
-                    if totalSelfNs ir.cctNodes == 0 then
-                      some "python tachyon captured 0 samples in [READY, DONE] window"
-                    else none
-                  return .ok (ir, note?, true, wasScoped)
+                let note? :=
+                  if totalSelfNs ir.cctNodes == 0 then
+                    some "python tachyon captured 0 samples in [READY, DONE] window"
+                  else none
+                return .captured ir note? true wasScoped
               | .error e =>
-                if pyLock? == some true then
-                  return .error s!"failed to load python tachyon profile: {e}"
-            else if pyLock? == some true then
-              return .error s!"python tachyon steady-state attach failed {rt.errSummary}"
+                return .targetFailed s!"failed to load python tachyon profile: {e}"
+            else
+              if ← System.FilePath.pathExists ⟨scopedPath⟩ then
+                try IO.FS.removeFile ⟨scopedPath⟩ catch _ => pure ()
+              let statusStr ←
+                if ← System.FilePath.pathExists ⟨statusPath⟩ then
+                  try IO.FS.readFile ⟨statusPath⟩ catch _ => pure ""
+                else pure ""
+              let statusTrim := statusStr.trimAscii.toString
+              if rt.timedOut || statusTrim.startsWith "child_failed:" then
+                return .targetFailed s!"python profile capture failed {rt.errSummary}"
+              if pyLock? == some true then
+                return .targetFailed s!"python tachyon steady-state attach failed {rt.errSummary}"
+              if statusTrim != "attach_failed" && statusTrim != "no_ready" then
+                return .targetFailed s!"python tachyon steady-state attach failed {rt.errSummary}"
           else
             let tachArgv :=
               #[inv.pyExe, "-m", "profiling.sampling", "run", "--gecko", "--native", "-a", "-r", "5khz", "-o", tachPath] ++
@@ -1554,21 +1596,21 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
             if rt.succeeded && (← System.FilePath.pathExists ⟨tachPath⟩) then
               match ← loadProfileFile tachPath isOwnedFn with
               | .ok ir =>
-                if totalSelfNs ir.cctNodes > 0 || pyLock? == some true then
-                  let note? :=
-                    if totalSelfNs ir.cctNodes == 0 then
-                      some "python tachyon captured 0 samples (command may have exited faster than the sampling interval)"
-                    else none
-                  return .ok (ir, note?, true, false)
+                let note? :=
+                  if totalSelfNs ir.cctNodes == 0 then
+                    some "python tachyon captured 0 samples (command may have exited faster than the sampling interval)"
+                  else none
+                return .captured ir note? true false
               | .error e =>
-                if pyLock? == some true then
-                  return .error s!"failed to load python tachyon profile: {e}"
-            else if pyLock? == some true then
-              return .error s!"python tachyon capture failed {rt.errSummary}"
+                return .targetFailed s!"failed to load python tachyon profile: {e}"
+            else
+              -- Since `probeTachyonPermitted` already verified Tachyon works, a non-zero target
+              -- exit or timeout is a real benchmark failure rather than backend unavailability.
+              return .targetFailed s!"python profile capture failed {rt.errSummary}"
         else if pyLock? == some true then
-          return .error "python tachyon backend is unavailable or lacks OS permissions"
+          return .unavailable "python tachyon backend is unavailable or lacks OS permissions"
       else if pyLock? == some true then
-        return .error "python tachyon backend is unavailable for commands with interpreter flags or -c"
+        return .unavailable "python tachyon backend is unavailable for commands with interpreter flags or -c"
       let scriptPath := (tmpAbs / "mel_py_prof.py").toString
       IO.FS.writeFile ⟨scriptPath⟩ melPyProfScript
       let itimerArgv := #[inv.pyExe] ++ inv.pyFlags ++ #[scriptPath, inv.mode, inv.target] ++ inv.targetArgs
@@ -1582,9 +1624,9 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
       let pyUnset := unsetEnv ++ (if timingScope then #[] else #["MEL_PY_PROF_TIMING", "MEL_PY_PROF_SCOPED_OUT"])
       let r ← execTimed itimerArgv cwd timeoutMs pyEnv pyUnset
       if !r.succeeded then
-        return .error s!"python profile capture failed {r.errSummary}"
+        return .targetFailed s!"python profile capture failed {r.errSummary}"
       if !(← System.FilePath.pathExists ⟨itimerPath⟩) then
-        return .error s!"python profiler exited cleanly but did not write '{itimerPath}'"
+        return .targetFailed s!"python profiler exited cleanly but did not write '{itimerPath}'"
       let wasScoped ← System.FilePath.pathExists ⟨scopedPath⟩
       match ← loadProfileFile itimerPath isOwnedFn with
       | .ok ir =>
@@ -1595,10 +1637,10 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
             else
               some "python sampler captured 0 samples (command may have exited faster than the sampling interval)"
           else none
-        return .ok (ir, note?, false, wasScoped)
-      | .error e => return .error s!"failed to load python profile: {e}"
+        return .captured ir note? false wasScoped
+      | .error e => return .targetFailed s!"failed to load python profile: {e}"
   catch e =>
-    return .error s!"python profiler workspace error: {e}"
+    return .unavailable s!"python profiler workspace error: {e}"
 
 private def captureWithSamply : LiveCaptureFn := fun samplyBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv => do
   try
@@ -1730,8 +1772,9 @@ def captureLiveProfile (cmdArgv : Array String)
   | .none    => return .unavailable "live profiling disabled"
   | .python  =>
     match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv with
-    | .ok (ir, note?, usedTach, isScoped) => return .captured .python ir note? (some usedTach) isScoped
-    | .error err                          => return .failed err
+    | .captured ir note? usedTach isScoped => return .captured .python ir note? (some usedTach) isScoped
+    | .targetFailed err                    => return .failed err
+    | .unavailable err                     => return .failed err
   | .samply  => runOne .samply captureWithSamply
   | .perf    => runOne .perf captureWithPerf
   | .xctrace => runOne .xctrace captureWithXctrace
@@ -1739,8 +1782,9 @@ def captureLiveProfile (cmdArgv : Array String)
     let mut errs : Array String := #[]
     if isPythonCommand cmdArgv then
       match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv with
-      | .ok (ir, note?, usedTach, isScoped) => return .captured .python ir note? (some usedTach) isScoped
-      | .error err                          => errs := errs.push err
+      | .captured ir note? usedTach isScoped => return .captured .python ir note? (some usedTach) isScoped
+      | .targetFailed err                    => return .failed err
+      | .unavailable err                     => errs := errs.push err
     captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv errs
 
 private def filterMergedNote (merged : ProfileIR) (note? : Option String) : Option String :=
@@ -1761,24 +1805,28 @@ def captureLiveProfileMulti (cmdArgv : Array String)
   let mut pyErrs : Array String := #[]
   if tryPyFirst then
     match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv with
-    | .ok (ir0, note0, usedTachyon, scoped0) =>
+    | .captured ir0 note0 usedTachyon scoped0 =>
       let mut irs : Array ProfileIR := #[ir0]
       let mut lastNote := note0
       let mut allScoped := scoped0
       for _ in [1:n] do
         match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env (some usedTachyon) timingScope unsetEnv with
-        | .ok (irK, noteK, _, scopedK) =>
+        | .captured irK noteK _ scopedK =>
           irs := irs.push irK
           if noteK.isSome then lastNote := noteK
           allScoped := allScoped && scopedK
-        | .error err =>
+        | .targetFailed err =>
+          return .failed err
+        | .unavailable err =>
           if backend == .auto then
             return .captured .python (scaleProfileIR (mergeProfileIRs irs) irs.size)
               (some s!"stopped after {irs.size}/{n} captures: {err}") (some usedTachyon) allScoped
           return .failed err
       let merged := scaleProfileIR (mergeProfileIRs irs) irs.size
       return .captured .python merged (filterMergedNote merged lastNote) (some usedTachyon) allScoped
-    | .error err =>
+    | .targetFailed err =>
+      return .failed err
+    | .unavailable err =>
       if backend == .python then return .failed err
       pyErrs := pyErrs.push err
   let firstRes ←
