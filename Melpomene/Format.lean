@@ -161,27 +161,43 @@ def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := false) 
   | none, false   => ""
 
 def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option String))
-    (runtime? : Option String := none) (isJit : Bool := false) : String × String × String :=
-  match gitMeta? with
+    (runtime? : Option String := none) (isJit : Bool := false)
+    (runtimePair? : Option (String × String × Option String) := none) :
+    String × String × String :=
+  match runtimePair? with
+  | some (baseRt, candRt, benchId?) =>
+    let bTag := formatTargetTag benchId? none isJit
+    (s!"{verb} {baseRt} vs {candRt}{bTag}",
+     s!"baseline ({baseRt})",
+     s!"candidate ({candRt})")
   | none =>
-    let tag := formatTargetTag none runtime? isJit
-    (s!"{verb}{tag}", "baseline", "candidate")
-  | some (pair, benchId?) =>
-    let bTag := formatTargetTag benchId? runtime? isJit
-    (s!"{verb} {pair.baseLabel} vs {pair.candLabel}{bTag}",
-     s!"baseline ({pair.baseLabel})",
-     s!"candidate ({pair.candLabel})")
+    match gitMeta? with
+    | none =>
+      let tag := formatTargetTag none runtime? isJit
+      (s!"{verb}{tag}", "baseline", "candidate")
+    | some (pair, benchId?) =>
+      let bTag := formatTargetTag benchId? runtime? isJit
+      (s!"{verb} {pair.baseLabel} vs {pair.candLabel}{bTag}",
+       s!"baseline ({pair.baseLabel})",
+       s!"candidate ({pair.candLabel})")
 
 def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String))
-    (runtime? : Option String := none) : List (String × Json) :=
-  let base := match gitMeta? with
-    | none => []
-    | some (pair, benchId?) =>
-      [("base_ref", Json.str pair.baseRef), ("cand_ref", Json.str pair.candRef)] ++
-      (match pair.baseSha? with | some s => [("base_sha", Json.str s)] | none => []) ++
-      (match pair.candSha? with | some s => [("cand_sha", Json.str s)] | none => []) ++
-      (match benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
-  base ++ (match runtime? with | some rt => [("runtime", Json.str rt)] | none => [])
+    (runtime? : Option String := none)
+    (runtimePair? : Option (String × String × Option String) := none) :
+    List (String × Json) :=
+  match runtimePair? with
+  | some (baseRt, candRt, benchId?) =>
+    [("base_runtime", Json.str baseRt), ("cand_runtime", Json.str candRt)] ++
+    (match benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
+  | none =>
+    let base := match gitMeta? with
+      | none => []
+      | some (pair, benchId?) =>
+        [("base_ref", Json.str pair.baseRef), ("cand_ref", Json.str pair.candRef)] ++
+        (match pair.baseSha? with | some s => [("base_sha", Json.str s)] | none => []) ++
+        (match pair.candSha? with | some s => [("cand_sha", Json.str s)] | none => []) ++
+        (match benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
+    base ++ (match runtime? with | some rt => [("runtime", Json.str rt)] | none => [])
 
 def pCoreSkewWarning? (basePCore? candPCore? : Option Nat) : Option String :=
   match basePCore?, candPCore? with
@@ -205,9 +221,10 @@ def pCoreJsonFields (basePCore? candPCore? : Option Nat) (pCoreWarn? : Option St
   (match pCoreWarn? with | some w => [("p_core_warning", Json.str w)] | none => [])
 
 structure SuiteCaseReport where
-  id                  : String
-  group               : String
-  iters               : Nat
+  id                   : String
+  group                : String
+  iters                : Nat
+  singleRoundIters?    : Option Nat := none
   basePerIterNs       : Nat
   candPerIterNs       : Nat
   baseMedianPerIterNs? : Option Nat := none
@@ -288,10 +305,10 @@ private def fmtRho (r : Float) : String :=
     let h := (Float.floor (clamped * 100.0 + 0.5)).toUInt64.toNat
     fmtFixed2 h
 
-private def padRight (s : String) (w : Nat) : String :=
+def padRight (s : String) (w : Nat) : String :=
   if s.length >= w then s else s ++ String.ofList (List.replicate (w - s.length) ' ')
 
-private def padLeft (s : String) (w : Nat) : String :=
+def padLeft (s : String) (w : Nat) : String :=
   if s.length >= w then s else String.ofList (List.replicate (w - s.length) ' ') ++ s
 
 def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) := none)

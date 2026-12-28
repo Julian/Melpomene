@@ -6,9 +6,10 @@ import Melpomene.Scaling
 import Melpomene.Git
 import Melpomene.Suite
 import Melpomene.Format
+import Melpomene.Store
 import Melpomene.Cli
 
-open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git Melpomene.Suite Melpomene.Format
+open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git Melpomene.Suite Melpomene.Format Melpomene.Store
 
 private def check (label : String) (cond : Bool) : IO Unit := do
   if !cond then throw <| IO.userError s!"FAILED: {label}"
@@ -2122,9 +2123,9 @@ private def testSuite : IO Unit := do
     !hasEffectiveFilterTerms "!" && !hasEffectiveFilterTerms " , ! , + , " &&
     !defaultSymbolIsOwned "case" (some "/tmp/xyz/mel_py_suite.py") &&
     defaultSymbolIsOwned "validate" (some "/tmp/xyz/validator.py") &&
-    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1")] "/tmp/o.json" none none
+    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1"), ("MEL_SUITE_SMOKE", "1")] "/tmp/o.json" none none
      e == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json")] &&
-     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER"]))
+     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER"]))
   check "Suite.deriveCaseGroup extracts bracket or :: prefix and falls back to full id" (
     deriveCaseGroup "bench_is_valid[fhir]" == "bench_is_valid" &&
     deriveCaseGroup "mod::fn" == "mod" &&
@@ -2710,6 +2711,216 @@ private def testSuite : IO Unit := do
            rcStdCase == 5 && rcStdInit == 5 && rcListAllSkip == 0 && rcAllSkip == 1 &&
            slowTimedOut && initHangTimedOut)
 
+private def testStoreAndWorkflow : IO Unit := do
+  -- 1. Baseline name validation & Store CRUD + diffBaselines (suite & single-command)
+  check "Store.validateBaselineName accepts clean names and rejects path traversal, leading dot/dash, spaces, and >128 chars" (
+    (validateBaselineName "0001_baseline").isOk &&
+    (validateBaselineName "v1.2-rc_3").isOk &&
+    !(validateBaselineName "").isOk &&
+    !(validateBaselineName ".hidden").isOk &&
+    !(validateBaselineName "-flag").isOk &&
+    !(validateBaselineName "a..b").isOk &&
+    !(validateBaselineName "a/b").isOk &&
+    !(validateBaselineName "a b").isOk &&
+    !(validateBaselineName (String.ofList (List.replicate 129 'a'))).isOk)
+
+  IO.FS.withTempDir fun tmpDir => do
+    let anchor := (← IO.FS.realPath tmpDir).toString
+    let emptyList ← listBaselines anchor
+    let snapA : SavedBaseline := {
+      name := "0001_base", createdEpochS := 1000, gitSha? := some "abcdef123456", gitDirty? := some false,
+      os := "Darwin", arch := "arm64", benchmarkId? := some "suite", runtime? := some "cpython",
+      suiteMode := true, wallNs := 3000000, peakMemBytes := 20000000,
+      cases := #[
+        { id := "g1[a]", group := "g1", iters := 10, perIterNs := 2000, medianPerIterNs? := some 2000, minPerIterNs? := some 1900, iqrPerIterNs? := some 50 },
+        { id := "g2[b]", group := "g2", iters := 10, perIterNs := 4000, medianPerIterNs? := some 4000 },
+        { id := "g2[zero]", group := "g2", iters := 10, perIterNs := 0, medianPerIterNs? := some 0 },
+        { id := "g2[only_a]", group := "g2", iters := 10, perIterNs := 1000, medianPerIterNs? := some 1000 }
+      ],
+      skippedCases := #[("g3[fmt]", "g3", "requires format extra")]
+    }
+    let snapB : SavedBaseline := {
+      name := "0002_fast", createdEpochS := 2000, gitSha? := some "999999888888", gitDirty? := some true,
+      os := "Darwin", arch := "arm64", benchmarkId? := some "suite", runtime? := some "cpython",
+      suiteMode := true, wallNs := 1500000, peakMemBytes := 21000000,
+      cases := #[
+        { id := "g1[a]", group := "g1", iters := 10, perIterNs := 1000, medianPerIterNs? := some 1000 },
+        { id := "g2[b]", group := "g2", iters := 10, perIterNs := 2000, medianPerIterNs? := some 2000 },
+        { id := "g2[zero]", group := "g2", iters := 10, perIterNs := 100, medianPerIterNs? := some 100 },
+        { id := "g2[only_b]", group := "g2", iters := 10, perIterNs := 500, medianPerIterNs? := some 500 }
+      ],
+      skippedCases := #[("g3[fmt]", "g3", "requires format extra")]
+    }
+    let snapSingle : SavedBaseline := {
+      name := "0003_single", createdEpochS := 3000, os := "Linux", arch := "x86_64",
+      suiteMode := false, wallNs := 500000, medianWallNs? := some 500000, peakMemBytes := 10000000
+    }
+    let s1 ← saveBaseline anchor snapA false
+    let sDup ← saveBaseline anchor snapA false
+    let sOv ← saveBaseline anchor snapA true
+    let s2 ← saveBaseline anchor snapB false
+    let s3 ← saveBaseline anchor snapSingle false
+    let loadedA ← loadBaseline anchor "0001_base"
+    let listed ← listBaselines anchor
+    let diffOk := match diffBaselines snapA snapB none with
+      | .ok r =>
+        r.cases.size == 3 && r.geoCount == 2 && r.onlyInBase == #["g2[only_a]"] && r.onlyInCand == #["g2[only_b]"] &&
+        r.warnings.any (·.contains "dirty") &&
+        (match r.overallGeoFactor with | some gm => Float.abs (gm - 2.0) < 1.0e-6 | none => false)
+      | .error _ => false
+    let diffFiltOk := match diffBaselines snapA snapB (some "g1") with
+      | .ok r    => r.cases.size == 1 && r.cases[0]?.map (·.id) == some "g1[a]"
+      | .error _ => false
+    let diffMixedFail := !(diffBaselines snapA snapSingle none).isOk
+    let diffSingleFiltFail := !(diffBaselines snapSingle snapSingle (some "foo")).isOk
+    let delOk ← deleteBaseline anchor "0003_single"
+    let delMissing ← deleteBaseline anchor "0003_single"
+    -- Strict JSON integrity checks: reject duplicate case IDs, iters=0, negative wall_ns, wrong types, renamed file
+    let dupIdBad := !(parseSavedBaseline "{\"schema_version\":1,\"name\":\"x\",\"created_epoch_s\":1,\"suite_mode\":true,\"cases\":[{\"id\":\"a\",\"per_iter_ns\":1},{\"id\":\"a\",\"per_iter_ns\":2}]}").isOk
+    let zeroItBad := !(parseSavedBaseline "{\"schema_version\":1,\"name\":\"x\",\"created_epoch_s\":1,\"suite_mode\":true,\"cases\":[{\"id\":\"a\",\"iters\":0,\"per_iter_ns\":1}]}").isOk
+    let negWallBad := !(parseSavedBaseline "{\"schema_version\":1,\"name\":\"x\",\"created_epoch_s\":1,\"wall_ns\":-5}").isOk
+    let badBool := !(parseSavedBaseline "{\"schema_version\":1,\"name\":\"x\",\"created_epoch_s\":1,\"suite_mode\":\"yes\"}").isOk
+    IO.FS.writeFile (baselinesDir anchor / "renamed_bad.json") (snapA.toJsonObj.pretty ++ "\n")
+    let renamedFail := !(← loadBaseline anchor "renamed_bad").isOk
+    IO.FS.removeFile (baselinesDir anchor / "renamed_bad.json")
+    -- Dangling symlink at `<name>.json` and symlinked `.melpomene/` directory are BOTH refused!
+    let dangPath := baselinesDir anchor / "dang_sym.json"
+    let _ ← execTimed #["ln", "-s", "--", "/tmp/no_such_mel_target_9999", dangPath.toString] "" 5000
+    let dangPreFail := !(← checkSaveBaselinePrecondition anchor "dang_sym" true).isOk
+    let dangSaveFail := !(← saveBaseline anchor { snapSingle with name := "dang_sym" } true).isOk
+    let dangLoadFail := !(← loadBaseline anchor "dang_sym").isOk
+    let dangDelFail := !(← deleteBaseline anchor "dang_sym").isOk
+    IO.FS.removeFile dangPath
+    let symAnchor := (← IO.FS.realPath tmpDir) / "sym_store_anchor"
+    let symTarget := (← IO.FS.realPath tmpDir) / "sym_store_ext"
+    IO.FS.createDirAll symAnchor
+    IO.FS.createDirAll symTarget
+    let _ ← execTimed #["ln", "-s", "--", symTarget.toString, (symAnchor / ".melpomene").toString] "" 5000
+    let symDirSaveFail := !(← saveBaseline symAnchor.toString snapSingle true).isOk
+    let symDirListFail := !(← listBaselines symAnchor.toString).isOk
+    -- appendSuiteArgs ignores `--` appearing BEFORE `{py_suite}` (e.g. `env -- python3 {py_suite} bench.py`)
+    let preSepArgv := appendSuiteArgs #["env", "--", "python3", "{py_suite}", "bench.py"] #["--scale", "3"]
+    let postSepArgv := appendSuiteArgs #["python3", "{py_suite}", "bench.py", "--", "--a", "1"] #["--b", "2"]
+    check "Store CRUD, skipped reason round-trip, symlink/dangling-symlink guards, strict JSON validation, sorting, suite/single diffBaselines, appendSuiteArgs pre/post-sep, and delete work cleanly" (
+      emptyList.toOption == some #[] && s1.isOk && !sDup.isOk && sOv.isOk && s2.isOk && s3.isOk &&
+      loadedA.toOption == some snapA &&
+      (match listed with | .ok arr => arr.map SavedBaseline.name == #["0001_base", "0002_fast", "0003_single"] | _ => false) &&
+      diffOk && diffFiltOk && diffMixedFail && diffSingleFiltFail && delOk.isOk && !delMissing.isOk &&
+      dupIdBad && zeroItBad && negWallBad && badBool && renamedFail &&
+      dangPreFail && dangSaveFail && dangLoadFail && dangDelFail && symDirSaveFail && symDirListFail &&
+      preSepArgv == #["env", "--", "python3", "{py_suite}", "bench.py", "--", "--scale", "3"] &&
+      postSepArgv == #["python3", "{py_suite}", "bench.py", "--", "--a", "1", "--b", "2"])
+
+    -- 2. CLI integration: --base-runtime/--cand-runtime (wrapped {runtime} + verify, compare + probe +
+    --    --smoke with PYTHONHASHSEED-sensitive set ordering + --save single-round iters),
+    --    -- <script_args> forwarding (b.args & sys.argv), and `mel history`!
+    if let some pyBin ← findInPath "python3" then
+      let projDir := (← IO.FS.realPath tmpDir) / "s3_proj"
+      IO.FS.createDirAll projDir
+      let _ ← execTimed #["git", "init", "-q"] projDir.toString 10000
+      let _ ← execTimed #["git", "config", "user.email", "t@example.com"] projDir.toString 5000
+      let _ ← execTimed #["git", "config", "user.name", "Test"] projDir.toString 5000
+      let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] projDir.toString 5000
+      let benchScript := (projDir / "bench_s3.py").toString
+      IO.FS.writeFile ⟨benchScript⟩ (
+        "import os, sys\n" ++
+        "def _parse_scale(args):\n" ++
+        "    if '--scale' in args:\n" ++
+        "        return int(args[args.index('--scale') + 1])\n" ++
+        "    return 1\n" ++
+        "def bench_s3(b):\n" ++
+        "    assert b.args == sys.argv[1:], f'args mismatch: {b.args!r} != {sys.argv[1:]!r}'\n" ++
+        "    sc = _parse_scale(b.args)\n" ++
+        "    tag = os.environ.get('MEL_RT_TAG', 'ok')\n" ++
+        "    # Hash-seed sensitive set iteration (enabled via --check-hash) verifies shared PYTHONHASHSEED in --smoke!\n" ++
+        "    h_ord = (':' + ','.join(list({'alpha', 'beta', 'gamma', 'delta'}))) if '--check-hash' in b.args else ''\n" ++
+        "    b.case('alpha', lambda: sum(range(100 * sc)), expect=sum(range(100 * sc)), parity=f'{tag}:{sc}{h_ord}', iters=5, warmup=1)\n" ++
+        "    b.case('beta', lambda: sc * 7, expect=sc * 7, iters=5, warmup=1)\n")
+      let wrapA := (projDir / "rt_a.sh").toString
+      let wrapB := (projDir / "rt_b.sh").toString
+      let wrapDiv := (projDir / "rt_div.sh").toString
+      IO.FS.writeFile ⟨wrapA⟩ s!"#!/bin/sh\nexec '{pyBin}' \"$@\"\n"
+      IO.FS.writeFile ⟨wrapB⟩ s!"#!/bin/sh\nexec '{pyBin}' \"$@\"\n"
+      IO.FS.writeFile ⟨wrapDiv⟩ s!"#!/bin/sh\nMEL_RT_TAG=div exec '{pyBin}' \"$@\"\n"
+      let _ ← execTimed #["/bin/chmod", "+x", wrapA, wrapB, wrapDiv] "" 5000
+      let cfgPath := (projDir / "melpomene.toml").toString
+      IO.FS.writeFile ⟨cfgPath⟩ (
+        "build_cmd = false\n" ++
+        "[runtimes]\n" ++
+        s!"rt_a = \"{wrapA}\"\n" ++
+        s!"rt_b = \"{wrapB}\"\n" ++
+        s!"rt_div = \"{wrapDiv}\"\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"s3\"\n" ++
+        "command = \"/usr/bin/env MEL_WRAP=1 {runtime} {py_suite} {repo_root}/bench_s3.py\"\n" ++
+        "suite = true\n" ++
+        "runtimes = [\"rt_a\", \"rt_b\"]\n" ++
+        "[[verify]]\n" ++
+        "name = \"v_rt\"\n" ++
+        "command = \"{runtime} -c 'import sys; sys.exit(0)'\"\n")
+      -- Note: NO git commit yet (unborn HEAD!) — proves `--base-runtime`/`--cand-runtime` requires zero git commits or worktrees!
+      -- Diagnose --smoke + custom `-- --scale 4`
+      let rcDiagSmoke ← Melpomene.Cli.runCli [
+        "diagnose", "--config", cfgPath, "--runtime", "rt_a", "--smoke", "--json", "--", "--scale", "4"
+      ]
+      -- Diagnose --save + collision guard + --overwrite
+      let rcDiagSave ← Melpomene.Cli.runCli [
+        "diagnose", "--config", cfgPath, "--runtime", "rt_a", "--reps", "1", "--profiler", "none",
+        "--save", "0001_diag", "--json", "--", "--scale", "2"
+      ]
+      let rcDiagSaveDup ← Melpomene.Cli.runCli [
+        "diagnose", "--config", cfgPath, "--runtime", "rt_a", "--reps", "1", "--profiler", "none",
+        "--save", "0001_diag", "--json"
+      ]
+      let rcDiagSaveOv ← Melpomene.Cli.runCli [
+        "diagnose", "--config", cfgPath, "--runtime", "rt_a", "--reps", "1", "--profiler", "none",
+        "--save", "0001_diag", "--overwrite", "--json", "--", "--scale", "2"
+      ]
+      -- Runtime-vs-runtime compare (--base-runtime/--cand-runtime) with wrapped {runtime}, verify gate, --smoke, parity mismatch, full compare + --save, and probe!
+      let rcRtSmokeOk ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b",
+        "--smoke", "--json", "--", "--scale", "3", "--check-hash"
+      ]
+      let rcRtSmokeDiv ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_div",
+        "--smoke", "--json", "--", "--scale", "3", "--check-hash"
+      ]
+      let rcRtCompareSave ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b",
+        "--blocks", "4", "--min-win-blocks", "4", "--save", "0002_cmp", "--json", "--", "--scale", "2"
+      ]
+      let rcRtProbe ← Melpomene.Cli.runCli [
+        "probe", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b",
+        "--reps", "1", "--profiler", "none", "--json", "--", "--scale", "2"
+      ]
+      -- Verify compare --save recorded single-round iters=5 (NOT wave-inflated iters=15)!
+      let savedCmpItersOk := match ← loadBaseline projDir.toString "0002_cmp" with
+        | .ok sb => sb.cases.size == 2 && sb.cases.all (·.iters == 5)
+        | .error _ => false
+      -- `mel history` list / show / diff / delete end-to-end + missing explicit --config error
+      let rcHistList ← Melpomene.Cli.runCli ["history", "--config", cfgPath, "--json"]
+      let rcHistBadCfg ← Melpomene.Cli.runCli ["history", "--config", s!"{projDir}/no_such.toml"]
+      let rcHistShow ← Melpomene.Cli.runCli ["history", "show", "--config", cfgPath, "0001_diag", "--json"]
+      let rcHistDiff ← Melpomene.Cli.runCli ["history", "diff", "--config", cfgPath, "0001_diag", "0002_cmp", "-v", "--json"]
+      let rcHistDel ← Melpomene.Cli.runCli ["history", "delete", "--config", cfgPath, "0001_diag", "--json"]
+      let cmpSavedExists ← (projDir / ".melpomene" / "baselines" / "0002_cmp.json").pathExists
+      let diagDeleted := !(← (projDir / ".melpomene" / "baselines" / "0001_diag.json").pathExists)
+      -- Validation / error paths: partial runtime pair, conflict with --base/--runtime, `--` on doctor or non-{py_suite}
+      let rcOneRt ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--base-runtime", "rt_a"]
+      let rcRtConflict ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b", "--base", "HEAD"
+      ]
+      let rcBadPassDoc ← Melpomene.Cli.runCli ["doctor", "--", "--scale", "2"]
+      let rcBadPassPlain ← Melpomene.Cli.runCli ["diagnose", "--cmd", "/bin/echo hi", "--", "--scale", "2"]
+      let rcBadSmokeNonSuite ← Melpomene.Cli.runCli ["diagnose", "--cmd", "/bin/echo hi", "--smoke"]
+      check "CLI Section 3: --base-runtime/--cand-runtime (unborn HEAD / zero worktrees, wrapped {runtime} + verify, compare, probe, PYTHONHASHSEED smoke, single-round --save), -- <script_args>, --smoke parity (exit 0/5), --save/--overwrite, mel history (list/show/diff/delete + missing config), and fail-closed flag validation" (
+        rcDiagSmoke == 0 && rcDiagSave == 0 && rcDiagSaveDup == 1 && rcDiagSaveOv == 0 &&
+        rcRtSmokeOk == 0 && rcRtSmokeDiv == 5 && rcRtCompareSave == 0 && rcRtProbe == 0 &&
+        savedCmpItersOk && rcHistList == 0 && rcHistBadCfg == 1 &&
+        rcHistShow == 0 && rcHistDiff == 0 && rcHistDel == 0 &&
+        cmpSavedExists && diagDeleted &&
+        rcOneRt == 1 && rcRtConflict == 1 && rcBadPassDoc == 1 && rcBadPassPlain == 1 && rcBadSmokeNonSuite == 1)
+
 def main : IO Unit := do
   testExec
   testConfig
@@ -2718,5 +2929,6 @@ def main : IO Unit := do
   testScaling
   testGit
   testSuite
+  testStoreAndWorkflow
   testCli
   IO.println "\nALL TESTS PASSED!"

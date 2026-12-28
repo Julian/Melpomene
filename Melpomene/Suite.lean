@@ -225,7 +225,8 @@ def writeCalibrationFile (path : String) (baseActive : Array SuiteCaseSample) : 
     and user env overrides so Melpomene retains authoritative control. -/
 def scrubSuiteEnvKeys : Array String :=
   #["MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER",
-    "MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST"]
+    "MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT",
+    "MEL_SUITE_LIST", "MEL_SUITE_SMOKE"]
 
 /-- Strip Melpomene-managed suite keys from a user/config env array so `[env]` entries cannot
     override `unsetEnv` or Melpomene-injected suite paths. -/
@@ -234,8 +235,8 @@ def stripSuiteEnv (env : Array (String × String)) : Array (String × String) :=
 
 /-- Build `(env, unsetEnv)` for a suite execution (or suite live-profile capture), stripping any
     user-supplied `MEL_SUITE_*` entries and explicitly unsetting `MEL_SUITE_CALIBRATION`,
-    `MEL_SUITE_FILTER` (when `none`), and worker/list-mode keys so one-shot / profiler runs never
-    accidentally enter worker RPC or list-only mode. -/
+    `MEL_SUITE_FILTER` (when `none`), and worker/list/smoke keys so one-shot / profiler runs never
+    accidentally enter worker RPC, list-only, or smoke mode. -/
 def buildSuiteRunEnv (baseEnv : Array (String × String)) (outPath : String)
     (calPath? filter? : Option String) : Array (String × String) × Array String :=
   let clean := stripSuiteEnv baseEnv
@@ -243,10 +244,22 @@ def buildSuiteRunEnv (baseEnv : Array (String × String)) (outPath : String)
     (match calPath? with | some cp => #[("MEL_SUITE_CALIBRATION", cp)] | none => #[]) ++
     (match filter? with | some f => #[("MEL_SUITE_FILTER", f)] | none => #[])
   let unsetEnv :=
-    #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST"] ++
+    #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE"] ++
     (if calPath?.isNone then #["MEL_SUITE_CALIBRATION"] else #[]) ++
     (if filter?.isNone then #["MEL_SUITE_FILTER"] else #[])
   (env, unsetEnv)
+
+/-- Append CLI passthrough arguments after `--` in a `{py_suite}` argv (checking for an existing
+    `--` separator ONLY strictly after the `{py_suite}` token so pre-suite wrappers like
+    `env -- python3 {py_suite} bench.py` are handled properly). -/
+def appendSuiteArgs (argv extraArgs : Array String) : Array String :=
+  if extraArgs.isEmpty then argv
+  else
+    let hasPostSuiteSep := match argv.findIdx? (·.contains "{py_suite}") with
+      | some idx => (argv.extract (idx + 1) argv.size).contains "--"
+      | none     => argv.contains "--"
+    if hasPostSuiteSep then argv ++ extraArgs
+    else argv ++ #["--"] ++ extraArgs
 
 /-- Bundled zero-dependency stdlib Python suite driver expanded for `{py_suite}`.
     Supports both one-shot (`MEL_SUITE_OUT`) and per-case hot-interleaved JSONL worker mode
@@ -364,13 +377,15 @@ def melPySuiteScript : String :=
   "    exec(compile(src, __file__, 'exec'), ns)\n" ++
   "    return ns['_run']\n" ++
   "class SuiteContext:\n" ++
-  "    def __init__(self, filter_str, cal_map, explicit_target_ns, max_warm_ns, register_only=False, list_only=False):\n" ++
+  "    def __init__(self, filter_str, cal_map, explicit_target_ns, max_warm_ns, register_only=False, list_only=False, smoke_only=False, extra_args=None):\n" ++
   "        self._pos, self._neg = _parse_filter(filter_str)\n" ++
   "        self._cal = cal_map\n" ++
   "        self._explicit_target_ns = explicit_target_ns\n" ++
   "        self._max_warm_ns = max_warm_ns\n" ++
   "        self._register_only = register_only\n" ++
   "        self._list_only = list_only\n" ++
+  "        self._smoke_only = smoke_only\n" ++
+  "        self.args = list(extra_args) if extra_args else []\n" ++
   "        self._is_jit = (sys.implementation.name in ('pypy', 'graalpy', 'jython') or os.environ.get('MEL_SUITE_JIT', '') == '1')\n" ++
   "        self._default_group = 'default'\n" ++
   "        self.results = []\n" ++
@@ -602,6 +617,11 @@ def melPySuiteScript : String :=
   "        if self._list_only:\n" ++
   "            self._specs.append(('case', (full_id, grp, None, _UNSET, _UNSET, iters, warmup, extra_info)))\n" ++
   "            return None\n" ++
+  "        if self._smoke_only:\n" ++
+  "            run = _make_case_runner(fn, args, kwargs)\n" ++
+  "            entry, res = self._time_case(full_id, grp, run, expect, parity, extra_info, 1)\n" ++
+  "            self.results.append(entry)\n" ++
+  "            return res\n" ++
   "        snap_fn = _snapshot_closure(fn) if self._register_only else fn\n" ++
   "        run = _make_case_runner(snap_fn, args, kwargs)\n" ++
   "        if self._register_only:\n" ++
@@ -829,7 +849,7 @@ def melPySuiteScript : String :=
   "    sys.stdout.flush()\n" ++
   "    cap_f.seek(0)\n" ++
   "    cap_f.truncate(0)\n" ++
-  "def _run_worker(files, filter_str, explicit_target_ns, max_warm_ns, insert_idx):\n" ++
+  "def _run_worker(files, filter_str, explicit_target_ns, max_warm_ns, insert_idx, extra_args=None):\n" ++
   "    rpc_in = os.fdopen(os.dup(0), 'r', encoding='utf-8')\n" ++
   "    rpc_out = os.fdopen(os.dup(1), 'w', encoding='utf-8', buffering=1)\n" ++
   "    devnull_fd = os.open(os.devnull, os.O_RDONLY)\n" ++
@@ -839,12 +859,17 @@ def melPySuiteScript : String :=
   "    cap_f = tempfile.TemporaryFile()\n" ++
   "    os.dup2(cap_f.fileno(), 1)\n" ++
   "    list_only = os.environ.get('MEL_SUITE_LIST', '') == '1'\n" ++
+  "    smoke_only = os.environ.get('MEL_SUITE_SMOKE', '') == '1'\n" ++
   "    def _send(obj):\n" ++
   "        rpc_out.write(json.dumps(obj, allow_nan=False) + '\\n')\n" ++
   "        rpc_out.flush()\n" ++
   "    try:\n" ++
-  "        ctx = SuiteContext(filter_str, {}, explicit_target_ns, max_warm_ns, register_only=True, list_only=list_only)\n" ++
+  "        ctx = SuiteContext(filter_str, {}, explicit_target_ns, max_warm_ns, register_only=not smoke_only, list_only=list_only, smoke_only=smoke_only, extra_args=extra_args)\n" ++
   "        _load_and_run_modules(files, ctx, insert_idx)\n" ++
+  "        if smoke_only:\n" ++
+  "            shash, slen, sprev = _read_cap(cap_f)\n" ++
+  "            _send({'ok': True, 'pid': os.getpid(), 'cases': ctx.results, 'stdout_sha256': shash, 'stdout_len': slen, 'stdout_preview': sprev})\n" ++
+  "            return\n" ++
   "        if not list_only:\n" ++
   "            gc.collect()\n" ++
   "            if hasattr(gc, 'freeze'):\n" ++
@@ -922,11 +947,22 @@ def melPySuiteScript : String :=
   "    except (ValueError, OverflowError):\n" ++
   "        warm_ms = 1200.0\n" ++
   "    max_warm_ns = max(50_000_000, min(10_000_000_000, int(warm_ms * 1_000_000)))\n" ++
-  "    files = _discover_files(sys.argv[1:])\n" ++
+  "    raw_argv = sys.argv[1:]\n" ++
+  "    if '--' in raw_argv:\n" ++
+  "        sep_idx = raw_argv.index('--')\n" ++
+  "        path_args = raw_argv[:sep_idx]\n" ++
+  "        extra_args = raw_argv[sep_idx + 1:]\n" ++
+  "    else:\n" ++
+  "        path_args = raw_argv\n" ++
+  "        extra_args = []\n" ++
+  "    if not path_args:\n" ++
+  "        raise SystemExit('usage: mel_py_suite.py <bench_file_or_dir>... [-- <script_args>...]')\n" ++
+  "    sys.argv = [sys.argv[0], *extra_args]\n" ++
+  "    files = _discover_files(path_args)\n" ++
   "    if not files:\n" ++
   "        raise SystemExit('no bench_*.py files found')\n" ++
   "    if os.environ.get('MEL_SUITE_WORKER', '') == '1':\n" ++
-  "        _run_worker(files, filter_str, explicit_target_ns, max_warm_ns, insert_idx)\n" ++
+  "        _run_worker(files, filter_str, explicit_target_ns, max_warm_ns, insert_idx, extra_args=extra_args)\n" ++
   "        return\n" ++
   "    cal_path = os.environ.get('MEL_SUITE_CALIBRATION', '')\n" ++
   "    cal_map = {}\n" ++
@@ -939,7 +975,7 @@ def melPySuiteScript : String :=
   "    # When MEL_TIMING_FD is set (live profiling), load all fixtures and warm all cases\n" ++
   "    # first so ONLY timed loops execute inside a single contiguous [READY, DONE] window.\n" ++
   "    use_contiguous = bool(os.environ.get('MEL_TIMING_FD', ''))\n" ++
-  "    ctx = SuiteContext(filter_str, cal_map, explicit_target_ns, max_warm_ns, register_only=use_contiguous)\n" ++
+  "    ctx = SuiteContext(filter_str, cal_map, explicit_target_ns, max_warm_ns, register_only=use_contiguous, extra_args=extra_args)\n" ++
   "    try:\n" ++
   "        _load_and_run_modules(files, ctx, insert_idx)\n" ++
   "        if use_contiguous:\n" ++
@@ -1159,7 +1195,7 @@ private def parseInitCases (doc : Json) (allowEmpty : Bool := false) :
 
 private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : Option String)
     (baseEnv : Array (String × String)) (tag : String) (timeoutMs : Nat) (isJit : Bool := false)
-    (listOnly : Bool := false) :
+    (listOnly : Bool := false) (smokeOnly : Bool := false) :
     IO (Except String PendingSuiteWorker) := do
   if argv.isEmpty || argv[0]!.isEmpty then
     return .error s!"{tag}: empty worker command"
@@ -1170,6 +1206,8 @@ private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : O
   else unsetEnv := unsetEnv.push "MEL_SUITE_JIT"
   if listOnly then setEnv := setEnv.push ("MEL_SUITE_LIST", "1")
   else unsetEnv := unsetEnv.push "MEL_SUITE_LIST"
+  if smokeOnly then setEnv := setEnv.push ("MEL_SUITE_SMOKE", "1")
+  else unsetEnv := unsetEnv.push "MEL_SUITE_SMOKE"
   match filter? with
   | some f => setEnv := setEnv.push ("MEL_SUITE_FILTER", f)
   | none   => unsetEnv := unsetEnv.push "MEL_SUITE_FILTER"
@@ -1360,14 +1398,15 @@ private def alignWorkerInitCases (bCases cCases : Array SuiteWorkerCaseMeta)
 def calibratePairedSuiteWave
     (argvB : Array String) (cwdB : String) (envB0 : Array (String × String)) (baseTag : String)
     (argvC : Array String) (cwdC : String) (envC0 : Array (String × String)) (candTag : String)
-    (filter? : Option String) (timeoutMs : Nat) (isJit : Bool := false)
-    (onCaseProgress : Nat → Nat → IO Unit := fun _ _ => pure ()) :
+    (filter? : Option String) (timeoutMs : Nat) (isJitB : Bool := false)
+    (onCaseProgress : Nat → Nat → IO Unit := fun _ _ => pure ())
+    (isJitC : Bool := isJitB) :
     IO (Except String (Except String SuiteWaveCal)) := do
   let (envB, envC) ← withPairedHashSeed envB0 envC0
-  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB baseTag timeoutMs isJit with
+  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB baseTag timeoutMs isJitB with
     | .ok p    => pure p
     | .error e => return .error e
-  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC candTag timeoutMs isJit with
+  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC candTag timeoutMs isJitC with
     | .ok p    => pure p
     | .error e => pB.abort; return .error e
   let wB ← match ← finishPendingWorker pB with
@@ -1434,17 +1473,18 @@ def calibratePairedSuiteWave
 def runPairedSuiteWave
     (argvB : Array String) (cwdB : String) (envB0 : Array (String × String)) (baseTag : String)
     (argvC : Array String) (cwdC : String) (envC0 : Array (String × String)) (candTag : String)
-    (filter? : Option String) (timeoutMs : Nat) (isJit : Bool := false)
+    (filter? : Option String) (timeoutMs : Nat) (isJitB : Bool := false)
     (prevCal? : Option SuiteWaveCal := none)
     (overrideRounds? : Option Nat := none)
-    (onCaseProgress : Nat → Nat → IO Unit := fun _ _ => pure ()) :
+    (onCaseProgress : Nat → Nat → IO Unit := fun _ _ => pure ())
+    (isJitC : Bool := isJitB) :
     IO (Except String (Except String SuiteWaveResult)) := do
   let (envB, envC) ← withPairedHashSeed envB0 envC0
   -- Spawn both workers before reading either init line so module imports run in parallel.
-  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB baseTag timeoutMs isJit with
+  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB baseTag timeoutMs isJitB with
     | .ok p    => pure p
     | .error e => return .error e
-  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC candTag timeoutMs isJit with
+  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC candTag timeoutMs isJitC with
     | .ok p    => pure p
     | .error e =>
       pB.abort
@@ -1685,5 +1725,69 @@ def listSuiteWorkerCases (argv : Array String) (cwd : String) (filter? : Option 
   let cases := w.initCases
   w.close
   return .ok cases
+
+structure SuiteSmokeResult where
+  suite      : SuiteRunResult
+  stdoutHash : String
+  stdoutLen  : Nat
+  deriving Repr
+
+/-- Execute every matched `{py_suite}` case once (`iters = 1`, checking `expect`, recording
+    `parity`/`extra_info`, and hashing stdout) with zero warmup or timing loops. -/
+def runSuiteSmokeSingle (argv : Array String) (cwd : String) (filter? : Option String)
+    (env : Array (String × String)) (tag : String := "smoke") (timeoutMs : Nat := 300000) :
+    IO (Except String SuiteSmokeResult) := do
+  let p ← match ← spawnPendingWorker argv cwd filter? env tag timeoutMs false
+      (listOnly := false) (smokeOnly := true) with
+    | .ok x    => pure x
+    | .error e => return .error e
+  let rawLine ← match ← workerReadLine p.handle p.timeoutMs with
+    | .line s => pure s
+    | .timedOut =>
+      let (rc, errTxt) ← workerClose p.handle 0
+      return .error s!"{tag} smoke worker timed out after {p.timeoutMs} ms {formatCloseTail rc errTxt}"
+    | .lineTooLong =>
+      p.abort
+      return .error s!"{tag} smoke worker output exceeded 4 MiB line cap"
+    | .eof =>
+      let (rc, errTxt) ← workerClose p.handle 500
+      return .error s!"{tag} smoke worker failed {formatCloseTail rc errTxt}"
+  let _ ← workerClose p.handle 500
+  let trimmed := rawLine.trimAscii.toString
+  if trimmed.isEmpty then
+    return .error s!"{tag} smoke worker produced empty output"
+  let doc ← match Json.parse trimmed with
+    | .ok j    => pure j
+    | .error e => return .error s!"{tag} smoke worker returned invalid JSON: {e}"
+  if jsonObjField? doc "ok" != some (Json.bool true) then
+    let errMsg := match jsonObjField? doc "error" with | some (Json.str s) => s | _ => trimmed
+    return .error s!"{tag} smoke check failed: {errMsg}"
+  let sr ← match parseSuiteJson trimmed with
+    | .ok x    => pure x
+    | .error e => return .error s!"{tag} smoke suite error: {e}"
+  let shash := match jsonObjField? doc "stdout_sha256" with | some (Json.str s) => s | _ => ""
+  let slen := (jsonObjField? doc "stdout_len" >>= jsonAsNatStrict?).getD 0
+  return .ok { suite := sr, stdoutHash := shash, stdoutLen := slen }
+
+/-- Run paired `{py_suite}` smoke validation across baseline and candidate (1 iteration per
+    matched case, verifying `expect`, case-set parity, `parity`/`extra_info`, and stdout parity).
+    Returns `.ok (.ok (activeCases, skippedCases))` on match, `.ok (.error reason)` on
+    `PARITY_MISMATCH`, or `.error msg` on runtime/exec failure. -/
+def runSuiteSmokePaired (argvB : Array String) (cwdB : String) (envB0 : Array (String × String))
+    (tagB : String) (argvC : Array String) (cwdC : String) (envC0 : Array (String × String))
+    (tagC : String) (filter? : Option String) (timeoutMs : Nat := 300000) :
+    IO (Except String (Except String (Array SuiteCaseSample × Array SuiteCaseSample))) := do
+  let (envB, envC) ← withPairedHashSeed envB0 envC0
+  let smB ← match ← runSuiteSmokeSingle argvB cwdB filter? envB tagB timeoutMs with
+    | .ok x    => pure x
+    | .error e => return .error e
+  let smC ← match ← runSuiteSmokeSingle argvC cwdC filter? envC tagC timeoutMs with
+    | .ok x    => pure x
+    | .error e => return .error e
+  if smB.stdoutHash != smC.stdoutHash || smB.stdoutLen != smC.stdoutLen then
+    return .ok (.error s!"smoke stdout mismatch ({smB.stdoutLen} B vs {smC.stdoutLen} B)")
+  match checkSuitePairParity smB.suite smC.suite none with
+  | .error rsn          => return .ok (.error rsn)
+  | .ok (bAct, _, sk)   => return .ok (.ok (bAct, sk))
 
 end Melpomene.Suite

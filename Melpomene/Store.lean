@@ -1,0 +1,622 @@
+import Lean.Data.Json
+import Std.Time
+import Melpomene.Exec
+import Melpomene.Stats
+import Melpomene.Suite
+import Melpomene.Format
+
+namespace Melpomene.Store
+
+open Lean (Json ToJson toJson)
+open Melpomene.Exec
+open Melpomene.Stats
+open Melpomene.Suite
+open Melpomene.Format
+
+def baselineSchemaVersion : Nat := 1
+
+structure SavedCaseStat where
+  id                : String
+  group             : String
+  iters             : Nat
+  perIterNs         : Nat
+  medianPerIterNs?  : Option Nat := none
+  minPerIterNs?     : Option Nat := none
+  iqrPerIterNs?     : Option Nat := none
+  deriving Repr, BEq
+
+structure SavedBaseline where
+  schemaVersion  : Nat := baselineSchemaVersion
+  name           : String
+  createdEpochS  : Int
+  gitSha?        : Option String := none
+  gitDirty?      : Option Bool := none
+  os             : String := ""
+  arch           : String := ""
+  benchmarkId?   : Option String := none
+  runtime?       : Option String := none
+  suiteMode      : Bool := false
+  wallNs         : Nat := 0
+  medianWallNs?  : Option Nat := none
+  minWallNs?     : Option Nat := none
+  iqrWallNs?     : Option Nat := none
+  peakMemBytes   : Nat := 0
+  pCoreShareBps? : Option Nat := none
+  ipcX100?       : Option Nat := none
+  cases          : Array SavedCaseStat := #[]
+  skippedCases   : Array (String × String × String) := #[]
+  deriving Repr, BEq
+
+structure BaselineCaseDiff where
+  id         : String
+  group      : String
+  baseNs     : Nat
+  candNs     : Nat
+  factor     : Float
+  speedupBps : Int
+  deriving Repr
+
+structure BaselineDiffReport where
+  baseSnap         : SavedBaseline
+  candSnap         : SavedBaseline
+  suiteMode        : Bool
+  baseWallNs       : Nat
+  candWallNs       : Nat
+  wallFactor       : Float
+  wallSpeedupBps   : Int
+  memDeltaBps      : Int
+  geoCount         : Nat := 0
+  overallGeoFactor : Option Float := none
+  minFactor        : Option Float := none
+  maxFactor        : Option Float := none
+  groups           : Array SuiteGroupSummary := #[]
+  cases            : Array BaselineCaseDiff := #[]
+  onlyInBase       : Array String := #[]
+  onlyInCand       : Array String := #[]
+  warnings         : Array String := #[]
+
+/-- Validate a saved baseline name: non-empty, ≤ 128 chars, starts with ASCII alphanumeric,
+    contains only `[A-Za-z0-9._-]`, and never contains `..` (preventing path traversal). -/
+def validateBaselineName (name : String) : Except String Unit := do
+  if name.isEmpty then
+    throw "baseline name must be non-empty"
+  if name.length > 128 then
+    throw s!"baseline name '{name}' exceeds 128 characters"
+  let cs := name.toList
+  let first := cs.head!
+  if !(first.isAlphanum && first.toNat < 128) then
+    throw s!"invalid baseline name '{name}': must start with an ASCII letter or digit"
+  let validChar (c : Char) : Bool :=
+    c.toNat < 128 && (c.isAlphanum || c == '_' || c == '-' || c == '.')
+  if !cs.all validChar then
+    throw s!"invalid baseline name '{name}': only ASCII letters, digits, '.', '_', and '-' are allowed"
+  if name.contains ".." then
+    throw s!"invalid baseline name '{name}': '..' is not allowed"
+
+def baselinesDir (anchor : String) : System.FilePath :=
+  let base := if anchor.isEmpty then System.FilePath.mk "." else System.FilePath.mk anchor
+  base / ".melpomene" / "baselines"
+
+def baselinePath (anchor name : String) : Except String System.FilePath := do
+  validateBaselineName name
+  return baselinesDir anchor / s!"{name}.json"
+
+def currentEpochSeconds : IO Int := do
+  let ts ← Std.Time.Timestamp.now
+  return ts.toSecondsSinceUnixEpoch.toInt
+
+/-- Query `uname -s` / `uname -m` once for snapshot environment metadata. -/
+def captureHostMeta : IO (String × String) := do
+  let osR ← execTimed #["uname", "-s"] "" 5000
+  let archR ← execTimed #["uname", "-m"] "" 5000
+  return (osR.stdout.trimAscii.toString, archR.stdout.trimAscii.toString)
+
+/-- Query current git `HEAD` SHA and dirty working-tree flag under `dir` (returns `(none, none)`
+    outside a git repository). -/
+def captureGitSnapshotMeta (dir : String) : IO (Option String × Option Bool) := do
+  let cwd := if dir.isEmpty then "." else dir
+  let shaR ← execTimed #["git", "rev-parse", "HEAD"] cwd 5000
+  if !shaR.succeeded then return (none, none)
+  let sha := shaR.stdout.trimAscii.toString
+  if sha.isEmpty then return (none, none)
+  let stR ← execTimed #["git", "status", "--porcelain", "--untracked-files=no"] cwd 5000
+  let dirty? := if stR.succeeded then some (!stR.stdout.trimAscii.toString.isEmpty) else none
+  return (some sha, dirty?)
+
+private def savedCaseToJson (c : SavedCaseStat) : Json :=
+  let base : List (String × Json) := [
+    ("id", Json.str c.id),
+    ("group", Json.str c.group),
+    ("iters", toJson c.iters),
+    ("per_iter_ns", toJson c.perIterNs)
+  ]
+  let opt : List (String × Json) :=
+    (match c.medianPerIterNs? with | some v => [("median_per_iter_ns", toJson v)] | none => []) ++
+    (match c.minPerIterNs? with | some v => [("min_per_iter_ns", toJson v)] | none => []) ++
+    (match c.iqrPerIterNs? with | some v => [("iqr_per_iter_ns", toJson v)] | none => [])
+  Json.mkObj (base ++ opt)
+
+def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
+  let base : List (String × Json) := [
+    ("schema_version", toJson s.schemaVersion),
+    ("name", Json.str s.name),
+    ("created_epoch_s", toJson s.createdEpochS),
+    ("os", Json.str s.os),
+    ("arch", Json.str s.arch),
+    ("suite_mode", Json.bool s.suiteMode),
+    ("wall_ns", toJson s.wallNs),
+    ("peak_mem_bytes", toJson s.peakMemBytes)
+  ]
+  let opt : List (String × Json) :=
+    (match s.gitSha? with | some v => [("git_sha", Json.str v)] | none => []) ++
+    (match s.gitDirty? with | some v => [("git_dirty", Json.bool v)] | none => []) ++
+    (match s.benchmarkId? with | some v => [("benchmark_id", Json.str v)] | none => []) ++
+    (match s.runtime? with | some v => [("runtime", Json.str v)] | none => []) ++
+    (match s.medianWallNs? with | some v => [("median_wall_ns", toJson v)] | none => []) ++
+    (match s.minWallNs? with | some v => [("min_wall_ns", toJson v)] | none => []) ++
+    (match s.iqrWallNs? with | some v => [("iqr_wall_ns", toJson v)] | none => []) ++
+    (match s.pCoreShareBps? with | some v => [("p_core_share_bps", toJson v)] | none => []) ++
+    (match s.ipcX100? with | some v => [("ipc_x100", toJson v)] | none => []) ++
+    (if s.suiteMode || !s.cases.isEmpty then [("cases", Json.arr (s.cases.map savedCaseToJson))] else []) ++
+    (if !s.skippedCases.isEmpty then
+       [("skipped", Json.arr (s.skippedCases.map fun (sid, grp, rsn) => suiteSkippedToJson sid grp rsn))]
+     else [])
+  Json.mkObj (base ++ opt)
+
+private def jsonField? (j : Json) (k : String) : Option Json :=
+  match j.getObjVal? k with | .ok v => some v | .error _ => none
+
+private def jsonStr? (j : Json) (k : String) : Option String :=
+  match jsonField? j k with | some (Json.str s) => some s | _ => none
+
+private def jsonOptStrStrict (j : Json) (k : String) : Except String (Option String) :=
+  match jsonField? j k with
+  | none | some Json.null => .ok none
+  | some (Json.str s)     => .ok (some s)
+  | some _                => .error s!"baseline JSON field '{k}' must be a string"
+
+private def jsonOptBoolStrict (j : Json) (k : String) : Except String (Option Bool) :=
+  match jsonField? j k with
+  | none | some Json.null => .ok none
+  | some (Json.bool b)    => .ok (some b)
+  | some _                => .error s!"baseline JSON field '{k}' must be a boolean"
+
+private def jsonIntStrict (j : Json) (k : String) : Except String (Option Int) :=
+  match jsonField? j k with
+  | none | some Json.null => .ok none
+  | some (Json.num n)     =>
+    if n.exponent == 0 then .ok (some n.mantissa)
+    else .error s!"baseline JSON field '{k}' must be an integer"
+  | some _                => .error s!"baseline JSON field '{k}' must be an integer"
+
+private def jsonOptNatStrict (j : Json) (k : String) : Except String (Option Nat) := do
+  match ← jsonIntStrict j k with
+  | none   => return none
+  | some i =>
+    if i >= 0 then return some i.toNat
+    else throw s!"baseline JSON field '{k}' must be a non-negative integer"
+
+private def parseSavedCase (j : Json) : Except String SavedCaseStat := do
+  let some id := jsonStr? j "id" | throw "saved case missing string 'id'"
+  if id.trimAscii.toString.isEmpty then throw "saved case 'id' must be non-empty"
+  let group := ((← jsonOptStrStrict j "group").getD (deriveCaseGroup id))
+  let iters := (← jsonOptNatStrict j "iters").getD 1
+  if iters == 0 then throw s!"saved case '{id}' has invalid 'iters' = 0"
+  let some perIterNs := ← jsonOptNatStrict j "per_iter_ns" | throw s!"saved case '{id}' missing integer 'per_iter_ns'"
+  return {
+    id, group, iters, perIterNs,
+    medianPerIterNs? := ← jsonOptNatStrict j "median_per_iter_ns",
+    minPerIterNs? := ← jsonOptNatStrict j "min_per_iter_ns",
+    iqrPerIterNs? := ← jsonOptNatStrict j "iqr_per_iter_ns"
+  }
+
+def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
+  let doc ← Json.parse raw |>.mapError (s!"invalid baseline JSON: " ++ ·)
+  let some ver := ← jsonOptNatStrict doc "schema_version" | throw "baseline JSON missing 'schema_version'"
+  if ver != baselineSchemaVersion then
+    throw s!"unsupported baseline schema_version {ver} (expected {baselineSchemaVersion})"
+  let some name := jsonStr? doc "name" | throw "baseline JSON missing string 'name'"
+  validateBaselineName name
+  let some createdEpochS := ← jsonIntStrict doc "created_epoch_s" | throw "baseline JSON missing integer 'created_epoch_s'"
+  let suiteMode := (← jsonOptBoolStrict doc "suite_mode").getD false
+  let wallNs := (← jsonOptNatStrict doc "wall_ns").getD 0
+  let peakMemBytes := (← jsonOptNatStrict doc "peak_mem_bytes").getD 0
+  let mut cases : Array SavedCaseStat := #[]
+  let mut seenIds : Std.HashMap String Bool := {}
+  if let some cJson := jsonField? doc "cases" then
+    let arr ← match cJson with
+      | Json.arr a => pure a
+      | _          => throw "baseline JSON 'cases' must be an array"
+    for item in arr do
+      let c ← parseSavedCase item
+      if seenIds.contains c.id then
+        throw s!"baseline JSON contains duplicate case id '{c.id}'"
+      seenIds := seenIds.insert c.id true
+      cases := cases.push c
+  let mut skippedCases : Array (String × String × String) := #[]
+  if let some sJson := jsonField? doc "skipped" then
+    let arr ← match sJson with
+      | Json.arr a => pure a
+      | _          => throw "baseline JSON 'skipped' must be an array"
+    for item in arr do
+      let some sid := jsonStr? item "id" | throw "baseline JSON skipped entry missing string 'id'"
+      let grp := (← jsonOptStrStrict item "group").getD (deriveCaseGroup sid)
+      let rsn := ((← jsonOptStrStrict item "reason").orElse fun _ => jsonStr? item "skipped").getD "skipped"
+      skippedCases := skippedCases.push (sid, grp, rsn)
+  return {
+    schemaVersion := ver, name, createdEpochS,
+    gitSha? := ← jsonOptStrStrict doc "git_sha",
+    gitDirty? := ← jsonOptBoolStrict doc "git_dirty",
+    os := (← jsonOptStrStrict doc "os").getD "",
+    arch := (← jsonOptStrStrict doc "arch").getD "",
+    benchmarkId? := ← jsonOptStrStrict doc "benchmark_id",
+    runtime? := ← jsonOptStrStrict doc "runtime",
+    suiteMode, wallNs,
+    medianWallNs? := ← jsonOptNatStrict doc "median_wall_ns",
+    minWallNs? := ← jsonOptNatStrict doc "min_wall_ns",
+    iqrWallNs? := ← jsonOptNatStrict doc "iqr_wall_ns",
+    peakMemBytes,
+    pCoreShareBps? := ← jsonOptNatStrict doc "p_core_share_bps",
+    ipcX100? := ← jsonOptNatStrict doc "ipc_x100",
+    cases, skippedCases
+  }
+
+/-- Inspect file type via `lstat` (never following symlinks, so dangling symlinks are detected). -/
+private def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
+  try return some (← p.symlinkMetadata).type catch _ => return none
+
+/-- Verify `<anchor>/.melpomene` and `<anchor>/.melpomene/baselines` are real directories (never
+    symlinks or regular files), creating them step-by-step when `createIfMissing = true`. -/
+private def ensureStoreDirsSafe (anchor : String) (createIfMissing : Bool) :
+    IO (Except String System.FilePath) := do
+  let base := if anchor.isEmpty then System.FilePath.mk "." else System.FilePath.mk anchor
+  let melDir := base / ".melpomene"
+  let bDir := melDir / "baselines"
+  match ← lstatType? melDir with
+  | none =>
+    if !createIfMissing then return .ok bDir
+    try IO.FS.createDir melDir catch e => return .error s!"failed to create '{melDir}': {e}"
+  | some .dir => pure ()
+  | some _    => return .error s!"refusing to access store: '{melDir}' is not a real directory"
+  match ← lstatType? bDir with
+  | none =>
+    if !createIfMissing then return .ok bDir
+    try IO.FS.createDir bDir catch e => return .error s!"failed to create '{bDir}': {e}"
+  | some .dir => pure ()
+  | some _    => return .error s!"refusing to access store: '{bDir}' is not a real directory"
+  return .ok bDir
+
+/-- Check up front (before running a long benchmark) that `name` is valid, the store directories
+    are not symlinks, and `dst` is not a non-regular entry or an existing baseline unless
+    `overwrite = true`. -/
+def checkSaveBaselinePrecondition (anchor name : String) (overwrite : Bool) : IO (Except String Unit) := do
+  let dst ← match baselinePath anchor name with
+    | .error e => return .error e
+    | .ok p    => pure p
+  if let .error e := ← ensureStoreDirsSafe anchor (createIfMissing := false) then
+    return .error e
+  match ← lstatType? dst with
+  | none => return .ok ()
+  | some .file =>
+    if !overwrite then
+      return .error s!"baseline '{name}' already exists at '{dst}' (pass --overwrite to replace)"
+    return .ok ()
+  | some _ =>
+    return .error s!"refusing to overwrite non-regular baseline target '{dst}'"
+
+/-- Persist a baseline snapshot atomically under `<anchor>/.melpomene/baselines/<name>.json`. -/
+def saveBaseline (anchor : String) (snap : SavedBaseline) (overwrite : Bool := false) :
+    IO (Except String System.FilePath) := do
+  let dst ← match baselinePath anchor snap.name with
+    | .ok p    => pure p
+    | .error e => return .error e
+  let dir ← match ← ensureStoreDirsSafe anchor (createIfMissing := true) with
+    | .ok d    => pure d
+    | .error e => return .error e
+  match ← lstatType? dst with
+  | none => pure ()
+  | some .file =>
+    if !overwrite then
+      return .error s!"baseline '{snap.name}' already exists at '{dst}' (pass --overwrite to replace)"
+  | some _ =>
+    return .error s!"refusing to overwrite non-regular baseline target '{dst}'"
+  let pid ← getPid
+  let mono ← IO.monoNanosNow
+  let r ← IO.rand 0 999999999
+  let tmp := dir / s!".{snap.name}.{pid}.{mono}.{r}.tmp"
+  if (← lstatType? tmp).isSome then
+    return .error s!"refusing to overwrite existing temp baseline file '{tmp}'"
+  try
+    IO.FS.writeFile tmp (snap.toJsonObj.pretty ++ "\n")
+    IO.FS.rename tmp dst
+    return .ok dst
+  catch e =>
+    try IO.FS.removeFile tmp catch _ => pure ()
+    return .error s!"failed to save baseline '{snap.name}': {e}"
+
+def loadBaseline (anchor name : String) : IO (Except String SavedBaseline) := do
+  let p ← match baselinePath anchor name with
+    | .ok x    => pure x
+    | .error e => return .error e
+  if let .error e := ← ensureStoreDirsSafe anchor (createIfMissing := false) then
+    return .error e
+  match ← lstatType? p with
+  | none => return .error s!"saved baseline '{name}' not found (expected '{p}')"
+  | some .file => pure ()
+  | some _ => return .error s!"refusing to read non-regular baseline entry '{p}'"
+  try
+    let raw ← IO.FS.readFile p
+    match parseSavedBaseline raw with
+    | .error e => return .error e
+    | .ok snap =>
+      if snap.name != name then
+        return .error s!"baseline file '{p}' has mismatched internal name '{snap.name}' (expected '{name}')"
+      return .ok snap
+  catch e =>
+    return .error s!"failed to read baseline '{name}': {e}"
+
+def listBaselines (anchor : String) : IO (Except String (Array SavedBaseline)) := do
+  let dir ← match ← ensureStoreDirsSafe anchor (createIfMissing := false) with
+    | .ok d    => pure d
+    | .error e => return .error e
+  if (← lstatType? dir) != some .dir then return .ok #[]
+  try
+    let entries ← dir.readDir
+    let mut out : Array SavedBaseline := #[]
+    for entry in entries do
+      let fn := entry.fileName
+      if fn.startsWith "." || !fn.endsWith ".json" then continue
+      if (← lstatType? entry.path) != some .file then continue
+      let raw ← IO.FS.readFile entry.path
+      match parseSavedBaseline raw with
+      | .ok s    => out := out.push s
+      | .error e => return .error s!"corrupt baseline '{entry.path}': {e}"
+    let sorted := out.qsort fun a b =>
+      if a.createdEpochS != b.createdEpochS then a.createdEpochS < b.createdEpochS
+      else a.name < b.name
+    return .ok sorted
+  catch e =>
+    return .error s!"failed to list baselines in '{dir}': {e}"
+
+def deleteBaseline (anchor name : String) : IO (Except String Unit) := do
+  let p ← match baselinePath anchor name with
+    | .ok x    => pure x
+    | .error e => return .error e
+  if let .error e := ← ensureStoreDirsSafe anchor (createIfMissing := false) then
+    return .error e
+  match ← lstatType? p with
+  | none => return .error s!"saved baseline '{name}' not found"
+  | some .file =>
+    try
+      IO.FS.removeFile p
+      return .ok ()
+    catch e =>
+      return .error s!"failed to delete baseline '{name}': {e}"
+  | some _ =>
+    return .error s!"refusing to delete non-regular baseline entry '{p}'"
+
+private def caseMetricNs (c : SavedCaseStat) (preferMedian : Bool) : Nat :=
+  if preferMedian then c.medianPerIterNs?.getD c.perIterNs else c.perIterNs
+
+def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
+    Except String BaselineDiffReport := do
+  if a.suiteMode != b.suiteMode then
+    throw s!"cannot diff suite snapshot '{a.name}' against non-suite snapshot '{b.name}'"
+  let mut warnings : Array String := #[]
+  if !a.os.isEmpty && !b.os.isEmpty && (a.os != b.os || a.arch != b.arch) then
+    warnings := warnings.push s!"host differs ({a.os}/{a.arch} vs {b.os}/{b.arch})"
+  if a.runtime? != b.runtime? then
+    warnings := warnings.push s!"runtime differs ({a.runtime?.getD "unspecified"} vs {b.runtime?.getD "unspecified"})"
+  if a.benchmarkId? != b.benchmarkId? then
+    warnings := warnings.push s!"benchmark id differs ({a.benchmarkId?.getD "unspecified"} vs {b.benchmarkId?.getD "unspecified"})"
+  if a.gitDirty? == some true then
+    warnings := warnings.push s!"baseline '{a.name}' was captured from a dirty working tree"
+  if b.gitDirty? == some true then
+    warnings := warnings.push s!"candidate '{b.name}' was captured from a dirty working tree"
+  let memDeltaBps : Int :=
+    if a.peakMemBytes == 0 then 0
+    else (((mkRat b.peakMemBytes a.peakMemBytes) - 1) * 10000).floor
+  let baseWall := a.medianWallNs?.getD a.wallNs
+  let candWall := b.medianWallNs?.getD b.wallNs
+  let wallFactor := if baseWall > 0 && candWall > 0 then Float.ofNat baseWall / Float.ofNat candWall else 0.0
+  let wallSpeedupBps := if baseWall > 0 && candWall > 0 then factorToSpeedupBps wallFactor else 0
+  if !a.suiteMode then
+    if filter?.isSome then
+      throw "--filter requires suite snapshots"
+    return {
+      baseSnap := a, candSnap := b, suiteMode := false,
+      baseWallNs := baseWall, candWallNs := candWall,
+      wallFactor, wallSpeedupBps, memDeltaBps, warnings
+    }
+  let keep (cid : String) : Bool := match filter? with
+    | none     => true
+    | some pat => matchesFilter pat cid
+  let aCases := a.cases.filter (fun c => keep c.id)
+  let bCases := b.cases.filter (fun c => keep c.id)
+  let mut bMap : Std.HashMap String SavedCaseStat := {}
+  for c in bCases do bMap := bMap.insert c.id c
+  let mut aSeen : Std.HashMap String Bool := {}
+  let mut diffs : Array BaselineCaseDiff := #[]
+  let mut onlyInBase : Array String := #[]
+  let mut gmPairs : Array (Nat × Nat) := #[]
+  let mut grpItems : Array (String × Nat × Nat) := #[]
+  let mut minFac? : Option Float := none
+  let mut maxFac? : Option Float := none
+  for ca in aCases do
+    if aSeen.contains ca.id then continue
+    aSeen := aSeen.insert ca.id true
+    match bMap.get? ca.id with
+    | none => onlyInBase := onlyInBase.push ca.id
+    | some cb =>
+      let useMed := ca.medianPerIterNs?.isSome && cb.medianPerIterNs?.isSome
+      let bNs := caseMetricNs ca useMed
+      let cNs := caseMetricNs cb useMed
+      let fac := if bNs > 0 && cNs > 0 then Float.ofNat bNs / Float.ofNat cNs else 0.0
+      let spd := if bNs > 0 && cNs > 0 then factorToSpeedupBps fac else 0
+      if bNs > 0 && cNs > 0 then
+        gmPairs := gmPairs.push (bNs, cNs)
+        grpItems := grpItems.push (ca.group, bNs, cNs)
+        minFac? := some (match minFac? with | some cur => min cur fac | none => fac)
+        maxFac? := some (match maxFac? with | some cur => max cur fac | none => fac)
+      diffs := diffs.push { id := ca.id, group := ca.group, baseNs := bNs, candNs := cNs, factor := fac, speedupBps := spd }
+  let mut onlyInCand : Array String := #[]
+  let mut cSeen : Std.HashMap String Bool := {}
+  for cb in bCases do
+    if !aSeen.contains cb.id && !cSeen.contains cb.id then
+      cSeen := cSeen.insert cb.id true
+      onlyInCand := onlyInCand.push cb.id
+  if diffs.isEmpty then
+    throw s!"no matching suite cases in common between '{a.name}' and '{b.name}'"
+  return {
+    baseSnap := a, candSnap := b, suiteMode := true,
+    baseWallNs := baseWall, candWallNs := candWall,
+    wallFactor, wallSpeedupBps, memDeltaBps,
+    geoCount := gmPairs.size,
+    overallGeoFactor := geoMeanFactor gmPairs.toList,
+    minFactor := minFac?, maxFactor := maxFac?,
+    groups := computeGroupRollups grpItems,
+    cases := diffs, onlyInBase, onlyInCand, warnings
+  }
+
+private def shortShaStr (sha? : Option String) (dirty? : Option Bool) : String :=
+  match sha? with
+  | none => "-"
+  | some s =>
+    let sh := (s.take 8).toString
+    if dirty? == some true then s!"{sh}*" else sh
+
+def printBaselineList (snaps : Array SavedBaseline) (jsonMode : Bool) : IO Unit := do
+  if jsonMode then
+    let arr := snaps.map SavedBaseline.toJsonObj
+    IO.println <| (Json.mkObj [("command", Json.str "history"), ("action", Json.str "list"),
+                               ("baselines", Json.arr arr)]).pretty
+    return
+  if snaps.isEmpty then
+    IO.println "No saved baselines found (save one with `mel diagnose --save <name>` or `mel compare --save <name>`)."
+    return
+  let nameW := min 36 (max 8 (snaps.foldl (fun m s => max m s.name.length) 0))
+  let rtW := min 16 (max 7 (snaps.foldl (fun m s => max m (s.runtime?.getD "-").length) 0))
+  IO.println s!"Saved Baselines ({snaps.size}):"
+  IO.println s!"  {padRight "Name" nameW}  {padRight "Git" 10}  {padRight "Runtime" rtW}  {padLeft "Cases" 6}  {padLeft "Wall" 10}  {padLeft "Peak RSS" 10}"
+  for s in snaps do
+    let shaS := shortShaStr s.gitSha? s.gitDirty?
+    let rtS := s.runtime?.getD "-"
+    let cS := if s.suiteMode then toString s.cases.size else "1"
+    let wS := if s.wallNs > 0 then fmtDurationNs s.wallNs else "-"
+    let rssS := if s.peakMemBytes > 0 then s!"{s.peakMemBytes / 1024} KiB" else "-"
+    IO.println s!"  {padRight s.name nameW}  {padRight shaS 10}  {padRight rtS rtW}  {padLeft cS 6}  {padLeft wS 10}  {padLeft rssS 10}"
+
+def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : Bool) : IO Unit := do
+  let keptCases := match filter? with
+    | none     => s.cases
+    | some pat => s.cases.filter (fun c => matchesFilter pat c.id)
+  let keptSkipped := match filter? with
+    | none     => s.skippedCases
+    | some pat => s.skippedCases.filter (fun (sid, _, _) => matchesFilter pat sid)
+  if jsonMode then
+    let obj := SavedBaseline.toJsonObj { s with cases := keptCases, skippedCases := keptSkipped }
+    IO.println <| (Json.mkObj [("command", Json.str "history"), ("action", Json.str "show"),
+                               ("baseline", obj)]).pretty
+    return
+  let shaS := shortShaStr s.gitSha? s.gitDirty?
+  let rtTag := match s.runtime? with | some r => s!" | runtime={r}" | none => ""
+  let bTag := match s.benchmarkId? with | some b => s!" | bench={b}" | none => ""
+  IO.println s!"Saved Baseline '{s.name}' (git={shaS}{bTag}{rtTag}, {s.os}/{s.arch})"
+  if s.wallNs > 0 || s.peakMemBytes > 0 then
+    let wStr := if s.wallNs > 0 then fmtDurationNs s.wallNs else "n/a"
+    IO.println s!"  Wall: {wStr} | Peak RSS: {s.peakMemBytes / 1024} KiB"
+  if s.suiteMode then
+    let sorted := keptCases.qsort (fun a b => a.perIterNs > b.perIterNs)
+    IO.println s!"  Suite Cases ({sorted.size} active, slowest per-iter first):"
+    for c in sorted do
+      let medTag := match c.medianPerIterNs? with
+        | some m => s!", median={fmtDurationNs m}"
+        | none   => ""
+      IO.println s!"    {c.id}: {fmtDurationNs c.perIterNs}/iter (iters={c.iters}{medTag})"
+    if !keptSkipped.isEmpty then
+      IO.println s!"  Skipped ({keptSkipped.size}):"
+      for (sid, _, rsn) in keptSkipped do
+        IO.println s!"    {sid}: {rsn}"
+
+def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO Unit := do
+  if jsonMode then
+    let casesJson := rep.cases.map fun c =>
+      Json.mkObj [
+        ("id", Json.str c.id), ("group", Json.str c.group),
+        ("base_ns", toJson c.baseNs), ("cand_ns", toJson c.candNs),
+        ("factor", jsonFloat c.factor), ("speedup_bps", toJson c.speedupBps)
+      ]
+    let mut fields : List (String × Json) := [
+      ("command", Json.str "history"), ("action", Json.str "diff"),
+      ("offline_snapshot_diff", Json.bool true),
+      ("base_name", Json.str rep.baseSnap.name), ("cand_name", Json.str rep.candSnap.name),
+      ("suite_mode", Json.bool rep.suiteMode),
+      ("base_wall_ns", toJson rep.baseWallNs), ("cand_wall_ns", toJson rep.candWallNs),
+      ("wall_factor", jsonFloat rep.wallFactor), ("wall_speedup_bps", toJson rep.wallSpeedupBps),
+      ("base_peak_mem_bytes", toJson rep.baseSnap.peakMemBytes),
+      ("cand_peak_mem_bytes", toJson rep.candSnap.peakMemBytes),
+      ("mem_delta_bps", toJson rep.memDeltaBps)
+    ]
+    if let some gm := rep.overallGeoFactor then
+      fields := fields ++ [("overall_geo_mean_factor", jsonFloat gm),
+                           ("overall_geo_mean_speedup_bps", toJson (factorToSpeedupBps gm))]
+    if rep.suiteMode then
+      fields := fields ++ [
+        ("matched_cases", toJson rep.cases.size),
+        ("groups", Json.arr (rep.groups.map suiteGroupToJson)),
+        ("cases", Json.arr casesJson)
+      ]
+    if !rep.onlyInBase.isEmpty then
+      fields := fields ++ [("only_in_base", Json.arr (rep.onlyInBase.map Json.str))]
+    if !rep.onlyInCand.isEmpty then
+      fields := fields ++ [("only_in_cand", Json.arr (rep.onlyInCand.map Json.str))]
+    if !rep.warnings.isEmpty then
+      fields := fields ++ [("warnings", Json.arr (rep.warnings.map Json.str))]
+    IO.println <| (Json.mkObj fields).pretty
+    return
+  let bSha := shortShaStr rep.baseSnap.gitSha? rep.baseSnap.gitDirty?
+  let cSha := shortShaStr rep.candSnap.gitSha? rep.candSnap.gitDirty?
+  IO.println s!"Offline Snapshot Diff: '{rep.baseSnap.name}' ({bSha}) -> '{rep.candSnap.name}' ({cSha}) [not an interleaved A/B certification]"
+  for w in rep.warnings do
+    IO.println s!"  Warning: {w}"
+  if !rep.suiteMode then
+    let deltaPart :=
+      if rep.baseWallNs > 0 && rep.candWallNs > 0 then
+        s!" ({fmtBps rep.wallSpeedupBps}, {fmtFactor rep.wallFactor})"
+      else " (n/a)"
+    IO.println s!"  Wall: {fmtDurationNs rep.baseWallNs} -> {fmtDurationNs rep.candWallNs}{deltaPart}"
+  else
+    if let some gm := rep.overallGeoFactor then
+      let rangeS := match rep.minFactor, rep.maxFactor with
+        | some lo, some hi => s!" [min={fmtFactorShort lo}, max={fmtFactorShort hi}]"
+        | _, _             => ""
+      IO.println s!"  Overall geomean (n={rep.geoCount}): {fmtFactor gm} ({fmtBps (factorToSpeedupBps gm)}){rangeS}"
+    if rep.groups.size > 1 then
+      IO.println "  By group:"
+      for g in rep.groups do
+        IO.println (fmtGroupRollupLine g)
+    let shifts := (rep.cases.filter fun c => c.baseNs > 0 && c.candNs > 0 && (c.speedupBps >= 300 || c.speedupBps <= -300)).qsort
+      (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
+    if !shifts.isEmpty then
+      IO.println s!"  Largest shifts (top {min 10 shifts.size} of {shifts.size} >3%):"
+      for c in shifts.extract 0 10 do
+        IO.println s!"    {c.id}: {fmtDurationNs c.baseNs} -> {fmtDurationNs c.candNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
+    if verbose then
+      let idW := min 44 (max 12 (rep.cases.foldl (fun m c => max m c.id.length) 0))
+      IO.println s!"  All matched cases ({rep.cases.size}):"
+      IO.println s!"    {padRight "Case" idW}  {padLeft "Base" 10}  {padLeft "Cand" 10}  {padLeft "Delta" 8}  Factor"
+      for c in rep.cases do
+        let dltS := if c.baseNs > 0 && c.candNs > 0 then fmtBps c.speedupBps else "n/a"
+        IO.println s!"    {padRight c.id idW}  {padLeft (fmtDurationNs c.baseNs) 10}  {padLeft (fmtDurationNs c.candNs) 10}  {padLeft dltS 8}  {fmtFactor c.factor}"
+    let fmtExtra (lbl : String) (xs : Array String) : IO Unit := do
+      if !xs.isEmpty then
+        let shown := String.intercalate ", " (xs.extract 0 5).toList
+        let more := if xs.size > 5 then s!", ... (+{xs.size - 5})" else ""
+        IO.println s!"  {lbl} ({xs.size}): {shown}{more}"
+    fmtExtra s!"Only in '{rep.baseSnap.name}'" rep.onlyInBase
+    fmtExtra s!"Only in '{rep.candSnap.name}'" rep.onlyInCand
+  if rep.baseSnap.peakMemBytes > 0 || rep.candSnap.peakMemBytes > 0 then
+    let memDeltaS := if rep.baseSnap.peakMemBytes > 0 then fmtBps rep.memDeltaBps else "n/a"
+    IO.println s!"  Peak RSS: {rep.baseSnap.peakMemBytes / 1024} KiB -> {rep.candSnap.peakMemBytes / 1024} KiB ({memDeltaS})"
+
+end Melpomene.Store

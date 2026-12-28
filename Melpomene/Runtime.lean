@@ -146,7 +146,7 @@ def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Option Str
       | .ok exe  => return .ok (rawTokens.map (·.replace "{runtime}" exe), some trimmed, some exe)
   else
     if explicitRuntime then
-      return .error s!"--runtime was specified but {label} command does not contain '\{runtime}'"
+      return .error s!"a runtime flag (--runtime/--base-runtime/--cand-runtime) was specified but {label} command does not contain '\{runtime}'"
     return .ok (rawTokens, none, none)
 
 def expandRepoRootTokens (toks : Array String) (repoRoot : String) : Array String :=
@@ -471,6 +471,45 @@ def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : Git
       if needPy then mergeWorktreePyEnv userEnv pair.candRoot pair.candCwd
       else pure userEnv
     let res ← execTimed argv pair.candCwd g.timeoutMs env scrubSuiteEnvKeys
+    let err? := if res.succeeded then none else some res.errSummary
+    outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, command := g.command,
+                                passed := res.succeeded, wallNs := res.wallNs, error? := err? }
+    if !res.succeeded && firstFailed?.isNone then
+      firstFailed? := some g.name
+  return (outcomes, firstFailed?)
+
+/-- Resolve a relative executable path under `base` to an absolute path while preserving the final
+    symlink leaf (so PEP 405 `pyvenv.cfg` lookup still finds the venv root), preventing double
+    prefixing when callers spawn children with `cwd := anchorDir`. -/
+def resolveRelativeExeAbs? (relExe base : String) : IO (Option String) := do
+  let cand := System.FilePath.mk base / relExe
+  if !(← isExecutable cand.toString) then return none
+  let some parent := cand.parent | return none
+  let some leaf := cand.fileName | return none
+  let parentReal ← try IO.FS.realPath parent catch _ => return none
+  return some (parentReal / leaf).toString
+
+def resolveAnchorVenvArgv (argv : Array String) (anchorDir : String) (useAnchor : Bool) :
+    IO (Array String) := do
+  if !hasValidExe argv || !argv[0]!.contains '/' || argv[0]!.startsWith "/" then return argv
+  let candidates := if useAnchor && anchorDir != "." then [anchorDir, "."] else ["."]
+  for base in candidates do
+    if let some absExe ← resolveRelativeExeAbs? argv[0]! base then
+      return argv.set! 0 absExe
+    if let some absExe ← resolveLocalVenvPath? argv[0]! base then
+      return argv.set! 0 absExe
+  return argv
+
+/-- Run resolved `[[verify]]` gates locally in `cwd` (used for non-git `--base-runtime`/`--cand-runtime`
+    comparisons without worktree creation). -/
+def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
+    (cwd anchorDir : String) : IO (Array VerifyOutcome × Option String) := do
+  let mut outcomes : Array VerifyOutcome := Array.mkEmpty gates.size
+  let mut firstFailed? : Option String := none
+  for g in gates do
+    let argv ← resolveAnchorVenvArgv g.argv anchorDir true
+    let env := stripSuiteEnv (cfg.env.toArray ++ g.env)
+    let res ← execTimed argv cwd g.timeoutMs env scrubSuiteEnvKeys
     let err? := if res.succeeded then none else some res.errSummary
     outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, command := g.command,
                                 passed := res.succeeded, wallNs := res.wallNs, error? := err? }

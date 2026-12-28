@@ -24,19 +24,30 @@ mel diagnose --cmd "./my-app input.txt"
 mel diagnose --bench attrib
 mel diagnose --bench suite -k "is_valid+openapi,!zuora" --owned-prefix "my_pkg/,!my_pkg/benchmarks/"
 mel diagnose --bench suite --list -k is_valid
+mel diagnose --bench suite --smoke -k is_valid -- --max-docs 5
+mel diagnose --bench suite --runtime cpython --save 0001_baseline
 mel diagnose --profile profile.json.gz --owned-prefix "my_crate::"
 
-# Fast iteration probe: wall/RSS delta + owned-code McKenney profile diff (HEAD vs WORKTREE)
+# Fast iteration probe: wall/RSS delta + owned-code McKenney profile diff
 mel probe
 mel probe --bench suite --runtime cpython -k is_valid --reps 3 --harness-from cand
+mel probe --bench suite --base-runtime cpython --cand-runtime pypy -k is_valid --reps 3
 
-# Paired A/B comparison (defaults to git HEAD vs WORKTREE using melpomene.toml)
+# Paired A/B comparison (git refs, runtime-vs-runtime, or explicit --cmd-base/--cmd-cand)
 mel compare
 mel compare --all -v
-mel compare --bench suite -k "is_valid+fast,contains" --harness-from cand
-mel compare --bench macro --runtime pypy --no-verify
+mel compare --bench suite -k "is_valid+fast,contains" --harness-from cand -- --max-docs 10
+mel compare --bench suite --smoke --runtime cpython
+mel compare --bench suite --base-runtime cpython --cand-runtime pypy -k is_valid
+mel compare --bench macro --runtime pypy --no-verify --save 0002_fast_types
 mel compare --base main --cand HEAD --bench attrib
 mel compare --cmd-base "./old input" --cmd-cand "./new input" --blocks 32
+
+# Inspect and cross-compare saved baselines in .melpomene/baselines/ (offline)
+mel history
+mel history show 0001_baseline
+mel history diff 0001_baseline 0002_fast_types -v
+mel history delete 0001_baseline
 
 # Diff owned-code costs between two offline profiles
 mel diff-profiles before.folded after.folded
@@ -108,12 +119,15 @@ if fd >= 0: os.write(fd, b"DONE\n")
 
 Benchmarks that ignore `MEL_TIMING_FD` are timed full-process as usual. Signals must be newline-terminated (`\n` or `\r\n`); lines over 64 bytes, unknown lines, `DONE` before `READY`, and duplicate signals are ignored. In `compare` and `probe`, baseline and candidate must consistently agree on emitting `READY` across all runs (otherwise `PARITY_MISMATCH`, exit `5`); `diagnose` and `scale` also require consistent `READY` usage across runs (exit `1` on mismatch). `MEL_TIMING_FD` is unset for `build_cmd` and `[[verify]]`; Python live profiling automatically scopes samples to repeatable `[READY, DONE]` windows when steady-state timing is active, while native live profilers (`samply`, `perf`, `xctrace`) capture whole-process execution.
 
-### Multi-Case Suites (`suite = true`, `{py_suite}`, `-k` / `--filter`, `--list`, `--harness-from`)
+### Multi-Case Suites (`suite = true`, `{py_suite}`, `-k` / `--filter`, `--list`, `--smoke`, `--harness-from`, `--`)
 
 Set `suite = true` on a `[[benchmarks]]` entry (or pass `--suite`) when a single process measures multiple benchmark cases and writes `{"cases": [{"id": "...", "group": "...", "total_ns": 12345, "iters": 100, "parity": "...", "extra_info": {...}, "skipped": null}]}` to `MEL_SUITE_OUT`.
 
 - **Independent waves & locked calibration**: A separate calibration wave locks per-case `iters`, `rounds`, and independent aggregate weights while verifying initial parity; each measured block spawns a fresh paired `(baseline, candidate)` worker pair with a shared `PYTHONHASHSEED`, parallel warmup, and randomized interleaved hot rounds per case (enforcing parent-side timeouts and process-group cleanup).
 - **Statistics & reporting**: Multi-case suites split `α` evenly between an equal-weighted linear aggregate test and exact-`Rat` Holm–Bonferroni step-down across all active cases, using scale-invariant residuals for drift checks, Tier-2 suspected-regression guards, and `-v` / `--verbose` full aligned per-case tables alongside summary highlights.
-- **Filtering (`-k` / `--filter`) & discovery (`--list`)**: Supports comma-separated OR, `+` AND, and `!` NOT clauses (e.g. `-k "is_valid+openapi,!zuora"`) on `{py_suite}` suites and mixed `--all -k` configs. Pass `--list` on `diagnose`, `compare`, or `probe` to inspect matched active/skipped cases without executing benchmark bodies.
+- **Filtering (`-k` / `--filter`), discovery (`--list`), & smoke checks (`--smoke`)**: Supports comma-separated OR, `+` AND, and `!` NOT clauses (e.g. `-k "is_valid+openapi,!zuora"`) on `{py_suite}` suites and mixed `--all -k` configs. Pass `--list` on `diagnose`, `compare`, or `probe` to inspect matched active/skipped cases without executing benchmark bodies; pass `--smoke` on `diagnose` or `compare` to run each matched case once (`iters = 1`) and verify `expect`/parity checks without timing loops.
+- **Custom script arguments (`-- <args...>`)**: Pass extra arguments after `--` on `diagnose`, `compare`, or `probe` (or in `melpomene.toml` after `--`) to forward custom CLI flags to `{py_suite}` scripts via `sys.argv[1:]` and `b.args` (e.g. `mel compare --bench suite -- --max-docs 50`).
 - **Harness pinning (`--harness-from <base|cand>`)**: Run the same `{py_suite}` benchmark harness (and its subpackage helper imports) from either `cand` or `base` against both git refs so adding or editing benchmarks in `WORKTREE` works cleanly without triggering case-count `PARITY_MISMATCH`.
-- **Zero-dependency Python runner (`{py_suite}`)**: Commands containing `{py_suite}` (e.g. `command = "{runtime} {py_suite} benchmarks"`) expand to Melpomene's bundled stdlib Python suite driver (`b.selected(name)`, `b.case(name, fn, *args, expect=..., iters=..., extra_info=...)`, `b.skip(name, reason)`), warming CPython/PyPy JITs (`pypyjit.set_compile_hook`), auto-calibrating/locking iterations, and emitting contiguous `[READY, DONE]` windows for scoped Python profiling. `MEL_SUITE_*` variables are scrubbed from `build_cmd` and `[[verify]]`.
+- **Runtime-vs-runtime comparisons (`--base-runtime` / `--cand-runtime`)**: Compare any two configured `[runtimes]` aliases (e.g. CPython vs PyPy, or two Python versions/extras) directly in the working tree with full `{repo_root}`, `[env]`, `{py_suite}`, JIT `minWin ≥ 32`, and `[[verify]]` support—no git worktrees required.
+- **Saved baselines (`--save` & `mel history`)**: Persist snapshots to `.melpomene/baselines/<name>.json` from `diagnose --save <name>` or `compare --save <name>` (use `--overwrite` to replace), then inspect or cross-compare campaign milestones offline via `mel history [list|show|diff|delete]`.
+- **Zero-dependency Python runner (`{py_suite}`)**: Commands containing `{py_suite}` (e.g. `command = "{runtime} {py_suite} benchmarks"`) expand to Melpomene's bundled stdlib Python suite driver (`b.args`, `b.selected(name)`, `b.case(name, fn, *args, expect=..., iters=..., extra_info=...)`, `b.skip(name, reason)`), warming CPython/PyPy JITs (`pypyjit.set_compile_hook`), auto-calibrating/locking iterations, and emitting contiguous `[READY, DONE]` windows for scoped Python profiling. `MEL_SUITE_*` variables are scrubbed from `build_cmd` and `[[verify]]`.
