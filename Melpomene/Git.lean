@@ -233,10 +233,10 @@ def pythonManifestsMatch (dirA dirB : String) (requireAny : Bool := false) : IO 
   return !requireAny || hasAny
 
 /-- Rewrite `#!` shebangs (including multi-line `#!/bin/sh` + `'''exec'` `uv`/`pip` trampolines)
-    in regular script wrappers under a CoW-cloned `<wtVenv>/bin/` so console entrypoints
-    (e.g. `pytest`, `virtue`) invoke the cloned worktree venv instead of `liveVenv`.
+    in regular script wrappers under a cloned/relocated `<wtVenv>/bin/` so console entrypoints
+    (e.g. `pytest`, `virtue`) invoke the target venv instead of `liveVenv`.
     Refuses to follow a symlinked `wtVenv` or `bin/` directory outside `wtVenvReal`. -/
-private def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) : IO Unit := do
+def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) : IO Unit := do
   if (← lstatType? wtVenv) != some .dir then return
   let wtVenvReal ← try IO.FS.realPath wtVenv catch _ => return
   let binDir := wtVenv / "bin"

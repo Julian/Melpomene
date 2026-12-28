@@ -807,7 +807,12 @@ private def testConfig : IO Unit := do
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{repo_root}/x\"\n[benchmarks.matrix]\nrepo_root = [\"a\"]\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{py_suite} x\"\n[benchmarks.matrix]\npy_suite = [\"a\"]\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nexclude = [{ runtimes = \"py\" }]\n",
+    "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nexclude = [{ runtime = \"pypy3\" }]\n",
+    "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nextras = [[], [\"fmt\"]]\nexclude = [{ extras = [\"typo\"] }]\n",
+    "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nargs = [\"--fast\"]\nexclude = [{ args = \"--bogus\" }]\n",
+    "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x {mode}\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nmode = [\"fast\"]\nexclude = [{ mode = \"typo\" }]\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nexclude = [{ args = \"--slow\" }]\n",
+    "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nexclude = [{ env = { A = \"999\" } }]\n[benchmarks.matrix.env]\nA = [\"1\"]\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\n[benchmarks.matrix.env]\n\"A\" = [\"1\"]\n\" A \" = [\"2\"]\n"
   ]
   let mut badMatRejected := true
@@ -1933,13 +1938,15 @@ private def testScaling : IO Unit := do
     (40, 146977 * mkRat 99 100)
   ]
   let withZero : List (Nat × Rat) := [(0, 800), (1000, 1000), (2000, 2000), (4000, 4000)]
+  let lowR2LogLinear : List (Nat × Rat) := [(0, 2500), (1, 1925), (2, 3350), (3, 3500)]
   let dupN : List (Nat × Rat) := [(1000, 1000), (1000, 1010), (2000, 2000), (4000, 4000)]
   let unsortedLog := [(4000, nLog2NRat 4000), (1000, nLog2NRat 1000), (8000, nLog2NRat 8000), (2000, nLog2NRat 2000)]
   let negY := nlogn1.map fun (n, t) => (n, t - 200000)
-  check "scaling edge cases: noisy linear (3pt/4pt), flat decade jitter != sublinear, sublinear O(sqrt(N)) & O(log N) (decade 3pt/4pt + doubling + offset), noisy doubling N log N, noisy 4pt cubic != exponential, noisy 4pt 1.2^N == exponential, N=0, duplicate N, unsorted N log N, and negative y" (
+  check "scaling edge cases: noisy linear (3pt/4pt), flat decade jitter != sublinear, low-R^2 != logLinear, sublinear O(sqrt(N)) & O(log N) (decade 3pt/4pt + doubling + offset), noisy doubling N log N, noisy 4pt cubic != exponential, noisy 4pt 1.2^N == exponential, N=0, duplicate N, unsorted N log N, and negative y" (
     (classifyScaling noisyLin).cls == .linear &&
     (classifyScaling noisyLin3).cls == .linear &&
     (classifyScaling flatDecadeJitter).cls == .flatOrNoise &&
+    (classifyScaling lowR2LogLinear).cls == .flatOrNoise &&
     (classifyScaling noisyExp12_4).cls == .exponential &&
     (classifyScaling concave).cls == .sublinear &&
     (classifyScaling concave3).cls == .sublinear &&
@@ -2714,11 +2721,11 @@ private def testSuite : IO Unit := do
     !defaultSymbolIsOwned "case" (some "/tmp/xyz/mel_py_suite.py") &&
     defaultSymbolIsOwned "validate" (some "/tmp/xyz/validator.py") &&
     (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1"), ("MEL_SUITE_SMOKE", "1"), ("MEL_SUITE_ACTIVE_ONLY", "1")] "/tmp/o.json" none none
-     let (eAct, uAct) := buildSuiteRunEnv #[("KEEP", "1")] "/tmp/o.json" (some "/tmp/c.json") none (activeOnly := true)
+     let (eAct, uAct) := buildSuiteRunEnv #[("KEEP", "1")] "/tmp/o.json" (some "/tmp/c.json") none (activeOnly := true) (isJit := true)
      e == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json")] &&
-     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER", "MEL_SUITE_ACTIVE_ONLY"] &&
-     eAct == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json"), ("MEL_SUITE_CALIBRATION", "/tmp/c.json"), ("MEL_SUITE_ACTIVE_ONLY", "1")] &&
-     !uAct.contains "MEL_SUITE_ACTIVE_ONLY"))
+     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER", "MEL_SUITE_ACTIVE_ONLY"] &&
+     eAct == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json"), ("MEL_SUITE_CALIBRATION", "/tmp/c.json"), ("MEL_SUITE_ACTIVE_ONLY", "1"), ("MEL_SUITE_JIT", "1")] &&
+     !uAct.contains "MEL_SUITE_ACTIVE_ONLY" && !uAct.contains "MEL_SUITE_JIT"))
   check "Suite.deriveCaseGroup extracts bracket or :: prefix and falls back to full id" (
     deriveCaseGroup "bench_is_valid[fhir]" == "bench_is_valid" &&
     deriveCaseGroup "mod::fn" == "mod" &&
@@ -3529,11 +3536,13 @@ private def testStoreAndWorkflow : IO Unit := do
     -- Corrupt JSON file in .melpomene/baselines/ is skipped with a warning by listBaselines (never aborts listing)
     let corruptPath := baselinesDir anchor / "zz_corrupt.json"
     IO.FS.writeFile corruptPath "{not valid json\n"
-    let listedWithCorrupt ← listBaselines anchor
+    let listedWithCorrupt ← listBaselinesWithDiagnostics anchor
     IO.FS.removeFile corruptPath
     let listSkipsCorruptOk :=
       (match listedWithRenamed with | .ok arr => arr.map SavedBaseline.name == #["0001_base", "0002_fast"] | .error _ => false) &&
-      (match listedWithCorrupt with | .ok arr => arr.map SavedBaseline.name == #["0001_base", "0002_fast"] | .error _ => false)
+      (match listedWithCorrupt with
+       | .ok (arr, skipped) => arr.map SavedBaseline.name == #["0001_base", "0002_fast"] && skipped == #["zz_corrupt.json"]
+       | .error _ => false)
     -- Dangling symlink at `<name>.json` and symlinked `.melpomene/` directory are BOTH refused!
     let dangPath := baselinesDir anchor / "dang_sym.json"
     let _ ← execTimed #["ln", "-s", "--", "/tmp/no_such_mel_target_9999", dangPath.toString] "" 5000
@@ -3902,8 +3911,22 @@ private def testStoreAndWorkflow : IO Unit := do
           let b := (j.getObjValAs? Nat "b").toOption.getD 0
           return a >= 1650 && b >= 1055
         | .error _ => return false
-      -- `mel history` list / show / diff / delete end-to-end + missing explicit --config error
+      -- `mel history` list / show / diff / delete end-to-end + skipped_corrupt JSON + missing explicit --config error
       let rcHistList ← Melpomene.Cli.runCli ["history", "--config", cfgPath, "--json"]
+      let histCorruptJsonOk ←
+        if ← isExecutable melBin then
+          let badJson := projDir / ".melpomene" / "baselines" / "zz_bad.json"
+          IO.FS.writeFile badJson "{corrupt\n"
+          let r ← try execTimed #[melBin, "history", "list", "--config", cfgPath, "--json"] "" 15000
+                  finally (try IO.FS.removeFile badJson catch _ => pure ())
+          let ok := match Lean.Json.parse r.stdout with
+            | .ok j =>
+              match j.getObjValAs? (Array String) "skipped_corrupt" with
+              | .ok arr => arr == #["zz_bad.json"]
+              | .error _ => false
+            | .error _ => false
+          pure (r.succeeded && ok)
+        else pure true
       let rcHistBadCfg ← Melpomene.Cli.runCli ["history", "--config", s!"{projDir}/no_such.toml"]
       let rcHistShow ← Melpomene.Cli.runCli ["history", "show", "--config", cfgPath, "0001_diag", "--json"]
       let rcHistDiff ← Melpomene.Cli.runCli ["history", "diff", "--config", cfgPath, "0001_diag", "0002_cmp", "-v", "--json"]
@@ -3931,8 +3954,8 @@ private def testStoreAndWorkflow : IO Unit := do
       check "CLI Section 3c: probe multi-rep python/auto ITIMER_PROF fallback & intersected-out allowlist" (
         rcProbePyFallback == 0 && rcProbeAutoFallback == 0 && probeAutoProfOk && probeAllowlistOk)
       check "CLI Section 3d: PyPy dual-threshold warmup (early inner-loop compile + 1.25ms/call cliff)" pypyWarmOk
-      check "CLI Section 3e: mel history CRUD and fail-closed flag validation" (
-        rcHistList == 0 && rcHistBadCfg == 1 &&
+      check "CLI Section 3e: mel history CRUD, skipped_corrupt JSON, and fail-closed flag validation" (
+        rcHistList == 0 && histCorruptJsonOk && rcHistBadCfg == 1 &&
         rcHistShow == 0 && rcHistDiff == 0 && rcHistDel == 0 &&
         cmpSavedExists && diagDeleted &&
         rcOneRt == 1 && rcRtConflict == 1 && rcBadPassDoc == 1 && rcBadPassPlain == 1 && rcBadSmokeNonSuite == 1)
@@ -4360,15 +4383,18 @@ private def testCliUvLive : IO Unit := do
       "--reps", "1", "--profiler", "none", "--json"
     ]
     -- Subdirectory native package with untracked source file (`nativeSourceFingerprint` uses
-    -- `cwd := topRoot` + `--full-name` so edits to untracked subdir files trigger rebuild!).
+    -- `cwd := topRoot` + `--full-name`), single-compile first-time discovery (atomic rename avoids
+    -- double build), LRU eviction cap, and poisoned inherited `PYTHONPATH` scrubbing!
     let subNatDir := natRepo / "sub_nat"
     IO.FS.createDirAll (subNatDir / "subpkg")
+    let subBuildCountFile := (projDir / "sub_builds.log").toString
     IO.FS.writeFile (subNatDir / "pyproject.toml") (
       "[build-system]\nrequires = []\nbuild-backend = \"sub_backend\"\nbackend-path = [\".\"]\n" ++
       "[project]\nname = \"subpkg\"\nversion = \"0.1.0\"\n")
     IO.FS.writeFile (subNatDir / "sub_backend.py") (
       "import pathlib, zipfile\n" ++
       "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n" ++
+      s!"    with open({repr subBuildCountFile}, 'a') as f: f.write('1\\n')\n" ++
       "    name = 'subpkg-0.1.0-py3-none-any.whl'\n" ++
       "    ver = pathlib.Path('subpkg/untracked_ver.txt').read_text().strip()\n" ++
       "    with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, 'w') as zf:\n" ++
@@ -4393,16 +4419,93 @@ private def testCliUvLive : IO Unit := do
       "[[benchmarks]]\n" ++
       "id = \"sn2\"\n" ++
       "command = \"{runtime} -c \\\"import subpkg; assert subpkg.SUB_VER == 'u2'\\\"\"\n" ++
+      "runtimes = [\"py\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"sn3\"\n" ++
+      "command = \"{runtime} -c \\\"import subpkg; assert subpkg.SUB_VER == 'u3'\\\"\"\n" ++
       "runtimes = [\"py\"]\n")
     let rcSubNat1 ← Melpomene.Cli.runCli [
       "diagnose", "--config", subNatCfg, "--bench", "sn1", "--runtime", "py",
       "--reps", "1", "--profiler", "none", "--json"
     ]
+    let subBuilds1 ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.filter (!·.isEmpty) |>.length) catch _ => pure 0
+    -- Verify relocated venv `bin/activate` points to the relocated `natDir` (not the deleted `baseKey` dir)
+    let subActivateRewrittenOk ← do
+      match ← listUvVenvCache subNatDir.toString with
+      | .ok arr =>
+        if let some v := arr[0]? then
+          let actPath := System.FilePath.mk v.path / "bin" / "activate"
+          if ← actPath.pathExists then
+            let txt ← try IO.FS.readFile actPath catch _ => pure ""
+            pure (txt.contains v.name)
+          else pure true
+        else pure false
+      | .error _ => pure false
+    -- Seed 10 dummy old source-keyed venvs so the next build triggers LRU eviction down to `maxSourceKeyedUvVenvs`!
+    for i in [0:10] do
+      let d := subNatDir / ".melpomene" / "venvs" / s!"py_old_{i}"
+      IO.FS.createDirAll d
+      IO.FS.writeFile (d / ".mel_uv_source_keyed") "subpkg\n"
     IO.FS.writeFile (subNatDir / "subpkg" / "untracked_ver.txt") "u2\n"
     let rcSubNat2 ← Melpomene.Cli.runCli [
       "diagnose", "--config", subNatCfg, "--bench", "sn2", "--runtime", "py",
       "--reps", "1", "--profiler", "none", "--json"
     ]
+    let subVenvsAfterEvict ← listUvVenvCache subNatDir.toString
+    let subEvictOk := match subVenvsAfterEvict with
+      | .ok arr => arr.size <= maxSourceKeyedUvVenvs
+      | .error _ => false
+    -- Cold rebuild after `mel cache clean` (deletes `.native` marker!) + source edit without touching
+    -- `pyproject.toml`: MUST bypass `~/.cache/uv` (building fresh `u3`) AND compile only ONCE!
+    let subBuildsBeforeClean ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.filter (!·.isEmpty) |>.length) catch _ => pure 0
+    let _ ← cleanUvVenvCache subNatDir.toString
+    IO.FS.writeFile (subNatDir / "subpkg" / "untracked_ver.txt") "u3\n"
+    let rcSubNat3 ← Melpomene.Cli.runCli [
+      "diagnose", "--config", subNatCfg, "--bench", "sn3", "--runtime", "py",
+      "--reps", "1", "--profiler", "none", "--json"
+    ]
+    let subBuildsAfterClean ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.filter (!·.isEmpty) |>.length) catch _ => pure 0
+    let subPostCleanFreshSingleBuild := rcSubNat3 == 0 && subBuildsAfterClean == subBuildsBeforeClean + 1
+    -- Verify `discoverLocalReinstallPackages` handles hyphenated/dotted `[tool.uv.sources]` keys
+    -- without `Name.toString` guillemet escaping!
+    let hyphDir := projDir / "hyph_src_pkg"
+    IO.FS.createDirAll hyphDir
+    IO.FS.writeFile (hyphDir / "pyproject.toml") (
+      "[project]\nname = \"my-app\"\nversion = \"0.1.0\"\n" ++
+      "[tool.uv.sources]\n" ++
+      "my-native-core = { workspace = true }\n" ++
+      "\"zope.ext-lib\" = { path = \"crates/zope-ext\" }\n" ++
+      "remote-pkg = { index = \"pypi\" }\n")
+    let discHyph ← discoverLocalReinstallPackages hyphDir.toString
+    let discHyphOk := discHyph == ["my-app", "my-native-core", "zope.ext-lib"]
+    -- Inherited shell `PYTHONPATH=<natRepo>` MUST be unset on native `uv` runs so it cannot shadow `site-packages/natpkg/`!
+    let natPyPathUnsetOk ←
+      if ← isExecutable melBin then
+        let r ← execTimed #[melBin, "diagnose", "--config", natCfg, "--bench", "nat_wrap",
+          "--runtime", "py", "--reps", "1", "--profiler", "none", "--json"] "" 60000
+          #[("PYTHONPATH", natRepo.toString)]
+        if !r.succeeded then IO.eprintln s!"  uvLive natPyPathUnset fail: {r.errSummary}"
+        pure r.succeeded
+      else pure true
+    -- Non-blocking `cleanUvVenvCache` MUST refuse immediately while either `.venvs.use.lock` (LOCK_SH)
+    -- or `.venvs.lock` (LOCK_EX) is held by another open file description!
+    let cleanBusyOk ← do
+      let beforeBusy ← listUvVenvCache uvRepo.toString
+      let beforeN := beforeBusy.toOption.map Array.size |>.getD 0
+      let useLock := (uvRepo / ".melpomene" / ".venvs.use.lock").toString
+      let provLock := (uvRepo / ".melpomene" / ".venvs.lock").toString
+      let useBusyOk ← match ← acquireSharedFileLock useLock with
+        | .error _ => pure false
+        | .ok h =>
+          let rBusy ← try cleanUvVenvCache uvRepo.toString finally (try h.unlock catch _ => pure ())
+          let stillThere ← listUvVenvCache uvRepo.toString
+          let errOk := match rBusy with | .error msg => msg.contains "running benchmarks" | .ok _ => false
+          pure (errOk && beforeN >= 1 && stillThere.toOption.map Array.size == some beforeN)
+      let provBusyOk ← match ← withFileLock provLock (cleanUvVenvCache uvRepo.toString) with
+        | .ok (.error msg) => pure (msg.contains "provisioning virtualenvs")
+        | _ => pure false
+      let stillThereAfter ← listUvVenvCache uvRepo.toString
+      pure (useBusyOk && provBusyOk && stillThereAfter.toOption.map Array.size == some beforeN)
     -- `resolveRuntimePairTarget` MUST preserve `pt.inputOverride?` from matrix `input = [...]` axis
     -- AND mixed uv + non-uv `extras = [[], ["fmt"]]` matrix excluding non-uv+fmt MUST expand cleanly!
     let inpMatCfg := (uvRepo / "inp_mat.toml").toString
@@ -4471,6 +4574,13 @@ private def testCliUvLive : IO Unit := do
     if rcNatRoot != 0 then IO.eprintln s!"  uvLive fail: rcNatRoot={rcNatRoot}"
     if rcNatWrap != 0 then IO.eprintln s!"  uvLive fail: rcNatWrap={rcNatWrap}"
     if rcSubNat1 != 0 || rcSubNat2 != 0 then IO.eprintln s!"  uvLive fail: subNat rc1={rcSubNat1} rc2={rcSubNat2}"
+    if subBuilds1 != 1 then IO.eprintln s!"  uvLive fail: subBuilds1={subBuilds1} (expected 1; double-compile detected)"
+    if !subActivateRewrittenOk then IO.eprintln "  uvLive fail: subActivateRewrittenOk"
+    if !subEvictOk then IO.eprintln s!"  uvLive fail: subEvictOk count={subVenvsAfterEvict.toOption.map Array.size}"
+    if !subPostCleanFreshSingleBuild then IO.eprintln s!"  uvLive fail: subPostCleanFreshSingleBuild rc3={rcSubNat3} delta={subBuildsAfterClean - subBuildsBeforeClean}"
+    if !discHyphOk then IO.eprintln s!"  uvLive fail: discHyphOk got={repr discHyph}"
+    if !natPyPathUnsetOk then IO.eprintln "  uvLive fail: natPyPathUnsetOk"
+    if !cleanBusyOk then IO.eprintln "  uvLive fail: cleanBusyOk"
     if rcInpMatPair != 0 then IO.eprintln s!"  uvLive fail: rcInpMatPair={rcInpMatPair}"
     if !mixedMatCellsOk then IO.eprintln "  uvLive fail: mixedMatCellsOk"
     if !pureEnvScrubOk then IO.eprintln "  uvLive fail: pureEnvScrubOk"
@@ -4483,6 +4593,8 @@ private def testCliUvLive : IO Unit := do
       rcUvSub == 0 && rcUvMat == 0 && rcUvOrthogonalNoEx == 0 && rcBracketFail == 1 &&
       rcIsoSide == 0 && lockSyncOk && extraFlagsRejected && rcNatIso == 5 &&
       natNoChurnOk && rcNatRoot == 0 && rcNatWrap == 0 && rcSubNat1 == 0 && rcSubNat2 == 0 &&
+      subBuilds1 == 1 && subActivateRewrittenOk && subEvictOk && subPostCleanFreshSingleBuild && discHyphOk &&
+      natPyPathUnsetOk && cleanBusyOk &&
       rcInpMatPair == 0 && mixedMatCellsOk && pureEnvScrubOk
     check "CLI Section 3f: offline uv isolation, orthogonal --extra/--cand-extra/--no-extras, native reinstall/no-churn, and mel cache GC" uvLiveOk
 

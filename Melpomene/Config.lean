@@ -117,10 +117,7 @@ def MatrixExtrasOpt.tag (e : MatrixExtrasOpt) : String :=
   else String.intercalate "," c.extras
 
 def MatrixExtrasOpt.display (e : MatrixExtrasOpt) : String :=
-  let c := e.canonical
-  if c.allExtras then "all-extras"
-  else if c.extras.isEmpty then "no-extras"
-  else s!"extras={String.intercalate "," c.extras}"
+  s!"extras={e.tag}"
 
 def UvRuntimeSpec.applyExtrasOverride (s : UvRuntimeSpec) (ex : MatrixExtrasOpt) :
     Except String UvRuntimeSpec := do
@@ -779,7 +776,7 @@ private def parseMatrixExcludeRule (fileName ctx : String) (v : Value) :
   return { runtime?, extras?, args?, env := envKvs.toList, vars := varsKvs.toList }
 
 private def parseMatrixTable (fileName ctx : String) (v : Value)
-    (hasExternalRuntimes : Bool := false) : Except String MatrixSpec := do
+    (externalRuntimes : List String := []) : Except String MatrixSpec := do
   let some tbl := asTable? v
     | throw s!"{fileName}: '{ctx}' must be a table"
   if tbl.items.isEmpty then
@@ -847,20 +844,39 @@ private def parseMatrixTable (fileName ctx : String) (v : Value)
       let _ ← parseInlineUvRuntimeSpec rt
     else if !rt.contains '/' && (rt.contains '[' || rt.contains ']') then
       throw s!"{fileName}: {ctx}.runtime entry '{rt}': bracketed '[extras]' syntax is not supported; use '{ctx}.extras = [...]' instead"
-  let hasRtAxis := !runtimes.isEmpty || hasExternalRuntimes
+  let effRuntimes := if !runtimes.isEmpty then runtimes else externalRuntimes
+  let hasRtAxis := !effRuntimes.isEmpty
+  let hasTemplated (xs : List String) : Bool := xs.any (·.contains "${")
   for rule in exclude do
-    if rule.runtime?.isSome && !hasRtAxis then
-      throw s!"{fileName}: {ctx}.exclude references 'runtime', which is not an axis of {ctx}"
-    if rule.extras?.isSome && extras.isEmpty then
-      throw s!"{fileName}: {ctx}.exclude references 'extras', which is not an axis of {ctx}"
-    if rule.args?.isSome && args.isEmpty then
-      throw s!"{fileName}: {ctx}.exclude references 'args', which is not an axis of {ctx}"
-    for (ek, _) in rule.env do
-      if !envAxes.any (·.1 == ek) then
+    if let some r := rule.runtime? then
+      if !hasRtAxis then
+        throw s!"{fileName}: {ctx}.exclude references 'runtime', which is not an axis of {ctx}"
+      if !r.contains "${" && !hasTemplated effRuntimes && !effRuntimes.contains r then
+        throw s!"{fileName}: {ctx}.exclude references runtime '{r}', which is not in the runtime axis (available: {String.intercalate ", " effRuntimes})"
+    if let some ex := rule.extras? then
+      if extras.isEmpty then
+        throw s!"{fileName}: {ctx}.exclude references 'extras', which is not an axis of {ctx}"
+      if !extras.any (fun e => e.canonical == ex.canonical) then
+        throw s!"{fileName}: {ctx}.exclude references {ex.display}, which is not in {ctx}.extras"
+    if let some a := rule.args? then
+      if args.isEmpty then
+        throw s!"{fileName}: {ctx}.exclude references 'args', which is not an axis of {ctx}"
+      if !a.contains "${" && !hasTemplated args && !args.contains a then
+        throw s!"{fileName}: {ctx}.exclude references args '{a}', which is not in {ctx}.args"
+    for (ek, ev) in rule.env do
+      match envAxes.find? (·.1 == ek) with
+      | none =>
         throw s!"{fileName}: {ctx}.exclude.env references '{ek}', which is not an axis in {ctx}.env"
-    for (vk, _) in rule.vars do
-      if !varAxes.any (·.1 == vk) then
+      | some (_, vals) =>
+        if !ev.contains "${" && !hasTemplated vals && !vals.contains ev then
+          throw s!"{fileName}: {ctx}.exclude.env.{ek} references '{ev}', which is not in {ctx}.env.{ek}"
+    for (vk, vv) in rule.vars do
+      match varAxes.find? (·.1 == vk) with
+      | none =>
         throw s!"{fileName}: {ctx}.exclude references '{vk}', which is not an axis of {ctx}"
+      | some (_, vals) =>
+        if !vv.contains "${" && !hasTemplated vals && !vals.contains vv then
+          throw s!"{fileName}: {ctx}.exclude.{vk} references '{vv}', which is not in {ctx}.{vk}"
   return { runtimes, extras, args, envAxes := envAxes.toList, varAxes := varAxes.toList, exclude := exclude.toList }
 
 private def normDir (dir : String) : System.FilePath :=
@@ -1267,7 +1283,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let bMatrix? ← match tblGet bt "matrix" with
           | none    => pure none
           | some mv =>
-            match parseMatrixTable fileName s!"benchmarks.{id}.matrix" mv (hasExternalRuntimes := !runtimes.isEmpty) with
+            match parseMatrixTable fileName s!"benchmarks.{id}.matrix" mv (externalRuntimes := runtimes) with
             | .ok m    => pure (some m)
             | .error e => return .error e
         if let some m := bMatrix? then

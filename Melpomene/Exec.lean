@@ -131,6 +131,66 @@ def withFileLock (lockPath : String) (k : IO α) : IO (Except String α) := do
   finally
     flockCloseRaw h
 
+private def openFileLockHandle (lockPath : String) : IO (Except String IO.FS.Handle) := do
+  if lockPath.isEmpty || lockPath.contains '\x00' ||
+      (lockPath.length > 1 && lockPath.endsWith "/") then
+    return .error "invalid lock file path"
+  let p : System.FilePath := ⟨lockPath⟩
+  match ← p.symlinkMetadata.toBaseIO with
+  | .ok m =>
+    if m.type != .file then
+      return .error s!"refusing to lock non-regular file '{lockPath}'"
+  | .error (.noFileOrDirectory ..) => pure ()
+  | .error e => return .error (toString e)
+  try
+    return .ok (← IO.FS.Handle.mk p .append)
+  catch e =>
+    return .error (toString e)
+
+private def lockHandleRetry (h : IO.FS.Handle) (exclusive : Bool) : IO Unit := do
+  while true do
+    try
+      h.lock (exclusive := exclusive)
+      break
+    catch
+      | .interrupted .. => continue
+      | e => throw e
+
+private def tryLockHandleRetry (h : IO.FS.Handle) (exclusive : Bool) : IO Bool := do
+  while true do
+    try
+      return ← h.tryLock (exclusive := exclusive)
+    catch
+      | .interrupted .. => continue
+      | e => throw e
+  return false
+
+/-- Try to acquire an exclusive non-blocking `flock(LOCK_EX | LOCK_NB)` on `lockPath`.
+    Returns `.ok none` immediately if another process holds a conflicting lock, or
+    `.ok (some result)` after running `k` and releasing the lock in `finally`. -/
+def tryWithFileLock (lockPath : String) (k : IO α) : IO (Except String (Option α)) := do
+  let h ← match ← openFileLockHandle lockPath with
+    | .ok x    => pure x
+    | .error e => return .error e
+  match ← (tryLockHandleRetry h true).toBaseIO with
+  | .error e    => return .error (toString e)
+  | .ok false   => return .ok none
+  | .ok true    =>
+    try
+      return .ok (some (← k))
+    finally
+      try h.unlock catch _ => pure ()
+
+/-- Acquire a shared `flock(LOCK_SH)` on `lockPath` and return the open handle (caller must keep
+    the handle alive for the lock duration and call `h.unlock` when finished). -/
+def acquireSharedFileLock (lockPath : String) : IO (Except String IO.FS.Handle) := do
+  let h ← match ← openFileLockHandle lockPath with
+    | .ok x    => pure x
+    | .error e => return .error e
+  match ← (lockHandleRetry h false).toBaseIO with
+  | .error e => return .error (toString e)
+  | .ok ()   => return .ok h
+
 inductive WorkerReadLine where
   | line (text : String)
   | eof
@@ -233,10 +293,17 @@ private def clampTimeoutMs (timeoutMs : Nat) : UInt64 :=
 private def isValidEnvKey (k : String) : Bool :=
   !k.isEmpty && !k.contains '=' && !k.contains '\x00'
 
+private def envHasNativeUvWithoutExplicitPyPath (validEnv : Array (String × String)) : Bool :=
+  let lastNat := validEnv.foldl (fun acc (k, v) => if k == "MEL_UV_NATIVE" then some v else acc) none
+  let hasPyPath := validEnv.any fun (k, _) => k == "PYTHONPATH"
+  lastNat == some "1" && !hasPyPath
+
 private def encodeEnv (env : Array (String × String)) (unsetEnv : Array String := #[]) : Array String :=
-  let unsets := unsetEnv.filter isValidEnvKey
-  let sets := env.filterMap fun (k, v) =>
-    if isValidEnvKey k && !v.contains '\x00' then some s!"{k}={v}" else none
+  let validEnv := env.filter fun (k, v) => isValidEnvKey k && !v.contains '\x00'
+  let extraUnset : Array String :=
+    if envHasNativeUvWithoutExplicitPyPath validEnv then #["PYTHONPATH"] else #[]
+  let unsets := (unsetEnv ++ extraUnset).filter isValidEnvKey
+  let sets := validEnv.map fun (k, v) => s!"{k}={v}"
   unsets ++ sets
 
 def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000)

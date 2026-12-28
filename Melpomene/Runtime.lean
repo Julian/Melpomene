@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Lake.Toml
 import Melpomene.Exec
 import Melpomene.Config
 import Melpomene.Profile
@@ -131,11 +132,31 @@ private def hashListField (h : UInt64) (xs : List String) : UInt64 := Id.run do
   return acc
 
 private def isIgnoredFingerprintSeg (nm : String) : Bool :=
-  nm == ".git" || nm == ".melpomene" || nm == ".venv" || nm == "__pycache__" ||
-  nm == "build" || nm == "target" || nm == "dist" || nm == ".mypy_cache" || nm == ".pytest_cache"
+  nm == ".git" || nm == ".melpomene" || nm == ".venv" || nm == "venv" || nm == "__pycache__" ||
+  nm == "build" || nm == "target" || nm == "dist" || nm == ".mypy_cache" || nm == ".pytest_cache" ||
+  nm == "node_modules" || nm == ".cache" || nm == ".nox" || nm == ".tox" ||
+  nm == ".ruff_cache" || nm == ".hypothesis" || nm == ".lake" || nm == ".direnv" ||
+  nm == ".eggs" || nm == ".zig-cache" || nm == "zig-out" || nm.endsWith ".egg-info"
 
 private def isIgnoredFingerprintPath (rel : String) : Bool :=
   (rel.splitOn "/").any isIgnoredFingerprintSeg
+
+/-- Hash a single file's bytes (or size+mtime metadata for files > 8 MiB so giant fixtures/caches
+    never get slurped into RAM). -/
+private def hashFileBounded (h : UInt64) (fp : System.FilePath) : IO UInt64 := do
+  let szMeta? ← try pure (some (← fp.symlinkMetadata)) catch _ => pure none
+  match szMeta? with
+  | some m =>
+    if m.byteSize > 8 * 1024 * 1024 then
+      let h1 := hashStrField h "BIG"
+      let h2 := hashStrField h1 (toString m.byteSize)
+      let h3 := hashStrField h2 (toString m.modified.sec)
+      return hashStrField h3 (toString m.modified.nsec)
+    else
+      let bs ← try IO.FS.readBinFile fp catch _ => pure ByteArray.empty
+      return fnv1a64Update (fnv1a64Update h bs) "\x00".toUTF8
+  | none =>
+    return hashStrField h "ERR"
 
 /-- Fast content fingerprint of source files in `projDir` used ONLY when a `uv`-provisioned
     project installs compiled native extensions (`.so`/`.pyd`/`.dylib`/`.dll`) or nested
@@ -167,9 +188,7 @@ private def nativeSourceFingerprint (projDir : String) : IO String := do
         | some .dir => acc ← walk root nextRel d acc
         | some .file =>
           acc := hashStrField acc nextRel.toString
-          let bs ← try IO.FS.readBinFile e.path catch _ => pure ByteArray.empty
-          acc := fnv1a64Update acc bs
-          acc := fnv1a64Update acc "\x00".toUTF8
+          acc ← hashFileBounded acc e.path
         | _ => pure ()
       return acc
   let mut h : UInt64 := 0xcbf29ce484222325
@@ -199,9 +218,7 @@ private def nativeSourceFingerprint (projDir : String) : IO String := do
       match ← lstatType? fp with
       | some .file =>
         h := hashStrField h "F"
-        let bs ← try IO.FS.readBinFile fp catch _ => pure ByteArray.empty
-        h := fnv1a64Update h bs
-        h := fnv1a64Update h "\x00".toUTF8
+        h ← hashFileBounded h fp
       | some .symlink =>
         h := hashStrField h "L"
         let target ← try pure (← IO.FS.realPath fp).toString catch _ => pure ""
@@ -297,6 +314,99 @@ private def pyprojectHasBuildSystem (pyprojectPath : System.FilePath) : IO Bool 
 
 private def pyprojectHasProjectSection (pyprojectPath : System.FilePath) : IO Bool :=
   pyprojectHasSection pyprojectPath "project"
+
+private def isValidPep508PkgName (s : String) : Bool :=
+  let cs := s.toList
+  match cs with
+  | [] => false
+  | c0 :: _ =>
+    (c0.isAlphanum) &&
+    cs.all (fun c => c.isAlphanum || c == '-' || c == '_' || c == '.') &&
+    (cs.getLast?.map Char.isAlphanum).getD false
+
+/-- PEP 503 canonical distribution name (lowercase, runs of `[-_.]` collapsed to `-`). -/
+private def normalizePep503Name (s : String) : String := Id.run do
+  let mut out : List Char := []
+  let mut prevDash := false
+  for c in s.toLower.toList do
+    if c == '-' || c == '_' || c == '.' then
+      if !prevDash then
+        out := '-' :: out
+        prevDash := true
+    else
+      out := c :: out
+      prevDash := false
+  return String.ofList out.reverse
+
+/-- Discover local project and `[tool.uv.sources]` path/workspace package names from
+    `projCwd/pyproject.toml` so cold `uv` builds pass `--reinstall-package <name>` for local
+    packages (bypassing stale `~/.cache/uv` wheels while keeping third-party wheels cached, and
+    making first-time native extension discovery safe to relocate atomically in a single compile). -/
+def discoverLocalReinstallPackages (projCwd : String) : IO (List String) := do
+  let pp := System.FilePath.mk projCwd / "pyproject.toml"
+  if !(← pp.pathExists) then return []
+  let raw ← try IO.FS.readFile pp catch _ => return []
+  let ictx := Lean.Parser.mkInputContext raw pp.toString
+  let tbl ← match ← (Lake.Toml.loadToml ictx).toBaseIO with
+    | .ok t    => pure t
+    | .error _ => return []
+  let mut pkgs : Array String := #[]
+  let mut seenNorm : Array String := #[]
+  let addPkg (name : String) (ps sn : Array String) : Array String × Array String :=
+    let t := name.trimAscii.toString
+    if isValidPep508PkgName t then
+      let norm := normalizePep503Name t
+      if !sn.contains norm then (ps.push t, sn.push norm) else (ps, sn)
+    else (ps, sn)
+  if let some (.table _ projTbl) := tbl.find? (Name.mkSimple "project") then
+    if let some (.string _ name) := projTbl.find? (Name.mkSimple "name") then
+      let (ps, sn) := addPkg name pkgs seenNorm
+      pkgs := ps; seenNorm := sn
+  let isLocalSourceVal : Lake.Toml.Value → Bool
+    | .table _ st =>
+      (st.find? (Name.mkSimple "path")).isSome ||
+      match st.find? (Name.mkSimple "workspace") with
+      | some (.boolean _ true) => true
+      | _ => false
+    | .array _ arr =>
+      arr.any fun
+        | .table _ st =>
+          (st.find? (Name.mkSimple "path")).isSome ||
+          match st.find? (Name.mkSimple "workspace") with
+          | some (.boolean _ true) => true
+          | _ => false
+        | _ => false
+    | _ => false
+  if let some (.table _ toolTbl) := tbl.find? (Name.mkSimple "tool") then
+    if let some (.table _ uvTbl) := toolTbl.find? (Name.mkSimple "uv") then
+      if let some (.table _ srcTbl) := uvTbl.find? (Name.mkSimple "sources") then
+        for (k, v) in srcTbl.items do
+          if isLocalSourceVal v then
+            if let .str .anonymous rawName := k then
+              let (ps, sn) := addPkg rawName pkgs seenNorm
+              pkgs := ps; seenNorm := sn
+  return pkgs.toList
+
+/-- Update `VIRTUAL_ENV` paths inside `bin/activate*` scripts after atomically relocating a venv
+    from `oldDir` to `newDir` (complementing `rewriteClonedVenvShebangs`). -/
+private def rewriteRelocatedVenvActivateScripts (oldDir oldDirReal newDir : System.FilePath) : IO Unit := do
+  let newReal ← try IO.FS.realPath newDir catch _ => pure newDir
+  let oldRealStr := oldDirReal.toString
+  let oldRawStr := oldDir.toString
+  let newRootStr := newReal.toString
+  if oldRealStr == newRootStr then return
+  let binDir := newDir / "bin"
+  if (← lstatType? binDir) != some .dir then return
+  let entries ← try binDir.readDir catch _ => return
+  for entry in entries do
+    let fn := entry.fileName
+    if fn != "activate" && fn != "activate_this.py" && !fn.startsWith "activate." then continue
+    if (← lstatType? entry.path) != some .file then continue
+    let raw ← try IO.FS.readFile entry.path catch _ => continue
+    let u1 := raw.replace oldRealStr newRootStr
+    let u2 := if oldRawStr != oldRealStr then u1.replace oldRawStr newRootStr else u1
+    if u2 != raw then
+      try IO.FS.writeFile entry.path u2 catch _ => pure ()
 
 /-- Post-install cleanup inside a cached `uv` venv: removes any editable `.pth` / `_editable_*` /
     `__editable__*` shims referencing `projCwd` (so temp worktree paths can never poison
@@ -453,6 +563,63 @@ private def warnIfFreeThreadedUnexpected (rtLabel : String) (spec : UvRuntimeSpe
       let ver := (out.drop 3).toString
       IO.eprintln s!"[mel] Note: runtime '{rtLabel}' (python='{spec.python}') resolved to free-threaded Python {ver}t (GIL disabled); use python = \"{spec.python}+gil\" (or python_preference = \"system\") for standard GIL CPython."
 
+/-- Process-scoped shared `flock(LOCK_SH)` handles on `<anchor>/.melpomene/.venvs.use.lock`,
+    held from first `uv` venv provisioning until `runCli` exits so `mel cache clean` (which takes
+    non-blocking `LOCK_EX | LOCK_NB` on both `.venvs.lock` and `.venvs.use.lock`) never blocks or
+    deletes a cached venv out from under a running benchmark. -/
+initialize activeUvUseLocksRef : IO.Ref (Array (String × IO.FS.Handle)) ← IO.mkRef #[]
+
+private def ensureUvUseLockHeld (useLockPath : String) : IO (Except String Unit) := do
+  let cur ← activeUvUseLocksRef.get
+  if cur.any (·.1 == useLockPath) then return .ok ()
+  match ← acquireSharedFileLock useLockPath with
+  | .error e => return .error e
+  | .ok h =>
+    activeUvUseLocksRef.modify (·.push (useLockPath, h))
+    return .ok ()
+
+def releaseUvUseLocks : IO Unit := do
+  let cur ← activeUvUseLocksRef.modifyGet fun arr => (arr, #[])
+  for (_, h) in cur do
+    try h.unlock catch _ => pure ()
+
+private def touchUvUsedStamp (vDir : System.FilePath) : IO Unit := do
+  let _ ← writeFileAtomicLocked vDir.toString ".mel_uv_used" "1\n".toUTF8 (overwrite := true)
+
+private def venvLastUsedKey (vDir : System.FilePath) : IO (Int × UInt32) := do
+  for nm in [".mel_uv_used", ".mel_uv_ready"] do
+    let p := vDir / nm
+    if let some m ← (try pure (some (← p.symlinkMetadata)) catch _ => pure none) then
+      return (m.modified.sec, m.modified.nsec)
+  return (0, 0)
+
+/-- Maximum number of source-fingerprinted (native/nested-dep) venvs retained under
+    `.melpomene/venvs/` before LRU eviction runs when no other `mel` process holds `.venvs.use.lock`. -/
+def maxSourceKeyedUvVenvs : Nat := 8
+
+private def evictOldSourceKeyedVenvs (venvsDir : System.FilePath) (keepKey : String)
+    (cap : Nat := maxSourceKeyedUvVenvs) : IO Unit := do
+  let entries ← try venvsDir.readDir catch _ => return ()
+  let mut srcVenvs : Array (Int × UInt32 × String × System.FilePath) := #[]
+  for entry in entries do
+    if entry.fileName.startsWith "." || entry.fileName == keepKey then continue
+    if (← lstatType? entry.path) != some .dir then continue
+    let isSrc := (← (entry.path / ".mel_uv_source_keyed").pathExists) ||
+                 (← (entry.path / ".mel_uv_has_native").pathExists)
+    if isSrc then
+      let (sec, nsec) ← venvLastUsedKey entry.path
+      srcVenvs := srcVenvs.push (sec, nsec, entry.fileName, entry.path)
+  let keepOthers := if cap > 0 then cap - 1 else 0
+  if srcVenvs.size <= keepOthers then return ()
+  let sorted := srcVenvs.qsort fun a b =>
+    if a.1 != b.1 then a.1 > b.1
+    else if a.2.1 != b.2.1 then a.2.1 > b.2.1
+    else a.2.2.1 > b.2.2.1
+  for i in [keepOthers : sorted.size] do
+    let p := sorted[i]!.2.2.2
+    let _ ← chmodTreeNoFollow p.toString
+    try IO.FS.removeDirAll p catch _ => pure ()
+
 /-- Provision (or reuse a content-addressed cache of) a `uv`-managed virtual environment under
     `<anchorDir>/.melpomene/venvs/<key>/`, serialized via `flock(LOCK_EX)`.
     - Uses `uv sync --active --frozen --no-editable` when `uv.lock` + `pyproject.toml` are present.
@@ -480,6 +647,27 @@ def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anc
   let baseKey ← computeUvVenvKey rtLabel spec projCwd uvVer repoRootDir
   let nativeMarkerPath := venvsDir / s!".{baseKey}.native"
   let lockPath := (melDir / ".venvs.lock").toString
+  let useLockPath := (melDir / ".venvs.use.lock").toString
+  let writeReadyStamp (vKey : String) (vDir : System.FilePath) (vPy : String) : IO (Except String Unit) := do
+    let stampPath := vDir / ".mel_uv_ready"
+    let postFindPy := (← queryUvResolvedPython uvBin spec projCwd).getD ""
+    let postVenvReal ← try pure (← IO.FS.realPath ⟨vPy⟩).toString catch _ => pure ""
+    let stampBody := s!"{vKey}\n{postFindPy}\n{postVenvReal}\n"
+    match ← writeFileAtomicLocked vDir.toString ".mel_uv_ready" stampBody.toUTF8 (overwrite := true) with
+    | .ok => return .ok ()
+    | .nonRegularTarget => return .error s!"refusing to write uv venv stamp '{stampPath}': target is not a regular file"
+    | .alreadyExists => return .error s!"failed to write uv venv stamp '{stampPath}': already exists"
+    | .ioError msg => return .error s!"failed to write uv venv stamp '{stampPath}': {msg}"
+  let finalizeVenv (vKey : String) (vDir : System.FilePath) (vPy : String) (mayEvict : Bool) :
+      IO (Except String String) := do
+    touchUvUsedStamp vDir
+    let curLocks ← activeUvUseLocksRef.get
+    let alreadyHoldingUse := curLocks.any (·.1 == useLockPath)
+    if mayEvict && !alreadyHoldingUse then
+      let _ ← tryWithFileLock useLockPath (evictOldSourceKeyedVenvs venvsDir vKey)
+    if let .error e := ← ensureUvUseLockHeld useLockPath then
+      return .error s!"failed to acquire shared uv venv use lock: {e}"
+    return .ok vPy
   let checkCacheHit (vKey : String) (vDir : System.FilePath) (vPy : String) : IO Bool := do
     let stampPath := vDir / ".mel_uv_ready"
     if !(← stampPath.pathExists) || !(← isExecutable vPy) then return false
@@ -622,17 +810,16 @@ def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anc
       let pipRes ← execTimed pipArgs projCwd 300000 #[("VIRTUAL_ENV", vDir.toString)] uvScrubEnvBase
       if !pipRes.succeeded then
         return .error s!"uv pip install failed for runtime '{rtLabel}' {pipRes.errSummary}"
-    let postFindPy := (← queryUvResolvedPython uvBin spec projCwd).getD ""
-    let postVenvReal ← try pure (← IO.FS.realPath ⟨vPy⟩).toString catch _ => pure ""
-    let stampBody := s!"{vKey}\n{postFindPy}\n{postVenvReal}\n"
-    match ← writeFileAtomicLocked vDir.toString ".mel_uv_ready" stampBody.toUTF8 (overwrite := true) with
-    | .ok => return .ok (vPy, detectedSourceKey, discoveredPkgs)
-    | .nonRegularTarget => return .error s!"refusing to write uv venv stamp '{stampPath}': target is not a regular file"
-    | .alreadyExists => return .error s!"failed to write uv venv stamp '{stampPath}': already exists"
-    | .ioError msg => return .error s!"failed to write uv venv stamp '{stampPath}': {msg}"
+    match ← writeReadyStamp vKey vDir vPy with
+    | .ok ()   => return .ok (vPy, detectedSourceKey, discoveredPkgs)
+    | .error e => return .error e
   let res ← withFileLock lockPath do
     let knownNative ← nativeMarkerPath.pathExists
     let knownReinstallPkgs ← if knownNative then parseSourceKeyPkgs nativeMarkerPath else pure []
+    let preReinstallPkgs ←
+      if knownNative then pure knownReinstallPkgs
+      else if !spec.noProject && !spec.noInstallProject then discoverLocalReinstallPackages projCwd
+      else pure []
     let venvKey ←
       if knownNative && !spec.noProject && !spec.noInstallProject then
         let fp ← nativeSourceFingerprint projCwd
@@ -641,31 +828,58 @@ def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anc
     let venvDir := venvsDir / venvKey
     let venvPy := (venvDir / "bin" / "python").toString
     if ← checkCacheHit venvKey venvDir venvPy then
-      return .ok venvPy
-    match ← buildIntoVenv venvKey venvDir true knownReinstallPkgs with
+      return ← finalizeVenv venvKey venvDir venvPy knownNative
+    match ← buildIntoVenv venvKey venvDir true preReinstallPkgs with
     | .error e => return .error e
     | .ok (builtPy, hasSourceKey, discoveredPkgs) =>
       if hasSourceKey && !knownNative && !spec.noProject && !spec.noInstallProject then
         -- First-time discovery of compiled native extensions or nested workspace/path deps:
         -- record local distribution names into `.{baseKey}.native` (so future edits pass
-        -- `--reinstall-package` to bypass uv's global wheel cache) and move provisioning to a
-        -- source-fingerprinted venv so distinct git refs and local edits never share stale wheels.
+        -- `--reinstall-package` to bypass uv's global wheel cache). When every discovered local
+        -- distribution was already passed via `--reinstall-package` during the cold build, the
+        -- wheel is guaranteed freshly built from current source (never stale `~/.cache/uv`), so we
+        -- relocate `venvDir` atomically into `natDir` (rewriting shebangs + `bin/activate*`) to
+        -- compile native extensions ONCE instead of twice. Otherwise (e.g. `setup.py`-only or
+        -- unlisted workspace members), rebuild cleanly into `natDir` with `discoveredPkgs`.
         let markerBody :=
           if discoveredPkgs.isEmpty then "1\n"
           else String.intercalate "\n" discoveredPkgs ++ "\n"
         let _ ← writeFileAtomicLocked venvsDir.toString s!".{baseKey}.native" markerBody.toUTF8 (overwrite := true)
-        let _ ← chmodTreeNoFollow venvDir.toString
-        try IO.FS.removeDirAll venvDir catch _ => pure ()
         let fp ← nativeSourceFingerprint projCwd
         let natKey ← computeUvVenvKey rtLabel spec projCwd uvVer repoRootDir fp
         let natDir := venvsDir / natKey
         let natPy := (natDir / "bin" / "python").toString
         if ← checkCacheHit natKey natDir natPy then
-          return .ok natPy
+          let _ ← chmodTreeNoFollow venvDir.toString
+          try IO.FS.removeDirAll venvDir catch _ => pure ()
+          return ← finalizeVenv natKey natDir natPy true
+        let preNorm := preReinstallPkgs.map normalizePep503Name
+        let allFreshlyBuilt :=
+          !discoveredPkgs.isEmpty &&
+          discoveredPkgs.all (fun p => preNorm.contains (normalizePep503Name p))
+        if allFreshlyBuilt then
+          let venvDirReal ← try IO.FS.realPath venvDir catch _ => pure venvDir
+          try IO.FS.removeFile (venvDir / ".mel_uv_ready") catch _ => pure ()
+          if (← lstatType? natDir).isSome then
+            let _ ← chmodTreeNoFollow natDir.toString
+            try IO.FS.removeDirAll natDir catch _ => pure ()
+          let relocated ← try
+            IO.FS.rename venvDir natDir
+            pure true
+          catch _ => pure false
+          if relocated && (← isExecutable natPy) then
+            rewriteClonedVenvShebangs venvDir venvDirReal natDir
+            rewriteRelocatedVenvActivateScripts venvDir venvDirReal natDir
+            match ← writeReadyStamp natKey natDir natPy with
+            | .ok ()   => return ← finalizeVenv natKey natDir natPy true
+            | .error e => return .error e
+        -- Fallback when `!allFreshlyBuilt` or atomic rename failed: clean and build directly into `natDir`.
+        let _ ← chmodTreeNoFollow venvDir.toString
+        try IO.FS.removeDirAll venvDir catch _ => pure ()
         match ← buildIntoVenv natKey natDir false discoveredPkgs with
-        | .error e          => return .error e
-        | .ok (finalPy, _, _) => return .ok finalPy
-      return .ok builtPy
+        | .error e            => return .error e
+        | .ok (finalPy, _, _) => return ← finalizeVenv natKey natDir finalPy true
+      return ← finalizeVenv venvKey venvDir builtPy (knownNative || hasSourceKey)
   match res with
   | .error lockErr => return .error s!"failed to lock uv venv cache: {lockErr}"
   | .ok inner      => return inner
@@ -1442,9 +1656,10 @@ def listUvVenvCache (anchorDir : String) : IO (Except String (Array CachedUvVenv
     out := out.push { name := entry.fileName, path := entry.path.toString, ready, sizeBytes := sz }
   return .ok (out.qsort (·.name < ·.name))
 
-/-- Remove all cached `uv` virtualenvs (and legacy `.lock` files inside `venvs/`) under
-    `<anchorDir>/.melpomene/venvs/`, serialized via `<anchorDir>/.melpomene/.venvs.lock` and
-    never following symlinks. Returns `(removedVenvCount, freedBytes)`. -/
+/-- Remove all cached `uv` virtualenvs (and legacy `.lock`/`.native` files inside `venvs/`) under
+    `<anchorDir>/.melpomene/venvs/`, taking non-blocking `LOCK_EX | LOCK_NB` on both
+    `.venvs.lock` and `.venvs.use.lock` so concurrent provisioning or running benchmarks are never
+    blocked or deleted mid-run. Returns `(removedVenvCount, freedBytes)`. -/
 def cleanUvVenvCache (anchorDir : String) : IO (Except String (Nat × Nat)) := do
   let venvsDir? ← match ← resolveUvVenvsDirSafe anchorDir with
     | .ok d    => pure d
@@ -1452,28 +1667,35 @@ def cleanUvVenvCache (anchorDir : String) : IO (Except String (Nat × Nat)) := d
   let some venvsDir := venvsDir? | return .ok (0, 0)
   let melDir := venvsDir.parent.getD venvsDir
   let lockPath := (melDir / ".venvs.lock").toString
-  let res ← withFileLock lockPath do
-    let entries ← try venvsDir.readDir catch e => return .error s!"failed to read '{venvsDir}': {e}"
-    let mut removed : Nat := 0
-    let mut freedBytes : Nat := 0
-    for entry in entries do
-      match ← lstatType? entry.path with
-      | some .dir =>
-        let sz ← dirSizeBytesNoFollow entry.path
-        let _ ← chmodTreeNoFollow entry.path.toString
-        try
-          IO.FS.removeDirAll entry.path
-          removed := removed + 1
-          freedBytes := freedBytes + sz
-        catch e =>
-          return .error s!"failed to remove cached venv '{entry.path}': {e}"
-      | some .file =>
-        if entry.fileName.startsWith "." && (entry.fileName.endsWith ".lock" || entry.fileName.endsWith ".native") then
-          try IO.FS.removeFile entry.path catch _ => pure ()
-      | _ => pure ()
-    return .ok (removed, freedBytes)
+  let useLockPath := (melDir / ".venvs.use.lock").toString
+  let res ← tryWithFileLock lockPath do
+    tryWithFileLock useLockPath do
+      let entries ← try venvsDir.readDir catch e => return .error s!"failed to read '{venvsDir}': {e}"
+      let mut removed : Nat := 0
+      let mut freedBytes : Nat := 0
+      for entry in entries do
+        match ← lstatType? entry.path with
+        | some .dir =>
+          let sz ← dirSizeBytesNoFollow entry.path
+          let _ ← chmodTreeNoFollow entry.path.toString
+          try
+            IO.FS.removeDirAll entry.path
+            removed := removed + 1
+            freedBytes := freedBytes + sz
+          catch e =>
+            return .error s!"failed to remove cached venv '{entry.path}': {e}"
+        | some .file =>
+          if entry.fileName.startsWith "." && (entry.fileName.endsWith ".lock" || entry.fileName.endsWith ".native") then
+            try IO.FS.removeFile entry.path catch _ => pure ()
+        | _ => pure ()
+      return .ok (removed, freedBytes)
   match res with
   | .error lockErr => return .error s!"failed to lock uv venv cache: {lockErr}"
-  | .ok inner      => return inner
+  | .ok none =>
+    return .error "cannot clean uv venv cache while another mel process is provisioning virtualenvs (retry after it finishes)"
+  | .ok (some (.error lockErr)) => return .error s!"failed to lock uv venv use-lock: {lockErr}"
+  | .ok (some (.ok none)) =>
+    return .error "cannot clean uv venv cache while another mel process is running benchmarks (retry after it finishes)"
+  | .ok (some (.ok (some inner))) => return inner
 
 end Melpomene.Runtime

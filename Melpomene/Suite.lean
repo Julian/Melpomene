@@ -262,19 +262,22 @@ def stripSuiteEnv (env : Array (String × String)) : Array (String × String) :=
   env.filter fun (k, _) => !scrubSuiteEnvKeys.contains k
 
 /-- Build `(env, unsetEnv)` for a suite execution (or suite live-profile capture), stripping any
-    user-supplied `MEL_SUITE_*` entries and explicitly unsetting `MEL_SUITE_CALIBRATION`,
-    `MEL_SUITE_FILTER` (when `none`), `MEL_SUITE_ACTIVE_ONLY` (when `false`), and worker/list/smoke
+    user-supplied `MEL_SUITE_*` entries, setting `MEL_SUITE_JIT=1` when `isJit = true`, and
+    explicitly unsetting `MEL_SUITE_CALIBRATION`, `MEL_SUITE_FILTER` (when `none`),
+    `MEL_SUITE_ACTIVE_ONLY` (when `false`), `MEL_SUITE_JIT` (when `false`), and worker/list/smoke
     keys so one-shot / profiler runs never accidentally enter worker RPC, list-only, or smoke mode. -/
 def buildSuiteRunEnv (baseEnv : Array (String × String)) (outPath : String)
-    (calPath? filter? : Option String) (activeOnly : Bool := false) :
+    (calPath? filter? : Option String) (activeOnly : Bool := false) (isJit : Bool := false) :
     Array (String × String) × Array String :=
   let clean := stripSuiteEnv baseEnv
   let env := clean ++ #[("MEL_SUITE_OUT", outPath)] ++
     (match calPath? with | some cp => #[("MEL_SUITE_CALIBRATION", cp)] | none => #[]) ++
     (match filter? with | some f => #[("MEL_SUITE_FILTER", f)] | none => #[]) ++
-    (if activeOnly then #[("MEL_SUITE_ACTIVE_ONLY", "1")] else #[])
+    (if activeOnly then #[("MEL_SUITE_ACTIVE_ONLY", "1")] else #[]) ++
+    (if isJit then #[("MEL_SUITE_JIT", "1")] else #[])
   let unsetEnv :=
-    #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE"] ++
+    #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE"] ++
+    (if !isJit then #["MEL_SUITE_JIT"] else #[]) ++
     (if calPath?.isNone then #["MEL_SUITE_CALIBRATION"] else #[]) ++
     (if filter?.isNone then #["MEL_SUITE_FILTER"] else #[]) ++
     (if !activeOnly then #["MEL_SUITE_ACTIVE_ONLY"] else #[])
@@ -1125,10 +1128,11 @@ def withPySuiteArgv (argv : Array String) (k : Array String → IO α) : IO α :
     calibrates cleanly regardless of parent shell environment. -/
 def runSuiteOnce (argv : Array String) (cwd : String) (outPath : String)
     (calPath? filter? : Option String) (baseEnv : Array (String × String))
-    (tag : String := "") (phase : String := "") (timeoutMs : Nat := 300000) :
+    (tag : String := "") (phase : String := "") (timeoutMs : Nat := 300000)
+    (isJit : Bool := false) :
     IO (Except String (ExecResult × SuiteRunResult)) := do
   try IO.FS.removeFile ⟨outPath⟩ catch _ => pure ()
-  let (env, unsetEnv) := buildSuiteRunEnv baseEnv outPath calPath? filter?
+  let (env, unsetEnv) := buildSuiteRunEnv baseEnv outPath calPath? filter? (isJit := isJit)
   let res ← execTimed argv cwd timeoutMs env unsetEnv (timingPipe := false)
   let pfx := if tag.isEmpty then "" else s!"{tag} "
   if !res.succeeded then
@@ -1141,22 +1145,23 @@ def runSuiteOnce (argv : Array String) (cwd : String) (outPath : String)
 def runSuiteRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (outB outC : String) (calPath? filter? : Option String)
     (baseTag candTag phase : String)
-    (envB envC : Array (String × String)) (timeoutMs : Nat := 300000) :
+    (envB envC : Array (String × String)) (timeoutMs : Nat := 300000)
+    (isJitB : Bool := false) (isJitC : Bool := false) :
     IO (Except String (ExecResult × SuiteRunResult × ExecResult × SuiteRunResult)) := do
   let flip := (← IO.rand 0 1) == 1
   if flip then
-    let (eC, sC) ← match ← runSuiteOnce argvC cwdC outC calPath? filter? envC candTag phase timeoutMs with
+    let (eC, sC) ← match ← runSuiteOnce argvC cwdC outC calPath? filter? envC candTag phase timeoutMs isJitC with
       | .ok x    => pure x
       | .error e => return .error e
-    let (eB, sB) ← match ← runSuiteOnce argvB cwdB outB calPath? filter? envB baseTag phase timeoutMs with
+    let (eB, sB) ← match ← runSuiteOnce argvB cwdB outB calPath? filter? envB baseTag phase timeoutMs isJitB with
       | .ok x    => pure x
       | .error e => return .error e
     return .ok (eB, sB, eC, sC)
   else
-    let (eB, sB) ← match ← runSuiteOnce argvB cwdB outB calPath? filter? envB baseTag phase timeoutMs with
+    let (eB, sB) ← match ← runSuiteOnce argvB cwdB outB calPath? filter? envB baseTag phase timeoutMs isJitB with
       | .ok x    => pure x
       | .error e => return .error e
-    let (eC, sC) ← match ← runSuiteOnce argvC cwdC outC calPath? filter? envC candTag phase timeoutMs with
+    let (eC, sC) ← match ← runSuiteOnce argvC cwdC outC calPath? filter? envC candTag phase timeoutMs isJitC with
       | .ok x    => pure x
       | .error e => return .error e
     return .ok (eB, sB, eC, sC)
@@ -1220,18 +1225,19 @@ structure SuiteWaveResult where
   candRoundNs    : Array (Array Nat)
 
 structure SuiteSingleResult where
-  active            : Array SuiteCaseSample
-  skipped           : Array SuiteCaseSample
-  caseTotals        : Array (Array Nat)
-  repWallNs         : Array Nat := #[]
-  wallNs            : Nat
-  userNs            : Nat
-  sysNs             : Nat
-  peakMemBytes      : Nat
-  instructions?     : Option Nat := none
-  cycles?           : Option Nat := none
+  active             : Array SuiteCaseSample
+  skipped            : Array SuiteCaseSample
+  caseTotals         : Array (Array Nat)
+  casePCoreDeltas    : Array (Option (Nat × Nat)) := #[]
+  repWallNs          : Array Nat := #[]
+  wallNs             : Nat
+  userNs             : Nat
+  sysNs              : Nat
+  peakMemBytes       : Nat
+  instructions?      : Option Nat := none
+  cycles?            : Option Nat := none
   pCoreInstructions? : Option Nat := none
-  pCoreCycles?      : Option Nat := none
+  pCoreCycles?       : Option Nat := none
 
 private def formatCloseTail (rc : Int) (errTxt : String) : String :=
   let cleaned := errTxt.trimAscii.toString
@@ -1798,6 +1804,7 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
       else skipped := skipped.push { id := cm.id, group := cm.group, totalNs := 0, iters := 0, skipped := cm.skipped }
     let mut refActive : Array SuiteCaseSample := Array.mkEmpty activeMeta.size
     let mut caseTotals : Array (Array Nat) := Array.mkEmpty activeMeta.size
+    let mut casePCoreDeltas : Array (Option (Nat × Nat)) := Array.mkEmpty activeMeta.size
     let mut userSum : Nat := 0
     let mut sysSum : Nat := 0
     let mut peakMem : Nat := 0
@@ -1833,13 +1840,18 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
         dInst := dInst + (ru1.instructions - ru0.instructions)
       if ru1.cycles > ru0.cycles then
         dCyc := dCyc + (ru1.cycles - ru0.cycles)
+      let mut caseDelta? : Option (Nat × Nat) := none
       if ru1.hasPCore && ru1.cycles > ru0.cycles && ru1.pCoreCycles >= ru0.pCoreCycles then
         hasPCore := true
-        dPCyc := dPCyc + (ru1.pCoreCycles - ru0.pCoreCycles)
+        let cDCyc := ru1.cycles - ru0.cycles
+        let cDPCyc := ru1.pCoreCycles - ru0.pCoreCycles
+        dPCyc := dPCyc + cDPCyc
+        caseDelta? := some (cDCyc, cDPCyc)
         if ru1.pCoreInstructions >= ru0.pCoreInstructions then
           dPInst := dPInst + (ru1.pCoreInstructions - ru0.pCoreInstructions)
       refActive := refActive.push (first?.getD { id := cm.id, group := cm.group, totalNs := 0, iters := warm.iters })
       caseTotals := caseTotals.push totals
+      casePCoreDeltas := casePCoreDeltas.push caseDelta?
     let sortedWalls := repWalls.qsort (· < ·)
     let medWall :=
       if sortedWalls.isEmpty then 0
@@ -1847,7 +1859,7 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
       else (sortedWalls[sortedWalls.size / 2 - 1]! + sortedWalls[sortedWalls.size / 2]!) / 2
     cleanExitRef.set true
     return .ok {
-      active := refActive, skipped, caseTotals, repWallNs := repWalls,
+      active := refActive, skipped, caseTotals, casePCoreDeltas, repWallNs := repWalls,
       wallNs := medWall, userNs := userSum / nReps, sysNs := sysSum / nReps,
       peakMemBytes := peakMem,
       instructions? := if dInst > 0 then some (dInst / nReps) else none,

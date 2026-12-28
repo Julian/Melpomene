@@ -668,7 +668,8 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
     (profilerUsed : String) (profileNote? : Option String) (profileSteadyScoped : Bool)
     (suiteCases? : Option (Array (String × String × Nat × Nat × Nat) × Array SuiteCaseSample) := none)
     (verbose : Bool := false) (saveOutcome? : Option SaveOutcome := none)
-    (diagExtras? : Option MatrixExtrasOpt := none) :
+    (diagExtras? : Option MatrixExtrasOpt := none)
+    (minCasePCore? : Option (String × Nat) := none) :
     IO Unit := do
   let cpuTotal := bd.userNs + bd.sysNs
   let wallCeilFor (totalCost cost : Nat) : AmdahlCeiling :=
@@ -720,14 +721,29 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
     if let some sNs := steadyWallNs? then
       fields := fields ++ [("timing_mode", Json.str "steady_state"), ("steady_wall_ns", toJson sNs)]
     if let some stNs := startupWallNs? then fields := fields ++ [("startup_wall_ns", toJson stNs)]
+    let aggPCore? := medExec?.bind ExecResult.pCoreShareBps
+    let diagPCoreWarn? : Option String :=
+      match aggPCore? with
+      | some pBps =>
+        if pBps < 9000 then
+          some s!"P-core share {fmtFixed2 pBps}% (macOS may have scheduled run on E-cores)"
+        else match minCasePCore? with
+          | some (cid, cp) =>
+            some s!"case '{cid}' P-core share {fmtFixed2 cp}% (macOS may have scheduled case on E-cores)"
+          | none => none
+      | none =>
+        match minCasePCore? with
+        | some (cid, cp) =>
+          some s!"case '{cid}' P-core share {fmtFixed2 cp}% (macOS may have scheduled case on E-cores)"
+        | none => none
     if let some med := medExec? then
       if let some inst := med.instructions then fields := fields ++ [("instructions", toJson inst)]
       if let some cyc := med.cycles then fields := fields ++ [("cycles", toJson cyc)]
       if let some ipc := med.ipcX100 then fields := fields ++ [("ipc", Json.num ⟨(ipc : Int), 2⟩)]
       if let some pBps := med.pCoreShareBps then
         fields := fields ++ [("p_core_share_bps", toJson pBps)]
-        if pBps < 9000 then
-          fields := fields ++ [("p_core_warning", Json.str s!"P-core share {fmtFixed2 pBps}% (macOS may have scheduled run on E-cores)")]
+    if let some w := diagPCoreWarn? then
+      fields := fields ++ [("p_core_warning", Json.str w)]
     if let some bid := diagBenchId? then fields := fields ++ [("benchmark_id", Json.str bid)]
     if let some rt := diagRuntime? then fields := fields ++ [("runtime", Json.str rt)]
     fields := fields ++ extrasJsonFields "" diagExtras?
@@ -756,6 +772,8 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
         if let some pBps := med.pCoreShareBps then
           let warn := if pBps < 9000 then " [E-core scheduling detected]" else ""
           IO.println s!"  CPU: P-core {fmtFixed2 pBps}%{warn}"
+    if let some (cid, cp) := minCasePCore? then
+      IO.println s!"  Warning: case '{cid}' P-core share {fmtFixed2 cp}% [E-core scheduling detected]"
     if let some note := profileNote? then
       IO.println s!"  Note: {note}"
     if let some (ir, attr, pathsByOwner, extPaths) := attr? then
@@ -946,6 +964,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       let mut refActive : Array SuiteCaseSample := #[]
       let mut skippedCases : Array SuiteCaseSample := #[]
       let mut caseTotals : Array (Array Nat) := #[]
+      let mut diagCasePCoreDeltas : Array (Option (Nat × Nat)) := #[]
       let mut diagRepWalls : Array Nat := #[]
       let checkDiagSuiteConsistent (tmpl cur : SuiteRunResult) : Except String (Array SuiteCaseSample) := do
         let (_, curAct, _) ← checkSuitePairParity tmpl cur (some tmpl)
@@ -958,6 +977,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           refActive := sr.active
           skippedCases := sr.skipped
           caseTotals := sr.caseTotals
+          diagCasePCoreDeltas := sr.casePCoreDeltas
           diagRepWalls := sr.repWallNs
           writeCalibrationFile calPath refActive
           medExec? := some {
@@ -971,7 +991,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       else match repsFlag? with
       | some 1 =>
         let out0 := (tmpDir / "diag_0.json").toString
-        let (res, sr) ← match ← runSuiteOnce runArgv diagCwd out0 none filter? diagEnv "" "" diagTimeoutMs with
+        let (res, sr) ← match ← runSuiteOnce runArgv diagCwd out0 none filter? diagEnv "" "" diagTimeoutMs diagIsJit with
           | .ok x    => pure x
           | .error e => IO.eprintln s!"error: {e}"; return 1
         medExec? := some res
@@ -983,7 +1003,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       | _ =>
         let targetReps := repsFlag?.getD 3
         let warmOut := (tmpDir / "diag_warm.json").toString
-        let (_, warmSr) ← match ← runSuiteOnce runArgv diagCwd warmOut none filter? diagEnv "" " during warmup" diagTimeoutMs with
+        let (_, warmSr) ← match ← runSuiteOnce runArgv diagCwd warmOut none filter? diagEnv "" " during warmup" diagTimeoutMs diagIsJit with
           | .ok x    => pure x
           | .error e => IO.eprintln s!"error: {e}"; return 1
         refActive := warmSr.cases.filter (·.isActive)
@@ -993,7 +1013,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         let mut runs : Array ExecResult := Array.mkEmpty targetReps
         for i in [0:targetReps] do
           let outI := (tmpDir / s!"diag_{i}.json").toString
-          let (res, sr) ← match ← runSuiteOnce runArgv diagCwd outI (some calPath) filter? diagEnv "" s!" on rep {i + 1}" diagTimeoutMs with
+          let (res, sr) ← match ← runSuiteOnce runArgv diagCwd outI (some calPath) filter? diagEnv "" s!" on rep {i + 1}" diagTimeoutMs diagIsJit with
             | .ok x    => pure x
             | .error e => IO.eprintln s!"error: {e}"; return 1
           let aligned ← match checkDiagSuiteConsistent warmSr sr with
@@ -1016,7 +1036,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       let mut profileSteadyScoped : Bool := false
       if profilerOpt != .none then
         let profOut := (tmpDir / "diag_prof.json").toString
-        let (profEnv, profUnset) := buildSuiteRunEnv diagEnv profOut (some calPath) filter? (activeOnly := true)
+        let (profEnv, profUnset) := buildSuiteRunEnv diagEnv profOut (some calPath) filter? (activeOnly := true) (isJit := diagIsJit)
         let profReps := chooseProfileReps bd.wallNs (repsFlag? == some 1) profilerOpt (isPythonCommand runArgv)
         match ← captureLiveProfileMulti runArgv isOwned profilerOpt profReps diagTimeoutMs diagCwd profEnv none true profUnset with
         | .captured backend ir note? _ steadyScoped =>
@@ -1045,13 +1065,30 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           iqrPerIterNs? := some iqrPerIter, parity? := c.parity, extraInfo? := c.extraInfo
         }
       let sortedCases := caseSummaries.qsort (fun a b => a.2.2.2.2 > b.2.2.2.2)
+      let diagMinCasePCore? : Option (String × Nat) := Id.run do
+        let mut worst? : Option (String × Nat) := none
+        for idx in [0:min refActive.size diagCasePCoreDeltas.size] do
+          if let some (cC, cP) := diagCasePCoreDeltas[idx]! then
+            if cC >= 2000000 then
+              let pBps := min 10000 ((cP * 10000) / cC)
+              if pBps < 9000 then
+                match worst? with
+                | some (_, w) => if pBps < w then worst? := some (refActive[idx]!.id, pBps)
+                | none        => worst? := some (refActive[idx]!.id, pBps)
+        return worst?
       -- Save BEFORE emitting JSON/stdout so a save failure exits 1 without printing partial output.
       let saveOut? : Option SaveOutcome ← match saveName? with
         | none => pure none
         | some sn =>
           let diagPCore? := medExec?.bind ExecResult.pCoreShareBps
-          if diagPCore?.any (· < 9000) then
-            let why := s!"P-core share was {fmtFixed2 (diagPCore?.getD 0)}% (< 90%; E-core contaminated)"
+          let refuseWhy? : Option String :=
+            if diagPCore?.any (· < 9000) then
+              some s!"P-core share was {fmtFixed2 (diagPCore?.getD 0)}% (< 90%; E-core contaminated)"
+            else match diagMinCasePCore? with
+              | some (cid, cp) =>
+                some s!"case '{cid}' P-core share was {fmtFixed2 cp}% (< 90%; E-core contaminated)"
+              | none => none
+          if let some why := refuseWhy? then
             IO.eprintln s!"warning: baseline '{sn}' not saved because {why}"
             pure (some (.refused sn why))
           else
@@ -1081,6 +1118,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       renderDiagnoseOutput jsonMode diagBenchId? diagRuntime? bd peakMem medExec? none none
         prof? profilerUsed profileNote? profileSteadyScoped (some (sortedCases, skippedCases))
         (verbose := p.hasFlag "verbose") (saveOutcome? := saveOut?) (diagExtras? := diagExtras?)
+        (minCasePCore? := diagMinCasePCore?)
       if !jsonMode then
         if let some (.saved sn dst) := saveOut? then
           IO.println s!"  Saved baseline '{sn}' -> {dst}"
@@ -1228,6 +1266,7 @@ private structure CompareOutcome where
   candMinWallNs?    : Option Nat := none
   candIqrWallNs?    : Option Nat := none
   candPCoreBps?     : Option Nat := none
+  candMinCasePCore? : Option (String × Nat) := none
   driftBlocked      : Bool := false
   insufficientDf    : Bool := false
   speedupCi?        : Option (Int × Int) := none
@@ -1268,6 +1307,11 @@ private def saveCompareCandidateBaseline (anchor name : String) (overwrite : Boo
       if cp < 9000 then
         some s!"candidate P-core share was {fmtFixed2 cp}% (< 90%; E-core contaminated)"
       else none
+    | none => none
+  let refuse? := refuse?.orElse fun _ =>
+    match o.candMinCasePCore? with
+    | some (cid, cp) =>
+      some s!"case '{cid}' candidate P-core share was {fmtFixed2 cp}% (< 90%; E-core contaminated)"
     | none => none
   if let some why := refuse? then
     IO.eprintln s!"warning: baseline '{name}' not saved because {why}"
@@ -1675,13 +1719,13 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       let warmOutB := (tmpDir / "warm_b.json").toString
       let warmOutC := (tmpDir / "warm_c.json").toString
       progress.note "warming up baseline..."
-      let (warmExecB, wSB) ← match ← runSuiteOnce runArgvB cwdB warmOutB none filter? envB baseTag " during warmup" timeoutMs with
+      let (warmExecB, wSB) ← match ← runSuiteOnce runArgvB cwdB warmOutB none filter? envB baseTag " during warmup" timeoutMs isJitB with
         | .ok x    => pure x
         | .error e => return .error e
       let warmBaseAct := wSB.cases.filter (·.isActive)
       writeCalibrationFile calPath warmBaseAct
       progress.note "warming up candidate..."
-      let (warmExecC, wSC) ← match ← runSuiteOnce runArgvC cwdC warmOutC (some calPath) filter? envC candTag " during warmup" timeoutMs with
+      let (warmExecC, wSC) ← match ← runSuiteOnce runArgvC cwdC warmOutC (some calPath) filter? envC candTag " during warmup" timeoutMs isJitC with
         | .ok x    => pure x
         | .error e => return .error e
       if let .error reason := checkStdoutParity warmExecB warmExecC then
@@ -1772,7 +1816,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
         else
           let outB := (tmpDir / s!"blk_{blk}_b.json").toString
           let outC := (tmpDir / s!"blk_{blk}_c.json").toString
-          match ← runSuiteRandomizedPair runArgvB cwdB runArgvC cwdC outB outC (some calPath) filter? baseTag candTag "" envB envC timeoutMs with
+          match ← runSuiteRandomizedPair runArgvB cwdB runArgvC cwdC outB outC (some calPath) filter? baseTag candTag "" envB envC timeoutMs isJitB isJitC with
           | .error e => return .error e
           | .ok (resB, sb, resC, sc) =>
             if let .error reason := checkStdoutParity resB resC then
@@ -1937,15 +1981,33 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
     let basePCore? : Option Nat := if basePCores.isEmpty then none else some (meanNat basePCores)
     let candPCore? : Option Nat := if candPCores.isEmpty then none else some (meanNat candPCores)
     let skewedCases := findSkewedCases baseCaseCyc baseCasePCyc candCaseCyc candCasePCyc
+    let minCandCaseCyc : Nat := 2000000
+    let candMinCasePCore? : Option (String × Nat) := Id.run do
+      let mut worst? : Option (String × Nat) := none
+      for i in [0:m] do
+        let cC := candCaseCyc[i]!
+        if cC >= minCandCaseCyc then
+          let cp := min 10000 ((candCasePCyc[i]! * 10000) / cC)
+          if cp < 9000 then
+            match worst? with
+            | some (_, w) => if cp < w then worst? := some (baseAct0[i]!.id, cp)
+            | none        => worst? := some (baseAct0[i]!.id, cp)
+      return worst?
     let pCoreWarn0? := pCoreSkewWarning? basePCore? candPCore?
     let pCoreWarn? : Option String :=
-      if skewedCases.isEmpty then pCoreWarn0?
-      else
+      if !skewedCases.isEmpty then
         let (scId, scB, scC) := skewedCases[0]!
         let caseNote := s!"per-case P-core skew on {skewedCases.size} case(s) (e.g. '{scId}': {fmtFixed2 scB}% -> {fmtFixed2 scC}%)"
         match pCoreWarn0? with
         | some w => some s!"{w}; {caseNote}"
         | none   => some caseNote
+      else match candMinCasePCore? with
+        | some (cid, cp) =>
+          let caseNote := s!"per-case E-core scheduling on '{cid}' (candidate P-core share {fmtFixed2 cp}%)"
+          match pCoreWarn0? with
+          | some w => some s!"{w}; {caseNote}"
+          | none   => some caseNote
+        | none => pCoreWarn0?
     let memDeltaBps : Int :=
       if medBMem == 0 then 0 else (((mkRat medCMem medBMem) - 1) * 10000).floor
     let memChecked :=
@@ -2012,7 +2074,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
     return .ok {
       verdict, blocksUsed := dec0.blocksUsed, looksEvaluated := dec0.looksEvaluated,
       speedupBps := dec0.speedupBps, speedupCi? := aggCi?,
-      candPCoreBps? := candPCore?,
+      candPCoreBps? := candPCore?, candMinCasePCore?,
       driftBlocked := suiteDriftFlag, insufficientDf := suiteInsuffDf,
       basePeakMemBytes := medBMem, candPeakMemBytes := medCMem,
       memDeltaBps, pCoreWarning? := pCoreWarn?, suiteSummary? := some suiteSummary,
@@ -2969,6 +3031,8 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
     let mut medCMem : Nat := 0
     let mut basePCore? : Option Nat := none
     let mut candPCore? : Option Nat := none
+    let mut probeBaseCaseDeltas : Array (Option (Nat × Nat)) := #[]
+    let mut probeCandCaseDeltas : Array (Option (Nat × Nat)) := #[]
 
     if useWaveWorkers then
       match ← runPairedSuiteWave runArgvB cwdB envB baseTag runArgvC cwdC envC candTag
@@ -2987,15 +3051,17 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
         medCMem := w.candMem
         basePCore? := w.basePCore
         candPCore? := w.candPCore
+        probeBaseCaseDeltas := w.baseCasePCoreDeltas
+        probeCandCaseDeltas := w.candCasePCoreDeltas
     else
       let warmOutB := (tmpDir / "warm_b.json").toString
       let warmOutC := (tmpDir / "warm_c.json").toString
-      let (warmExecB, warmSuiteB) ← match ← runSuiteOnce runArgvB cwdB warmOutB none filter? envB baseTag " during warmup" timeoutMs with
+      let (warmExecB, warmSuiteB) ← match ← runSuiteOnce runArgvB cwdB warmOutB none filter? envB baseTag " during warmup" timeoutMs isJitB with
         | .ok x    => pure x
         | .error e => return .error e
       let warmBaseAct := warmSuiteB.cases.filter (·.isActive)
       writeCalibrationFile calPath warmBaseAct
-      let (warmExecC, warmSuiteC) ← match ← runSuiteOnce runArgvC cwdC warmOutC (some calPath) filter? envC candTag " during warmup" timeoutMs with
+      let (warmExecC, warmSuiteC) ← match ← runSuiteOnce runArgvC cwdC warmOutC (some calPath) filter? envC candTag " during warmup" timeoutMs isJitC with
         | .ok x    => pure x
         | .error e => return .error e
       if let .error reason := checkStdoutParity warmExecB warmExecC then
@@ -3020,7 +3086,7 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       for rep in [0:reps] do
         let outB := (tmpDir / s!"rep_{rep}_b.json").toString
         let outC := (tmpDir / s!"rep_{rep}_c.json").toString
-        let (resB, sB, resC, sC) ← match ← runSuiteRandomizedPair runArgvB cwdB runArgvC cwdC outB outC (some calPath) filter? baseTag candTag "" envB envC timeoutMs with
+        let (resB, sB, resC, sC) ← match ← runSuiteRandomizedPair runArgvB cwdB runArgvC cwdC outB outC (some calPath) filter? baseTag candTag "" envB envC timeoutMs isJitB isJitC with
           | .ok quad => pure quad
           | .error e => return .error e
         if let .error reason := checkStdoutParity resB resC then
@@ -3083,7 +3149,53 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
     }
     let memDeltaBps : Int :=
       if medBMem == 0 then 0 else (((mkRat medCMem medBMem) - 1) * 10000).floor
-    let pCoreWarn? := pCoreSkewWarning? basePCore? candPCore?
+    let probeSkewedCases : Array (String × Nat × Nat) := Id.run do
+      let mut out : Array (String × Nat × Nat) := #[]
+      for i in [0:min m (min probeBaseCaseDeltas.size probeCandCaseDeltas.size)] do
+        match probeBaseCaseDeltas[i]!, probeCandCaseDeltas[i]! with
+        | some (bC, bP), some (cC, cP) =>
+          if bC >= 2000000 && cC >= 2000000 then
+            let bp := min 10000 ((bP * 10000) / bC)
+            let cp := min 10000 ((cP * 10000) / cC)
+            if hasPersistentECoreSkew (some bp) (some cp) then
+              out := out.push (baseAct0[i]!.id, bp, cp)
+        | _, _ => pure ()
+      return out
+    let probeLowCasePCore? : Option (String × Nat × String) := Id.run do
+      let mut worst? : Option (String × Nat × String) := none
+      let checkSide (cid side : String) (d? : Option (Nat × Nat))
+          (cur : Option (String × Nat × String)) : Option (String × Nat × String) :=
+        match d? with
+        | some (c, p) =>
+          if c >= 2000000 then
+            let share := min 10000 ((p * 10000) / c)
+            if share < 9000 then
+              match cur with
+              | some (_, w, _) => if share < w then some (cid, share, side) else cur
+              | none           => some (cid, share, side)
+            else cur
+          else cur
+        | none => cur
+      for i in [0:m] do
+        let cid := baseAct0[i]!.id
+        worst? := checkSide cid "baseline" (probeBaseCaseDeltas[i]?.join) worst?
+        worst? := checkSide cid "candidate" (probeCandCaseDeltas[i]?.join) worst?
+      return worst?
+    let pCoreWarn0? := pCoreSkewWarning? basePCore? candPCore?
+    let pCoreWarn? : Option String :=
+      if !probeSkewedCases.isEmpty then
+        let (scId, scB, scC) := probeSkewedCases[0]!
+        let caseNote := s!"per-case P-core skew on {probeSkewedCases.size} case(s) (e.g. '{scId}': {fmtFixed2 scB}% -> {fmtFixed2 scC}%)"
+        match pCoreWarn0? with
+        | some w => some s!"{w}; {caseNote}"
+        | none   => some caseNote
+      else match probeLowCasePCore? with
+        | some (cid, cp, side) =>
+          let caseNote := s!"per-case E-core scheduling on '{cid}' ({side} P-core share {fmtFixed2 cp}%)"
+          match pCoreWarn0? with
+          | some w => some s!"{w}; {caseNote}"
+          | none   => some caseNote
+        | none => pCoreWarn0?
 
     let mut profilerUsed : String := "none"
     let mut profileNote? : Option String := none
@@ -3091,8 +3203,8 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
     if profilerOpt != .none then
       let profOutB := (tmpDir / "prof_b.json").toString
       let profOutC := (tmpDir / "prof_c.json").toString
-      let (pEnvB, pUnsetB) := buildSuiteRunEnv envB profOutB (some calPath) filter? (activeOnly := true)
-      let (pEnvC, pUnsetC) := buildSuiteRunEnv envC profOutC (some calPath) filter? (activeOnly := true)
+      let (pEnvB, pUnsetB) := buildSuiteRunEnv envB profOutB (some calPath) filter? (activeOnly := true) (isJit := isJitB)
+      let (pEnvC, pUnsetC) := buildSuiteRunEnv envC profOutC (some calPath) filter? (activeOnly := true) (isJit := isJitC)
       let profReps := chooseProfileReps (max medBWall medCWall) (reps == 1) profilerOpt
         (isPythonCommand runArgvB || isPythonCommand runArgvC)
       let mkSuiteProbeDiff (pUsed : ProfilerOpt) (irB irC : ProfileIR) (nB nC : Option String) (scopedB scopedC : Bool) :
@@ -3517,9 +3629,9 @@ private def runCacheClean (p : Parsed) : IO UInt32 := do
 private def runHistoryList (p : Parsed) : IO UInt32 := do
   if let .error e := ← checkExplicitConfigExists p then IO.eprintln s!"error: {e}"; return 1
   let anchor ← cfgAnchorForIO p
-  match ← listBaselines anchor with
-  | .error e   => IO.eprintln s!"error: {e}"; return 1
-  | .ok snaps  => printBaselineList snaps (isJsonMode p); return 0
+  match ← listBaselinesWithDiagnostics anchor with
+  | .error e                     => IO.eprintln s!"error: {e}"; return 1
+  | .ok (snaps, skippedCorrupt)  => printBaselineList snaps (isJsonMode p) skippedCorrupt; return 0
 
 private def runHistoryShow (p : Parsed) : IO UInt32 := do
   if let .error e := ← checkExplicitConfigExists p then IO.eprintln s!"error: {e}"; return 1
@@ -3943,5 +4055,6 @@ def runCli (args : List String) : IO UInt32 := do
     melCmd.validate melArgs
   finally
     suitePassArgsRef.set #[]
+    releaseUvUseLocks
 
 end Melpomene.Cli

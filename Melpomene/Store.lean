@@ -416,14 +416,18 @@ def loadBaseline (anchor name : String) : IO (Except String SavedBaseline) := do
   catch e =>
     return .error s!"failed to read baseline '{name}': {e}"
 
-def listBaselines (anchor : String) : IO (Except String (Array SavedBaseline)) := do
+/-- List valid saved baselines under `<anchor>/.melpomene/baselines/`, returning both the sorted
+    snapshots and the filenames of any skipped unreadable, name-mismatched, or corrupt `.json` files. -/
+def listBaselinesWithDiagnostics (anchor : String) :
+    IO (Except String (Array SavedBaseline × Array String)) := do
   let dir ← match ← ensureStoreDirsSafe anchor (createIfMissing := false) with
     | .ok d    => pure d
     | .error e => return .error e
-  if (← lstatType? dir) != some .dir then return .ok #[]
+  if (← lstatType? dir) != some .dir then return .ok (#[], #[])
   try
     let entries ← dir.readDir
     let mut out : Array SavedBaseline := #[]
+    let mut skippedCorrupt : Array String := #[]
     for entry in entries do
       let fn := entry.fileName
       if fn.startsWith "." || !fn.endsWith ".json" then continue
@@ -431,22 +435,28 @@ def listBaselines (anchor : String) : IO (Except String (Array SavedBaseline)) :
       let raw ← try IO.FS.readFile entry.path
         catch e =>
           IO.eprintln s!"warning: skipping unreadable baseline '{entry.path}': {e}"
+          skippedCorrupt := skippedCorrupt.push fn
           continue
       let stem := (fn.dropEnd 5).toString
       match parseSavedBaseline raw with
       | .ok s    =>
         if s.name != stem then
           IO.eprintln s!"warning: skipping baseline '{entry.path}': internal name '{s.name}' does not match filename '{stem}'"
+          skippedCorrupt := skippedCorrupt.push fn
         else
           out := out.push s
       | .error e =>
         IO.eprintln s!"warning: skipping corrupt baseline '{entry.path}': {e}"
+        skippedCorrupt := skippedCorrupt.push fn
     let sorted := out.qsort fun a b =>
       if a.createdEpochS != b.createdEpochS then a.createdEpochS < b.createdEpochS
       else a.name < b.name
-    return .ok sorted
+    return .ok (sorted, skippedCorrupt.qsort (· < ·))
   catch e =>
     return .error s!"failed to list baselines in '{dir}': {e}"
+
+def listBaselines (anchor : String) : IO (Except String (Array SavedBaseline)) := do
+  return (← listBaselinesWithDiagnostics anchor).map Prod.fst
 
 def deleteBaseline (anchor name : String) : IO (Except String Unit) := do
   let p ← match baselinePath anchor name with
@@ -618,11 +628,16 @@ private def shortShaStr (sha? : Option String) (dirty? : Option Bool) : String :
     let sh := (s.take 8).toString
     if dirty? == some true then s!"{sh}*" else sh
 
-def printBaselineList (snaps : Array SavedBaseline) (jsonMode : Bool) : IO Unit := do
+def printBaselineList (snaps : Array SavedBaseline) (jsonMode : Bool)
+    (skippedCorrupt : Array String := #[]) : IO Unit := do
   if jsonMode then
     let arr := snaps.map SavedBaseline.toJsonObj
-    IO.println <| (Json.mkObj [("command", Json.str "history"), ("action", Json.str "list"),
-                               ("baselines", Json.arr arr)]).pretty
+    IO.println <| (Json.mkObj [
+      ("command", Json.str "history"),
+      ("action", Json.str "list"),
+      ("baselines", Json.arr arr),
+      ("skipped_corrupt", Json.arr (skippedCorrupt.map Json.str))
+    ]).pretty
     return
   if snaps.isEmpty then
     IO.println "No saved baselines found (save one with `mel diagnose --save <name>` or `mel compare --save <name>`)."
@@ -654,9 +669,9 @@ def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : 
   let shaS := shortShaStr s.gitSha? s.gitDirty?
   let rtTag := match s.runtime? with | some r => s!" | runtime={r}" | none => ""
   let exTag :=
-    if s.allExtras? == some true then " | all-extras"
+    if s.allExtras? == some true then " | extras=all"
     else match s.extras? with
-      | some xs => if xs.isEmpty then " | no-extras" else s!" | extras={String.intercalate "," xs.toList}"
+      | some xs => if xs.isEmpty then " | extras=none" else s!" | extras={String.intercalate "," xs.toList}"
       | none    => ""
   let rsTag := match s.runtimeSpec? with | some rs => s!" ({rs})" | none => ""
   let bTag := match s.benchmarkId? with | some b => s!" | bench={b}" | none => ""

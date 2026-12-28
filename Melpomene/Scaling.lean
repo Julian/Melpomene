@@ -374,6 +374,7 @@ def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
           let mixOk := rssMix * 5 * ((nPts - 1 : Nat) : Rat) <= sst * ((nPts - 3 : Nat) : Rat)
           let subOk := rssSub * 10 * ((nPts - 1 : Nat) : Rat) <= 3 * sst * ((nPts - 2 : Nat) : Rat)
           let linOk := rssLin * 10 * ((nPts - 1 : Nat) : Rat) <= 3 * sst * ((nPts - 2 : Nat) : Rat)
+          let logOk := rssLog * 10 * ((nPts - 1 : Nat) : Rat) <= 3 * sst * ((nPts - 2 : Nat) : Rat)
           let cls :=
             if b2 > 0 && quadShareBps >= 7000 && rssMix * 1000 > sst && isExponentialSecants ns cy then
               .exponential
@@ -384,7 +385,7 @@ def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
               .superlinear quadShareBps
             else if !simpleOk then .flatOrNoise
             else if bSubPos && b2 < 0 && subOk && rssSub * 2 < rssLin then .sublinear
-            else if bLog > 0 && b2 > 0 &&
+            else if bLog > 0 && b2 > 0 && logOk &&
                 (rssLog * 2 < rssLin || (rssLog * 5 < rssLin * 4 && secantSlopesIncreasing ns cy)) then
               .logLinear
             else if linOk && bLin > 0 then .linear
