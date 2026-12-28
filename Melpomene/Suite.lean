@@ -451,8 +451,10 @@ def melPySuiteScript : String :=
   "            return 5_000_000\n" ++
   "        return 5_000_000 if active_count >= 20 else 10_000_000\n" ++
   "    def _full_id(self, name, group):\n" ++
-  "        grp = self._default_group if group is None else str(group)\n" ++
-  "        nm = '' if name is None else str(name)\n" ++
+  "        grp = (self._default_group if group is None else str(group)).strip()\n" ++
+  "        if not grp:\n" ++
+  "            grp = self._default_group.strip() or 'suite'\n" ++
+  "        nm = '' if name is None else str(name).strip()\n" ++
   "        if not nm or nm == grp:\n" ++
   "            return grp, grp\n" ++
   "        if nm.startswith(f'{grp}['):\n" ++
@@ -684,7 +686,8 @@ def melPySuiteScript : String :=
   "            self._check_expect(full_id, res, expect)\n" ++
   "            self._specs.append(('case', (full_id, grp, run, expect, parity, iters, warmup, extra_info)))\n" ++
   "            return res\n" ++
-  "        warm_rate = self._warmup_case(full_id, run, expect, warmup)\n" ++
+  "        locked = self._cal.get(full_id.strip())\n" ++
+  "        warm_rate = self._warmup_case(full_id, run, expect, warmup, locked_iters=locked)\n" ++
   "        n, _ = self._calibrate_iters(full_id, run, iters, self._target_ns(1), warm_rate)\n" ++
   "        self._emit_ready()\n" ++
   "        try:\n" ++

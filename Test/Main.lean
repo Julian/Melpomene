@@ -443,6 +443,18 @@ private def testExec : IO Unit := do
          resA.2.contains "bye_err" && pidClosed == 0)
     | .error e => throw <| IO.userError s!"worker interactive round-trip spawn failed: {e}"
 
+    -- Small (< 4 KiB) worker stderr message is captured immediately even when a detached setsid
+    -- grandchild holds the stderr write end open past workerClose's 200ms drain timeout (no EOF!)
+    match ← workerSpawn #[pyBin, "-c",
+      "import os, subprocess, sys\nsys.stderr.write('tiny_err_msg\\n'); sys.stderr.flush()\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.6)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=sys.stderr, start_new_session=True)\nsys.stdout.write('ready\\n'); sys.stdout.flush()\n"
+    ] "" #[] #[] with
+    | .ok w =>
+      let rReady ← workerReadLine w 5000
+      let (rcGc, errGc) ← workerClose w 2000
+      check "workerClose captures < 4 KiB stderr immediately even when a detached setsid grandchild holds stderr open"
+        (rReady == .line "ready" && rcGc == 0 && errGc.contains "tiny_err_msg")
+    | .error e => throw <| IO.userError s!"worker small-stderr grandchild spawn failed: {e}"
+
     -- workerSpawn fails immediately on nonexistent executable (including under Apple Silicon taskpolicy)
     let badWorker ← workerSpawn #["/nonexistent_mel_worker_999"] "" #[] #[]
     check "workerSpawn returns error immediately on nonexistent executable" badWorker.toOption.isNone
@@ -525,6 +537,7 @@ private def testExec : IO Unit := do
   IO.FS.withTempDir fun d => do
     let dirReal := (← IO.FS.realPath d).toString
     let w1 ← writeFileAtomicLocked dirReal "snap.json" "v1\n".toUTF8 false
+    let modeSnap1 ← lstatMode? s!"{dirReal}/snap.json"
     let wDup ← writeFileAtomicLocked dirReal "snap.json" "clobber\n".toUTF8 false
     let txtAfterDup ← IO.FS.readFile (System.FilePath.mk dirReal / "snap.json")
     let wOv ← writeFileAtomicLocked dirReal "snap.json" "v2\n".toUTF8 true
@@ -581,8 +594,8 @@ private def testExec : IO Unit := do
           try sh1.unlock catch _ => pure ()
         let exAfterUnlock := (← tryWithFileLock lockPath (pure true)).toOption == some (some true)
         pure (innerOk && exAfterUnlock)
-    check "writeFileAtomicLocked enforces atomic no-clobber (EEXIST), rejects non-regular/symlinked-dir/bad targets with zero leftover .tmp, and file locks enforce cross-process flock, shared/tryLock contention & exception release"
-      (w1 == .ok && wDup == .alreadyExists && txtAfterDup == "v1\n" && wOv == .ok && txtAfterOv == "v2\n" &&
+    check "writeFileAtomicLocked enforces atomic no-clobber (EEXIST) & 0600 mode, rejects non-regular/symlinked-dir/bad targets with zero leftover .tmp, and file locks enforce cross-process flock, shared/tryLock contention & exception release"
+      (w1 == .ok && modeSnap1 == some 0o600 && wDup == .alreadyExists && txtAfterDup == "v1\n" && wOv == .ok && txtAfterOv == "v2\n" &&
        wDangNoOv == .nonRegularTarget && wDangOv == .nonRegularTarget && wSymOv == .nonRegularTarget &&
        wDirOv == .nonRegularTarget && (match wSymParent with | .ioError _ => true | _ => false) &&
        (match wTrailSlash with | .ioError _ => true | _ => false) &&
@@ -987,6 +1000,27 @@ private def testConfig : IO Unit := do
         pure (fullOk && rtPypyNoExOk && rtPypyDevOk && rtUvpyFmtOk)
       | none => pure false
     | .error _ => pure false
+  -- Explicit `--runtime pypy --input huge` MUST override `exclude = [{ runtime = "pypy", input = "huge" }]`
+  let inputExcludeOverrideOk ← match ← parseTomlString (
+    "[[benchmarks]]\nid = \"inp_ex\"\ncommand = \"{runtime} bench.py {input}\"\n" ++
+    "[benchmarks.matrix]\n" ++
+    "runtime = [\"cpython\", \"pypy\"]\n" ++
+    "input = [\"small\", \"huge\"]\n" ++
+    "exclude = [{ runtime = \"pypy\", input = \"huge\" }]\n"
+  ) with
+    | .ok cfg =>
+      match cfg.benchmarks[0]? with
+      | some b =>
+        let pypyOnly := match expandBenchmarkMatrix cfg b none (some "pypy") none with
+          | .ok pts => pts.size == 1 && pts[0]!.inputOverride? == some "small"
+          | .error _ => false
+        let pypyHuge := match expandBenchmarkMatrix cfg b (some "huge") (some "pypy") none with
+          | .ok pts => pts.size == 1 && pts[0]!.inputOverride? == some "huge"
+          | .error _ => false
+        pure (pypyOnly && pypyHuge)
+      | none => pure false
+    | .error _ => pure false
+  check "Config ruleForcedByCli allows explicit --runtime + --input to override matrix.exclude while keeping --runtime-only exclusion active" inputExcludeOverrideOk
   let bigMatRejected ← match ← parseTomlString (
     "[[benchmarks]]\nid = \"big\"\ncommand = \"echo {a} {b} {c}\"\n" ++
     "[benchmarks.matrix]\na = [\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\"]\n" ++
@@ -1433,6 +1467,43 @@ private def testStats : IO Unit := do
     applyECoreGate (.verifyFailed "pytest") (some 9800) (some 6500) == .verifyFailed "pytest" &&
     applyECoreGate (.memRegression 3000) (some 9800) (some 6500) == .memRegression 3000 &&
     applyECoreGate .dominantWin (some 9800) (some 9600) == .dominantWin)
+
+  -- Per-case E-core wave dip detection, (0%, 0%) retry inversion prevention, missing-telemetry rejection,
+  -- single-case save gating (findWorstLowPCoreCase), and paired probe per-case skew/low-share summary!
+  let cClean := some (10000000, 10000000)
+  let c75    := some (10000000, 7500000)
+  let c0     := some (10000000, 0)
+  let cTiny  := some (500000, 0)
+  let c85    := some (10000000, 8500000)
+  let (probeSkew1, probeLow1) := Melpomene.Cli.summarizeProbeCasePCore #["a", "b"] #[cClean, cClean] #[cClean, c75]
+  let (probeSkew2, probeLow2) := Melpomene.Cli.summarizeProbeCasePCore #["a", "b"] #[cClean, c85] #[cClean, c85]
+  check "Per-case P-core waveCaseDipCount, shouldAcceptRetryWave, findWorstLowPCoreCase, and summarizeProbeCasePCore prevent (0%,0%) retry inversion and catch single-case E-core hits" (
+    -- Inside an active P-core wave (97.5%), a (0%, 0%) case IS a dip; in true LPM (wavePCoreActive=false), it is NOT.
+    Melpomene.Cli.waveCaseDipCount #[cClean, c0] #[cClean, c0] true == 1 &&
+    Melpomene.Cli.waveCaseDipCount #[c0, c0] #[c0, c0] false == 0 &&
+    -- Retry inversion check: dropping a (75%, 75%) wave to (0%, 0%) MUST be rejected!
+    !Melpomene.Cli.shouldAcceptRetryWave (some 7500) (some 7500) #[c75] #[c75] (some 0) (some 0) #[c0] #[c0] &&
+    -- Trading a 75% case dip for a 0% case dip (even if whole-wave mean rises) MUST be rejected!
+    !Melpomene.Cli.shouldAcceptRetryWave (some 8900) (some 8900) #[cClean, c75] #[cClean, c75] (some 9500) (some 9500) #[cClean, c0] #[cClean, c0] &&
+    -- Worsening whole-wave skew (4% -> 19%) even while clearing a case dip MUST be rejected!
+    !Melpomene.Cli.shouldAcceptRetryWave (some 9600) (some 9200) #[cClean, c75] #[cClean, c75] (some 9900) (some 8000) #[cClean, cClean] #[cClean, cClean] &&
+    -- Eliminating severe whole-wave skew ((76%, 100%) -> (75%, 75%)) MUST be accepted (never vetoed by 1% lower m2)!
+    Melpomene.Cli.shouldAcceptRetryWave (some 7600) (some 10000) #[some (10000000, 7600000)] #[cClean] (some 7500) (some 7500) #[c75] #[c75] &&
+    -- Introducing per-case skew on a 2-case suite (replacing symmetric (75%, 75%) with skewed (76%, 100%)) MUST be rejected!
+    !Melpomene.Cli.shouldAcceptRetryWave (some 9875) (some 9875) #[cClean, c75] #[cClean, c75] (some 9880) (some 10000) #[cClean, some (10000000, 7600000)] #[cClean, cClean] &&
+    -- Collapsing a skewed case (75%, 100%) to symmetric (0%, 0%) inside an active wave MUST be rejected!
+    !Melpomene.Cli.shouldAcceptRetryWave (some 9875) (some 10000) #[cClean, c75] #[cClean, cClean] (some 9500) (some 9500) #[cClean, c0] #[cClean, c0] &&
+    -- Missing per-case or whole-wave telemetry on retry MUST be rejected!
+    !Melpomene.Cli.shouldAcceptRetryWave (some 9750) (some 9750) #[cClean, c75] #[cClean, c75] (some 9900) (some 9900) #[cClean, none] #[cClean, none] &&
+    !Melpomene.Cli.shouldAcceptRetryWave (some 9750) (some 9750) #[cClean, c75] #[cClean, c75] none none #[cClean, cClean] #[cClean, cClean] &&
+    -- Cleaning a (0%, 0%) case dip inside a 97.5% wave to (100%, 100%) MUST be accepted!
+    Melpomene.Cli.shouldAcceptRetryWave (some 9750) (some 9750) #[cClean, c0] #[cClean, c0] (some 10000) (some 10000) #[cClean, cClean] #[cClean, cClean] &&
+    -- Single-case save gate: ignores < 2M cycles, catches < 90% >= 2M cycles and picks worst case
+    Melpomene.Cli.findWorstLowPCoreCase #["tiny", "ok", "bad85", "bad75"] #[cTiny, cClean, c85, c75] 2000000 == some ("bad75", 7500) &&
+    Melpomene.Cli.findWorstLowPCoreCase #["tiny", "ok"] #[cTiny, cClean] 2000000 == none &&
+    -- Paired probe summary catches asymmetric skew AND symmetric single-case < 90%
+    probeSkew1 == #[("b", 10000, 7500)] &&
+    probeSkew2.isEmpty && probeLow2 == some ("b", 8500, "baseline"))
 
   -- ratioJackknifeDiffs common-mode stall immunity: 2x speedup/slowdown under 50x common-mode stalls
   let stallBase : List Nat := (List.range 16).map fun i => if i == 3 || i == 11 then 5000000 else 100000
@@ -2157,14 +2228,18 @@ private def testScaling : IO Unit := do
   ]
   let withZero : List (Nat × Rat) := [(0, 800), (1000, 1000), (2000, 2000), (4000, 4000)]
   let lowR2LogLinear : List (Nat × Rat) := [(0, 2500), (1, 1925), (2, 3350), (3, 3500)]
+  let uShapedDip : List (Nat × Rat) := [(1, 1000), (2, 800), (3, 800), (4, 1001)]
+  let uShapedGeom : List (Nat × Rat) := [(100, 1000), (200, 900), (400, 800), (800, 1001)]
   let dupN : List (Nat × Rat) := [(1000, 1000), (1000, 1010), (2000, 2000), (4000, 4000)]
   let unsortedLog := [(4000, nLog2NRat 4000), (1000, nLog2NRat 1000), (8000, nLog2NRat 8000), (2000, nLog2NRat 2000)]
   let negY := nlogn1.map fun (n, t) => (n, t - 200000)
-  check "scaling edge cases: noisy linear (3pt/4pt), flat decade jitter != sublinear, low-R^2 != logLinear, sublinear O(sqrt(N)) & O(log N) (decade 3pt/4pt + doubling + offset), noisy doubling N log N, noisy 4pt cubic != exponential, noisy 4pt 1.2^N == exponential, N=0, duplicate N, unsorted N log N, and negative y" (
+  check "scaling edge cases: noisy linear (3pt/4pt), flat decade jitter != sublinear, low-R^2 != logLinear, U-shaped dip != superlinear, sublinear O(sqrt(N)) & O(log N) (decade 3pt/4pt + doubling + offset), noisy doubling N log N, noisy 4pt cubic != exponential, noisy 4pt 1.2^N == exponential, N=0, duplicate N, unsorted N log N, and negative y" (
     (classifyScaling noisyLin).cls == .linear &&
     (classifyScaling noisyLin3).cls == .linear &&
     (classifyScaling flatDecadeJitter).cls == .flatOrNoise &&
     (classifyScaling lowR2LogLinear).cls == .flatOrNoise &&
+    (classifyScaling uShapedDip).cls == .flatOrNoise &&
+    (classifyScaling uShapedGeom).cls == .flatOrNoise &&
     (classifyScaling noisyExp12_4).cls == .exponential &&
     (classifyScaling concave).cls == .sublinear &&
     (classifyScaling concave3).cls == .sublinear &&
@@ -2950,12 +3025,77 @@ private def testSuite : IO Unit := do
     deriveCaseGroup "plain_id" == "plain_id" &&
     deriveCaseGroup "[weird]" == "[weird]")
 
-  -- Format duration & factor helpers
-  check "Format.fmtDurationNs and fmtFactor format ns/us/ms/s and speedup/slowdown factors cleanly" (
+  -- Format duration, factor, and canonical cell/extras label helpers
+  check "Format.fmtDurationNs, fmtFactor, and canonical formatCellLabel/formatRuntimeLabel/formatTargetTag work cleanly" (
     fmtDurationNs 42 == "42 ns" && fmtDurationNs 12340 == "12.34 us" &&
     fmtDurationNs 4560000 == "4.56 ms" && fmtDurationNs 1250000000 == "1.25 s" &&
     fmtFactor 1.5 == "1.50x faster" && fmtFactor 0.5 == "0.50x (2.00x slower)" &&
-    fmtFactor 0.0 == "n/a")
+    fmtFactor 0.0 == "n/a" &&
+    formatCellLabel (some "val") (some "cpython") (some { extras := [] }) == some "val[extras=none]@cpython" &&
+    formatCellLabel (some "val[extras=none]") (some "cpython") (some { extras := [] }) == some "val[extras=none]@cpython" &&
+    formatRuntimeLabel "cpython" (some { extras := [] }) == "cpython[extras=none]" &&
+    formatTargetTag (some "val") (some "cpython") false (some { extras := [] }) == " [val[extras=none]@cpython]" &&
+    formatTargetTag (some "val[extras=none]") (some "cpython") true (some { extras := [] }) == " [val[extras=none]@cpython, jit]")
+
+  -- Native-profiler SuiteContext.case path (no MEL_TIMING_FD): honors locked_iters during _warmup_case
+  -- AND strips leading/trailing whitespace in _full_id!
+  if let some pyBin ← findInPath "python3" then
+    IO.FS.withTempDir fun sd => do
+      let countFile := (sd / "calls.txt").toString
+      let calFile := (sd / "cal.json").toString
+      let outFile := (sd / "out.json").toString
+      let scriptFile := (sd / "bench_lockwarm.py").toString
+      IO.FS.writeFile ⟨calFile⟩ "{\"grp[case1]\": 7}\n"
+      IO.FS.writeFile ⟨scriptFile⟩ (
+        "import atexit\n" ++
+        "calls = [0]\n" ++
+        "def work():\n" ++
+        "    calls[0] += 1\n" ++
+        "    return 1\n" ++
+        "def bench_lw(b):\n" ++
+        "    b.case(' case1 ', work, group=' grp ', expect=1)\n" ++
+        s!"    atexit.register(lambda: open({repr countFile}, 'w').write(str(calls[0])))\n")
+      let ok ← withPySuiteArgv #[pyBin, "{py_suite}", scriptFile] fun runArgv => do
+        match ← runSuiteOnce runArgv sd.toString outFile (some calFile) none #[] "" "" 15000 false with
+        | .error _ => return false
+        | .ok (_, sr) =>
+          let cnt := (← try IO.FS.readFile ⟨countFile⟩ catch _ => pure "").trimAscii.toString
+          return cnt == "14" && sr.cases.size == 1 && sr.cases[0]!.id == "grp[case1]" && sr.cases[0]!.group == "grp"
+      check "Suite native-profiler path warms with locked_iters (7 warmup + 7 timed = 14) and strips whitespace in _full_id" ok
+
+  -- expandVerifyGates deduplicates `none` vs `some []` when effective uvSpec extras match, while keeping distinct extras separate
+  let vgBaseCfg : Config := {
+    verify := [{ name := some "unit", command := "{runtime} -c 'pass'" }]
+  }
+  let mkCell (rt exe : String) (ex? : Option MatrixExtrasOpt) (uvEx : List String) : CompareCell := {
+    benchId? := some "b", runtime? := some rt, extras? := ex?,
+    runtimeExe? := some exe, uvSpec? := some { python := "3.15", extras := uvEx },
+    argv := #[exe], isJit := false
+  }
+  let vgSame ← expandVerifyGates vgBaseCfg #[
+    mkCell "py" "/bin/sh" none [],
+    mkCell "py" "/bin/sh" (some { extras := [] }) []
+  ]
+  let vgDiff ← expandVerifyGates vgBaseCfg #[
+    mkCell "py" "/bin/sh" none ["fmt"],
+    mkCell "py" "/bin/sh" (some { extras := [] }) []
+  ]
+  let vgOrder1 ← expandVerifyGates vgBaseCfg #[
+    mkCell "py" "/bin/sh" none [],
+    mkCell "py" "/bin/sh" (some { extras := [] }) [],
+    mkCell "py" "/bin/sh" (some { extras := ["fmt"] }) ["fmt"]
+  ]
+  let vgOrder2 ← expandVerifyGates vgBaseCfg #[
+    mkCell "py" "/bin/sh" (some { extras := [] }) [],
+    mkCell "py" "/bin/sh" none [],
+    mkCell "py" "/bin/sh" (some { extras := ["fmt"] }) ["fmt"]
+  ]
+  check "Runtime.expandVerifyGates deduplicates none vs some [] order-independently with identical effective extras and keeps differing defaults separate" (
+    (match vgSame with | .ok gs => gs.size == 1 && (gs[0]?.map (·.effExtras?)) == some (some { extras := [] }) | _ => false) &&
+    (match vgDiff with | .ok gs => gs.size == 2 | _ => false) &&
+    (match vgOrder1, vgOrder2 with
+     | .ok g1, .ok g2 => g1.size == 2 && g1.map (fun g => (g.name, g.extras?, g.effExtras?)) == g2.map (fun g => (g.name, g.extras?, g.effExtras?))
+     | _, _ => false))
 
   -- Config suite, timeout_seconds, share_paths & ${ENV:-default}/{repo_root} expansion
   let cfgSuiteOk ← parseTomlString "share_paths = [\".cache/benchmarks/\"]\n[[benchmarks]]\nid = \"s\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\ntimeout_seconds = 600\n"
@@ -4696,6 +4836,114 @@ private def testCliUvLive : IO Unit := do
       "remote-pkg = { index = \"pypi\" }\n")
     let discHyph ← discoverLocalReinstallPackages hyphDir.toString
     let discHyphOk := discHyph == ["my-app", "my-native-core", "zope.ext-lib"]
+    -- Dirty submodule file-byte edits MUST change `nativeSourceFingerprint` (not just filename-only git status)!
+    let submodFpOk ← do
+      let parDir := projDir / "submod_parent"
+      let childSrc := projDir / "submod_src"
+      IO.FS.createDirAll parDir
+      IO.FS.createDirAll childSrc
+      let runG (dir : System.FilePath) (args : Array String) : IO Unit := do
+        let _ ← execTimed (#["git", "-c", "protocol.file.allow=always"] ++ args) dir.toString 10000
+      runG childSrc #["init", "-q", "--template="]
+      runG childSrc #["config", "user.email", "t@t"]
+      runG childSrc #["config", "user.name", "t"]
+      runG childSrc #["config", "commit.gpgsign", "false"]
+      IO.FS.writeFile (childSrc / "c.txt") "v0\n"
+      runG childSrc #["add", "."]
+      runG childSrc #["commit", "-q", "-m", "init"]
+      runG parDir #["init", "-q", "--template="]
+      runG parDir #["config", "user.email", "t@t"]
+      runG parDir #["config", "user.name", "t"]
+      runG parDir #["config", "commit.gpgsign", "false"]
+      runG parDir #["submodule", "add", "-q", childSrc.toString, "sub"]
+      runG parDir #["commit", "-q", "-m", "add sub"]
+      -- Even with `.git/config` `submodule.sub.ignore = dirty`, tracked edits AND untracked files
+      -- inside the submodule MUST change `nativeSourceFingerprint`!
+      runG parDir #["config", "submodule.sub.ignore", "dirty"]
+      let fpClean ← nativeSourceFingerprint parDir.toString
+      IO.FS.writeFile (parDir / "sub" / "untracked.c") "int a = 1;\n"
+      let fpUntracked1 ← nativeSourceFingerprint parDir.toString
+      IO.FS.writeFile (parDir / "sub" / "untracked.c") "int a = 2;\n"
+      let fpUntracked2 ← nativeSourceFingerprint parDir.toString
+      IO.FS.writeFile (parDir / "sub" / "c.txt") "dirty_a\n"
+      let fpA ← nativeSourceFingerprint parDir.toString
+      IO.FS.writeFile (parDir / "sub" / "c.txt") "dirty_b\n"
+      let fpB ← nativeSourceFingerprint parDir.toString
+      pure (fpClean != fpUntracked1 && fpUntracked1 != fpUntracked2 && fpA != fpB)
+    -- Local `--base-runtime/--cand-runtime` preserves benchmark `matrix.extras = [["fmt"]]` when no CLI extras passed,
+    -- works cleanly and symmetrically for mixed non-UV + UV runtimes with `matrix.exclude`,
+    -- AND `diagnose --save` records resolved `scales.getLast?` ("400") into `SavedBaseline.input?`!
+    let rcRtMatEx ← Melpomene.Cli.runCli [
+      "compare", "--config", lockCfg, "--bench", "lk", "--base-runtime", "py", "--cand-runtime", "py",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"
+    ]
+    let mixPairCfg := (lockRepo / "mix_pair.toml").toString
+    IO.FS.writeFile ⟨mixPairCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
+      "[uv]\ngroups = [\"test\"]\npython_preference = \"only-system\"\noffline = true\n" ++
+      "[runtimes]\n" ++
+      s!"uvpy = \"uv:{pyBin}\"\n" ++
+      s!"plain = \"{pyBin}\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"mp\"\n" ++
+      "command = \"{runtime} -c 'print(1)'\"\n" ++
+      "[benchmarks.matrix]\n" ++
+      "runtime = [\"uvpy\", \"plain\"]\n" ++
+      "extras = [[\"fmt\"]]\n" ++
+      "exclude = [{ runtime = \"plain\", extras = [\"fmt\"] }]\n")
+    let mixPairSymOk ←
+      if ← isExecutable melBin then
+        let r1 ← execTimed #[melBin, "compare", "--config", mixPairCfg, "--bench", "mp",
+          "--base-runtime", "plain", "--cand-runtime", "uvpy",
+          "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 60000
+        let r2 ← execTimed #[melBin, "compare", "--config", mixPairCfg, "--bench", "mp",
+          "--base-runtime", "uvpy", "--cand-runtime", "plain",
+          "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 60000
+        let ok1 := r1.succeeded && r1.stdout.contains "\"benchmark_id\": \"mp\"" && r1.stdout.contains "\"cand_extras\": [\"fmt\"]"
+        let ok2 := r2.succeeded && r2.stdout.contains "\"benchmark_id\": \"mp\"" && r2.stdout.contains "\"base_extras\": [\"fmt\"]" && !r2.stdout.contains "\"cand_extras\""
+        if !(ok1 && ok2) then IO.eprintln s!"  uvLive mixPairSym fail: r1={r1.errSummary} r2={r2.errSummary}"
+        pure (ok1 && ok2)
+      else pure true
+    -- Git `compare --all -k` with `[[verify]]`: deduplicated `none` vs `some []` cells MUST STILL
+    -- run the verify gate when the first cell (`extras?=none`) is filtered out and the second (`extras?=some []`) stays active!
+    let filterVerifyCfg := (uvRepo / "filter_verify.toml").toString
+    let fvSentinel := (uvRepo / "fv_verify_ran.txt").toString
+    IO.FS.writeFile ⟨filterVerifyCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
+      "[uv]\npython_preference = \"only-system\"\noffline = true\n" ++
+      "[runtimes]\n" ++
+      s!"py = \"uv:{pyBin}\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"b_none\"\n" ++
+      "command = \"{runtime} {py_suite} bench_fv_a.py\"\n" ++
+      "suite = true\n" ++
+      "runtimes = [\"py\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"b_empty\"\n" ++
+      "command = \"{runtime} {py_suite} bench_fv_b.py\"\n" ++
+      "suite = true\n" ++
+      "[benchmarks.matrix]\n" ++
+      "runtime = [\"py\"]\n" ++
+      "extras = [[]]\n" ++
+      "[[verify]]\n" ++
+      "name = \"fv_gate\"\n" ++
+      s!"command = \"\{runtime} -c 'open(\\\"{fvSentinel}\\\", \\\"w\\\").write(\\\"ran\\\")'\"\n")
+    IO.FS.writeFile (uvRepo / "bench_fv_a.py") "def bench_a(b): b.case('only_a', lambda: 1, expect=1, iters=1, warmup=1)\n"
+    IO.FS.writeFile (uvRepo / "bench_fv_b.py") "def bench_b(b): b.case('only_b', lambda: 2, expect=2, iters=1, warmup=1)\n"
+    let rcFv ← Melpomene.Cli.runCli [
+      "compare", "--config", filterVerifyCfg, "--base", "WORKTREE", "--cand", "WORKTREE",
+      "--all", "-k", "only_b", "--blocks", "4", "--min-win-blocks", "4", "--json"
+    ]
+    let fvVerifyRan ← System.FilePath.pathExists ⟨fvSentinel⟩
+    let rcScaleSave ← Melpomene.Cli.runCli [
+      "diagnose", "--config", uvCfgPath, "--bench", "sc", "--runtime", "uv_rt",
+      "--reps", "1", "--profiler", "none", "--save", "0001_sc_inp", "--overwrite", "--json"
+    ]
+    let savedScaleInputOk := match ← loadBaseline uvRepo.toString "0001_sc_inp" with
+      | .ok sb => sb.input? == some "400"
+      | .error _ => false
     -- Inherited shell `PYTHONPATH=<natRepo>` MUST be unset on native `uv` runs so it cannot shadow `site-packages/natpkg/`!
     let natPyPathUnsetOk ←
       if ← isExecutable melBin then
@@ -4797,6 +5045,11 @@ private def testCliUvLive : IO Unit := do
     if !subEvictOk then IO.eprintln s!"  uvLive fail: subEvictOk count={subVenvsAfterEvict.toOption.map Array.size}"
     if !subPostCleanFreshSingleBuild then IO.eprintln s!"  uvLive fail: subPostCleanFreshSingleBuild rc3={rcSubNat3} delta={subBuildsAfterClean - subBuildsBeforeClean}"
     if !discHyphOk then IO.eprintln s!"  uvLive fail: discHyphOk got={repr discHyph}"
+    if !submodFpOk then IO.eprintln "  uvLive fail: submodFpOk"
+    if rcRtMatEx != 0 then IO.eprintln s!"  uvLive fail: rcRtMatEx={rcRtMatEx}"
+    if !mixPairSymOk then IO.eprintln "  uvLive fail: mixPairSymOk"
+    if rcFv != 0 || !fvVerifyRan then IO.eprintln s!"  uvLive fail: filterVerify rc={rcFv} ran={fvVerifyRan}"
+    if rcScaleSave != 0 || !savedScaleInputOk then IO.eprintln s!"  uvLive fail: scaleSave rc={rcScaleSave} inpOk={savedScaleInputOk}"
     if !natPyPathUnsetOk then IO.eprintln "  uvLive fail: natPyPathUnsetOk"
     if !cleanBusyOk then IO.eprintln "  uvLive fail: cleanBusyOk"
     if rcInpMatPair != 0 then IO.eprintln s!"  uvLive fail: rcInpMatPair={rcInpMatPair}"
@@ -4812,6 +5065,8 @@ private def testCliUvLive : IO Unit := do
       rcIsoSide == 0 && lockSyncOk && extraFlagsRejected && rcNatIso == 5 &&
       natNoChurnOk && rcNatRoot == 0 && rcNatWrap == 0 && rcSubNat1 == 0 && rcSubNat2 == 0 &&
       subBuilds1 == 1 && subActivateRewrittenOk && subEvictOk && subPostCleanFreshSingleBuild && discHyphOk &&
+      submodFpOk && rcRtMatEx == 0 && mixPairSymOk && rcFv == 0 && fvVerifyRan &&
+      rcScaleSave == 0 && savedScaleInputOk &&
       natPyPathUnsetOk && cleanBusyOk &&
       rcInpMatPair == 0 && mixedMatCellsOk && pureEnvScrubOk
     check "CLI Section 3f: offline uv isolation, orthogonal --extra/--cand-extra/--no-extras, native reinstall/no-churn, and mel cache GC" uvLiveOk

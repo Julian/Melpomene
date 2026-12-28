@@ -87,7 +87,7 @@ private def uvScrubEnvBase : Array String := #[
   "UV_DEV", "UV_NO_DEV", "UV_NO_DEFAULT_GROUPS", "UV_ONLY_GROUP",
   "UV_NO_EDITABLE", "UV_NO_INSTALL_PROJECT", "UV_NO_INSTALL_WORKSPACE", "UV_INEXACT",
   "UV_EXTRAS", "UV_ALL_EXTRAS", "UV_GROUP", "UV_NO_GROUP", "UV_ALL_GROUPS",
-  "UV_FROZEN", "UV_LOCKED", "UV_WORKING_DIR", "UV_DIRECTORY",
+  "UV_FROZEN", "UV_LOCKED", "UV_NO_SOURCES", "UV_WORKING_DIR", "UV_DIRECTORY",
   "PIP_REQUIRE_VIRTUALENV", "CONDA_PREFIX", "PYTHONPATH", "PYTHONHOME"
 ]
 
@@ -164,15 +164,16 @@ private def hashFileBounded (h : UInt64) (fp : System.FilePath) : IO UInt64 := d
     stale wheels across `v1` vs `WORKTREE` or local rebuilds. Uses hermetic git flags/scrubbing
     (safe under `git bisect`/`rebase -x`), hashes changed/untracked file bytes directly (handling
     binary edits and >4 MiB diffs), and always excludes `.melpomene/`, `.venv/`, and caches. -/
-private def nativeSourceFingerprint (projDir : String) : IO String := do
+partial def nativeSourceFingerprint (projDir : String) (depth : Nat := 4)
+    (requireGitRoot : Bool := false) : IO String := do
   let dir := if projDir.isEmpty then "." else projDir
   let runGitFPAt (cwd : String) (args : Array String) (timeoutMs : Nat := 10000) : IO ExecResult :=
     execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
                  "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false",
                  "-c", "core.sparseCheckout=false"] ++ args)
       cwd timeoutMs gitHardenedEnv gitLocalEnvVars
-  let rec walk (root relDir : System.FilePath) (depth : Nat) (acc0 : UInt64) : IO UInt64 := do
-    match depth with
+  let rec walk (root relDir : System.FilePath) (walkDepth : Nat) (acc0 : UInt64) : IO UInt64 := do
+    match walkDepth with
     | 0 => return acc0
     | d + 1 =>
       let cur := if relDir.toString.isEmpty then root else root / relDir
@@ -192,15 +193,34 @@ private def nativeSourceFingerprint (projDir : String) : IO String := do
         | _ => pure ()
       return acc
   let mut h : UInt64 := 0xcbf29ce484222325
-  let headRes ← runGitFPAt dir #["rev-parse", "HEAD"] 5000
-  let topRes ← runGitFPAt dir #["rev-parse", "--show-toplevel"] 5000
-  if headRes.succeeded && topRes.succeeded then
-    let topDir := topRes.stdout.trimAscii.toString
+  let canUseGit ←
+    if !requireGitRoot then pure true
+    else (System.FilePath.mk dir / ".git").pathExists
+  let (useGit, headSha, topDir) ←
+    if canUseGit then
+      let headRes ← runGitFPAt dir #["rev-parse", "HEAD"] 5000
+      let topRes ← runGitFPAt dir #["rev-parse", "--show-toplevel"] 5000
+      if headRes.succeeded && topRes.succeeded then
+        let tDir := topRes.stdout.trimAscii.toString
+        if requireGitRoot then
+          let dirReal ← try pure (← IO.FS.realPath ⟨dir⟩).toString catch _ => pure dir
+          let topReal ← try pure (← IO.FS.realPath ⟨tDir⟩).toString catch _ => pure tDir
+          if dirReal == topReal then
+            pure (true, headRes.stdout.trimAscii.toString, tDir)
+          else
+            pure (false, "", "")
+        else
+          pure (true, headRes.stdout.trimAscii.toString, tDir)
+      else
+        pure (false, "", "")
+    else
+      pure (false, "", "")
+  if useGit then
     let topRoot : System.FilePath := ⟨topDir⟩
     h := hashStrField h "git"
-    h := hashStrField h headRes.stdout.trimAscii.toString
+    h := hashStrField h headSha
     let mut dirtyPaths : Array String := #[]
-    let diffRes ← runGitFPAt topDir #["diff", "--name-only", "--no-renames", "-z", "HEAD"] 15000
+    let diffRes ← runGitFPAt topDir #["diff", "--ignore-submodules=none", "--name-only", "--no-renames", "-z", "HEAD"] 15000
     let untrackedRes ← runGitFPAt topDir #["ls-files", "--others", "--exclude-standard", "--full-name", "-z"] 10000
     if !diffRes.succeeded || !untrackedRes.succeeded || diffRes.stdoutTruncated || untrackedRes.stdoutTruncated then
       h := hashStrField h "fs-fallback"
@@ -225,10 +245,18 @@ private def nativeSourceFingerprint (projDir : String) : IO String := do
         h := hashStrField h target
       | some .dir =>
         h := hashStrField h "M"
-        let subHead ← runGitFPAt fp.toString #["rev-parse", "HEAD"] 5000
-        h := hashStrField h (if subHead.succeeded then subHead.stdout.trimAscii.toString else "")
-        let subStat ← runGitFPAt fp.toString #["status", "--porcelain", "-z"] 5000
-        h := hashStrField h (if subStat.succeeded then subStat.stdout else "")
+        match depth with
+        | 0 =>
+          if ← (fp / ".git").pathExists then
+            let subHead ← runGitFPAt fp.toString #["rev-parse", "HEAD"] 5000
+            h := hashStrField h (if subHead.succeeded then subHead.stdout.trimAscii.toString else "")
+            let subStat ← runGitFPAt fp.toString #["status", "--porcelain", "-z"] 5000
+            h := hashStrField h (if subStat.succeeded then subStat.stdout else "")
+          else
+            h ← walk fp ⟨""⟩ 12 h
+        | d + 1 =>
+          let subFp ← nativeSourceFingerprint fp.toString d (requireGitRoot := true)
+          h := hashStrField h subFp
       | _ =>
         h := hashStrField h "D"
     return u64ToHex16 h
@@ -892,10 +920,26 @@ def uvDeferredPrefix : String := "__MEL_UV_DEFERRED__:"
 def isDeferredUvExe (exe : String) : Bool :=
   exe.startsWith uvDeferredPrefix
 
-private def uvDeferredExe (rt : String) (extras? : Option MatrixExtrasOpt) : String :=
-  match extras? with
+/-- Canonical effective extras for a resolved `uv` runtime (normalizing `extras? = none` with
+    empty defaults and explicit `extras? = some []` to the same key, while keeping differing
+    defaults distinct and returning `none` for non-uv runtimes). -/
+def uvEffectiveExtras? (uvSpec? : Option UvRuntimeSpec) : Option MatrixExtrasOpt :=
+  uvSpec?.map fun sp =>
+    ({ extras := sp.extras, allExtras := sp.allExtras } : MatrixExtrasOpt).canonical
+
+private def uvDeferredExe (rt : String) (effExtras? : Option MatrixExtrasOpt) : String :=
+  match effExtras? with
   | none    => s!"{uvDeferredPrefix}{rt}"
   | some ex => s!"{uvDeferredPrefix}{rt}::extras={ex.tag}"
+
+/-- Resolve the `{input}` value substituted by `resolveTemplateArgvWithUvIO` (explicit override,
+    falling back to `scales.getLast?` when `allowLastScale = true` and `cmdTemplate` uses `{input}`). -/
+def resolvedBenchInput? (cmdTemplate : String) (scales : List String)
+    (inputOverride? : Option String) (allowLastScale : Bool := true) : Option String :=
+  if cmdTemplate.contains "{input}" then
+    inputOverride?.orElse fun _ => if allowLastScale then scales.getLast? else none
+  else
+    inputOverride?
 
 /-- Resolve a runtime identifier, `[runtimes]` alias, `[runtimes.<name>]` `uv` spec, or inline
     `uv:<python>` spec (inheriting `[uv]` defaults and applying any orthogonal `extrasOverride?`
@@ -920,7 +964,7 @@ def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := 
     if deferUvProvision then
       if (← findInPath "uv").isNone then
         return .error s!"runtime '{trimmed}' ({spec.summary}) requires 'uv' for auto-provisioning, but 'uv' was not found in PATH"
-      return .ok (uvDeferredExe trimmed extrasOverride?, some spec)
+      return .ok (uvDeferredExe trimmed (uvEffectiveExtras? (some spec)), some spec)
     match ← provisionUvRuntime trimmed spec projectDir anchorDir quiet repoRootDir with
     | .ok exe  => return .ok (exe, some spec)
     | .error e => return .error e
@@ -1350,6 +1394,7 @@ structure CompareCell where
   benchId?       : Option String
   runtime?       : Option String
   extras?        : Option MatrixExtrasOpt := none
+  input?         : Option String := none
   runtimeExe?    : Option String
   uvSpec?        : Option UvRuntimeSpec := none
   argv           : Array String
@@ -1395,13 +1440,14 @@ def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option St
   | _, _ => return .ok (argv, anchorExe?)
 
 structure ResolvedVerifyGate where
-  name      : String
-  runtime?  : Option String
-  extras?   : Option MatrixExtrasOpt := none
-  command   : String
-  argv      : Array String
-  timeoutMs : Nat
-  env       : Array (String × String) := #[]
+  name       : String
+  runtime?   : Option String
+  extras?    : Option MatrixExtrasOpt := none
+  effExtras? : Option MatrixExtrasOpt := none
+  command    : String
+  argv       : Array String
+  timeoutMs  : Nat
+  env        : Array (String × String) := #[]
 
 structure VerifyOutcome where
   name     : String
@@ -1446,12 +1492,15 @@ private def checkVerifyExePreflight (gateName : String) (argv : Array String)
 def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     (anchorDir : String := ".") (checkLocalRelative : Bool := false) :
     IO (Except String (Array ResolvedVerifyGate)) := do
+  -- Deduplicate active `(runtime, effectiveExtras)` pairs canonically so a cell with `extras? = none`
+  -- and a cell with `extras? = some []` that resolve to the exact same effective `uvSpec` extras run
+  -- each `[[verify]]` gate only once, with order-independent names, JSON metadata, and deferred keys.
   let mut activeRts : Array (String × Option MatrixExtrasOpt × String) := #[]
   for cell in cells do
     if let (some rt, some exe) := (cell.runtime?, cell.runtimeExe?) then
-      let canonEx? := cell.extras?.map MatrixExtrasOpt.canonical
-      if !activeRts.any (fun (r, e?, _) => r == rt && e? == canonEx?) then
-        activeRts := activeRts.push (rt, canonEx?, exe)
+      let effEx? := uvEffectiveExtras? cell.uvSpec?
+      if !activeRts.any (fun (r, e?, _) => r == rt && e? == effEx?) then
+        activeRts := activeRts.push (rt, effEx?, exe)
   let mut gates : Array ResolvedVerifyGate := Array.mkEmpty cfg.verify.length
   for v in cfg.verify do
     let vName := v.name.getD v.command
@@ -1461,26 +1510,28 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     if rawToks.any (·.contains "{runtime}") then
       if activeRts.isEmpty then
         return .error s!"[[verify]] entry '{vName}' contains '\{runtime}' but no active runtime is configured for this comparison"
-      for (rt, ex?, exe) in activeRts do
+      for (rt, effEx?, exe) in activeRts do
         let expandedCmd := (v.command.replace "{runtime}" rt).replace "{repo_root}" cfg.repoRoot
         let multiEx := (activeRts.filter (·.1 == rt)).size > 1
-        let exSuffix := match ex? with
-          | some ex =>
-            if ex.allExtras || !ex.extras.isEmpty || multiEx then s!"[extras={ex.tag}]" else ""
-          | none => ""
+        let showEx? : Option MatrixExtrasOpt := match effEx? with
+          | some ex => if ex.allExtras || !ex.extras.isEmpty || multiEx then some ex else none
+          | none    => none
+        let exSuffix := match showEx? with
+          | some ex => s!"[extras={ex.tag}]"
+          | none    => ""
         let gName := match v.name with
           | some n => s!"{n}{exSuffix}@{rt}"
           | none   => if exSuffix.isEmpty then expandedCmd else s!"{expandedCmd} {exSuffix}"
         let argv := rawToks.map (·.replace "{runtime}" exe)
         if let .error e := ← checkVerifyExePreflight gName argv anchorDir checkLocalRelative then return .error e
         gates := gates.push {
-          name := gName, runtime? := some rt, extras? := ex?,
+          name := gName, runtime? := some rt, extras? := showEx?, effExtras? := effEx?,
           command := expandedCmd, argv, timeoutMs, env := vEnv
         }
     else
       if let .error e := ← checkVerifyExePreflight vName rawToks anchorDir checkLocalRelative then return .error e
       gates := gates.push {
-        name := vName, runtime? := none, extras? := none,
+        name := vName, runtime? := none, extras? := none, effExtras? := none,
         command := v.command.replace "{repo_root}" cfg.repoRoot,
         argv := rawToks, timeoutMs, env := vEnv
       }
@@ -1550,9 +1601,9 @@ def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
     let argv ← resolveAnchorVenvArgv g.argv anchorDir true
     let baseEnv := stripSuiteEnv (cfg.env.toArray ++ g.env)
     let isNativeUv ← argvHasNativeUv argv
-    let canonEx? := g.extras?.map MatrixExtrasOpt.canonical
+    let gateEffEx? := g.effExtras?.orElse fun _ => g.extras?.map MatrixExtrasOpt.canonical
     let needsPy := !isNativeUv && match g.runtime? with
-      | some rt => uvPyPathRuntimes.any fun (r, e?) => r == rt && e?.map MatrixExtrasOpt.canonical == canonEx?
+      | some rt => uvPyPathRuntimes.any fun (r, e?) => r == rt && e?.map MatrixExtrasOpt.canonical == gateEffEx?
       | none    => false
     let env ←
       if isNativeUv then pure (addNativeUvEnv baseEnv)
@@ -1597,10 +1648,11 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
         | none   => argv[0]?.filter (!isDeferredUvExe ·)
       let isJit ← detectRuntimeIsJit jitOv (resolvedRt?.orElse fun _ => uvSpec?.map (·.python))
         exeForJit anchorDir
+      let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
       cells := cells.push {
         benchId? := some pt.displayId, runtime? := resolvedRt?, extras? := pt.extras?,
-        runtimeExe? := resolvedExe?, uvSpec?, argv, isJit, isSuite := b.suite,
-        timeoutSeconds := b.timeoutSeconds, env := pt.env.toArray
+        input? := resolvedInput?, runtimeExe? := resolvedExe?, uvSpec?, argv, isJit,
+        isSuite := b.suite, timeoutSeconds := b.timeoutSeconds, env := pt.env.toArray
       }
     | .error e =>
       let label := match pt.runtime? with | some rt => s!"{pt.displayId}@{rt}" | none => pt.displayId

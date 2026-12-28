@@ -170,22 +170,28 @@ def extrasJsonFields (pfx : String) (ex? : Option MatrixExtrasOpt) : List (Strin
 def formatRuntimeLabel (rt : String) (ex? : Option MatrixExtrasOpt) : String :=
   match ex? with
   | none    => rt
-  | some ex => s!"{rt} ({ex.display})"
+  | some ex => s!"{rt}[{ex.display}]"
+
+/-- Canonical benchmark × runtime × extras cell label used uniformly across all commands:
+    `bench[extras=tag]@rt` (or `rt[extras=tag]` when no benchmark id is present), omitting
+    `[extras=...]` when `benchId` already carries `extras=`. -/
+def formatCellLabel (benchId? runtime? : Option String)
+    (extras? : Option MatrixExtrasOpt := none) : Option String :=
+  let exSuffix := match extras? with
+    | some ex =>
+      if (benchId?.map fun (b : String) => b.contains "extras=").getD false then ""
+      else s!"[{ex.display}]"
+    | none => ""
+  match benchId?, runtime? with
+  | some b, some rt => some s!"{b}{exSuffix}@{rt}"
+  | some b, none    => some s!"{b}{exSuffix}"
+  | none, some rt   => some (if exSuffix.isEmpty then rt else s!"{rt}{exSuffix}")
+  | none, none      => none
 
 def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := false)
     (extras? : Option MatrixExtrasOpt := none) : String :=
-  let base? := match benchId?, runtime? with
-    | some b, some rt => some s!"{b}@{rt}"
-    | some b, none    => some b
-    | none, some rt   => some rt
-    | none, none      => none
-  let showEx := match extras? with
-    | none => none
-    | some ex =>
-      if (benchId?.map fun (b : String) => b.contains "extras=").getD false then none
-      else some ex.display
-  let parts : List String :=
-    base?.toList ++ showEx.toList ++ (if isJit then ["jit"] else [])
+  let cell? := formatCellLabel benchId? runtime? extras?
+  let parts : List String := cell?.toList ++ (if isJit then ["jit"] else [])
   if parts.isEmpty then "" else s!" [{String.intercalate ", " parts}]"
 
 def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option String))

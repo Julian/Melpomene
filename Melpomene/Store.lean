@@ -676,10 +676,13 @@ def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : 
   let rsTag := match s.runtimeSpec? with | some rs => s!" ({rs})" | none => ""
   let bTag := match s.benchmarkId? with | some b => s!" | bench={b}" | none => ""
   IO.println s!"Saved Baseline '{s.name}' (git={shaS}{bTag}{rtTag}{exTag}{rsTag}, {s.os}/{s.arch})"
-  if s.filter?.isSome || !s.suiteArgs.isEmpty then
-    let fPart := match s.filter? with | some f => s!"filter={f}" | none => ""
-    let aPart := if s.suiteArgs.isEmpty then "" else s!"args={fmtSuiteArgsSummary s.suiteArgs}"
-    let metaParts := [fPart, aPart].filter (!·.isEmpty)
+  let fPart := match s.filter? with | some f => s!"filter={f}" | none => ""
+  let aPart := if s.suiteArgs.isEmpty then "" else s!"args={fmtSuiteArgsSummary s.suiteArgs}"
+  let iPart := match s.input? with | some inp => s!"input={inp}" | none => ""
+  let cPart := match s.cmd? with | some c => s!"cmd={c}" | none => ""
+  let tPart := match s.timingMode? with | some tm => s!"timing={tm}" | none => ""
+  let metaParts := [fPart, aPart, iPart, cPart, tPart].filter (!·.isEmpty)
+  if !metaParts.isEmpty then
     IO.println s!"  Workload: {String.intercalate " | " metaParts}"
   if s.wallNs > 0 || s.peakMemBytes > 0 then
     let wStr := if s.wallNs > 0 then fmtDurationNs s.wallNs else "n/a"

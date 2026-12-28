@@ -351,7 +351,10 @@ def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
       let (bLog, rssLog) := wFitCentered1D (wCenterRat nlogn ws) cy ws
       let (_, b2, rssMix) := wFitCentered2D (wCenterRat ns ws) (wCenterRat n2s ws) cy ws
       let netGrowth := cy.getLastD 0 - cy.headD 0
-      if netGrowth <= 0 then { cls := .flatOrNoise, quadShareBps := 0 }
+      let yMin := cy.foldl min (cy.headD 0)
+      let yMax := cy.foldl max (cy.headD 0)
+      let span := yMax - yMin
+      if netGrowth <= 0 || netGrowth * 3 < span * 2 then { cls := .flatOrNoise, quadShareBps := 0 }
       else
         -- On decade grids `1/N` weights put 99% weight on the smallest two points, allowing flat
         -- `O(1) + jitter` noise to overfit `log2(N)`; require unweighted `R²_adj ≥ 0.70` as well.

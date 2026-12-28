@@ -243,14 +243,10 @@ private def listSuiteCellsInRef (cfg : Config) (anchorDir : String) (shareCaches
     let key := (cell.benchId?.getD "suite", cell.runtime?, cell.extras?.map MatrixExtrasOpt.tag)
     if !uniqueCells.any (·.1 == key) then
       uniqueCells := uniqueCells.push (key, cell)
-  let labelFor (bid : String) (rt? : Option String) (exTag? : Option String) : String :=
+  let labelFor (bid : String) (rt? : Option String) (ex? : Option MatrixExtrasOpt) : String :=
     let hasMultiRt := (uniqueCells.filter (·.1.1 == bid)).size > 1
-    let exPart := match exTag? with
-      | some t => if bid.contains "extras=" then "" else s!"[extras={t}]"
-      | none   => ""
-    match rt? with
-    | some rt => if hasMultiRt then s!"{bid}{exPart}@{rt}" else s!"{bid}{exPart}"
-    | none    => s!"{bid}{exPart}"
+    let effRt? := if hasMultiRt then rt? else none
+    (formatCellLabel (some bid) effRt? ex?).getD bid
   let targetFromBase := harnessFrom? == some .base
   let targetRef := if targetFromBase then baseRef else candRef
   let needGit := targetRef != worktreeRef || (explicitBase && baseRef != worktreeRef)
@@ -258,8 +254,8 @@ private def listSuiteCellsInRef (cfg : Config) (anchorDir : String) (shareCaches
     let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.mkEmpty uniqueCells.size
     let listCwd := if anchorDir != "." then anchorDir else ""
     let effProjDir := if listCwd.isEmpty then anchorDir else listCwd
-    for ((bid, rt?, exTag?), cell) in uniqueCells do
-      let lbl := labelFor bid rt? exTag?
+    for ((bid, rt?, _), cell) in uniqueCells do
+      let lbl := labelFor bid rt? cell.extras?
       let (argvUv, _) ← match ← resolveWorktreeUvArgv cell.argv cell.runtime? cell.runtimeExe? cell.uvSpec? effProjDir anchorDir jsonMode cfg.repoRoot cfg.repoRoot with
         | .ok x    => pure x
         | .error e => IO.eprintln s!"error: benchmark '{lbl}': {e}"; return 1
@@ -276,8 +272,8 @@ private def listSuiteCellsInRef (cfg : Config) (anchorDir : String) (shareCaches
     if let .error e := ← buildGitPair buildArgv? pair buildAtRoot cfg.env.toArray then
       return .error e
     let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.mkEmpty uniqueCells.size
-    for ((bid, rt?, exTag?), cell) in uniqueCells do
-      let lbl := labelFor bid rt? exTag?
+    for ((bid, rt?, _), cell) in uniqueCells do
+      let lbl := labelFor bid rt? cell.extras?
       let (tCwd, tRoot) := if targetFromBase then (pair.baseCwd, pair.baseRoot) else (pair.candCwd, pair.candRoot)
       let (argvUv, _) ← match ← resolveWorktreeUvArgv cell.argv cell.runtime? cell.runtimeExe? cell.uvSpec? tCwd anchorDir jsonMode tRoot pair.liveRoot with
         | .ok x    => pure x
@@ -656,11 +652,195 @@ private def pickFirstMatrixPoint (b : BenchmarkSpec) (pts : Array ExpandedBenchP
     (fallbackExtras? : Option MatrixExtrasOpt := none) : IO ExpandedBenchPoint := do
   let pt := pts[0]?.getD { displayId := b.id, runtime? := fallbackRt?, extras? := fallbackExtras?, inputOverride? := fallbackInput?, env := b.env }
   if pts.size > 1 && !quiet then
-    let cellLbl := match pt.runtime? with
-      | some rt => s!"{pt.displayId}@{rt}"
-      | none    => pt.displayId
+    let cellLbl := (formatCellLabel (some pt.displayId) pt.runtime? pt.extras?).getD pt.displayId
     IO.eprintln s!"[mel] Note: benchmark '{b.id}' expands to {pts.size} matrix cells; using first cell '{cellLbl}' (pass --runtime / --extra / --no-extras / --input to select another, or use 'mel compare --all' for the full matrix)."
   return pt
+
+/-- True when a paired block/wave experienced a transient E-core dip (< 80% P-core share on
+    either side, excluding symmetric 0% Low Power Mode) OR asymmetric P-core skew
+    (`|basePCore - candPCore| ≥ eCoreSkewThresholdBps`), warranting a retry. -/
+private def isECoreDip (bp cp : Option Nat) : Bool :=
+  hasPersistentECoreSkew bp cp ||
+  match bp, cp with
+  | some b, some c => (b < 8000 || c < 8000) && (b > 500 || c > 500)
+  | some b, none   => b < 8000 && b > 500
+  | none, some c   => c < 8000 && c > 500
+  | none, none     => false
+
+/-- True when retry P-core shares `(b2, c2)` strictly improve over `(b1, c1)`.
+    Never lets missing telemetry (`none`) replace valid telemetry, and prioritizes keeping pair
+    asymmetry `|b - c|` below `eCoreSkewThresholdBps` (300 bps) over raw minimum P-core share
+    so a symmetric `(75%, 75%)` pair is never replaced by a skewed `(76%, 100%)` pair. -/
+def isBetterPCorePair (b1 c1 b2 c2 : Option Nat) : Bool :=
+  match b1, c1, b2, c2 with
+  | some a1, some d1, some a2, some d2 =>
+    let diff1 := if a1 >= d1 then a1 - d1 else d1 - a1
+    let diff2 := if a2 >= d2 then a2 - d2 else d2 - a2
+    let skew1 := diff1 >= eCoreSkewThresholdBps
+    let skew2 := diff2 >= eCoreSkewThresholdBps
+    if skew1 != skew2 then !skew2
+    else if skew1 then diff2 < diff1 || (diff2 == diff1 && min a2 d2 > min a1 d1)
+    else
+      let min1 := min a1 d1; let min2 := min a2 d2
+      min2 > min1 || (min2 == min1 && diff2 < diff1)
+  | some a1, none, some a2, none => a2 > a1
+  | none, some d1, none, some d2 => d2 > d1
+  | some a1, none, some a2, some d2 =>
+    let diff2 := if a2 >= d2 then a2 - d2 else d2 - a2
+    diff2 < eCoreSkewThresholdBps && min a2 d2 >= a1
+  | none, some d1, some a2, some d2 =>
+    let diff2 := if a2 >= d2 then a2 - d2 else d2 - a2
+    diff2 < eCoreSkewThresholdBps && min a2 d2 >= d1
+  | none, none, some _, some _ => true
+  | none, none, some _, none   => true
+  | none, none, none, some _   => true
+  | _, _, _, _                 => false
+
+/-- Count per-case E-core dips inside a paired suite wave. When `wavePCoreActive = true`
+    (whole-wave P-core share > 5%, i.e. NOT Low Power Mode), even a symmetric `(0%, 0%)` case
+    counts as a dip so it triggers a retry and can never beat a `(75%, 75%)` wave. -/
+def waveCaseDipCount (bDeltas cDeltas : Array (Option (Nat × Nat)))
+    (wavePCoreActive : Bool) : Nat := Id.run do
+  let mut dips : Nat := 0
+  for i in [0:max bDeltas.size cDeltas.size] do
+    let bp? : Option Nat := match bDeltas[i]?.join with
+      | some (bC, bP) => if bC >= 2000000 then some (min 10000 ((bP * 10000) / bC)) else none
+      | none          => none
+    let cp? : Option Nat := match cDeltas[i]?.join with
+      | some (cC, cP) => if cC >= 2000000 then some (min 10000 ((cP * 10000) / cC)) else none
+      | none          => none
+    let dip := isECoreDip bp? cp? ||
+      (wavePCoreActive && (bp?.any (· < 8000) || cp?.any (· < 8000)))
+    if dip then dips := dips + 1
+  return dips
+
+/-- Count cases with ≥ 2M cycles on both sides whose baseline vs candidate P-core share exhibits
+    asymmetric skew (`|bp - cp| ≥ eCoreSkewThresholdBps`). -/
+def waveCaseSkewCount (bDeltas cDeltas : Array (Option (Nat × Nat))) : Nat := Id.run do
+  let mut skewed : Nat := 0
+  for i in [0:max bDeltas.size cDeltas.size] do
+    match bDeltas[i]?.join, cDeltas[i]?.join with
+    | some (bC, bP), some (cC, cP) =>
+      if bC >= 2000000 && cC >= 2000000 then
+        let bp := min 10000 ((bP * 10000) / bC)
+        let cp := min 10000 ((cP * 10000) / cC)
+        if hasPersistentECoreSkew (some bp) (some cp) then
+          skewed := skewed + 1
+    | _, _ => pure ()
+  return skewed
+
+/-- Minimum per-case P-core share across all cases with ≥ 2M cycles on either side. -/
+private def minMeasuredCasePCore? (bDeltas cDeltas : Array (Option (Nat × Nat))) : Option Nat := Id.run do
+  let mut worst? : Option Nat := none
+  let upd (d? : Option (Nat × Nat)) (cur : Option Nat) : Option Nat :=
+    match d? with
+    | some (c, p) =>
+      if c >= 2000000 then
+        let share := min 10000 ((p * 10000) / c)
+        match cur with | some w => some (min w share) | none => some share
+      else cur
+    | none => cur
+  for i in [0:max bDeltas.size cDeltas.size] do
+    worst? := upd (bDeltas[i]?.join) worst?
+    worst? := upd (cDeltas[i]?.join) worst?
+  return worst?
+
+/-- Decide whether a retried suite wave `(bP2, cP2, bD2, cD2)` strictly improves P-core cleanliness
+    over `(bP1, cP1, bD1, cD1)`. Never lets missing telemetry replace valid telemetry, never
+    worsens whole-wave or per-case asymmetry, evaluates both waves under `anyActive` so dropping a
+    `(75%, 75%)` wave to `(0%, 0%)` never looks cleaner, allows eliminating severe whole-wave skew
+    (e.g. `(76%, 100%) → (75%, 75%)`), and prevents trading a higher-share case dip for a `(0%, 0%)`
+    case dip. -/
+def shouldAcceptRetryWave (bP1 cP1 : Option Nat) (bD1 cD1 : Array (Option (Nat × Nat)))
+    (bP2 cP2 : Option Nat) (bD2 cD2 : Array (Option (Nat × Nat))) : Bool :=
+  if (bP1.isSome && bP2.isNone) || (cP1.isSome && cP2.isNone) then false
+  else
+    let lostCaseTelemetry := (List.range (max bD1.size cD1.size)).any fun i =>
+      let bLost := match bD1[i]?.join, bD2[i]?.join with
+        | some (c1, _), none => c1 >= 2000000
+        | _, _               => false
+      let cLost := match cD1[i]?.join, cD2[i]?.join with
+        | some (c1, _), none => c1 >= 2000000
+        | _, _               => false
+      bLost || cLost
+    if lostCaseTelemetry then false
+    else
+      let waveActive1 := bP1.any (· > 500) || cP1.any (· > 500)
+      let waveActive2 := bP2.any (· > 500) || cP2.any (· > 500)
+      if waveActive1 && !waveActive2 then false
+      else
+        let caseSkew1 := waveCaseSkewCount bD1 cD1
+        let caseSkew2 := waveCaseSkewCount bD2 cD2
+        if caseSkew2 > caseSkew1 then false
+        else
+          let anyActive := waveActive1 || waveActive2
+          let dips1 := waveCaseDipCount bD1 cD1 anyActive
+          let dips2 := waveCaseDipCount bD2 cD2 anyActive
+          let pairDiff (a? b? : Option Nat) : Nat := match a?, b? with
+            | some a, some b => if a >= b then a - b else b - a
+            | _, _           => 0
+          let skew1 := hasPersistentECoreSkew bP1 cP1
+          let skew2 := hasPersistentECoreSkew bP2 cP2
+          let waveSkewOk := !skew2 || (skew1 && pairDiff bP2 cP2 <= pairDiff bP1 cP1)
+          let waveFloorOk :=
+            (!(bP1.any (· >= 8000)) || bP2.any (· >= 8000)) &&
+            (!(cP1.any (· >= 8000)) || cP2.any (· >= 8000))
+          let m1? := minMeasuredCasePCore? bD1 cD1
+          let m2? := minMeasuredCasePCore? bD2 cD2
+          let noZeroCollapse := match m1?, m2? with
+            | some m1, some m2 => !(m1 > 500 && m2 <= 500)
+            | some _, none     => false
+            | _, _             => true
+          if skew1 && !skew2 then
+            dips2 <= dips1 && noZeroCollapse
+          else if caseSkew2 < caseSkew1 && waveSkewOk && waveFloorOk then
+            dips2 <= dips1 && noZeroCollapse
+          else if dips2 < dips1 && waveSkewOk && waveFloorOk then true
+          else if dips2 == dips1 then
+            let caseFloorOk := match m1?, m2? with
+              | some m1, some m2 => m2 >= m1
+              | some _, none     => false
+              | _, _             => true
+            caseFloorOk && isBetterPCorePair bP1 cP1 bP2 cP2
+          else false
+
+/-- Find the worst case with ≥ `minCyc` cycles whose P-core share fell below 90% (9000 bps). -/
+def findWorstLowPCoreCase (ids : Array String) (deltas : Array (Option (Nat × Nat)))
+    (minCyc : Nat := 2000000) : Option (String × Nat) := Id.run do
+  let mut worst? : Option (String × Nat) := none
+  for i in [0:min ids.size deltas.size] do
+    if let some (c, p) := deltas[i]! then
+      if c >= minCyc then
+        let share := min 10000 ((p * 10000) / c)
+        if share < 9000 then
+          match worst? with
+          | some (_, w) => if share < w then worst? := some (ids[i]!, share)
+          | none        => worst? := some (ids[i]!, share)
+  return worst?
+
+/-- Summarize per-case P-core skew and symmetric low-share (< 90%) warnings for paired suite probe. -/
+def summarizeProbeCasePCore (ids : Array String)
+    (baseDeltas candDeltas : Array (Option (Nat × Nat))) :
+    Array (String × Nat × Nat) × Option (String × Nat × String) := Id.run do
+  let mut skewed : Array (String × Nat × Nat) := #[]
+  for i in [0:min ids.size (min baseDeltas.size candDeltas.size)] do
+    match baseDeltas[i]!, candDeltas[i]! with
+    | some (bC, bP), some (cC, cP) =>
+      if bC >= 2000000 && cC >= 2000000 then
+        let bp := min 10000 ((bP * 10000) / bC)
+        let cp := min 10000 ((cP * 10000) / cC)
+        if hasPersistentECoreSkew (some bp) (some cp) then
+          skewed := skewed.push (ids[i]!, bp, cp)
+    | _, _ => pure ()
+  let bLow? := findWorstLowPCoreCase ids baseDeltas 2000000
+  let cLow? := findWorstLowPCoreCase ids candDeltas 2000000
+  let low? : Option (String × Nat × String) := match bLow?, cLow? with
+    | some (bid, bp), some (cid, cp) =>
+      if bp <= cp then some (bid, bp, "baseline") else some (cid, cp, "candidate")
+    | some (bid, bp), none => some (bid, bp, "baseline")
+    | none, some (cid, cp) => some (cid, cp, "candidate")
+    | none, none           => none
+  return (skewed, low?)
 
 private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : Option String)
     (bd : WallTimeBreakdown) (peakMem : Nat) (medExec? : Option ExecResult)
@@ -864,7 +1044,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       IO.eprintln s!"error: {e}"; return 1
   let resolveDiagVenv (a : Array String) (useAnchor : Bool) : IO (Array String) :=
     resolveAnchorVenvArgv a diagAnchor useAnchor
-  let (cmdArgv, diagBenchId?, diagRuntime?, diagExtras?, diagUvSpec?, diagEnv0, diagIsSuite, diagIsJit, diagTimeoutMs) ← match cmdFlag? with
+  let (cmdArgv, diagBenchId?, diagRuntime?, diagExtras?, diagInput?, diagUvSpec?, diagEnv0, diagIsSuite, diagIsJit, diagTimeoutMs) ← match cmdFlag? with
     | some c =>
       match ← resolveTemplateArgvWithUvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome
           cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot diagAnchor diagAnchor jsonMode false cfg.uvDefaults [] "" extrasFlag? with
@@ -873,7 +1053,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         let isS := suiteFlag || argvUsesSuite a'
         let jitOv := uvSpec?.bind fun s => s.jit.orElse fun _ => if runtimeLooksLikeJit s.python then some true else none
         let isJ ← detectRuntimeIsJit jitOv (rt?.orElse fun _ => uvSpec?.map (·.python)) (exe?.orElse fun _ => a'[0]?) diagAnchor
-        pure (a', none, rt?, extrasFlag?, uvSpec?, cfg.env.toArray, isS, isJ, if isS then 300000 else 120000)
+        pure (a', none, rt?, extrasFlag?, inputFlag?, uvSpec?, cfg.env.toArray, isS, isJ, if isS then 300000 else 120000)
       | .error e        => IO.eprintln s!"error: {e}"; return 1
     | none =>
       let benchOpt? ← match benchFlag? with
@@ -893,7 +1073,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         if extrasFlag?.isSome then
           IO.eprintln "error: --extra/--all-extras/--no-extras requires --cmd or a benchmark with '{runtime}'"
           return 1
-        pure (#[], none, none, none, none, cfg.env.toArray, false, false, 120000)
+        pure (#[], none, none, none, none, none, cfg.env.toArray, false, false, 120000)
       | some b =>
         let pt ← match expandBenchmarkMatrix cfg b inputFlag? runtimeFlag? extrasFlag? with
           | .ok pts  => pickFirstMatrixPoint b pts jsonMode runtimeFlag? inputFlag? extrasFlag?
@@ -907,7 +1087,8 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
             uvSpec?.bind fun s => s.jit.orElse fun _ => if runtimeLooksLikeJit s.python then some true else none
           let isJ ← detectRuntimeIsJit jitOv (rt?.orElse fun _ => uvSpec?.map (·.python)) (exe?.orElse fun _ => a'[0]?) diagAnchor
           let defSec := if isS then 300 else 120
-          pure (a', some pt.displayId, rt?, pt.extras?, uvSpec?, (cfg.env ++ pt.env).toArray, isS, isJ, (b.timeoutSeconds.getD defSec) * 1000)
+          let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
+          pure (a', some pt.displayId, rt?, pt.extras?, resolvedInput?, uvSpec?, (cfg.env ++ pt.env).toArray, isS, isJ, (b.timeoutSeconds.getD defSec) * 1000)
         | .error e        => IO.eprintln s!"error: {e}"; return 1
   let (diagSavedEx?, diagSavedAllEx?) := savedExtrasFields diagUvSpec? diagExtras?
   let diagRuntimeSpec? := diagUvSpec?.map UvRuntimeSpec.summary
@@ -930,13 +1111,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     IO.eprintln s!"error: diagnose requires --cmd <command>, --profile <file>, or a [[benchmarks]] entry in {cfgLabelFor p}"
     return 1
   let diagLbl : String :=
-    let base := match diagBenchId?, diagRuntime? with
-      | some b, some rt => s!"{b}@{rt}" | some b, none => b | none, some rt => rt | none, none => "suite"
-    match diagExtras? with
-    | some ex =>
-      if (diagBenchId?.map fun (b : String) => b.contains "extras=").getD false then base
-      else s!"{base} ({ex.display})"
-    | none => base
+    (formatCellLabel diagBenchId? diagRuntime? diagExtras?).getD "suite"
   if listMode then
     if !argvUsesSuite cmdArgv then
       IO.eprintln "error: --list requires a {py_suite} suite benchmark"
@@ -1065,17 +1240,8 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           iqrPerIterNs? := some iqrPerIter, parity? := c.parity, extraInfo? := c.extraInfo
         }
       let sortedCases := caseSummaries.qsort (fun a b => a.2.2.2.2 > b.2.2.2.2)
-      let diagMinCasePCore? : Option (String × Nat) := Id.run do
-        let mut worst? : Option (String × Nat) := none
-        for idx in [0:min refActive.size diagCasePCoreDeltas.size] do
-          if let some (cC, cP) := diagCasePCoreDeltas[idx]! then
-            if cC >= 2000000 then
-              let pBps := min 10000 ((cP * 10000) / cC)
-              if pBps < 9000 then
-                match worst? with
-                | some (_, w) => if pBps < w then worst? := some (refActive[idx]!.id, pBps)
-                | none        => worst? := some (refActive[idx]!.id, pBps)
-        return worst?
+      let diagMinCasePCore? : Option (String × Nat) :=
+        findWorstLowPCoreCase (refActive.map (·.id)) diagCasePCoreDeltas 2000000
       -- Save BEFORE emitting JSON/stdout so a save failure exits 1 without printing partial output.
       let saveOut? : Option SaveOutcome ← match saveName? with
         | none => pure none
@@ -1100,7 +1266,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
               name := sn, createdEpochS := epochS, gitSha?, gitDirty?,
               os := osStr, arch := archStr, benchmarkId? := diagBenchId?, runtime? := diagRuntime?,
               extras? := diagSavedEx?, allExtras? := diagSavedAllEx?,
-              runtimeSpec? := diagRuntimeSpec?, input? := inputFlag?, cmd? := diagCmdMeta?,
+              runtimeSpec? := diagRuntimeSpec?, input? := diagInput?, cmd? := diagCmdMeta?,
               timingMode? := some "wall", suiteMode := true,
               filter? := filter?, suiteArgs := suiteArgs,
               wallNs := medW, medianWallNs? := some medW,
@@ -1234,7 +1400,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           name := sn, createdEpochS := epochS, gitSha?, gitDirty?,
           os := osStr, arch := archStr, benchmarkId? := diagBenchId?, runtime? := diagRuntime?,
           extras? := diagSavedEx?, allExtras? := diagSavedAllEx?,
-          runtimeSpec? := diagRuntimeSpec?, input? := inputFlag?, cmd? := diagCmdMeta?,
+          runtimeSpec? := diagRuntimeSpec?, input? := diagInput?, cmd? := diagCmdMeta?,
           timingMode? := some (if steadyWallNs?.isSome then "steady_state" else "wall"),
           suiteMode := false, suiteArgs := suiteArgs,
           wallNs := effWall,
@@ -1392,7 +1558,7 @@ private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd 
       let isJit ← detectRuntimeIsJit jitOv (resolvedRt?.orElse fun _ => uvSpec?.map (·.python)) exeForJit anchorDir
       return .ok {
         benchId? := none, runtime? := resolvedRt?, extras? := extrasFlag?,
-        runtimeExe? := resolvedExe?, uvSpec?,
+        input? := inputFlag?, runtimeExe? := resolvedExe?, uvSpec?,
         argv, isJit, isSuite := suiteFlag || argvUsesSuite argv
       }
   | none =>
@@ -1418,52 +1584,13 @@ private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd 
           | some e => if isDeferredUvExe e then none else some e
           | none   => argv[0]?.filter (!isDeferredUvExe ·)
         let isJit ← detectRuntimeIsJit jitOv (resolvedRt?.orElse fun _ => uvSpec?.map (·.python)) exeForJit anchorDir
+        let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
         return .ok {
           benchId? := some pt.displayId, runtime? := resolvedRt?, extras? := pt.extras?,
-          runtimeExe? := resolvedExe?, uvSpec?,
+          input? := resolvedInput?, runtimeExe? := resolvedExe?, uvSpec?,
           argv, isJit, isSuite := b.suite || suiteFlag || argvUsesSuite argv,
           timeoutSeconds := b.timeoutSeconds, env := pt.env.toArray
         }
-
-/-- True when a paired block/wave experienced a transient E-core dip (< 80% P-core share on
-    either side, excluding symmetric 0% Low Power Mode) OR asymmetric P-core skew
-    (`|basePCore - candPCore| ≥ eCoreSkewThresholdBps`), warranting a retry. -/
-private def isECoreDip (bp cp : Option Nat) : Bool :=
-  hasPersistentECoreSkew bp cp ||
-  match bp, cp with
-  | some b, some c => (b < 8000 || c < 8000) && (b > 500 || c > 500)
-  | some b, none   => b < 8000 && b > 500
-  | none, some c   => c < 8000 && c > 500
-  | none, none     => false
-
-/-- True when retry P-core shares `(b2, c2)` strictly improve over `(b1, c1)`.
-    Never lets missing telemetry (`none`) replace valid telemetry, and prioritizes keeping pair
-    asymmetry `|b - c|` below `eCoreSkewThresholdBps` (300 bps) over raw minimum P-core share
-    so a symmetric `(75%, 75%)` pair is never replaced by a skewed `(76%, 100%)` pair. -/
-def isBetterPCorePair (b1 c1 b2 c2 : Option Nat) : Bool :=
-  match b1, c1, b2, c2 with
-  | some a1, some d1, some a2, some d2 =>
-    let diff1 := if a1 >= d1 then a1 - d1 else d1 - a1
-    let diff2 := if a2 >= d2 then a2 - d2 else d2 - a2
-    let skew1 := diff1 >= eCoreSkewThresholdBps
-    let skew2 := diff2 >= eCoreSkewThresholdBps
-    if skew1 != skew2 then !skew2
-    else if skew1 then diff2 < diff1 || (diff2 == diff1 && min a2 d2 > min a1 d1)
-    else
-      let min1 := min a1 d1; let min2 := min a2 d2
-      min2 > min1 || (min2 == min1 && diff2 < diff1)
-  | some a1, none, some a2, none => a2 > a1
-  | none, some d1, none, some d2 => d2 > d1
-  | some a1, none, some a2, some d2 =>
-    let diff2 := if a2 >= d2 then a2 - d2 else d2 - a2
-    diff2 < eCoreSkewThresholdBps && min a2 d2 >= a1
-  | none, some d1, some a2, some d2 =>
-    let diff2 := if a2 >= d2 then a2 - d2 else d2 - a2
-    diff2 < eCoreSkewThresholdBps && min a2 d2 >= d1
-  | none, none, some _, some _ => true
-  | none, none, some _, none   => true
-  | none, none, none, some _   => true
-  | _, _, _, _                 => false
 
 private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
@@ -1780,18 +1907,6 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
             out := out.push (baseAct0[i]!.id, bp, cp)
       return out
 
-    let waveCaseDipCount (bDeltas cDeltas : Array (Option (Nat × Nat))) : Nat := Id.run do
-      let mut dips : Nat := 0
-      for i in [0:min bDeltas.size cDeltas.size] do
-        match bDeltas[i]!, cDeltas[i]! with
-        | some (bC, bP), some (cC, cP) =>
-          if bC >= 2000000 && cC >= 2000000 then
-            let bp := min 10000 ((bP * 10000) / bC)
-            let cp := min 10000 ((cP * 10000) / cC)
-            if isECoreDip (some bp) (some cp) then dips := dips + 1
-        | _, _ => pure ()
-      return dips
-
     progress.resetBlockClock
     let mut eCoreRetriesLeft : Nat := max 2 (uMax / 4)
     for blk in [0:uMax] do
@@ -1835,9 +1950,11 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
         | .ok (.error rsn) => return .ok (mkParityOutcome rsn (blk + 1))
         | .ok (.ok w)      => pure w
       -- Retry transiently E-core-contaminated or asymmetric waves (whole-wave OR single-case dip,
-      -- up to `max 2 (uMax / 4)` retries), keeping the retry ONLY if it strictly improves P-core
-      -- cleanliness without introducing asymmetry.
-      let dips1 := waveCaseDipCount wave.baseCasePCoreDeltas wave.candCasePCoreDeltas
+      -- including `(0%, 0%)` cases inside a normal P-core-active wave, up to `max 2 (uMax / 4)`
+      -- retries), keeping the retry ONLY if it strictly improves P-core cleanliness without
+      -- dropping telemetry or introducing asymmetry.
+      let wavePCoreActive := wave.basePCore?.any (· > 500) || wave.candPCore?.any (· > 500)
+      let dips1 := waveCaseDipCount wave.baseCasePCoreDeltas wave.candCasePCoreDeltas wavePCoreActive
       if eCoreRetriesLeft > 0 && (isECoreDip wave.basePCore? wave.candPCore? || dips1 > 0) then
         eCoreRetriesLeft := eCoreRetriesLeft - 1
         progress.note s!"block {blk + 1}/{uMax} (retrying E-core dip)..."
@@ -1845,11 +1962,8 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
         | .error e         => return .error e
         | .ok (.error rsn) => return .ok (mkParityOutcome rsn (blk + 1))
         | .ok (.ok w2)     =>
-          let dips2 := waveCaseDipCount w2.baseCasePCoreDeltas w2.candCasePCoreDeltas
-          let waveSkewOk := !hasPersistentECoreSkew w2.basePCore? w2.candPCore? ||
-                            hasPersistentECoreSkew wave.basePCore? wave.candPCore?
-          if (dips2 < dips1 && waveSkewOk) ||
-             (dips2 == dips1 && isBetterPCorePair wave.basePCore? wave.candPCore? w2.basePCore? w2.candPCore?) then
+          if shouldAcceptRetryWave wave.basePCore? wave.candPCore? wave.baseCasePCoreDeltas wave.candCasePCoreDeltas
+              w2.basePCore? w2.candPCore? w2.baseCasePCoreDeltas w2.candCasePCoreDeltas then
             wave := w2
       let bAct := wave.baseActive
       let cAct := wave.candActive
@@ -1981,18 +2095,10 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
     let basePCore? : Option Nat := if basePCores.isEmpty then none else some (meanNat basePCores)
     let candPCore? : Option Nat := if candPCores.isEmpty then none else some (meanNat candPCores)
     let skewedCases := findSkewedCases baseCaseCyc baseCasePCyc candCaseCyc candCasePCyc
-    let minCandCaseCyc : Nat := 2000000
-    let candMinCasePCore? : Option (String × Nat) := Id.run do
-      let mut worst? : Option (String × Nat) := none
-      for i in [0:m] do
-        let cC := candCaseCyc[i]!
-        if cC >= minCandCaseCyc then
-          let cp := min 10000 ((candCasePCyc[i]! * 10000) / cC)
-          if cp < 9000 then
-            match worst? with
-            | some (_, w) => if cp < w then worst? := some (baseAct0[i]!.id, cp)
-            | none        => worst? := some (baseAct0[i]!.id, cp)
-      return worst?
+    let candCaseDeltas : Array (Option (Nat × Nat)) :=
+      (Array.range m).map fun i => some (candCaseCyc[i]!, candCasePCyc[i]!)
+    let candMinCasePCore? : Option (String × Nat) :=
+      findWorstLowPCoreCase (baseAct0.map (·.id)) candCaseDeltas 2000000
     let pCoreWarn0? := pCoreSkewWarning? basePCore? candPCore?
     let pCoreWarn? : Option String :=
       if !skewedCases.isEmpty then
@@ -2088,6 +2194,7 @@ private structure ResolvedRuntimePair where
   anchorDir            : String
   cwd                  : String
   benchId?             : Option String
+  input?               : Option String := none
   baseRt               : String
   candRt               : String
   baseExtras?          : Option MatrixExtrasOpt := none
@@ -2121,9 +2228,10 @@ private def resolveRuntimePairTarget (p : Parsed) (rpf : RuntimePairFlags) (subc
   let cfgLabel := cfgLabelFor p
   let quiet := isJsonMode p
   let inputFlag? := p.flag? "input" |>.map (·.as! String)
-  let (benchId?, cmdTemplate, scales, effInput?, isBenchSuite, jitOv, extraEnv, timeoutSec?, useAnchor, varSubsts, extraArgs) ←
+  let hasExplicitSideExtras := rpf.baseExtras?.isSome || rpf.candExtras?.isSome
+  let (benchSpec?, benchId?, cmdTemplate, scales, effInput?, benchResolvedInput?, isBenchSuite, jitOv, extraEnv, timeoutSec?, useAnchor, varSubsts, extraArgs, ptEnvList) ←
     match p.flag? "cmd" |>.map (·.as! String) with
-    | some c => pure (none, c, ([] : List String), inputFlag?, false, (none : Option Bool), cfg.env.toArray, (none : Option Nat), false, ([] : List (String × String)), "")
+    | some c => pure ((none : Option BenchmarkSpec), none, c, ([] : List String), inputFlag?, inputFlag?, false, (none : Option Bool), cfg.env.toArray, (none : Option Nat), false, ([] : List (String × String)), "", ([] : List (String × String)))
     | none =>
       let b ← match p.flag? "bench" |>.map (·.as! String) with
         | some bid =>
@@ -2134,16 +2242,40 @@ private def resolveRuntimePairTarget (p : Parsed) (rpf : RuntimePairFlags) (subc
           match cfg.benchmarks.head? with
           | some x => pure x
           | none   => return .error s!"{subcmd} with --base-runtime/--cand-runtime or --base-extra/--cand-extra requires --cmd <template with \{runtime}> or a [[benchmarks]] entry in {cfgLabel}"
+      -- Always expand the shared non-extras axes (`ignoreExtrasAxis := true`) so `rp.benchId?`
+      -- stays clean (per-side extras live on `baseExtras?`/`candExtras?`), and then resolve each
+      -- side's default `matrix.extras` independently & symmetrically for UV runtimes.
       let pt ← match expandBenchmarkMatrix cfg b inputFlag? (some baseRt) none (ignoreExtrasAxis := true) with
         | .ok pts  => pickFirstMatrixPoint b pts quiet (some baseRt) inputFlag?
         | .error e => return .error e
-      pure (some pt.displayId, b.command, b.scales, pt.inputOverride?, b.suite, b.jit, (cfg.env ++ pt.env).toArray, b.timeoutSeconds, true, pt.varSubsts, pt.extraArgs)
+      let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
+      pure (some b, some pt.displayId, b.command, b.scales, pt.inputOverride?, resolvedInput?, b.suite, b.jit, (cfg.env ++ pt.env).toArray, b.timeoutSeconds, true, pt.varSubsts, pt.extraArgs, pt.env)
+  let rtIsUv (rt : String) : Bool :=
+    rt.trimAscii.toString.startsWith "uv:" || (cfg.lookupUvRuntime rt).isSome
+  let inheritExtrasFor (rt : String) : Option MatrixExtrasOpt :=
+    if hasExplicitSideExtras || !rtIsUv rt then none
+    else match benchSpec?.bind (cfg.effectiveMatrixFor ·) with
+      | some mat =>
+        if mat.extras.isEmpty then none
+        else
+          let argOpt? := if extraArgs.isEmpty then none else some extraArgs
+          let matchVars := match effInput? with
+            | some inp => ("input", inp) :: varSubsts
+            | none     => varSubsts
+          mat.extras.findSome? fun ex =>
+            let cex := ex.canonical
+            let excluded := mat.exclude.any fun r =>
+              matrixRuleMatches r (some rt) (some cex) argOpt? ptEnvList matchVars
+            if excluded then none else some cex
+      | none => none
+  let effBaseExtras? := rpf.baseExtras?.orElse fun _ => inheritExtrasFor baseRt
+  let effCandExtras? := rpf.candExtras?.orElse fun _ => inheritExtrasFor candRt
   let (rawB, _, exeB?, uvSpecB?) ← match ← resolveTemplateArgvWithUvIO cmdTemplate scales effInput? useAnchor
-      (some baseRt) true cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir quiet false cfg.uvDefaults varSubsts extraArgs rpf.baseExtras? with
+      (some baseRt) true cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir quiet false cfg.uvDefaults varSubsts extraArgs effBaseExtras? with
     | .ok x    => pure x
     | .error e => return .error e
   let (rawC, _, exeC?, uvSpecC?) ← match ← resolveTemplateArgvWithUvIO cmdTemplate scales effInput? useAnchor
-      (some candRt) true cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir quiet false cfg.uvDefaults varSubsts extraArgs rpf.candExtras? with
+      (some candRt) true cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir quiet false cfg.uvDefaults varSubsts extraArgs effCandExtras? with
     | .ok x    => pure x
     | .error e => return .error e
   let argvB0 ← resolveAnchorVenvArgv rawB anchorDir useAnchor
@@ -2170,12 +2302,12 @@ private def resolveRuntimePairTarget (p : Parsed) (rpf : RuntimePairFlags) (subc
   let envB ← ensureUvProjectPythonPath uvSpecB? cfg.repoRoot effProjDir extraEnv argvB
   let envC ← ensureUvProjectPythonPath uvSpecC? cfg.repoRoot effProjDir extraEnv argvC
   let candUvPyPathRuntimes :=
-    if (uvSpecC?.map (!·.noProject)).getD false then #[(candRt, rpf.candExtras?.map MatrixExtrasOpt.canonical)]
+    if (uvSpecC?.map (!·.noProject)).getD false then #[(candRt, uvEffectiveExtras? uvSpecC?)]
     else #[]
   let defSec := if isSuite then 300 else 120
   return .ok {
-    cfg, anchorDir, cwd, benchId?, baseRt, candRt,
-    baseExtras? := rpf.baseExtras?, candExtras? := rpf.candExtras?,
+    cfg, anchorDir, cwd, benchId?, input? := benchResolvedInput?, baseRt, candRt,
+    baseExtras? := effBaseExtras?, candExtras? := effCandExtras?,
     candExe? := resolvedCandExe?, candUvSpec? := uvSpecC?,
     candRuntimeSpec? := uvSpecC?.map UvRuntimeSpec.summary, candUvPyPathRuntimes, argvB, argvC,
     isSuite, isJitB, isJitC, envB, envC,
@@ -2305,7 +2437,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
         match ← listSuiteWorkerCases runArgv rp.cwd filter? rp.envB rp.timeoutMs with
         | .error e => IO.eprintln s!"error: {e}"; return 1
         | .ok cs   =>
-          let lbl := s!"{rp.benchId?.getD "suite"}@{formatRuntimeLabel rp.baseRt rp.baseExtras?}"
+          let lbl := (formatCellLabel rp.benchId? (some rp.baseRt) rp.baseExtras?).getD rp.baseRt
           printListedSuiteCases jsonMode lbl cs
           return 0
       return rc
@@ -2331,8 +2463,8 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       if runVerify then
         let candCell : CompareCell := {
           benchId? := rp.benchId?, runtime? := some rp.candRt, extras? := rp.candExtras?,
-          runtimeExe? := rp.candExe?, argv := rp.argvC, isJit := rp.isJitC, isSuite := rp.isSuite,
-          timeoutSeconds := none, env := rp.envC
+          runtimeExe? := rp.candExe?, uvSpec? := rp.candUvSpec?, argv := rp.argvC,
+          isJit := rp.isJitC, isSuite := rp.isSuite, timeoutSeconds := none, env := rp.envC
         }
         match ← expandVerifyGates rp.cfg #[candCell] rp.anchorDir true with
         | .ok gs   => pure gs
@@ -2360,7 +2492,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
         | none => pure none
         | some sn =>
           let (gitSha?, gitDirty?) ← captureGitSnapshotMeta rp.anchorDir
-          let inputMeta? := p.flag? "input" |>.map (·.as! String)
+          let inputMeta? := rp.input?.orElse fun _ => p.flag? "input" |>.map (·.as! String)
           let cmdMeta? := if rp.benchId?.isNone then p.flag? "cmd" |>.map (·.as! String) else none
           let (candSavedEx?, candSavedAllEx?) := savedExtrasFields rp.candUvSpec? rp.candExtras?
           match ← saveCompareCandidateBaseline rp.anchorDir sn saveOverwrite o finalVerdict finalReason?
@@ -2620,7 +2752,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       else
         pure cells
     let activeRtKeys : Array (String × Option MatrixExtrasOpt) := activeCells.filterMap fun c =>
-      c.runtime?.map fun rt => (rt, c.extras?.map MatrixExtrasOpt.canonical)
+      c.runtime?.map fun rt => (rt, uvEffectiveExtras? c.uvSpec?)
     let uvCandOverridesRef ← IO.mkRef (#[] : Array ((String × Option MatrixExtrasOpt) × String × String))
     let runCell (cell : CompareCell) (batchK : PosNat) : IO (Except String CompareOutcome) := do
       let (argvBUv, newExeB?) ← match ← resolveWorktreeUvArgv cell.argv cell.runtime? cell.runtimeExe? cell.uvSpec? pair.baseCwd anchorDir jsonMode pair.baseRoot pair.liveRoot with
@@ -2631,7 +2763,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
         | .error e => return .error e
       if let (some rt, some oldExe, some newExe) := (cell.runtime?, cell.runtimeExe?, newExeC?) then
         if newExe != oldExe then
-          let k := (rt, cell.extras?.map MatrixExtrasOpt.canonical)
+          let k := (rt, uvEffectiveExtras? cell.uvSpec?)
           uvCandOverridesRef.modify fun arr =>
             if arr.any (·.1 == k) then arr else arr.push (k, oldExe, newExe)
       let argvB0 ← resolveWorktreeVenvArgv argvBUv pair.baseCwd anchorDir shareCaches pair.baseRoot pair.liveRoot
@@ -2662,13 +2794,13 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       let kept := verifyGates.filter fun g =>
         match g.runtime? with
         | none    => true
-        | some rt => activeRtKeys.contains (rt, g.extras?.map MatrixExtrasOpt.canonical)
+        | some rt => activeRtKeys.contains (rt, g.effExtras?)
       let mut overrides ← uvCandOverridesRef.get
       for g in kept do
         if let some rt := g.runtime? then
-          let gk := (rt, g.extras?.map MatrixExtrasOpt.canonical)
+          let gk := (rt, g.effExtras?)
           if !overrides.any (·.1 == gk) then
-            if let some cell := activeCells.find? (fun c => c.runtime? == some rt && c.extras?.map MatrixExtrasOpt.canonical == gk.2) then
+            if let some cell := activeCells.find? (fun c => c.runtime? == some rt && uvEffectiveExtras? c.uvSpec? == gk.2) then
               if let (some oldExe, some _) := (cell.runtimeExe?, cell.uvSpec?) then
                 match ← resolveWorktreeUvArgv #[oldExe] cell.runtime? cell.runtimeExe? cell.uvSpec? pair.candCwd anchorDir jsonMode pair.candRoot pair.liveRoot with
                 | .error e => return .error e
@@ -2678,7 +2810,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       return .ok <| kept.map fun g =>
         match g.runtime? with
         | some rt =>
-          let gk := (rt, g.extras?.map MatrixExtrasOpt.canonical)
+          let gk := (rt, g.effExtras?)
           match overrides.find? (·.1 == gk) with
           | some (_, oldExe, newExe) => { g with argv := g.argv.map (·.replace oldExe newExe) }
           | none                     => g
@@ -2749,7 +2881,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
             let (gitSha?, gitDirty?) ←
               if candRef == worktreeRef then captureGitSnapshotMeta anchorDir
               else pure (pair.candSha?, some false)
-            let inputMeta? := p.flag? "input" |>.map (·.as! String)
+            let inputMeta? := cell.input?.orElse fun _ => p.flag? "input" |>.map (·.as! String)
             let cmdMeta? := if cell.benchId?.isNone then p.flag? "cmd" |>.map (·.as! String) else none
             let (cellSavedEx?, cellSavedAllEx?) := savedExtrasFields cell.uvSpec? cell.extras?
             match ← saveCompareCandidateBaseline anchorDir sn saveOverwrite o finalVerdict finalReason?
@@ -3149,38 +3281,8 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
     }
     let memDeltaBps : Int :=
       if medBMem == 0 then 0 else (((mkRat medCMem medBMem) - 1) * 10000).floor
-    let probeSkewedCases : Array (String × Nat × Nat) := Id.run do
-      let mut out : Array (String × Nat × Nat) := #[]
-      for i in [0:min m (min probeBaseCaseDeltas.size probeCandCaseDeltas.size)] do
-        match probeBaseCaseDeltas[i]!, probeCandCaseDeltas[i]! with
-        | some (bC, bP), some (cC, cP) =>
-          if bC >= 2000000 && cC >= 2000000 then
-            let bp := min 10000 ((bP * 10000) / bC)
-            let cp := min 10000 ((cP * 10000) / cC)
-            if hasPersistentECoreSkew (some bp) (some cp) then
-              out := out.push (baseAct0[i]!.id, bp, cp)
-        | _, _ => pure ()
-      return out
-    let probeLowCasePCore? : Option (String × Nat × String) := Id.run do
-      let mut worst? : Option (String × Nat × String) := none
-      let checkSide (cid side : String) (d? : Option (Nat × Nat))
-          (cur : Option (String × Nat × String)) : Option (String × Nat × String) :=
-        match d? with
-        | some (c, p) =>
-          if c >= 2000000 then
-            let share := min 10000 ((p * 10000) / c)
-            if share < 9000 then
-              match cur with
-              | some (_, w, _) => if share < w then some (cid, share, side) else cur
-              | none           => some (cid, share, side)
-            else cur
-          else cur
-        | none => cur
-      for i in [0:m] do
-        let cid := baseAct0[i]!.id
-        worst? := checkSide cid "baseline" (probeBaseCaseDeltas[i]?.join) worst?
-        worst? := checkSide cid "candidate" (probeCandCaseDeltas[i]?.join) worst?
-      return worst?
+    let (probeSkewedCases, probeLowCasePCore?) :=
+      summarizeProbeCasePCore (baseAct0.map (·.id)) probeBaseCaseDeltas probeCandCaseDeltas
     let pCoreWarn0? := pCoreSkewWarning? basePCore? candPCore?
     let pCoreWarn? : Option String :=
       if !probeSkewedCases.isEmpty then
@@ -3369,7 +3471,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
         match ← listSuiteWorkerCases runArgv rp.cwd filter? rp.envB rp.timeoutMs with
         | .error e => IO.eprintln s!"error: {e}"; return 1
         | .ok cs   =>
-          let lbl := s!"{rp.benchId?.getD "suite"}@{formatRuntimeLabel rp.baseRt rp.baseExtras?}"
+          let lbl := (formatCellLabel rp.benchId? (some rp.baseRt) rp.baseExtras?).getD rp.baseRt
           printListedSuiteCases (isJsonMode p) lbl cs
           return 0
       return rc

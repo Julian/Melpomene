@@ -148,6 +148,7 @@ def writeFileAtomicLocked (dir fileName : String) (content : ByteArray)
     let cand := dirPath / tmpName
     match ← (IO.FS.Handle.mk cand .writeNew).toBaseIO with
     | .ok h =>
+      try IO.setAccessRights cand { user := { read := true, write := true } } catch _ => pure ()
       let writeRes ← (do h.write content; h.flush).toBaseIO
       match writeRes with
       | .ok () =>
@@ -217,7 +218,13 @@ private def openFileLockHandle (lockPath : String) : IO (Except String IO.FS.Han
   | .error (.noFileOrDirectory ..) => pure ()
   | .error e => return .error (toString e)
   try
-    return .ok (← IO.FS.Handle.mk p .append)
+    let h ← IO.FS.Handle.mk p .append
+    match ← p.symlinkMetadata.toBaseIO with
+    | .ok m =>
+      if m.type != .file then
+        return .error s!"refusing to lock non-regular file '{lockPath}'"
+      return .ok h
+    | .error e => return .error (toString e)
   catch e =>
     return .error (toString e)
 
@@ -653,13 +660,31 @@ def workerSpawn (argv : Array String) (cwd : String := "")
             break
 
   let errTask ← IO.asTask (prio := .dedicated) do
-    while true do
-      let chunk ← readHandleRetry child.stderr 4096
-      if chunk.isEmpty then break
+    -- Read via `read 1` (buffered inside libc `FILE*`) so small (< 4 KiB) stderr tracebacks
+    -- are delivered immediately instead of blocking inside `fread(..., 4096)` if an orphaned
+    -- grandchild keeps the write end open.
+    let mut localBuf := ByteArray.emptyWithCapacity 512
+    let mut seenBytes : Nat := 0
+    let flushLocal (buf : ByteArray) : IO Unit := do
+      if buf.isEmpty then return
       errTailMu.atomically do
         let (prev, curr) ← get
         set (ByteArray.empty, ByteArray.empty)
-        set (updateErrTail prev curr chunk)
+        set (updateErrTail prev curr buf)
+    while true do
+      let b1 ← readHandleRetry child.stderr 1
+      if b1.isEmpty then
+        flushLocal localBuf
+        break
+      seenBytes := seenBytes + 1
+      if seenBytes <= 4096 then
+        flushLocal b1
+      else
+        let byte := b1.get! 0
+        localBuf := localBuf.push byte
+        if byte == 0x0a || localBuf.size >= 512 then
+          flushLocal localBuf
+          localBuf := ByteArray.emptyWithCapacity 512
     errTailMu.atomically do
       let (prev, curr) ← get
       return combineErrTail prev curr

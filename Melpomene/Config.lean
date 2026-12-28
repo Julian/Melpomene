@@ -244,7 +244,7 @@ def Config.effectiveMatrixFor (cfg : Config) (b : BenchmarkSpec) : Option Matrix
         let varsOk := m.varAxes.all fun (k, _) => b.command.contains s!"\{{k}}"
         if rtOk && varsOk then some m else none
 
-private def matrixRuleMatches (rule : MatrixExcludeRule) (rt? : Option String)
+def matrixRuleMatches (rule : MatrixExcludeRule) (rt? : Option String)
     (ex? : Option MatrixExtrasOpt) (args? : Option String)
     (envKvs varsKvs : List (String × String)) : Bool :=
   let rtOk := match rule.runtime? with | none => true | some r => rt? == some r
@@ -287,6 +287,7 @@ def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
   | some mat =>
     let explicitRt := runtimeFlag?.isSome
     let explicitEx := extrasFlag?.isSome
+    let explicitInp := inputFlag?.isSome
     let rtAxis : List (Option String) :=
       match runtimeFlag? with
       | some rt => [some rt]
@@ -324,8 +325,9 @@ def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
           for vars in varCombos do
             for envRow in envCombos do
               let excluded := mat.exclude.any fun rule =>
+                let varsForcedByCli := rule.vars.all fun (k, _) => k == "input" && explicitInp
                 let ruleForcedByCli :=
-                  rule.args?.isNone && rule.env.isEmpty && rule.vars.isEmpty &&
+                  rule.args?.isNone && rule.env.isEmpty && varsForcedByCli &&
                   (rule.runtime?.isNone || explicitRt) &&
                   (rule.extras?.isNone || explicitEx)
                 if ruleForcedByCli then false
