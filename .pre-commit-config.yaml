@@ -10,3 +10,8 @@ repos:
     -   id: mixed-line-ending
         args: [--fix, lf]
     -   id: trailing-whitespace
+-   repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: v1.33.1
+    hooks:
+    -   id: zizmor
+        args: [--no-progress, --pedantic, --strict-collection]
