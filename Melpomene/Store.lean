@@ -377,9 +377,9 @@ def checkSaveBaselinePrecondition (anchor name : String) (overwrite : Bool) : IO
   | some _ =>
     return .error s!"refusing to overwrite non-regular baseline target '{dst}'"
 
-/-- Persist a baseline snapshot atomically under `<anchor>/.melpomene/baselines/<name>.json`
-    using an exclusive directory `flock(LOCK_EX)` and kernel-enforced `linkat` exclusivity when
-    `overwrite = false` (preventing concurrent `--save` clobbers and symlink swaps). -/
+/-- Persist a baseline snapshot atomically under `<anchor>/.melpomene/baselines/<name>.json`,
+    refusing non-regular targets and using kernel-enforced `hardLink` (`EEXIST`) / `renameIfNew`
+    when `overwrite = false` (preventing concurrent `--save` clobbers). -/
 def saveBaseline (anchor : String) (snap : SavedBaseline) (overwrite : Bool := false) :
     IO (Except String System.FilePath) := do
   let dst ← match baselinePath anchor snap.name with

@@ -16,16 +16,32 @@ private def check (label : String) (cond : Bool) : IO Unit := do
   if !cond then throw <| IO.userError s!"FAILED: {label}"
   IO.println s!"[PASS] {label}"
 
+/-- Test-only helper returning POSIX permission bits (`st_mode & 0o7777`) via `stat` (no symlink follow). -/
+private def lstatMode? (path : String) : IO (Option UInt32) := do
+  if path.isEmpty || path.contains '\x00' then return none
+  let argv :=
+    if System.Platform.isOSX then #["/usr/bin/stat", "-f", "%Lp", "--", path]
+    else #["stat", "-c", "%a", "--", path]
+  let r ← execTimed argv "" 5000
+  if !r.succeeded then return none
+  let s := r.stdout.trimAscii.toString
+  if s.isEmpty then return none
+  let mut acc : UInt32 := 0
+  for c in s.toList do
+    if c < '0' || c > '7' then return none
+    acc := acc * 8 + UInt32.ofNat (c.toNat - '0'.toNat)
+  return some (acc &&& 0o7777)
+
 private def testExec : IO Unit := do
   let r ← execTimed #["/bin/echo", "hello"]
   check "exec basic echo" (r.exitCode == 0 && !r.timedOut && r.wallNs > 0 && r.stdout.trimAscii.toString == "hello")
 
-  -- Process telemetry helpers: getPid, stderrIsTty, pidRusage (live self + pid=0 safe zero)
-  let myPid ← getPid
+  -- Process telemetry helpers: IO.Process.getPID, stderr.isTty, pidRusage (live self + pid=0 safe zero)
+  let myPid ← IO.Process.getPID
   let ruSelf ← pidRusage myPid
   let ruZero ← pidRusage 0
-  let _ ← stderrIsTty
-  check "getPid and pidRusage return valid telemetry for self and safe zeros for pid=0"
+  let _ ← (← IO.getStderr).isTty
+  check "getPID and pidRusage return valid telemetry for self and safe zeros for pid=0"
     (myPid > 0 && (!System.Platform.isOSX || ruSelf.peakMemBytes > 0) &&
      ruZero.peakMemBytes == 0 && ruZero.cycles == 0 && !ruZero.hasPCore)
 
@@ -349,7 +365,7 @@ private def testExec : IO Unit := do
 
     -- Worker reap closes out_fd promptly and exits cleanly even if worker writes to stdout while shutting down
     match ← workerSpawn #[pyBin, "-c",
-      "import sys, time\nsys.stdout.write('hi\\n')\nsys.stdout.flush()\ntime.sleep(0.15)\nsys.exit(0)\n"
+      "import sys, time\nsys.stdout.write('hi\\n')\nsys.stdout.flush()\ntime.sleep(0.05)\ntry:\n    sys.stdout.write('closing\\n')\n    sys.stdout.flush()\nexcept BrokenPipeError:\n    pass\ntime.sleep(0.05)\nsys.exit(0)\n"
     ] "" #[] #[] with
     | .ok w =>
       let lineRes ← workerReadLine w 5000
@@ -360,6 +376,151 @@ private def testExec : IO Unit := do
         (lineRes == .line "hi" && rcClose == 0 && closeElapsed < 2000000000)
     | .error e => throw <| IO.userError s!"worker close spawn failed: {e}"
 
+    -- Worker timeout does not lose subsequent lines, handles CRLF/partial/EOF-without-NL, and recovers after >4 MiB lineTooLong
+    match ← workerSpawn #[pyBin, "-c",
+      "import sys, time\ntime.sleep(0.15)\nsys.stdout.write('part1')\nsys.stdout.flush()\ntime.sleep(0.05)\nsys.stdout.write('_part2\\r\\n')\nsys.stdout.write('A' * (4 * 1024 * 1024 + 128) + '\\n')\nsys.stdout.write('after_huge\\n')\nsys.stdout.write('eof_no_nl')\nsys.stdout.flush()\n"
+    ] "" #[] #[] with
+    | .ok w =>
+      let rTo ← workerReadLine w 40
+      let r1 ← workerReadLine w 5000
+      let rHuge ← workerReadLine w 5000
+      let r2 ← workerReadLine w 5000
+      let r3 ← workerReadLine w 5000
+      let rEof ← workerReadLine w 5000
+      let (rcDone, _) ← workerClose w 2000
+      check "workerReadLine preserves lines after timeout, handles CRLF/partial/EOF-without-NL, and recovers from >4 MiB lineTooLong"
+        (rTo == .timedOut && r1 == .line "part1_part2" && rHuge == .lineTooLong &&
+         r2 == .line "after_huge" && r3 == .line "eof_no_nl" && rEof == .eof && rcDone == 0)
+    | .error e => throw <| IO.userError s!"worker framing test spawn failed: {e}"
+
+    -- Worker close kills orphaned grandchild holding stderr open instead of hanging
+    match ← workerSpawn #["/bin/sh", "-c", "/bin/sleep 10 >&2 & echo $!; exit 0"] "" #[] #[] with
+    | .ok w =>
+      let rReady ← workerReadLine w 5000
+      let gcPid := match rReady with | .line s => s.trimAscii.toString | _ => ""
+      let tGc0 ← IO.monoNanosNow
+      let (rcGc, _) ← workerClose w 2000
+      let gcEl := (← IO.monoNanosNow) - tGc0
+      let mut gcDead := false
+      if !gcPid.isEmpty && gcPid.all Char.isDigit then
+        for _ in [0:40] do
+          let chk ← execTimed #["/bin/sh", "-c", s!"kill -0 {gcPid} 2>/dev/null"] "" 2000
+          if chk.exitCode != 0 then
+            gcDead := true
+            break
+          IO.sleep 25
+      check "workerClose kills orphaned grandchild holding stderr open promptly"
+        (!gcPid.isEmpty && gcPid.all Char.isDigit && rcGc == 0 && gcEl < 2000000000 && gcDead)
+    | .error e => throw <| IO.userError s!"worker grandchild test spawn failed: {e}"
+
+    -- Interactive workerWriteLine round-trip, timeoutMs=0 read, workerPid live/post-close,
+    -- post-exit EPIPE write failure, and concurrent workerClose single-flight agreement
+    match ← workerSpawn #[pyBin, "-c",
+      "import sys\nfor line in sys.stdin:\n    s = line.strip()\n    sys.stdout.write('echo:' + s + '\\n')\n    sys.stdout.flush()\n    if s == 'quit':\n        sys.stderr.write('bye_err\\n')\n        sys.stderr.flush()\n        sys.exit(7)\n"
+    ] "" #[] #[] with
+    | .ok w =>
+      let pidLive ← workerPid w
+      let w1 ← workerWriteLine w "ping" 5000
+      let r1 ← workerReadLine w 0
+      let w2 ← workerWriteLine w "quit" 5000
+      let r2 ← workerReadLine w 5000
+      let rEof ← workerReadLine w 5000
+      -- Worker has exited; subsequent write must fail cleanly (EPIPE) without throwing
+      let mut wAfterExit := true
+      for _ in [0:5] do
+        if !(← workerWriteLine w "after_exit" 1000) then
+          wAfterExit := false
+          break
+        IO.sleep 20
+      let closeTaskA ← IO.asTask (prio := .dedicated) (workerClose w 2000)
+      let closeTaskB ← IO.asTask (prio := .dedicated) (workerClose w 2000)
+      let resA ← IO.ofExcept (← IO.wait closeTaskA)
+      let resB ← IO.ofExcept (← IO.wait closeTaskB)
+      let pidClosed ← workerPid w
+      check "workerWriteLine round-trip, timeoutMs=0 read, workerPid lifecycle, post-exit EPIPE failure, and concurrent workerClose agree"
+        (pidLive > 0 && w1 && r1 == .line "echo:ping" && w2 && r2 == .line "echo:quit" &&
+         rEof == .eof && !wAfterExit && resA == resB && resA.1 == 7 &&
+         resA.2.contains "bye_err" && pidClosed == 0)
+    | .error e => throw <| IO.userError s!"worker interactive round-trip spawn failed: {e}"
+
+    -- workerSpawn fails immediately on nonexistent executable (including under Apple Silicon taskpolicy)
+    let badWorker ← workerSpawn #["/nonexistent_mel_worker_999"] "" #[] #[]
+    check "workerSpawn returns error immediately on nonexistent executable" badWorker.toOption.isNone
+
+    -- Worker handles raw non-UTF-8 bytes, embedded NUL (leading & mid-line), immediate lineTooLong without \n,
+    -- pipe-backpressure write timeout + fast workerClose, double-close idempotency, and post-close EOF
+    match ← workerSpawn #[pyBin, "-c",
+      "import sys, time\nsys.stdout.buffer.write(b'\\x00lead\\x00mid\\xffend\\n')\nsys.stdout.buffer.write(b'X' * (4 * 1024 * 1024 + 64))\nsys.stdout.buffer.flush()\ntime.sleep(5)\n"
+    ] "" #[] #[] with
+    | .ok w =>
+      let rBinLine ← workerReadLine w 5000
+      let rNoNlHuge ← workerReadLine w 5000
+      let (rc1, _) ← workerClose w 0
+      let (rc2, _) ← workerClose w 0
+      let rAfterClose ← workerReadLine w 500
+      let binOk := match rBinLine with
+        | .line s => s.contains "lead" && s.contains "mid" && s.contains "end"
+        | _ => false
+      check "workerReadLine handles leading/mid NUL + non-UTF-8 lossily, emits immediate lineTooLong without \\n, and workerClose is idempotent"
+        (binOk && rNoNlHuge == .lineTooLong && rc1 < 0 && rc1 == rc2 && rAfterClose == .eof)
+    | .error e => throw <| IO.userError s!"worker binary/overflow test spawn failed: {e}"
+
+    match ← workerSpawn #[pyBin, "-c",
+      "import sys, time\nsys.stdout.write('up\\n'); sys.stdout.flush()\ntime.sleep(5)\n"
+    ] "" #[] #[] with
+    | .ok w =>
+      let _ ← workerReadLine w 5000
+      let bigPayload := String.ofList (List.replicate (2 * 1024 * 1024) 'Z')
+      let wTimedOut := !(← workerWriteLine w bigPayload 80)
+      let tC0 ← IO.monoNanosNow
+      let (rcWt, _) ← workerClose w 2000
+      let cEl := (← IO.monoNanosNow) - tC0
+      check "workerWriteLine timeout marks handle broken so workerClose kills promptly without burning graceMs"
+        (wTimedOut && rcWt < 0 && cEl < 1000000000)
+    | .error e => throw <| IO.userError s!"worker write-timeout test spawn failed: {e}"
+
+  -- execTimed and workerSpawn honor child PATH override/unset and relative cwd
+  IO.FS.withTempDir fun pDir => do
+    let binDir := pDir / "custom_bin"
+    IO.FS.createDirAll binDir
+    let customExe := (binDir / "mel_path_probe").toString
+    IO.FS.writeFile ⟨customExe⟩ "#!/bin/sh\necho custom_path_ok\n"
+    let _ ← execTimed #["/bin/chmod", "+x", customExe] "" 5000
+    let rFound ← execTimed #["mel_path_probe"] "" 5000 #[("PATH", binDir.toString)]
+    let rUnset ← execTimed #["mel_path_probe"] "" 5000 #[] #["PATH"]
+    let wFoundOk ← match ← workerSpawn #["mel_path_probe"] pDir.toString #[("PATH", "custom_bin")] #[] with
+      | .ok w =>
+        let ln ← workerReadLine w 5000
+        let (rc, _) ← workerClose w 2000
+        pure (ln == .line "custom_path_ok" && rc == 0)
+      | .error _ => pure false
+    let wUnsetFail := (← workerSpawn #["mel_path_probe"] pDir.toString #[] #["PATH"]).toOption.isNone
+    let wEmptyPathOk ← match ← workerSpawn #["mel_path_probe"] binDir.toString #[("PATH", "")] #[] with
+      | .ok w =>
+        let ln ← workerReadLine w 5000
+        let (rc, _) ← workerClose w 2000
+        pure (ln == .line "custom_path_ok" && rc == 0)
+      | .error _ => pure false
+    let wRelExeOk ← match ← workerSpawn #["./custom_bin/mel_path_probe"] pDir.toString #[] #[] with
+      | .ok w =>
+        let ln ← workerReadLine w 5000
+        let (rc, _) ← workerClose w 2000
+        pure (ln == .line "custom_path_ok" && rc == 0)
+      | .error _ => pure false
+    let wBadCwdFail := (← workerSpawn #["/bin/sh", "-c", "echo no"] (pDir / "no_such_cwd").toString #[] #[]).toOption.isNone
+    check "execTimed and workerSpawn honor child PATH override/unset, empty PATH, relative exe, and cwd validation"
+      (rFound.succeeded && rFound.stdout.trimAscii.toString == "custom_path_ok" && rUnset.spawnErrno != 0 &&
+       wFoundOk && wUnsetFail && wEmptyPathOk && wRelExeOk && wBadCwdFail)
+
+  -- execTimedToFile timeout kills process group promptly, captures stderr, strips MEL_TIMING_FD
+  IO.FS.withTempFile fun _h outPath => do
+    let rFileTo ← execTimedToFile #["/bin/sh", "-c", "echo err_before_to >&2; /bin/sleep 5"] outPath.toString "" 120
+    let rFileNoTiming ← execTimedToFile #["/bin/sh", "-c", "printf '%s' \"${MEL_TIMING_FD-UNSET}\""] outPath.toString "" 5000 #[("MEL_TIMING_FD", "3")]
+    let fileNoTimingTxt ← IO.FS.readFile outPath
+    check "execTimedToFile enforces timeout, kills process group, captures stderr, and strips MEL_TIMING_FD"
+      (rFileTo.timedOut && rFileTo.exitCode < 0 && rFileTo.wallNs < 2000000000 &&
+       rFileTo.stderr.contains "err_before_to" && rFileNoTiming.succeeded && fileNoTimingTxt == "UNSET")
+
   -- Atomic locked file publication (writeFileAtomicLocked) & advisory flock (withFileLock)
   IO.FS.withTempDir fun d => do
     let dirReal := (← IO.FS.realPath d).toString
@@ -368,9 +529,66 @@ private def testExec : IO Unit := do
     let txtAfterDup ← IO.FS.readFile (System.FilePath.mk dirReal / "snap.json")
     let wOv ← writeFileAtomicLocked dirReal "snap.json" "v2\n".toUTF8 true
     let txtAfterOv ← IO.FS.readFile (System.FilePath.mk dirReal / "snap.json")
-    let lockRes ← withFileLock s!"{dirReal}/.test.lock" (pure "locked_ok")
-    check "writeFileAtomicLocked enforces atomic no-clobber (EEXIST) without overwrite, replaces atomically with overwrite, and withFileLock serializes cleanly"
-      (w1 == .ok && wDup == .alreadyExists && txtAfterDup == "v1\n" && wOv == .ok && txtAfterOv == "v2\n" && lockRes.toOption == some "locked_ok")
+    -- Non-regular targets (symlink, dangling symlink, directory), symlinked parent dir, trailing slash, and bad names are refused
+    let _ ← execTimed #["ln", "-s", "--", "/tmp/no_such_atomic_target_999", s!"{dirReal}/dang.json"] "" 5000
+    let _ ← execTimed #["ln", "-s", "--", s!"{dirReal}/snap.json", s!"{dirReal}/sym.json"] "" 5000
+    IO.FS.createDirAll ⟨s!"{dirReal}/adir"⟩
+    let symParent := s!"{dirReal}/sym_parent"
+    let _ ← execTimed #["ln", "-s", "--", s!"{dirReal}/adir", symParent] "" 5000
+    let wDangNoOv ← writeFileAtomicLocked dirReal "dang.json" "x".toUTF8 false
+    let wDangOv ← writeFileAtomicLocked dirReal "dang.json" "x".toUTF8 true
+    let wSymOv ← writeFileAtomicLocked dirReal "sym.json" "x".toUTF8 true
+    let wDirOv ← writeFileAtomicLocked dirReal "adir" "x".toUTF8 true
+    let wSymParent ← writeFileAtomicLocked symParent "x.json" "x".toUTF8 true
+    let wTrailSlash ← writeFileAtomicLocked s!"{dirReal}/" "x.json" "x".toUTF8 true
+    let wBadName ← writeFileAtomicLocked dirReal "../escape.json" "x".toUTF8 true
+    let noLeftoverTmps := !(← (System.FilePath.mk dirReal).readDir).any fun e => e.fileName.endsWith ".tmp"
+    let lockPath := s!"{dirReal}/.test.lock"
+    let lockRes ← withFileLock lockPath (pure "locked_ok")
+    let _ ← execTimed #["ln", "-s", "--", lockPath, s!"{dirReal}/.sym.lock"] "" 5000
+    let symLockRes ← withFileLock s!"{dirReal}/.sym.lock" (pure "bad")
+    -- withFileLock releases lock even when body throws an IO.Error
+    let threwAndReleased ← do
+      let threw ← try
+        let _ ← withFileLock lockPath (throw (IO.userError "boom") : IO Unit)
+        pure false
+      catch _ => pure true
+      let relock ← tryWithFileLock lockPath (pure true)
+      pure (threw && relock.toOption == some (some true))
+    -- Cross-process flock mutual exclusion check using Python fcntl.flock(LOCK_EX | LOCK_NB)
+    let flockContentionOk ←
+      if let some pyBin ← findInPath "python3" then
+        let rCont ← withFileLock lockPath do
+          let chk ← execTimed #[pyBin, "-c",
+            "import fcntl, sys\nf = open(sys.argv[1], 'a')\ntry:\n    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n    print('ACQUIRED')\nexcept BlockingIOError:\n    print('BLOCKED')\n",
+            lockPath] "" 5000
+          return chk.succeeded && chk.stdout.trimAscii.toString == "BLOCKED"
+        pure (rCont.toOption == some true)
+      else pure true
+    -- acquireSharedFileLock allows concurrent shared readers, blocks tryWithFileLock, and releases cleanly
+    let sharedTryLockOk ← do
+      match ← acquireSharedFileLock lockPath with
+      | .error _ => pure false
+      | .ok sh1 =>
+        let innerOk ← try
+          let sh2Ok ← match ← acquireSharedFileLock lockPath with
+            | .ok sh2 =>
+              try pure true finally try sh2.unlock catch _ => pure ()
+            | .error _ => pure false
+          let exBlocked := (← tryWithFileLock lockPath (pure true)).toOption == some none
+          pure (sh2Ok && exBlocked)
+        finally
+          try sh1.unlock catch _ => pure ()
+        let exAfterUnlock := (← tryWithFileLock lockPath (pure true)).toOption == some (some true)
+        pure (innerOk && exAfterUnlock)
+    check "writeFileAtomicLocked enforces atomic no-clobber (EEXIST), rejects non-regular/symlinked-dir/bad targets with zero leftover .tmp, and file locks enforce cross-process flock, shared/tryLock contention & exception release"
+      (w1 == .ok && wDup == .alreadyExists && txtAfterDup == "v1\n" && wOv == .ok && txtAfterOv == "v2\n" &&
+       wDangNoOv == .nonRegularTarget && wDangOv == .nonRegularTarget && wSymOv == .nonRegularTarget &&
+       wDirOv == .nonRegularTarget && (match wSymParent with | .ioError _ => true | _ => false) &&
+       (match wTrailSlash with | .ioError _ => true | _ => false) &&
+       (match wBadName with | .ioError _ => true | _ => false) && noLeftoverTmps &&
+       lockRes.toOption == some "locked_ok" && symLockRes.toOption.isNone && threwAndReleased &&
+       flockContentionOk && sharedTryLockOk)
 
 private def testConfig : IO Unit := do
   let sample :=

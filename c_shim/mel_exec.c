@@ -1,9 +1,18 @@
 #if defined(__linux__)
 #define _GNU_SOURCE
+#define MEL_HAVE_WAIT4 1
 #elif defined(__APPLE__)
 #define _DARWIN_C_SOURCE
+#define MEL_HAVE_WAIT4 1
+#elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+#define _BSD_SOURCE
+#define MEL_HAVE_WAIT4 1
+#elif defined(__NetBSD__)
+#define _NETBSD_SOURCE
+#define MEL_HAVE_WAIT4 1
 #else
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
+#define MEL_HAVE_WAIT4 0
 #endif
 
 #include <lean/lean.h>
@@ -11,15 +20,20 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#if !defined(__APPLE__)
 #include <poll.h>
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#if defined(__linux__)
 #include <stdio.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
+#if MEL_HAVE_WAIT4
 #include <sys/resource.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -36,7 +50,9 @@
 #include <spawn.h>
 #include <sys/attr.h>
 #include <sys/event.h>
+#if defined(RUSAGE_INFO_V6)
 #include <sys/sysctl.h>
+#endif
 #define MEL_ENVIRON (*_NSGetEnviron())
 #else
 extern char **environ;
@@ -54,10 +70,7 @@ extern char **environ;
 #define MAX_IO_DRAIN_PER_CALL (64u * 1024u)
 #define MEL_WIRE_INTS 7
 #define MEL_WIRE_NATS 10
-#define MEL_STR_IMPL(x) #x
-#define MEL_STR(x) MEL_STR_IMPL(x)
 #define MEL_TIMING_CHILD_FD 3
-#define MEL_TIMING_ENV_VAL "MEL_TIMING_FD=" MEL_STR(MEL_TIMING_CHILD_FD)
 
 static uint64_t mono_ns(void) {
     struct timespec ts;
@@ -79,6 +92,7 @@ static mach_timebase_info_data_t g_tb = {1, 1};
 #if defined(RUSAGE_INFO_V6)
 static int g_hetero_cores = 0;
 #endif
+
 static void init_tb(void) {
     mach_timebase_info(&g_tb);
     if (g_tb.denom == 0) { g_tb.numer = 1; g_tb.denom = 1; }
@@ -89,16 +103,62 @@ static void init_tb(void) {
         g_hetero_cores = 1;
 #endif
 }
+
 static uint64_t mach_to_ns(uint64_t ticks) {
     (void)pthread_once(&g_tb_once, init_tb);
     return (uint64_t)(((__uint128_t)ticks * g_tb.numer) / g_tb.denom);
 }
+
 #if defined(RUSAGE_INFO_V6)
 static int is_hetero_cores(void) {
     (void)pthread_once(&g_tb_once, init_tb);
     return g_hetero_cores;
 }
 #endif
+
+typedef struct {
+    uint64_t user_ns;
+    uint64_t sys_ns;
+    uint64_t peak_mem_bytes;
+    uint64_t instructions;
+    uint64_t cycles;
+    uint64_t p_instructions;
+    uint64_t p_cycles;
+    int has_pcore;
+} darwin_rusage_t;
+
+static int query_darwin_rusage(pid_t pid, darwin_rusage_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (pid <= 0) return 0;
+#if defined(RUSAGE_INFO_V6)
+    struct rusage_info_v6 ri6;
+    memset(&ri6, 0, sizeof(ri6));
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V6, (rusage_info_t *)&ri6) == 0) {
+        out->user_ns = mach_to_ns(ri6.ri_user_time + ri6.ri_child_user_time);
+        out->sys_ns = mach_to_ns(ri6.ri_system_time + ri6.ri_child_system_time);
+        out->peak_mem_bytes = ri6.ri_lifetime_max_phys_footprint;
+        out->instructions = ri6.ri_instructions;
+        out->cycles = ri6.ri_cycles;
+        if (is_hetero_cores()) {
+            out->has_pcore = 1;
+            out->p_instructions = ri6.ri_pinstructions;
+            out->p_cycles = ri6.ri_pcycles;
+        }
+        return 1;
+    }
+#endif
+    struct rusage_info_v4 ri4;
+    memset(&ri4, 0, sizeof(ri4));
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri4) == 0) {
+        out->user_ns = mach_to_ns(ri4.ri_user_time + ri4.ri_child_user_time);
+        out->sys_ns = mach_to_ns(ri4.ri_system_time + ri4.ri_child_system_time);
+        out->peak_mem_bytes = ri4.ri_lifetime_max_phys_footprint;
+        out->instructions = ri4.ri_instructions;
+        out->cycles = ri4.ri_cycles;
+        return 1;
+    }
+    return 0;
+}
 #endif
 
 static pthread_once_t g_parent_init_once = PTHREAD_ONCE_INIT;
@@ -139,6 +199,17 @@ static void ensure_parent_runtime(void) {
     (void)pthread_once(&g_parent_init_once, init_parent_runtime);
 }
 
+/* Initialize parent P-core QoS / SIGPIPE hygiene once and report whether this host has
+   heterogeneous Apple Silicon performance levels (so Lean can launch workers via taskpolicy). */
+LEAN_EXPORT lean_obj_res lean_mel_prepare_pcores(void) {
+    ensure_parent_runtime();
+    uint8_t hetero = 0;
+#if defined(__APPLE__) && defined(RUSAGE_INFO_V6)
+    hetero = is_hetero_cores() ? 1 : 0;
+#endif
+    return lean_io_result_mk_ok(lean_box(hetero));
+}
+
 static int make_pipe_cloexec(int p[2]) {
 #if defined(__linux__)
     return pipe2(p, O_CLOEXEC);
@@ -150,6 +221,12 @@ static int make_pipe_cloexec(int p[2]) {
     }
     return 0;
 #endif
+}
+
+static void set_nonblock(int fd) {
+    if (fd < 0) return;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
 static int ensure_fd_ge(int *fd, int min_fd) {
@@ -223,17 +300,16 @@ static void buf_append(buf_t *b, const char *src, size_t n) {
     if (b->len >= MAX_CAPTURE_BYTES) { b->truncated = 1; return; }
     size_t keep = MAX_CAPTURE_BYTES - b->len;
     if (n > keep) { n = keep; b->truncated = 1; }
-    if (b->len + n + 1 > b->cap) {
+    if (b->len + n > b->cap) {
         size_t ncap = b->cap ? b->cap * 2 : 4096;
-        while (ncap < b->len + n + 1) ncap *= 2;
-        if (ncap > MAX_CAPTURE_BYTES + 1) ncap = MAX_CAPTURE_BYTES + 1;
+        while (ncap < b->len + n) ncap *= 2;
+        if (ncap > MAX_CAPTURE_BYTES) ncap = MAX_CAPTURE_BYTES;
         char *p = (char *)realloc(b->data, ncap);
         if (!p) { b->truncated = 1; return; }
         b->data = p; b->cap = ncap;
     }
     memcpy(b->data + b->len, src, n);
     b->len += n;
-    b->data[b->len] = '\0';
 }
 
 static void drain_nb_cap(int fd, buf_t *b, int *open_flag, size_t max_bytes) {
@@ -303,12 +379,22 @@ static const char *lookup_env_path(char **envp) {
     return "/usr/bin:/bin";
 }
 
-/* Pre-validate `cwd` and `argv[0]` in the parent so `spawnErrno` stays accurate even when
-   Apple Silicon runs via `/usr/sbin/taskpolicy -a --` (which otherwise exits 66 on ENOENT). */
-static int darwin_preflight_exec(const char *exe, const char *cwd, char **envp) {
+/* Validate `cwd` and resolve `exe` against child `envp`'s `PATH` (returning an exact errno).
+   Used both to pre-validate before `/usr/sbin/taskpolicy -a --` (which otherwise exits 66) AND
+   when `use_tp == 0` with overridden `envp` so child `PATH` overrides/unsets are honored
+   (since Darwin `posix_spawnp` searches the calling process's `environ`, not `envp`).
+   When `out_resolved != NULL` and `exe` contains no `/`, stores a heap-allocated path containing
+   `/` (caller frees) on success. */
+static int darwin_resolve_exec(const char *exe, const char *cwd, char **envp, char **out_resolved) {
+    if (out_resolved) *out_resolved = NULL;
     int cwd_fd = AT_FDCWD;
     if (cwd) {
-        cwd_fd = open(cwd, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#if defined(O_SEARCH)
+        int cflags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
+#else
+        int cflags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+        cwd_fd = open(cwd, cflags);
         if (cwd_fd < 0) return errno;
     }
     int rc = 0;
@@ -345,12 +431,22 @@ static int darwin_preflight_exec(const char *exe, const char *cwd, char **envp) 
             if (fstatat(cwd_fd, cand, &st, 0) == 0) {
                 if (!S_ISDIR(st.st_mode) && faccessat(cwd_fd, cand, X_OK, 0) == 0) {
                     found = 1;
+                    if (out_resolved) {
+                        if (cand != stack_buf) {
+                            *out_resolved = cand;
+                            cand = NULL;
+                        } else {
+                            char *dup = (char *)malloc(need);
+                            if (!dup) { rc = ENOMEM; found = 0; }
+                            else { memcpy(dup, cand, need); *out_resolved = dup; }
+                        }
+                    }
                 } else if (S_ISDIR(st.st_mode) || errno == EACCES) {
                     saw_eacces = 1;
                 }
             }
-            if (cand != stack_buf) free(cand);
-            if (found) break;
+            if (cand && cand != stack_buf) free(cand);
+            if (found || rc != 0) break;
             if (!colon) break;
             p = colon + 1;
         }
@@ -358,6 +454,12 @@ static int darwin_preflight_exec(const char *exe, const char *cwd, char **envp) 
     }
     if (cwd_fd >= 0 && cwd_fd != AT_FDCWD) close(cwd_fd);
     return rc;
+}
+
+static void kq_del_read(int kq, int fd) {
+    struct kevent d;
+    EV_SET(&d, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    (void)kevent(kq, &d, 1, NULL, 0, NULL);
 }
 
 /* Async-signal-safe macOS process spawn using `posix_spawn` (zero `fork()`, zero post-fork Mach
@@ -369,31 +471,47 @@ static int darwin_spawn_child(
     size_t argc,
     const char *cwd,
     char **envp,
-    int *stdin_fd,
     int *stdout_fd,
     int *stderr_fd,
     int *timing_fd,
     pid_t *out_pid
 ) {
-    int pre_err = darwin_preflight_exec(argv[0], cwd, envp);
-    if (pre_err != 0) return pre_err;
+    int use_tp = 0;
+#if defined(RUSAGE_INFO_V6)
+    if (is_hetero_cores() && strcmp(argv[0], "/usr/sbin/taskpolicy") != 0 &&
+        access("/usr/sbin/taskpolicy", X_OK) == 0) {
+        use_tp = 1;
+    }
+#endif
+    char *resolved_exe = NULL;
+    if (use_tp) {
+        int pre_err = darwin_resolve_exec(argv[0], cwd, envp, NULL);
+        if (pre_err != 0) return pre_err;
+    } else if (envp != NULL && strchr(argv[0], '/') == NULL) {
+        int res_err = darwin_resolve_exec(argv[0], cwd, envp, &resolved_exe);
+        if (res_err != 0) return res_err;
+    }
 
-    int min_fd = (timing_fd && *timing_fd >= 0) ? (MEL_TIMING_CHILD_FD + 1) : 3;
-    if (min_fd < 4) min_fd = 4;
-    if ((stdin_fd && *stdin_fd >= 0 && ensure_fd_ge(stdin_fd, min_fd)) ||
-        ensure_fd_ge(stdout_fd, min_fd) ||
+    int min_fd = MEL_TIMING_CHILD_FD + 1;
+    if (ensure_fd_ge(stdout_fd, min_fd) ||
         ensure_fd_ge(stderr_fd, min_fd) ||
         (timing_fd && *timing_fd >= 0 && ensure_fd_ge(timing_fd, min_fd))) {
-        return errno;
+        int e = errno;
+        free(resolved_exe);
+        return e;
     }
 
     posix_spawnattr_t attr;
     posix_spawn_file_actions_t fa;
     int rc = posix_spawnattr_init(&attr);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        free(resolved_exe);
+        return rc;
+    }
     rc = posix_spawn_file_actions_init(&fa);
     if (rc != 0) {
         posix_spawnattr_destroy(&attr);
+        free(resolved_exe);
         return rc;
     }
 
@@ -420,13 +538,8 @@ static int darwin_spawn_child(
 #endif
         if (rc != 0) goto done;
     }
-    if (stdin_fd && *stdin_fd >= 0) {
-        rc = posix_spawn_file_actions_adddup2(&fa, *stdin_fd, STDIN_FILENO);
-    } else {
-        rc = posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-    }
-    if (rc != 0) goto done;
-    if ((rc = posix_spawn_file_actions_adddup2(&fa, *stdout_fd, STDOUT_FILENO)) != 0 ||
+    if ((rc = posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) != 0 ||
+        (rc = posix_spawn_file_actions_adddup2(&fa, *stdout_fd, STDOUT_FILENO)) != 0 ||
         (rc = posix_spawn_file_actions_adddup2(&fa, *stderr_fd, STDERR_FILENO)) != 0) {
         goto done;
     }
@@ -436,13 +549,6 @@ static int darwin_spawn_child(
     }
 
     char **use_env = envp ? envp : MEL_ENVIRON;
-    int use_tp = 0;
-#if defined(RUSAGE_INFO_V6)
-    if (is_hetero_cores() && strcmp(argv[0], "/usr/sbin/taskpolicy") != 0 &&
-        access("/usr/sbin/taskpolicy", X_OK) == 0) {
-        use_tp = 1;
-    }
-#endif
     if (use_tp) {
         char **tp_argv = (char **)calloc(argc + 4, sizeof(char *));
         if (!tp_argv) { rc = ENOMEM; goto done; }
@@ -454,10 +560,13 @@ static int darwin_spawn_child(
         rc = posix_spawn(out_pid, tp_argv[0], &fa, &attr, tp_argv, use_env);
         free(tp_argv);
     } else {
-        rc = posix_spawnp(out_pid, argv[0], &fa, &attr, argv, use_env);
+        /* When `resolved_exe` is non-NULL it contains `/`, so `posix_spawnp` uses it verbatim
+           (honoring child `envp`'s `PATH`) while preserving `/bin/sh` fallback on `ENOEXEC`. */
+        rc = posix_spawnp(out_pid, resolved_exe ? resolved_exe : argv[0], &fa, &attr, argv, use_env);
     }
 
 done:
+    free(resolved_exe);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     return rc;
@@ -484,16 +593,17 @@ static int handle_timeout(pid_t pid, uint64_t start_ns, uint64_t timeout_ms,
     /* Re-check exit status before declaring timeout to avoid racing a clean exit. */
     if (check_exited(pid, exited, end_ns)) return 1;
     *timed_out = 1;
-    (void)killpg(pid, SIGKILL);
+    (void)kill(-pid, SIGKILL);
     (void)kill(pid, SIGKILL);
     return 0;
 }
 
-LEAN_EXPORT lean_obj_res lean_mel_is_executable(b_lean_obj_arg path_str) {
-    const char *p = lean_string_cstr(path_str);
-    struct stat st;
-    uint8_t ok = (p[0] != '\0' && stat(p, &st) == 0 && !S_ISDIR(st.st_mode) && access(p, X_OK) == 0) ? 1 : 0;
-    return lean_io_result_mk_ok(lean_box(ok));
+static uint64_t remaining_timeout_ms(uint64_t start_ns, uint64_t timeout_ms, uint64_t cap_ms) {
+    uint64_t now = mono_ns();
+    uint64_t elapsed_ms = (now >= start_ns) ? ((now - start_ns) / 1000000ull) : 0;
+    if (elapsed_ms >= timeout_ms) return 0;
+    uint64_t rem = timeout_ms - elapsed_ms;
+    return (rem < cap_ms) ? rem : cap_ms;
 }
 
 static int lean_cstr_no_nul(b_lean_obj_arg s, const char **out_ptr, size_t *out_len) {
@@ -507,24 +617,23 @@ static int lean_cstr_no_nul(b_lean_obj_arg s, const char **out_ptr, size_t *out_
     return 1;
 }
 
+LEAN_EXPORT lean_obj_res lean_mel_is_executable(b_lean_obj_arg path_str) {
+    const char *p = NULL;
+    size_t len = 0;
+    if (!lean_cstr_no_nul(path_str, &p, &len) || len == 0) {
+        return lean_io_result_mk_ok(lean_box(0));
+    }
+    struct stat st;
+    uint8_t ok = (stat(p, &st) == 0 && !S_ISDIR(st.st_mode) && access(p, X_OK) == 0) ? 1 : 0;
+    return lean_io_result_mk_ok(lean_box(ok));
+}
+
 /* Change mode bits on `name` inside `parent_fd` without following symlinks, verifying the target
    matches `want_dir ? S_ISDIR : S_ISREG`. On Linux uses `O_PATH | O_NOFOLLOW` + `/proc/self/fd`. */
 static int chmod_entry_nofollow(int parent_fd, const char *name, mode_t add_bits,
                                 int want_dir, int *out_enoent) {
     *out_enoent = 0;
-#if defined(__APPLE__)
-    struct stat st;
-    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        if (errno == ENOENT) *out_enoent = 1;
-        return -1;
-    }
-    if (want_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) return -1;
-    if (fchmodat(parent_fd, name, (st.st_mode & 07777) | add_bits, AT_SYMLINK_NOFOLLOW) != 0) {
-        if (errno == ENOENT) *out_enoent = 1;
-        return -1;
-    }
-    return 0;
-#elif defined(__linux__) && defined(O_PATH)
+#if defined(__linux__) && defined(O_PATH)
     int pfd = openat(parent_fd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     if (pfd < 0) {
         if (errno == ENOENT) *out_enoent = 1;
@@ -547,7 +656,12 @@ static int chmod_entry_nofollow(int parent_fd, const char *name, mode_t add_bits
         return -1;
     }
     if (want_dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) return -1;
-    if (fchmodat(parent_fd, name, (st.st_mode & 07777) | add_bits, 0) != 0) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    int cflags = AT_SYMLINK_NOFOLLOW;
+#else
+    int cflags = 0;
+#endif
+    if (fchmodat(parent_fd, name, (st.st_mode & 07777) | add_bits, cflags) != 0) {
         if (errno == ENOENT) *out_enoent = 1;
         return -1;
     }
@@ -559,13 +673,6 @@ static int chmod_entry_nofollow(int parent_fd, const char *name, mode_t add_bits
    `0700` permissions when needed so read-only build outputs can be traversed and cleaned. */
 static int open_dir_nofollow_writable(int parent_fd, const char *name, int *out_enoent) {
     *out_enoent = 0;
-    struct stat st;
-    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        if (errno == ENOENT) *out_enoent = 1;
-        return -1;
-    }
-    if (!S_ISDIR(st.st_mode)) return -1;
-
     int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0 && errno == EACCES) {
         if (chmod_entry_nofollow(parent_fd, name, 0700, 1, out_enoent) != 0) {
@@ -577,6 +684,7 @@ static int open_dir_nofollow_writable(int parent_fd, const char *name, int *out_
         if (errno == ENOENT) *out_enoent = 1;
         return -1;
     }
+    struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
         close(fd);
         return -1;
@@ -590,38 +698,29 @@ static int open_dir_nofollow_writable(int parent_fd, const char *name, int *out_
     return fd;
 }
 
-/* Validate that `rel` is a non-empty relative path with no leading/trailing `/`, no `//`,
-   and no `.` or `..` components. */
-static int validate_rel_path(const char *rel) {
-    if (rel[0] == '\0' || rel[0] == '/') return 0;
-    const char *p = rel;
-    for (;;) {
-        const char *slash = strchr(p, '/');
-        size_t len = slash ? (size_t)(slash - p) : strlen(p);
-        if (len == 0 || (len == 1 && p[0] == '.') || (len == 2 && p[0] == '.' && p[1] == '.')) {
-            return 0;
-        }
-        if (!slash) return 1;
-        p = slash + 1;
-    }
-}
-
-/* Safely unlink a symlink at `rel_path` under `wt_root`, traversing every intermediate directory
-   with `O_DIRECTORY | O_NOFOLLOW` so a swapped parent symlink can never escape `wt_root`. */
+/* Safely unlink a symlink at path components `comps_arr` under `wt_root`, traversing every
+   intermediate directory with `O_DIRECTORY | O_NOFOLLOW` so a swapped parent symlink can never
+   escape `wt_root`. */
 LEAN_EXPORT lean_obj_res lean_mel_unlink_symlink_safe(
     b_lean_obj_arg wt_root_str,
-    b_lean_obj_arg rel_path_str
+    b_lean_obj_arg comps_arr
 ) {
     const char *wt_root = NULL;
-    const char *rel = NULL;
-    size_t wt_len = 0, rel_len = 0;
+    size_t wt_len = 0;
+    size_t n_comps = lean_array_size(comps_arr);
     if (!lean_cstr_no_nul(wt_root_str, &wt_root, &wt_len) ||
-        !lean_cstr_no_nul(rel_path_str, &rel, &rel_len)) {
+        wt_len == 0 || (wt_len > 1 && wt_root[wt_len - 1] == '/') ||
+        n_comps == 0) {
         return lean_io_result_mk_ok(lean_box(0));
     }
-    /* Reject trailing `/` on `wt_root` (when len > 1) because POSIX dereferences symlinks before `/`. */
-    if (wt_len == 0 || (wt_len > 1 && wt_root[wt_len - 1] == '/') || !validate_rel_path(rel)) {
-        return lean_io_result_mk_ok(lean_box(0));
+    for (size_t i = 0; i < n_comps; i++) {
+        const char *comp = NULL;
+        size_t clen = 0;
+        if (!lean_cstr_no_nul(lean_array_get_core(comps_arr, i), &comp, &clen) ||
+            clen == 0 || strchr(comp, '/') != NULL ||
+            strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) {
+            return lean_io_result_mk_ok(lean_box(0));
+        }
     }
 
     int enoent = 0;
@@ -630,43 +729,27 @@ LEAN_EXPORT lean_obj_res lean_mel_unlink_symlink_safe(
         return lean_io_result_mk_ok(lean_box(enoent ? 1 : 0));
     }
 
-    const char *p = rel;
-    uint8_t ok = 0;
-    for (;;) {
-        const char *slash = strchr(p, '/');
-        size_t len = slash ? (size_t)(slash - p) : strlen(p);
-        char *comp = (char *)malloc(len + 1);
-        if (!comp) {
-            close(dirfd);
-            return lean_io_result_mk_ok(lean_box(0));
+    for (size_t i = 0; i + 1 < n_comps; i++) {
+        const char *comp = lean_string_cstr(lean_array_get_core(comps_arr, i));
+        int next_enoent = 0;
+        int nextfd = open_dir_nofollow_writable(dirfd, comp, &next_enoent);
+        close(dirfd);
+        if (nextfd < 0) {
+            return lean_io_result_mk_ok(lean_box(next_enoent ? 1 : 0));
         }
-        memcpy(comp, p, len);
-        comp[len] = '\0';
-
-        if (slash) {
-            int next_enoent = 0;
-            int nextfd = open_dir_nofollow_writable(dirfd, comp, &next_enoent);
-            free(comp);
-            close(dirfd);
-            if (nextfd < 0) {
-                return lean_io_result_mk_ok(lean_box(next_enoent ? 1 : 0));
-            }
-            dirfd = nextfd;
-            p = slash + 1;
-        } else {
-            struct stat st;
-            if (fstatat(dirfd, comp, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-                ok = (errno == ENOENT) ? 1 : 0;
-            } else if (S_ISLNK(st.st_mode)) {
-                ok = (unlinkat(dirfd, comp, 0) == 0 || errno == ENOENT) ? 1 : 0;
-            } else {
-                ok = 0;
-            }
-            free(comp);
-            close(dirfd);
-            return lean_io_result_mk_ok(lean_box(ok));
-        }
+        dirfd = nextfd;
     }
+
+    const char *leaf = lean_string_cstr(lean_array_get_core(comps_arr, n_comps - 1));
+    struct stat st;
+    uint8_t ok = 0;
+    if (fstatat(dirfd, leaf, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        ok = (errno == ENOENT) ? 1 : 0;
+    } else if (S_ISLNK(st.st_mode)) {
+        ok = (unlinkat(dirfd, leaf, 0) == 0 || errno == ENOENT) ? 1 : 0;
+    }
+    close(dirfd);
+    return lean_io_result_mk_ok(lean_box(ok));
 }
 
 static int chmod_dir_nofollow_rec(int cur_fd, int depth) {
@@ -793,24 +876,35 @@ LEAN_EXPORT lean_obj_res lean_mel_supports_cow_clone(
     int dfd = open(dst_parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) return lean_io_result_mk_ok(lean_box(0));
     unsigned long long pid_u = (unsigned long long)getpid();
-    unsigned long long ns_u = (unsigned long long)mono_ns();
-    char n1[96], n2[96];
-    (void)snprintf(n1, sizeof(n1), ".mel_cow_src_%llu_%llu", pid_u, ns_u);
-    (void)snprintf(n2, sizeof(n2), ".mel_cow_dst_%llu_%llu", pid_u, ns_u);
-    int fd1 = openat(dfd, n1, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd1 < 0) {
-        close(dfd);
-        return lean_io_result_mk_ok(lean_box(0));
+    char n1[112], n2[112];
+    int fd1 = -1, fd2 = -1;
+    for (unsigned attempt = 0; attempt < 16; attempt++) {
+        unsigned long long ns_u = (unsigned long long)mono_ns();
+        (void)snprintf(n1, sizeof(n1), ".mel_cow_src_%llu_%llu_%u", pid_u, ns_u, attempt);
+        (void)snprintf(n2, sizeof(n2), ".mel_cow_dst_%llu_%llu_%u", pid_u, ns_u, attempt);
+        fd1 = openat(dfd, n1, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd1 < 0) {
+            if (errno == EEXIST) continue;
+            break;
+        }
+        fd2 = openat(dfd, n2, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd2 < 0) {
+            int e = errno;
+            close(fd1); fd1 = -1;
+            (void)unlinkat(dfd, n1, 0);
+            if (e == EEXIST) continue;
+            break;
+        }
+        break;
     }
-    int fd2 = openat(dfd, n2, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd2 < 0) {
-        close(fd1);
-        (void)unlinkat(dfd, n1, 0);
+    if (fd1 < 0 || fd2 < 0) {
+        if (fd1 >= 0) { close(fd1); (void)unlinkat(dfd, n1, 0); }
         close(dfd);
         return lean_io_result_mk_ok(lean_box(0));
     }
     const char byte = 'x';
-    ssize_t w = write(fd1, &byte, 1);
+    ssize_t w;
+    do { w = write(fd1, &byte, 1); } while (w < 0 && errno == EINTR);
     uint8_t ok = (w == 1 && ioctl(fd2, FICLONE, fd1) == 0) ? 1 : 0;
     close(fd2);
     close(fd1);
@@ -823,34 +917,19 @@ LEAN_EXPORT lean_obj_res lean_mel_supports_cow_clone(
 #endif
 }
 
-/* Return POSIX permission bits (`st_mode & 07777`) via `lstat` (or `0xFFFFFFFF` on error). */
-LEAN_EXPORT lean_obj_res lean_mel_lstat_mode(b_lean_obj_arg path_str) {
-    const char *p = NULL;
-    size_t len = 0;
-    if (!lean_cstr_no_nul(path_str, &p, &len) || len == 0) {
-        return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu));
-    }
-    struct stat st;
-    if (lstat(p, &st) != 0) {
-        return lean_io_result_mk_ok(lean_box_uint32(0xFFFFFFFFu));
-    }
-    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)(st.st_mode & 07777)));
-}
-
-/* Build a new envp array in the parent (async-signal-safe before fork) merging `environ` with
-   `"KEY=VAL"` overrides and bare `"KEY"` unsets from `env_arr`, plus an optional final `extra_env`
-   entry (`"KEY=VAL"` or bare `"KEY"` unset) that always takes highest precedence.
-   Caller frees the returned pointer array. */
-static char **build_child_envp(b_lean_obj_arg env_arr, const char *extra_env, int *out_err) {
+/* Build a child envp array in the parent merging `environ` with pre-deduplicated `"KEY=VAL"`
+   overrides and bare `"KEY"` unsets from Lean's `encodeExecEnv`. Caller frees the returned array. */
+static char **build_child_envp(b_lean_obj_arg env_arr, int *out_err) {
     *out_err = 0;
     size_t n_ov = lean_array_size(env_arr);
-    if (n_ov == 0 && !extra_env) return NULL;
-
-    size_t extra_klen = 0;
-    const char *extra_eq = NULL;
-    if (extra_env) {
-        extra_eq = strchr(extra_env, '=');
-        extra_klen = extra_eq ? (size_t)(extra_eq - extra_env) : strlen(extra_env);
+    if (n_ov == 0) return NULL;
+    for (size_t j = 0; j < n_ov; j++) {
+        const char *ov = NULL;
+        size_t olen = 0;
+        if (!lean_cstr_no_nul(lean_array_get_core(env_arr, j), &ov, &olen)) {
+            *out_err = EINVAL;
+            return NULL;
+        }
     }
 
     char **cur_env = MEL_ENVIRON;
@@ -858,7 +937,7 @@ static char **build_child_envp(b_lean_obj_arg env_arr, const char *extra_env, in
     if (cur_env) {
         while (cur_env[n_base] != NULL) n_base++;
     }
-    char **envp = (char **)calloc(n_base + n_ov + (extra_env ? 1 : 0) + 1, sizeof(char *));
+    char **envp = (char **)calloc(n_base + n_ov + 1, sizeof(char *));
     if (!envp) { *out_err = ENOMEM; return NULL; }
 
     size_t out = 0;
@@ -867,14 +946,10 @@ static char **build_child_envp(b_lean_obj_arg env_arr, const char *extra_env, in
         const char *eq = strchr(entry, '=');
         size_t klen = eq ? (size_t)(eq - entry) : strlen(entry);
         int overridden = 0;
-        if (extra_klen > 0 && extra_klen == klen && memcmp(entry, extra_env, klen) == 0) {
-            overridden = 1;
-        }
-        for (size_t j = 0; !overridden && j < n_ov; j++) {
+        for (size_t j = 0; j < n_ov; j++) {
             const char *ov = lean_string_cstr(lean_array_get_core(env_arr, j));
             const char *oeq = strchr(ov, '=');
             size_t oklen = oeq ? (size_t)(oeq - ov) : strlen(ov);
-            if (oklen == 0) continue;
             if (oklen == klen && memcmp(entry, ov, klen) == 0) {
                 overridden = 1;
                 break;
@@ -885,27 +960,7 @@ static char **build_child_envp(b_lean_obj_arg env_arr, const char *extra_env, in
     for (size_t j = 0; j < n_ov; j++) {
         const char *ov = lean_string_cstr(lean_array_get_core(env_arr, j));
         const char *oeq = strchr(ov, '=');
-        if (!oeq || oeq == ov) continue; /* bare "KEY" unsets only */
-        size_t oklen = (size_t)(oeq - ov);
-        if (extra_klen > 0 && extra_klen == oklen && memcmp(ov, extra_env, oklen) == 0) {
-            continue;
-        }
-        /* Keep only if no later set or unset entry targets the same key. */
-        int dup_later = 0;
-        for (size_t k = j + 1; k < n_ov; k++) {
-            const char *ov2 = lean_string_cstr(lean_array_get_core(env_arr, k));
-            const char *oeq2 = strchr(ov2, '=');
-            size_t oklen2 = oeq2 ? (size_t)(oeq2 - ov2) : strlen(ov2);
-            if (oklen2 == 0) continue;
-            if (oklen2 == oklen && memcmp(ov, ov2, oklen) == 0) {
-                dup_later = 1;
-                break;
-            }
-        }
-        if (!dup_later) envp[out++] = (char *)ov;
-    }
-    if (extra_env && extra_eq && extra_klen > 0) {
-        envp[out++] = (char *)extra_env;
+        if (oeq && oeq != ov) envp[out++] = (char *)ov;
     }
     envp[out] = NULL;
     return envp;
@@ -929,31 +984,45 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
 
     size_t argc = lean_array_size(argv_arr);
     if (argc == 0) { ints[2] = EINVAL; return mk_wire(ints, nats, &ob, &eb); }
+
+    const char *cwd = NULL;
+    size_t cwd_len = 0;
+    const char *out_path = NULL;
+    size_t out_path_len = 0;
+    if (!lean_cstr_no_nul(cwd_str, &cwd, &cwd_len) ||
+        !lean_cstr_no_nul(out_path_str, &out_path, &out_path_len)) {
+        ints[2] = EINVAL;
+        return mk_wire(ints, nats, &ob, &eb);
+    }
+    if (cwd_len == 0) cwd = NULL;
+    if (out_path_len == 0) out_path = NULL;
+
     char **argv = (char **)calloc(argc + 1, sizeof(char *));
     if (!argv) { ints[2] = ENOMEM; return mk_wire(ints, nats, &ob, &eb); }
-    for (size_t i = 0; i < argc; i++) argv[i] = (char *)lean_string_cstr(lean_array_get_core(argv_arr, i));
-
-    const char *timing_env = NULL;
-    if (enable_timing) {
-        timing_env = MEL_TIMING_ENV_VAL;
-    } else if (getenv("MEL_TIMING_FD") != NULL || lean_array_size(env_arr) > 0) {
-        /* Never leak an inherited or user-spoofed MEL_TIMING_FD when timing pipe is disabled. */
-        timing_env = "MEL_TIMING_FD";
+    for (size_t i = 0; i < argc; i++) {
+        const char *arg = NULL;
+        size_t alen = 0;
+        if (!lean_cstr_no_nul(lean_array_get_core(argv_arr, i), &arg, &alen)) {
+            ints[2] = EINVAL;
+            free(argv);
+            return mk_wire(ints, nats, &ob, &eb);
+        }
+        argv[i] = (char *)arg;
     }
+
     int env_err = 0;
-    char **child_envp = build_child_envp(env_arr, timing_env, &env_err);
+    char **child_envp = build_child_envp(env_arr, &env_err);
     if (env_err != 0) {
         ints[2] = env_err;
         free(argv);
         return mk_wire(ints, nats, &ob, &eb);
     }
-    const char *cwd = lean_string_cstr(cwd_str);
-    if (cwd[0] == '\0') cwd = NULL;
-    const char *out_path = lean_string_cstr(out_path_str);
-    if (out_path[0] == '\0') out_path = NULL;
 
-    int out_p[2] = {-1,-1}, err_p[2] = {-1,-1}, exec_p[2] = {-1,-1}, ctl_p[2] = {-1,-1};
+    int out_p[2] = {-1,-1}, err_p[2] = {-1,-1}, ctl_p[2] = {-1,-1};
     int out_fd = -1;
+#if !defined(__APPLE__)
+    int exec_p[2] = {-1,-1};
+#endif
     if (make_pipe_cloexec(err_p)) {
         ints[2] = errno;
         free(argv); free(child_envp);
@@ -993,12 +1062,12 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     int *target_out_ptr = out_path ? &out_fd : &out_p[1];
     int *ctl_w_ptr = enable_timing ? &ctl_p[1] : NULL;
     start_ns = mono_ns();
-    int sp_rc = darwin_spawn_child(argv, argc, cwd, child_envp, NULL, target_out_ptr, &err_p[1], ctl_w_ptr, &pid);
+    int sp_rc = darwin_spawn_child(argv, argc, cwd, child_envp, target_out_ptr, &err_p[1], ctl_w_ptr, &pid);
     free(argv);
     free(child_envp);
     if (out_fd >= 0) { close(out_fd); out_fd = -1; }
     if (out_p[1] >= 0) { close(out_p[1]); out_p[1] = -1; }
-    if (err_p[1] >= 0) { close(err_p[1]); err_p[1] = -1; }
+    close(err_p[1]); err_p[1] = -1;
     if (ctl_p[1] >= 0) { close(ctl_p[1]); ctl_p[1] = -1; }
     if (sp_rc != 0) {
         ints[2] = sp_rc;
@@ -1018,7 +1087,7 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         if (cwd && chdir(cwd) != 0) write_errno_and_exit(exec_p[1], errno);
         if (child_envp) MEL_ENVIRON = child_envp;
         int target_out = out_path ? out_fd : out_p[1];
-        int min_fd = enable_timing ? (MEL_TIMING_CHILD_FD + 1) : 3;
+        int min_fd = MEL_TIMING_CHILD_FD + 1;
         if (ensure_fd_ge(&target_out, min_fd) || ensure_fd_ge(&err_p[1], min_fd) ||
             ensure_fd_ge(&exec_p[1], min_fd))
             write_errno_and_exit(exec_p[1], errno);
@@ -1078,9 +1147,9 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     start_ns = mono_ns();
 #endif
 
-    if (out_p[0] >= 0) (void)fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
-    (void)fcntl(err_p[0], F_SETFL, fcntl(err_p[0], F_GETFL, 0) | O_NONBLOCK);
-    if (ctl_p[0] >= 0) (void)fcntl(ctl_p[0], F_SETFL, fcntl(ctl_p[0], F_GETFL, 0) | O_NONBLOCK);
+    set_nonblock(out_p[0]);
+    set_nonblock(err_p[0]);
+    set_nonblock(ctl_p[0]);
 
     int out_open = (out_p[0] >= 0) ? 1 : 0, err_open = 1, ctl_open = (ctl_p[0] >= 0) ? 1 : 0;
     int exited = (ints[2] != 0) ? 1 : 0;
@@ -1101,8 +1170,13 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         for (int i = 0; i < nevs; i++) {
             int kr;
             do { kr = kevent(kq, &evs[i], 1, NULL, 0, NULL); } while (kr < 0 && errno == EINTR);
-            if (kr < 0 && i == 0 && errno == ESRCH) {
-                exited = 1; end_ns = mono_ns();
+            if (kr < 0) {
+                if (i == 0 && errno == ESRCH) {
+                    exited = 1; end_ns = mono_ns();
+                } else {
+                    close(kq);
+                    kq = -1;
+                }
                 break;
             }
         }
@@ -1111,23 +1185,32 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         if (handle_timeout(pid, start_ns, timeout_ms, &ints[1], &exited, &end_ns)) break;
         if (kq >= 0) {
             struct kevent fired[8];
-            struct timespec ts = {0, 10000000};
+            uint64_t wait_ms = (timeout_ms > 0 && !ints[1])
+                ? remaining_timeout_ms(start_ns, timeout_ms, 10) : 10;
+            struct timespec ts = {0, (long)(wait_ms * 1000000ull)};
             int nev = kevent(kq, NULL, 0, fired, 8, &ts);
-            /* Process timing control events first so stdout bursts do not delay READY/DONE timestamps. */
-            for (int i = 0; i < nev; i++) {
-                if (ctl_open && fired[i].filter == EVFILT_READ && (int)fired[i].ident == ctl_p[0]) {
-                    drain_ctl_nb(ctl_p[0], &ctl, &ctl_open);
-                    if (!ctl_open) { struct kevent d; EV_SET(&d, (uintptr_t)ctl_p[0], EVFILT_READ, EV_DELETE, 0, 0, NULL); (void)kevent(kq, &d, 1, NULL, 0, NULL); }
+            if (nev < 0) {
+                if (errno != EINTR) {
+                    close(kq);
+                    kq = -1;
                 }
-            }
-            for (int i = 0; i < nev; i++) {
-                if (fired[i].filter == EVFILT_PROC) { exited = 1; end_ns = mono_ns(); }
-                else if (out_open && (int)fired[i].ident == out_p[0]) {
-                    drain_nb(out_p[0], &ob, &out_open);
-                    if (!out_open) { struct kevent d; EV_SET(&d, (uintptr_t)out_p[0], EVFILT_READ, EV_DELETE, 0, 0, NULL); (void)kevent(kq, &d, 1, NULL, 0, NULL); }
-                } else if (err_open && (int)fired[i].ident == err_p[0]) {
-                    drain_nb(err_p[0], &eb, &err_open);
-                    if (!err_open) { struct kevent d; EV_SET(&d, (uintptr_t)err_p[0], EVFILT_READ, EV_DELETE, 0, 0, NULL); (void)kevent(kq, &d, 1, NULL, 0, NULL); }
+            } else {
+                /* Process timing control events first so stdout bursts do not delay READY/DONE timestamps. */
+                for (int i = 0; i < nev; i++) {
+                    if (ctl_open && fired[i].filter == EVFILT_READ && (int)fired[i].ident == ctl_p[0]) {
+                        drain_ctl_nb(ctl_p[0], &ctl, &ctl_open);
+                        if (!ctl_open) kq_del_read(kq, ctl_p[0]);
+                    }
+                }
+                for (int i = 0; i < nev; i++) {
+                    if (fired[i].filter == EVFILT_PROC) { exited = 1; end_ns = mono_ns(); }
+                    else if (out_open && (int)fired[i].ident == out_p[0]) {
+                        drain_nb(out_p[0], &ob, &out_open);
+                        if (!out_open) kq_del_read(kq, out_p[0]);
+                    } else if (err_open && (int)fired[i].ident == err_p[0]) {
+                        drain_nb(err_p[0], &eb, &err_open);
+                        if (!err_open) kq_del_read(kq, err_p[0]);
+                    }
                 }
             }
         } else {
@@ -1160,17 +1243,11 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
         if (out_open) { pfds[nfds].fd = out_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (err_open) { pfds[nfds].fd = err_p[0]; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
         if (nfds > 0) {
-            int poll_ms = (pidfd >= 0) ? 100 : 10;
-            if (pidfd >= 0 && timeout_ms > 0 && !ints[1]) {
-                uint64_t now = mono_ns();
-                uint64_t elapsed_ms = (now >= start_ns) ? ((now - start_ns) / 1000000ull) : 0;
-                if (elapsed_ms >= timeout_ms) poll_ms = 0;
-                else {
-                    uint64_t rem = timeout_ms - elapsed_ms;
-                    if (rem < (uint64_t)poll_ms) poll_ms = (int)rem;
-                }
-            }
-            if (poll(pfds, (nfds_t)nfds, poll_ms) > 0) {
+            uint64_t cap_ms = (pidfd >= 0) ? 100 : 10;
+            int poll_ms = (timeout_ms > 0 && !ints[1])
+                ? (int)remaining_timeout_ms(start_ns, timeout_ms, cap_ms) : (int)cap_ms;
+            int pr = poll(pfds, (nfds_t)nfds, poll_ms);
+            if (pr > 0) {
                 /* Process timing control events first so stdout bursts do not delay READY/DONE timestamps. */
                 drain_ctl_nb(ctl_p[0], &ctl, &ctl_open);
                 if (pidfd_idx >= 0 && pfds[pidfd_idx].revents != 0) {
@@ -1180,6 +1257,9 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
                 }
                 drain_nb(out_p[0], &ob, &out_open);
                 drain_nb(err_p[0], &eb, &err_open);
+            } else if (pr < 0 && errno != EINTR) {
+                struct timespec sl = {0, 1000000};
+                nanosleep(&sl, NULL);
             }
         } else {
             struct timespec sl = {0, 100000}; nanosleep(&sl, NULL);
@@ -1205,33 +1285,17 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     }
 
 #if defined(__APPLE__)
-#if defined(RUSAGE_INFO_V6)
-    struct rusage_info_v6 ri6; memset(&ri6, 0, sizeof(ri6));
-    if (proc_pid_rusage(pid, RUSAGE_INFO_V6, (rusage_info_t *)&ri6) == 0) {
-        nats[1] = mach_to_ns(ri6.ri_user_time + ri6.ri_child_user_time);
-        nats[2] = mach_to_ns(ri6.ri_system_time + ri6.ri_child_system_time);
-        nats[3] = ri6.ri_lifetime_max_phys_footprint;
-        if (ints[2] == 0) {
-            nats[6] = ri6.ri_instructions;
-            nats[7] = ri6.ri_cycles;
-            if (is_hetero_cores()) {
-                ints[6] = 1;
-                nats[8] = ri6.ri_pinstructions;
-                nats[9] = ri6.ri_pcycles;
-            }
-        }
-    } else
-#endif
-    {
-        struct rusage_info_v4 ri; memset(&ri, 0, sizeof(ri));
-        if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
-            nats[1] = mach_to_ns(ri.ri_user_time + ri.ri_child_user_time);
-            nats[2] = mach_to_ns(ri.ri_system_time + ri.ri_child_system_time);
-            nats[3] = ri.ri_lifetime_max_phys_footprint;
-            if (ints[2] == 0) {
-                nats[6] = ri.ri_instructions;
-                nats[7] = ri.ri_cycles;
-            }
+    darwin_rusage_t dru;
+    if (query_darwin_rusage(pid, &dru)) {
+        nats[1] = dru.user_ns;
+        nats[2] = dru.sys_ns;
+        nats[3] = dru.peak_mem_bytes;
+        nats[6] = dru.instructions;
+        nats[7] = dru.cycles;
+        if (dru.has_pcore) {
+            ints[6] = 1;
+            nats[8] = dru.p_instructions;
+            nats[9] = dru.p_cycles;
         }
     }
 #endif
@@ -1241,23 +1305,31 @@ LEAN_EXPORT lean_obj_res lean_mel_exec(
     (void)kill(-pid, SIGKILL);
     if (ints[1]) (void)kill(pid, SIGKILL);
 
-    int st = 0; struct rusage ru; memset(&ru, 0, sizeof(ru));
+    int st = 0;
     pid_t wr;
+#if MEL_HAVE_WAIT4
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
     do { wr = wait4(pid, &st, 0, &ru); } while (wr < 0 && errno == EINTR);
-    /* Bounded final flush of bytes already buffered in the kernel pipes after the process group is gone. */
-    size_t final_cap = ints[1] ? MAX_IO_DRAIN_PER_CALL : (MAX_CAPTURE_BYTES + MAX_IO_DRAIN_PER_CALL);
-    drain_nb_cap(out_p[0], &ob, &out_open, final_cap);
-    drain_nb_cap(err_p[0], &eb, &err_open, final_cap);
-    if (nats[1] == 0) nats[1] = (uint64_t)ru.ru_utime.tv_sec * 1000000000ull + (uint64_t)ru.ru_utime.tv_usec * 1000ull;
-    if (nats[2] == 0) nats[2] = (uint64_t)ru.ru_stime.tv_sec * 1000000000ull + (uint64_t)ru.ru_stime.tv_usec * 1000ull;
-    if (nats[3] == 0) {
-#if defined(__APPLE__)
-        nats[3] = (uint64_t)ru.ru_maxrss;
 #else
-        nats[3] = (uint64_t)ru.ru_maxrss * 1024ull;
+    do { wr = waitpid(pid, &st, 0); } while (wr < 0 && errno == EINTR);
 #endif
-    }
     if (ints[2] == 0) {
+        /* Bounded final flush of bytes already buffered in the kernel pipes after the process group is gone. */
+        size_t final_cap = ints[1] ? MAX_IO_DRAIN_PER_CALL : (MAX_CAPTURE_BYTES + MAX_IO_DRAIN_PER_CALL);
+        drain_nb_cap(out_p[0], &ob, &out_open, final_cap);
+        drain_nb_cap(err_p[0], &eb, &err_open, final_cap);
+#if MEL_HAVE_WAIT4
+        if (nats[1] == 0) nats[1] = (uint64_t)ru.ru_utime.tv_sec * 1000000000ull + (uint64_t)ru.ru_utime.tv_usec * 1000ull;
+        if (nats[2] == 0) nats[2] = (uint64_t)ru.ru_stime.tv_sec * 1000000000ull + (uint64_t)ru.ru_stime.tv_usec * 1000ull;
+        if (nats[3] == 0) {
+#if defined(__APPLE__)
+            nats[3] = (uint64_t)ru.ru_maxrss;
+#else
+            nats[3] = (uint64_t)ru.ru_maxrss * 1024ull;
+#endif
+        }
+#endif
         if (wr < 0) ints[0] = -1;
         else ints[0] = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -WTERMSIG(st) : -1);
     }
@@ -1270,19 +1342,13 @@ close_pipes:
     if (out_p[1] >= 0) close(out_p[1]);
     if (err_p[0] >= 0) close(err_p[0]);
     if (err_p[1] >= 0) close(err_p[1]);
+#if !defined(__APPLE__)
     if (exec_p[0] >= 0) close(exec_p[0]);
     if (exec_p[1] >= 0) close(exec_p[1]);
+#endif
     if (ctl_p[0] >= 0) close(ctl_p[0]);
     if (ctl_p[1] >= 0) close(ctl_p[1]);
     return mk_wire(ints, nats, &ob, &eb);
-}
-
-LEAN_EXPORT lean_obj_res lean_mel_getpid(void) {
-    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)getpid()));
-}
-
-LEAN_EXPORT lean_obj_res lean_mel_stderr_isatty(void) {
-    return lean_io_result_mk_ok(lean_box(isatty(STDERR_FILENO) ? 1 : 0));
 }
 
 /* Query live child rusage telemetry
@@ -1292,29 +1358,15 @@ LEAN_EXPORT lean_obj_res lean_mel_pid_rusage(uint32_t pid) {
     uint64_t out[6] = {0, 0, 0, 0, 0, 0};
 #if defined(__APPLE__)
     if (pid > 0 && pid <= (uint32_t)INT32_MAX) {
-        int got_v6 = 0;
-#ifdef RUSAGE_INFO_V6
-        struct rusage_info_v6 ri6;
-        memset(&ri6, 0, sizeof(ri6));
-        if (proc_pid_rusage((int)pid, RUSAGE_INFO_V6, (rusage_info_t *)&ri6) == 0) {
-            out[0] = ri6.ri_lifetime_max_phys_footprint;
-            out[1] = ri6.ri_instructions;
-            out[2] = ri6.ri_cycles;
-            if (is_hetero_cores()) {
-                out[3] = ri6.ri_pinstructions;
-                out[4] = ri6.ri_pcycles;
+        darwin_rusage_t dru;
+        if (query_darwin_rusage((pid_t)pid, &dru)) {
+            out[0] = dru.peak_mem_bytes;
+            out[1] = dru.instructions;
+            out[2] = dru.cycles;
+            if (dru.has_pcore) {
+                out[3] = dru.p_instructions;
+                out[4] = dru.p_cycles;
                 out[5] = 1;
-            }
-            got_v6 = 1;
-        }
-#endif
-        if (!got_v6) {
-            struct rusage_info_v4 ri4;
-            memset(&ri4, 0, sizeof(ri4));
-            if (proc_pid_rusage((int)pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri4) == 0) {
-                out[0] = ri4.ri_lifetime_max_phys_footprint;
-                out[1] = ri4.ri_instructions;
-                out[2] = ri4.ri_cycles;
             }
         }
     }
@@ -1326,762 +1378,4 @@ LEAN_EXPORT lean_obj_res lean_mel_pid_rusage(uint32_t pid) {
         lean_array_set_core(arr, (size_t)i, lean_uint64_to_nat(out[i]));
     }
     return lean_io_result_mk_ok(arr);
-}
-
-/* ============================================================================
-   Parent-timeout-enforced session-isolated worker process handle for {py_suite}
-   ============================================================================ */
-
-#define WORKER_MAX_STDERR (64u * 1024u)
-
-typedef struct {
-    pid_t pid;
-    int in_fd;
-    int out_fd;
-    int err_fd;
-    int reaped;
-    int exit_code;
-    buf_t out_buf;
-    char *err_ring;
-    size_t err_pos;
-    size_t err_len;
-    int err_wrapped;
-} mel_worker_t;
-
-static lean_external_class *g_worker_class = NULL;
-static pthread_once_t g_worker_class_once = PTHREAD_ONCE_INIT;
-
-#define WORKER_MAX_DRAIN_PER_CALL (64 * 1024)
-
-/* Retain the most recent WORKER_MAX_STDERR bytes of stderr in a circular ring buffer so a
-   Python crash traceback at the tail is never lost behind >64 KiB of earlier warnings. */
-static void worker_err_append(mel_worker_t *w, const char *src, size_t n) {
-    if (n == 0) return;
-    if (!w->err_ring) {
-        w->err_ring = (char *)malloc(WORKER_MAX_STDERR);
-        if (!w->err_ring) return;
-    }
-    if (n >= WORKER_MAX_STDERR) {
-        memcpy(w->err_ring, src + (n - WORKER_MAX_STDERR), WORKER_MAX_STDERR);
-        w->err_pos = 0;
-        w->err_len = WORKER_MAX_STDERR;
-        w->err_wrapped = 1;
-        return;
-    }
-    size_t first = WORKER_MAX_STDERR - w->err_pos;
-    if (first > n) first = n;
-    memcpy(w->err_ring + w->err_pos, src, first);
-    if (n > first) {
-        memcpy(w->err_ring, src + first, n - first);
-    }
-    w->err_pos = (w->err_pos + n) % WORKER_MAX_STDERR;
-    if (w->err_len + n >= WORKER_MAX_STDERR) {
-        w->err_len = WORKER_MAX_STDERR;
-        w->err_wrapped = 1;
-    } else {
-        w->err_len += n;
-    }
-}
-
-static lean_object *worker_err_to_byte_array(const mel_worker_t *w) {
-    if (!w || !w->err_ring || w->err_len == 0) return mk_byte_array(NULL, 0);
-    lean_object *ba = lean_alloc_sarray(1, w->err_len, w->err_len);
-    uint8_t *dst = lean_sarray_cptr(ba);
-    if (!w->err_wrapped) {
-        memcpy(dst, w->err_ring, w->err_len);
-    } else {
-        size_t tail = WORKER_MAX_STDERR - w->err_pos;
-        memcpy(dst, w->err_ring + w->err_pos, tail);
-        if (w->err_pos > 0) memcpy(dst + tail, w->err_ring, w->err_pos);
-    }
-    return ba;
-}
-
-static void worker_drain_err_cap(mel_worker_t *w, size_t max_bytes) {
-    if (w->err_fd < 0) return;
-    char tmp[4096];
-    size_t drained = 0;
-    while (drained < max_bytes) {
-        size_t want = max_bytes - drained;
-        if (want > sizeof(tmp)) want = sizeof(tmp);
-        ssize_t r = read(w->err_fd, tmp, want);
-        if (r > 0) {
-            drained += (size_t)r;
-            worker_err_append(w, tmp, (size_t)r);
-        } else if (r == 0) {
-            close(w->err_fd);
-            w->err_fd = -1;
-            return;
-        } else if (errno == EINTR) {
-            continue;
-        } else {
-            if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                close(w->err_fd);
-                w->err_fd = -1;
-            }
-            return;
-        }
-    }
-}
-
-static void worker_drain_err(mel_worker_t *w) {
-    worker_drain_err_cap(w, WORKER_MAX_DRAIN_PER_CALL);
-}
-
-static void worker_reap(mel_worker_t *w, uint64_t grace_ms) {
-    if (w->in_fd >= 0) { close(w->in_fd); w->in_fd = -1; }
-    /* Close stdout read end before the grace loop so a worker writing to a full stdout pipe
-       receives EPIPE/SIGPIPE promptly instead of stalling for the full grace_ms. */
-    if (w->out_fd >= 0) { close(w->out_fd); w->out_fd = -1; }
-    if (!w->reaped && w->pid > 0) {
-        int exited = 0;
-        if (grace_ms > 0) {
-            uint64_t start = mono_ns();
-            for (;;) {
-                worker_drain_err(w);
-                siginfo_t si;
-                memset(&si, 0, sizeof(si));
-                int wr = waitid(P_PID, (id_t)w->pid, &si, WEXITED | WNOWAIT | WNOHANG);
-                if ((wr == 0 && si.si_pid == w->pid) || (wr < 0 && errno != EINTR)) {
-                    exited = 1;
-                    break;
-                }
-                uint64_t now = mono_ns();
-                uint64_t elapsed_ms = (now >= start) ? ((now - start) / 1000000ull) : 0;
-                if (elapsed_ms >= grace_ms) break;
-                uint64_t rem = grace_ms - elapsed_ms;
-                int pms = rem < 10 ? (int)rem : 10;
-                if (w->err_fd >= 0) {
-                    struct pollfd pfd;
-                    pfd.fd = w->err_fd;
-                    pfd.events = POLLIN;
-                    pfd.revents = 0;
-                    (void)poll(&pfd, 1, pms);
-                } else {
-                    struct timespec sl;
-                    sl.tv_sec = 0;
-                    sl.tv_nsec = (long)pms * 1000000L;
-                    nanosleep(&sl, NULL);
-                }
-            }
-        }
-        /* Always sweep the child's entire session/process group BEFORE waitpid() reaps `w->pid`
-           so orphaned grandchildren cannot leak or hold stderr open, and pgid cannot be recycled. */
-        (void)kill(-w->pid, SIGKILL);
-        if (!exited) (void)kill(w->pid, SIGKILL);
-        int st = 0;
-        pid_t wp;
-        do { wp = waitpid(w->pid, &st, 0); } while (wp < 0 && errno == EINTR);
-        if (wp < 0) w->exit_code = -1;
-        else w->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? -WTERMSIG(st) : -1);
-        w->reaped = 1;
-    }
-    worker_drain_err_cap(w, WORKER_MAX_STDERR * 2u);
-    if (w->out_fd >= 0) { close(w->out_fd); w->out_fd = -1; }
-    if (w->err_fd >= 0) { close(w->err_fd); w->err_fd = -1; }
-}
-
-static void worker_finalize(void *ptr) {
-    mel_worker_t *w = (mel_worker_t *)ptr;
-    if (!w) return;
-    worker_reap(w, 0);
-    free(w->out_buf.data);
-    free(w->err_ring);
-    free(w);
-}
-
-static void worker_foreach(void *ptr, b_lean_obj_arg fn) {
-    (void)ptr;
-    (void)fn;
-}
-
-static void init_worker_class(void) {
-    g_worker_class = lean_register_external_class(worker_finalize, worker_foreach);
-}
-
-static lean_obj_res worker_io_err(const char *msg) {
-    return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(msg)));
-}
-
-LEAN_EXPORT lean_obj_res lean_mel_worker_spawn(
-    b_lean_obj_arg argv_arr,
-    b_lean_obj_arg cwd_str,
-    b_lean_obj_arg env_arr
-) {
-    ensure_parent_runtime();
-    (void)pthread_once(&g_worker_class_once, init_worker_class);
-
-    size_t argc = lean_array_size(argv_arr);
-    if (argc == 0) return worker_io_err("worker argv must be non-empty");
-    char **argv = (char **)calloc(argc + 1, sizeof(char *));
-    if (!argv) return worker_io_err("out of memory allocating worker argv");
-    for (size_t i = 0; i < argc; i++) {
-        argv[i] = (char *)lean_string_cstr(lean_array_get_core(argv_arr, i));
-    }
-    int env_err = 0;
-    char **child_envp = build_child_envp(env_arr, "MEL_TIMING_FD", &env_err);
-    if (env_err != 0) {
-        free(argv);
-        return worker_io_err("failed to build worker environment");
-    }
-    const char *cwd = lean_string_cstr(cwd_str);
-    if (cwd[0] == '\0') cwd = NULL;
-
-    int in_p[2] = {-1,-1}, out_p[2] = {-1,-1}, err_p[2] = {-1,-1}, exec_p[2] = {-1,-1};
-    if (make_pipe_cloexec(in_p) || make_pipe_cloexec(out_p) || make_pipe_cloexec(err_p)) {
-        int e = errno;
-        free(argv); free(child_envp);
-        for (int i = 0; i < 2; i++) {
-            if (in_p[i] >= 0) close(in_p[i]);
-            if (out_p[i] >= 0) close(out_p[i]);
-            if (err_p[i] >= 0) close(err_p[i]);
-        }
-        char msg[160];
-        snprintf(msg, sizeof(msg), "worker pipe failed: %s", strerror(e));
-        return worker_io_err(msg);
-    }
-
-    pid_t pid = -1;
-#if defined(__APPLE__)
-    (void)exec_p;
-    int sp_rc = darwin_spawn_child(argv, argc, cwd, child_envp, &in_p[0], &out_p[1], &err_p[1], NULL, &pid);
-    free(argv);
-    free(child_envp);
-    close(in_p[0]);
-    close(out_p[1]);
-    close(err_p[1]);
-    if (sp_rc != 0) {
-        close(in_p[1]); close(out_p[0]); close(err_p[0]);
-        char msg[200];
-        snprintf(msg, sizeof(msg), "worker exec failed (errno=%d): %s", sp_rc, strerror(sp_rc));
-        return worker_io_err(msg);
-    }
-#else
-    if (make_pipe_cloexec(exec_p)) {
-        int e = errno;
-        free(argv); free(child_envp);
-        for (int i = 0; i < 2; i++) {
-            if (in_p[i] >= 0) close(in_p[i]);
-            if (out_p[i] >= 0) close(out_p[i]);
-            if (err_p[i] >= 0) close(err_p[i]);
-            if (exec_p[i] >= 0) close(exec_p[i]);
-        }
-        char msg[160];
-        snprintf(msg, sizeof(msg), "worker pipe failed: %s", strerror(e));
-        return worker_io_err(msg);
-    }
-
-    pid = fork();
-    if (pid < 0) {
-        int e = errno;
-        free(argv); free(child_envp);
-        for (int i = 0; i < 2; i++) {
-            close(in_p[i]); close(out_p[i]); close(err_p[i]); close(exec_p[i]);
-        }
-        char msg[160];
-        snprintf(msg, sizeof(msg), "worker fork failed: %s", strerror(e));
-        return worker_io_err(msg);
-    }
-
-    if (pid == 0) {
-        (void)signal(SIGPIPE, SIG_DFL);
-        (void)setsid();
-        if (cwd && chdir(cwd) != 0) write_errno_and_exit(exec_p[1], errno);
-        if (child_envp) MEL_ENVIRON = child_envp;
-        if (ensure_fd_ge(&in_p[0], 3) || ensure_fd_ge(&out_p[1], 3) ||
-            ensure_fd_ge(&err_p[1], 3) || ensure_fd_ge(&exec_p[1], 3))
-            write_errno_and_exit(exec_p[1], errno);
-        int d;
-        do { d = dup2(in_p[0], STDIN_FILENO); } while (d < 0 && errno == EINTR);
-        if (d < 0) write_errno_and_exit(exec_p[1], errno);
-        do { d = dup2(out_p[1], STDOUT_FILENO); } while (d < 0 && errno == EINTR);
-        if (d < 0) write_errno_and_exit(exec_p[1], errno);
-        do { d = dup2(err_p[1], STDERR_FILENO); } while (d < 0 && errno == EINTR);
-        if (d < 0) write_errno_and_exit(exec_p[1], errno);
-        execvp(argv[0], argv);
-        write_errno_and_exit(exec_p[1], errno);
-    }
-
-    free(argv);
-    free(child_envp);
-    close(in_p[0]);
-    close(out_p[1]);
-    close(err_p[1]);
-    close(exec_p[1]);
-
-    int child_err = 0;
-    size_t err_got = 0;
-    while (err_got < sizeof(child_err)) {
-        ssize_t er = read(exec_p[0], ((char *)&child_err) + err_got, sizeof(child_err) - err_got);
-        if (er > 0) err_got += (size_t)er;
-        else if (er == 0) break;
-        else if (errno != EINTR) break;
-    }
-    close(exec_p[0]);
-
-    if (err_got == sizeof(child_err)) {
-        close(in_p[1]); close(out_p[0]); close(err_p[0]);
-        int st = 0;
-        pid_t wp;
-        do { wp = waitpid(pid, &st, 0); } while (wp < 0 && errno == EINTR);
-        (void)wp;
-        char msg[200];
-        snprintf(msg, sizeof(msg), "worker exec failed (errno=%d): %s", child_err, strerror(child_err));
-        return worker_io_err(msg);
-    }
-#endif
-
-    (void)fcntl(in_p[1], F_SETFL, fcntl(in_p[1], F_GETFL, 0) | O_NONBLOCK);
-    (void)fcntl(out_p[0], F_SETFL, fcntl(out_p[0], F_GETFL, 0) | O_NONBLOCK);
-    (void)fcntl(err_p[0], F_SETFL, fcntl(err_p[0], F_GETFL, 0) | O_NONBLOCK);
-
-    mel_worker_t *w = (mel_worker_t *)calloc(1, sizeof(mel_worker_t));
-    if (!w) {
-        close(in_p[1]); close(out_p[0]); close(err_p[0]);
-        (void)kill(-pid, SIGKILL);
-        (void)kill(pid, SIGKILL);
-        int st = 0;
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-        return worker_io_err("out of memory allocating worker handle");
-    }
-    w->pid = pid;
-    w->in_fd = in_p[1];
-    w->out_fd = out_p[0];
-    w->err_fd = err_p[0];
-    w->reaped = 0;
-    w->exit_code = -1;
-    return lean_io_result_mk_ok(lean_alloc_external(g_worker_class, w));
-}
-
-LEAN_EXPORT lean_obj_res lean_mel_worker_pid(b_lean_obj_arg handle) {
-    mel_worker_t *w = (mel_worker_t *)lean_get_external_data(handle);
-    uint32_t p = (!w || w->reaped || w->pid <= 0) ? 0u : (uint32_t)w->pid;
-    return lean_io_result_mk_ok(lean_box_uint32(p));
-}
-
-LEAN_EXPORT lean_obj_res lean_mel_worker_write_line(
-    b_lean_obj_arg handle,
-    b_lean_obj_arg line_str,
-    uint64_t timeout_ms
-) {
-    mel_worker_t *w = (mel_worker_t *)lean_get_external_data(handle);
-    if (!w || w->reaped || w->in_fd < 0) return lean_io_result_mk_ok(lean_box(0));
-
-    const char *src = lean_string_cstr(line_str);
-    size_t slen = lean_string_size(line_str);
-    if (slen > 0 && src[slen - 1] == '\0') slen--;
-    size_t total = slen + 1; /* include trailing '\n' */
-    size_t sent = 0;
-    uint64_t start = mono_ns();
-    const char nl = '\n';
-
-    while (sent < total) {
-        const char *chunk = (sent < slen) ? (src + sent) : &nl;
-        size_t clen = (sent < slen) ? (slen - sent) : 1;
-        ssize_t wr = write(w->in_fd, chunk, clen);
-        if (wr > 0) {
-            sent += (size_t)wr;
-            continue;
-        }
-        if (wr < 0 && errno == EINTR) continue;
-        if (wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            worker_drain_err(w);
-            int pms = 50;
-            if (timeout_ms > 0) {
-                uint64_t now = mono_ns();
-                uint64_t el = (now >= start) ? ((now - start) / 1000000ull) : 0;
-                if (el >= timeout_ms) return lean_io_result_mk_ok(lean_box(0));
-                uint64_t rem = timeout_ms - el;
-                if (rem < (uint64_t)pms) pms = (int)rem;
-            }
-            struct pollfd pfds[2];
-            int nfds = 0;
-            pfds[nfds].fd = w->in_fd; pfds[nfds].events = POLLOUT; pfds[nfds].revents = 0; nfds++;
-            if (w->err_fd >= 0) {
-                pfds[nfds].fd = w->err_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
-            }
-            (void)poll(pfds, (nfds_t)nfds, pms);
-            worker_drain_err(w);
-            continue;
-        }
-        return lean_io_result_mk_ok(lean_box(0));
-    }
-    return lean_io_result_mk_ok(lean_box(1));
-}
-
-static lean_obj_res mk_read_line_res(uint32_t status, const char *data, size_t len) {
-    lean_object *pair = lean_alloc_ctor(0, 2, 0);
-    lean_ctor_set(pair, 0, lean_box_uint32(status));
-    lean_ctor_set(pair, 1, mk_byte_array(data, len));
-    return lean_io_result_mk_ok(pair);
-}
-
-/* Line-framed stdout buffer allows 4 KiB read headroom above MAX_CAPTURE_BYTES so a valid
-   line <= MAX_CAPTURE_BYTES never loses bytes belonging to the subsequent line in the same read(). */
-#define WORKER_OUT_HARD_CAP (MAX_CAPTURE_BYTES + 4096)
-
-static void worker_out_append(buf_t *b, const char *src, size_t n) {
-    if (n == 0 || b->truncated) return;
-    if (b->len >= WORKER_OUT_HARD_CAP) { b->truncated = 1; return; }
-    size_t avail = WORKER_OUT_HARD_CAP - b->len;
-    if (n > avail) { n = avail; b->truncated = 1; }
-    size_t need = b->len + n + 1;
-    if (need > b->cap) {
-        size_t ncap = b->cap ? b->cap * 2 : 4096;
-        while (ncap < need) ncap *= 2;
-        if (ncap > WORKER_OUT_HARD_CAP + 1) ncap = WORKER_OUT_HARD_CAP + 1;
-        char *p = (char *)realloc(b->data, ncap);
-        if (!p) { b->truncated = 1; return; }
-        b->data = p;
-        b->cap = ncap;
-    }
-    memcpy(b->data + b->len, src, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
-
-/* Status codes: 0 = line read, 1 = EOF, 2 = timeout, 3 = line exceeded MAX_CAPTURE_BYTES. */
-LEAN_EXPORT lean_obj_res lean_mel_worker_read_line(
-    b_lean_obj_arg handle,
-    uint64_t timeout_ms
-) {
-    mel_worker_t *w = (mel_worker_t *)lean_get_external_data(handle);
-    if (!w) return mk_read_line_res(1u, NULL, 0);
-    uint64_t start = mono_ns();
-
-    for (;;) {
-        if (w->out_buf.len > 0) {
-            char *nl = (char *)memchr(w->out_buf.data, '\n', w->out_buf.len);
-            if (nl) {
-                size_t line_len = (size_t)(nl - w->out_buf.data);
-                size_t rest = w->out_buf.len - (line_len + 1);
-                if (line_len > MAX_CAPTURE_BYTES) {
-                    if (rest > 0) memmove(w->out_buf.data, nl + 1, rest);
-                    w->out_buf.len = rest;
-                    w->out_buf.truncated = 0;
-                    if (w->out_buf.data) w->out_buf.data[rest] = '\0';
-                    return mk_read_line_res(3u, NULL, 0);
-                }
-                size_t trim_len = line_len;
-                while (trim_len > 0 && w->out_buf.data[trim_len - 1] == '\r') trim_len--;
-                lean_obj_res res = mk_read_line_res(0u, w->out_buf.data, trim_len);
-                if (rest > 0) memmove(w->out_buf.data, nl + 1, rest);
-                w->out_buf.len = rest;
-                if (w->out_buf.data) w->out_buf.data[rest] = '\0';
-                return res;
-            }
-            if (w->out_buf.len > MAX_CAPTURE_BYTES || w->out_buf.truncated) {
-                w->out_buf.len = 0;
-                w->out_buf.truncated = 0;
-                return mk_read_line_res(3u, NULL, 0);
-            }
-        } else if (w->out_buf.truncated) {
-            w->out_buf.truncated = 0;
-            return mk_read_line_res(3u, NULL, 0);
-        }
-        if (w->out_fd < 0) {
-            if (w->out_buf.len > 0) {
-                if (w->out_buf.len > MAX_CAPTURE_BYTES) {
-                    w->out_buf.len = 0;
-                    w->out_buf.truncated = 0;
-                    return mk_read_line_res(3u, NULL, 0);
-                }
-                size_t trim_len = w->out_buf.len;
-                while (trim_len > 0 && w->out_buf.data[trim_len - 1] == '\r') trim_len--;
-                lean_obj_res res = mk_read_line_res(0u, w->out_buf.data, trim_len);
-                w->out_buf.len = 0;
-                return res;
-            }
-            return mk_read_line_res(1u, NULL, 0);
-        }
-        int pms = 100;
-        if (timeout_ms > 0) {
-            uint64_t now = mono_ns();
-            uint64_t el = (now >= start) ? ((now - start) / 1000000ull) : 0;
-            if (el >= timeout_ms) {
-                worker_drain_err(w);
-                return mk_read_line_res(2u, NULL, 0);
-            }
-            uint64_t rem = timeout_ms - el;
-            if (rem < (uint64_t)pms) pms = (int)rem;
-        }
-        struct pollfd pfds[2];
-        int nfds = 0;
-        pfds[nfds].fd = w->out_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
-        if (w->err_fd >= 0) {
-            pfds[nfds].fd = w->err_fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
-        }
-        (void)poll(pfds, (nfds_t)nfds, pms);
-        worker_drain_err(w);
-        char tmp[4096];
-        size_t out_drained = 0;
-        while (out_drained < MAX_IO_DRAIN_PER_CALL) {
-            size_t want = MAX_IO_DRAIN_PER_CALL - out_drained;
-            if (want > sizeof(tmp)) want = sizeof(tmp);
-            ssize_t r = read(w->out_fd, tmp, want);
-            if (r > 0) {
-                out_drained += (size_t)r;
-                worker_out_append(&w->out_buf, tmp, (size_t)r);
-                if (memchr(tmp, '\n', (size_t)r) || w->out_buf.len > MAX_CAPTURE_BYTES || w->out_buf.truncated) break;
-            } else if (r == 0) {
-                close(w->out_fd);
-                w->out_fd = -1;
-                break;
-            } else if (errno == EINTR) {
-                continue;
-            } else {
-                if (errno != EAGAIN && errno != EWOULDBLOCK) {
-                    close(w->out_fd);
-                    w->out_fd = -1;
-                }
-                break;
-            }
-        }
-    }
-}
-
-LEAN_EXPORT lean_obj_res lean_mel_worker_close(
-    b_lean_obj_arg handle,
-    uint64_t grace_ms
-) {
-    mel_worker_t *w = (mel_worker_t *)lean_get_external_data(handle);
-    if (!w) {
-        lean_object *pair = lean_alloc_ctor(0, 2, 0);
-        lean_ctor_set(pair, 0, lean_int64_to_int(-1));
-        lean_ctor_set(pair, 1, mk_byte_array(NULL, 0));
-        return lean_io_result_mk_ok(pair);
-    }
-    worker_reap(w, grace_ms);
-    lean_object *pair = lean_alloc_ctor(0, 2, 0);
-    lean_ctor_set(pair, 0, lean_int64_to_int(w->exit_code));
-    lean_ctor_set(pair, 1, worker_err_to_byte_array(w));
-    return lean_io_result_mk_ok(pair);
-}
-
-/* ============================================================================
-   Atomic locked file publication & advisory flock handles for Store / uv venvs
-   ============================================================================ */
-
-static lean_obj_res mk_atomic_write_res(uint32_t code, const char *msg) {
-    lean_object *pair = lean_alloc_ctor(0, 2, 0);
-    lean_ctor_set(pair, 0, lean_box_uint32(code));
-    lean_ctor_set(pair, 1, lean_mk_string(msg ? msg : ""));
-    return lean_io_result_mk_ok(pair);
-}
-
-/* Atomically write `content` to `dir_path/file_name` under an exclusive `flock(dirfd, LOCK_EX)`:
-   - Never follows a symlinked `dir_path` or `file_name` and refuses non-regular targets.
-   - When `overwrite == 0`, uses atomic kernel-enforced `linkat` + `unlinkat` (returning code 1
-     on `EEXIST` so concurrent `--save` runs without `--overwrite` can never clobber each other).
-   - Return codes: 0 = ok, 1 = already exists, 2 = non-regular target, 3 = I/O error. */
-LEAN_EXPORT lean_obj_res lean_mel_write_file_atomic(
-    b_lean_obj_arg dir_str,
-    b_lean_obj_arg name_str,
-    b_lean_obj_arg content_ba,
-    uint8_t overwrite
-) {
-    const char *dir_path = NULL;
-    const char *file_name = NULL;
-    size_t dir_len = 0, name_len = 0;
-    if (!lean_cstr_no_nul(dir_str, &dir_path, &dir_len) ||
-        !lean_cstr_no_nul(name_str, &file_name, &name_len) ||
-        dir_len == 0 || name_len == 0 ||
-        (dir_len > 1 && dir_path[dir_len - 1] == '/') ||
-        strchr(file_name, '/') != NULL ||
-        strcmp(file_name, ".") == 0 || strcmp(file_name, "..") == 0) {
-        return mk_atomic_write_res(3u, "invalid directory or filename");
-    }
-
-    int dirfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dirfd < 0) {
-        return mk_atomic_write_res(3u, strerror(errno));
-    }
-    int fl;
-    do { fl = flock(dirfd, LOCK_EX); } while (fl < 0 && errno == EINTR);
-    if (fl < 0) {
-        int e = errno;
-        close(dirfd);
-        return mk_atomic_write_res(3u, strerror(e));
-    }
-
-    uint32_t code = 0u;
-    char errbuf[160] = {0};
-    struct stat st;
-    if (fstatat(dirfd, file_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!S_ISREG(st.st_mode)) {
-            code = 2u;
-            snprintf(errbuf, sizeof(errbuf), "non-regular target");
-            goto unlock;
-        }
-        if (!overwrite) {
-            code = 1u;
-            snprintf(errbuf, sizeof(errbuf), "already exists");
-            goto unlock;
-        }
-    } else if (errno != ENOENT) {
-        code = 3u;
-        snprintf(errbuf, sizeof(errbuf), "%s", strerror(errno));
-        goto unlock;
-    }
-
-    char tmp_name[256];
-    int tfd = -1;
-    unsigned long long pid_u = (unsigned long long)getpid();
-    for (unsigned attempt = 0; attempt < 32; attempt++) {
-        unsigned long long ns_u = (unsigned long long)mono_ns();
-        int n = snprintf(tmp_name, sizeof(tmp_name), ".%s.%llu.%llu.%u.tmp",
-                         file_name, pid_u, ns_u, attempt);
-        if (n < 0 || (size_t)n >= sizeof(tmp_name)) {
-            (void)snprintf(tmp_name, sizeof(tmp_name), ".mel.%llu.%llu.%u.tmp",
-                           pid_u, ns_u, attempt);
-        }
-        tfd = openat(dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-        if (tfd >= 0) break;
-        if (errno != EEXIST) {
-            code = 3u;
-            snprintf(errbuf, sizeof(errbuf), "%s", strerror(errno));
-            goto unlock;
-        }
-    }
-    if (tfd < 0) {
-        code = 3u;
-        snprintf(errbuf, sizeof(errbuf), "failed to allocate unique temp file");
-        goto unlock;
-    }
-
-    const uint8_t *data = lean_sarray_cptr(content_ba);
-    size_t total = lean_sarray_size(content_ba);
-    size_t written = 0;
-    while (written < total) {
-        ssize_t wr = write(tfd, data + written, total - written);
-        if (wr > 0) written += (size_t)wr;
-        else if (wr < 0 && errno == EINTR) continue;
-        else {
-            int e = errno;
-            close(tfd);
-            (void)unlinkat(dirfd, tmp_name, 0);
-            code = 3u;
-            snprintf(errbuf, sizeof(errbuf), "%s", strerror(e));
-            goto unlock;
-        }
-    }
-    if (close(tfd) != 0) {
-        int e = errno;
-        (void)unlinkat(dirfd, tmp_name, 0);
-        code = 3u;
-        snprintf(errbuf, sizeof(errbuf), "%s", strerror(e));
-        goto unlock;
-    }
-
-    if (!overwrite) {
-        if (linkat(dirfd, tmp_name, dirfd, file_name, 0) == 0) {
-            (void)unlinkat(dirfd, tmp_name, 0);
-        } else {
-            int le = errno;
-            if (le == EEXIST) {
-                (void)unlinkat(dirfd, tmp_name, 0);
-                code = 1u;
-                snprintf(errbuf, sizeof(errbuf), "already exists");
-            } else if (le == EPERM || le == ENOTSUP || le == EOPNOTSUPP || le == EXDEV) {
-                /* Filesystem disallows hard links: fall back under dirfd flock(LOCK_EX). */
-                if (fstatat(dirfd, file_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                    (void)unlinkat(dirfd, tmp_name, 0);
-                    code = S_ISREG(st.st_mode) ? 1u : 2u;
-                    snprintf(errbuf, sizeof(errbuf), "%s", code == 1u ? "already exists" : "non-regular target");
-                } else if (errno == ENOENT && renameat(dirfd, tmp_name, dirfd, file_name) == 0) {
-                    code = 0u;
-                } else {
-                    int re = errno;
-                    (void)unlinkat(dirfd, tmp_name, 0);
-                    code = 3u;
-                    snprintf(errbuf, sizeof(errbuf), "%s", strerror(re));
-                }
-            } else {
-                (void)unlinkat(dirfd, tmp_name, 0);
-                code = 3u;
-                snprintf(errbuf, sizeof(errbuf), "%s", strerror(le));
-            }
-        }
-    } else {
-        if (renameat(dirfd, tmp_name, dirfd, file_name) != 0) {
-            int re = errno;
-            (void)unlinkat(dirfd, tmp_name, 0);
-            code = 3u;
-            snprintf(errbuf, sizeof(errbuf), "%s", strerror(re));
-        }
-    }
-
-unlock:
-    (void)flock(dirfd, LOCK_UN);
-    close(dirfd);
-    return mk_atomic_write_res(code, errbuf);
-}
-
-typedef struct {
-    int fd;
-} mel_flock_t;
-
-static lean_external_class *g_flock_class = NULL;
-static pthread_once_t g_flock_class_once = PTHREAD_ONCE_INIT;
-
-static void flock_finalize(void *ptr) {
-    mel_flock_t *lk = (mel_flock_t *)ptr;
-    if (!lk) return;
-    if (lk->fd >= 0) {
-        (void)flock(lk->fd, LOCK_UN);
-        close(lk->fd);
-        lk->fd = -1;
-    }
-    free(lk);
-}
-
-static void flock_foreach(void *ptr, b_lean_obj_arg fn) {
-    (void)ptr;
-    (void)fn;
-}
-
-static void init_flock_class(void) {
-    g_flock_class = lean_register_external_class(flock_finalize, flock_foreach);
-}
-
-LEAN_EXPORT lean_obj_res lean_mel_flock_open(b_lean_obj_arg path_str) {
-    (void)pthread_once(&g_flock_class_once, init_flock_class);
-    const char *p = NULL;
-    size_t len = 0;
-    if (!lean_cstr_no_nul(path_str, &p, &len) || len == 0) {
-        return worker_io_err("invalid lock file path");
-    }
-    int fd = open(p, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        char msg[200];
-        snprintf(msg, sizeof(msg), "failed to open lock '%s': %s", p, strerror(errno));
-        return worker_io_err(msg);
-    }
-    int fl;
-    do { fl = flock(fd, LOCK_EX); } while (fl < 0 && errno == EINTR);
-    if (fl < 0) {
-        int e = errno;
-        close(fd);
-        char msg[200];
-        snprintf(msg, sizeof(msg), "failed to lock '%s': %s", p, strerror(e));
-        return worker_io_err(msg);
-    }
-    mel_flock_t *lk = (mel_flock_t *)calloc(1, sizeof(mel_flock_t));
-    if (!lk) {
-        (void)flock(fd, LOCK_UN);
-        close(fd);
-        return worker_io_err("out of memory allocating lock handle");
-    }
-    lk->fd = fd;
-    return lean_io_result_mk_ok(lean_alloc_external(g_flock_class, lk));
-}
-
-LEAN_EXPORT lean_obj_res lean_mel_flock_close(b_lean_obj_arg handle) {
-    mel_flock_t *lk = (mel_flock_t *)lean_get_external_data(handle);
-    if (lk && lk->fd >= 0) {
-        (void)flock(lk->fd, LOCK_UN);
-        close(lk->fd);
-        lk->fd = -1;
-    }
-    return lean_io_result_mk_ok(lean_box(0));
 }

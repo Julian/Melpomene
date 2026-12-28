@@ -508,7 +508,7 @@ private def argvUsesSuite (argv : Array String) : Bool :=
 private def withCaffeinate (k : IO α) : IO α := do
   if !System.Platform.isOSX then
     return ← k
-  let pid ← getPid
+  let pid ← IO.Process.getPID
   let caff? ← try
     let child ← IO.Process.spawn {
       cmd := "/usr/bin/caffeinate"
@@ -544,7 +544,7 @@ private structure ProgressReporter where
 
 private def ProgressReporter.create (jsonMode : Bool) (label : String) : IO ProgressReporter := do
   let enabled := !jsonMode
-  let isTty ← if enabled then stderrIsTty else pure false
+  let isTty ← if enabled then (← IO.getStderr).isTty else pure false
   let now ← IO.monoNanosNow
   let startRef ← IO.mkRef now
   let blkStartRef ← IO.mkRef now
