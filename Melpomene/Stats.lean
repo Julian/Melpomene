@@ -122,8 +122,18 @@ def kimDeMetsSchedule (alpha : Rat) (batchK : PosNat) (looks : List Nat) (uMax :
 def linearPairedDiffs (base cand : List Nat) (ratio : Rat) : List Rat :=
   (base.zip cand).map fun (b, c) => (c : Rat) - ratio * (b : Rat)
 
+/-- Convert an arbitrary-precision `Rat` to `Float` without intermediate `DBL_MAX` overflow on
+    large numerators/denominators (shifts into ~57-bit mantissas and rescales via `scaleB`). -/
 def ratToFloat (r : Rat) : Float :=
-  Float.ofInt r.num / Float.ofNat r.den
+  if r.num == 0 then 0.0
+  else
+    let a := r.num.natAbs
+    let d := r.den
+    let sa := if a.log2 > 56 then a.log2 - 56 else 0
+    let sd := if d.log2 > 56 then d.log2 - 56 else 0
+    let q := Float.ofNat (a >>> sa) / Float.ofNat (d >>> sd)
+    let mag := if sa == sd then q else Float.scaleB q ((sa : Int) - (sd : Int))
+    if r.num < 0 then -mag else mag
 
 private partial def logGamma (x : Float) : Float := Id.run do
   let pi := 3.14159265358979323846
@@ -292,21 +302,23 @@ def speedupCi95Bps (base cand : List Nat) : Option (Int × Int) :=
       | some df =>
         let seSq := seEffSqRat resid
         if seSq <= 0 then
-          let frac := ratToFloat (spdRat - (spdFloor : Rat))
-          let hi : Int := if frac > 0.0 then spdFloor + 1 else spdFloor
+          let hi : Int := if spdRat > (spdFloor : Rat) then spdFloor + 1 else spdFloor
           some (spdFloor, hi)
         else
-          let meanB := Float.ofNat sb / Float.ofNat n
-          let seRatio := Float.sqrt (ratToFloat seSq) / meanB
-          let tc := tCritFloat 0.025 df
-          let half := tc * seRatio * 10000.0
-          if half.isNaN || half.isInf || half < 0.0 || half > 1.0e12 then none
+          let meanB := ratToFloat (mkRat sb n)
+          let seVal := Float.sqrt (ratToFloat seSq)
+          if meanB <= 0.0 || meanB.isNaN || meanB.isInf || seVal.isNaN || seVal.isInf then none
           else
+            let seRatio := seVal / meanB
+            let tc := tCritFloat 0.025 df
+            let half := tc * seRatio * 10000.0
             let frac := ratToFloat (spdRat - (spdFloor : Rat))
-            let lo : Int :=
-              spdFloor - (if half <= frac then 0 else ((Float.ceil (half - frac)).toUInt64.toNat : Int))
-            let hi : Int := spdFloor + ((Float.ceil (frac + half)).toUInt64.toNat : Int)
-            some (lo, hi)
+            if half.isNaN || half.isInf || half < 0.0 || half > 1.0e12 || frac.isNaN || frac.isInf then none
+            else
+              let lo : Int :=
+                spdFloor - (if half <= frac then 0 else ((Float.ceil (half - frac)).toUInt64.toNat : Int))
+              let hi : Int := spdFloor + ((Float.ceil (frac + half)).toUInt64.toNat : Int)
+              some (lo, hi)
 
 structure LookEval where
   blocksUsed   : Nat
@@ -427,5 +439,268 @@ def effectiveBlockParams (uMax minWin : Nat) (isJit : Bool) : Nat × Nat :=
   let minWin' := if isJit then max 32 minWin else minWin
   let uMax' := max 4 (max uMax minWin')
   (uMax', minWin')
+
+/-! ### Exact-`Rat` Holm–Bonferroni Step-Down & Multi-Case Suite Statistics -/
+
+/-- One Holm–Bonferroni step-down pass over `n` hypotheses: unrejected hypotheses are tested at
+    `alpha / (n - countTrue rej)`. -/
+def holmStepOnce (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool) (rej : List Bool) : List Bool :=
+  let k := rej.count true
+  let rem := n - k
+  if rem == 0 then rej
+  else
+    let thr := alpha / (rem : Rat)
+    (List.range n).map fun i => rej.getD i false || rejectAt i thr
+
+/-- Exact iterative fixed-point Holm–Bonferroni step-down over `n` hypotheses.
+    For any monotone test family `rejectAt` (`a1 ≤ a2 → rejectAt i a1 → rejectAt i a2`),
+    this converges in at most `n` rounds to the exact sorted-p-value Holm–Bonferroni rejection
+    set while calling exact-`Rat` guarded tests directly (no Float p-value inversion). -/
+def holmStepDown (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool) : List Bool :=
+  let rec go (fuel : Nat) (rej : List Bool) : List Bool :=
+    match fuel with
+    | 0 => rej
+    | f + 1 =>
+      let next := holmStepOnce n alpha rejectAt rej
+      if next == rej then rej else go f next
+  go n (List.replicate n false)
+
+/-- Compute fixed positive integer case weights from baseline warmup timings so every active
+    case contributes approximately equally (`~wMax * 1024`) to the suite aggregate while keeping
+    all per-block sums as plain `Nat`s (exact linearity, zero Jensen bias, and `O(1)` `Rat`
+    denominators independent of suite size). -/
+def suiteCaseWeights (warmupBaseNs : Array Nat) : Array Nat := Id.run do
+  let wMax := warmupBaseNs.foldl (fun acc w => max acc w) 1
+  let scale := wMax * 1024
+  return warmupBaseNs.map fun w => max 1 (scale / max 1 w)
+
+/-- Linearly combine per-case timings `(baseCaseNs, candCaseNs)` into a single exact `Nat` pair
+    using fixed positive weights derived from warmup (`suiteCaseWeights`). -/
+def normalizeSuiteBlock (baseCaseNs candCaseNs weights : Array Nat) : Nat × Nat := Id.run do
+  let m := min baseCaseNs.size (min candCaseNs.size weights.size)
+  let mut bSum : Nat := 0
+  let mut cSum : Nat := 0
+  for i in [0:m] do
+    let w := weights[i]!
+    bSum := bSum + w * baseCaseNs[i]!
+    cSum := cSum + w * candCaseNs[i]!
+  return (bSum, cSum)
+
+def assignFinalWinAlpha (finalAlpha? : Option Rat) : List LookPlan → List LookPlan
+  | []      => []
+  | [p]     => [{ p with alphaWin? := finalAlpha? }]
+  | p :: ps => { p with alphaWin? := none } :: assignFinalWinAlpha finalAlpha? ps
+
+/-- Paired sequential look schedules `(aggPlans, casePlans)` for a multi-case suite (`m ≥ 2`):
+    splits `alpha` evenly into `alpha / 2` for the equal-weighted aggregate test and `alpha / 2`
+    for the per-case Holm–Bonferroni family. Because per-case wins are only used at the final
+    look (`finalizeSuiteDecision`), `casePlans` concentrates 100% of its per-case win budget
+    `(alpha / 2) / batchK` on the final look (when `uMax ≥ minWin`) instead of wasting α on
+    intermediate looks, while retaining sequential regression spending at every look. -/
+def buildSuiteLookPlan (uMax minWin : Nat) (alpha : Rat := mkRat 1 20)
+    (batchK : PosNat := PosNat.one) : List LookPlan × List LookPlan :=
+  let half := alpha / 2
+  let aggPlans := buildLookPlan uMax minWin half batchK
+  let finalCaseWin? := if uMax >= minWin then some (half / (batchK.val : Rat)) else none
+  let casePlans := assignFinalWinAlpha finalCaseWin? aggPlans
+  (aggPlans, casePlans)
+
+structure SuiteCaseEval where
+  speedupBps   : Int
+  rhoCorr      : Rat
+  dfEff        : Option Nat
+  driftBlocked : Bool
+  winCert      : Bool
+  regCert      : Bool
+  deriving Repr, Inhabited
+
+private structure CaseTailCache where
+  len          : Nat
+  mu           : Rat
+  g0           : Rat
+  mu3          : Rat
+  seSq         : Rat
+  dfEff        : Option Nat
+  driftBlocked : Bool
+  deriving Inhabited
+
+private def mkCaseTailCache (xs : List Rat) : CaseTailCache :=
+  { len := xs.length
+    mu := meanRat xs
+    g0 := sampleVarRat xs
+    mu3 := thirdCentralMomentRat xs
+    seSq := seEffSqRat xs
+    dfEff := dfEffOpt xs
+    driftBlocked := hasDifferentialDrift xs }
+
+private def rejectLowerCached (c : CaseTailCache) (alpha : Rat) : Bool :=
+  if alpha <= 0 || c.driftBlocked || c.len < 2 then false
+  else match c.dfEff with
+    | none => false
+    | some df =>
+      if c.seSq == 0 then c.mu < 0
+      else
+        let tCritSq := tCritSqRat alpha df
+        let eff :=
+          if c.len < 3 || c.g0 <= 0 || c.mu3 <= 0 || tCritSq < 0 || c.seSq < 0 then c.mu
+          else c.mu + c.mu3 / (6 * c.g0 * (c.len : Rat)) +
+               (c.mu3 * (tCritSq * c.seSq)) / (3 * c.g0 * c.g0)
+        c.mu < 0 && eff < 0 && (eff * eff >= tCritSq * c.seSq)
+
+/-- Evaluate all active cases in a multi-case suite at one sequential look using exact-`Rat`
+    Holm–Bonferroni step-down separately for regressions (`plan.alphaReg`) and wins (`plan.alphaWin?`).
+    Per-case summary statistics are computed once before Holm iteration. -/
+def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan)
+    (ropeBps regBps : Nat) : Array SuiteCaseEval := Id.run do
+  let m := min baseCases.size candCases.size
+  let regRatio := 1 + mkRat regBps 10000
+  let winRatio := 1 - mkRat ropeBps 10000
+  let mut regCaches : Array CaseTailCache := Array.mkEmpty m
+  let mut winCaches : Array CaseTailCache := Array.mkEmpty m
+  let mut spds : Array Int := Array.mkEmpty m
+  let mut rhos : Array Rat := Array.mkEmpty m
+  for i in [0:m] do
+    let b := baseCases[i]!; let c := candCases[i]!
+    let n := min b.length c.length
+    let bt := b.take n; let ct := c.take n
+    let sb : Nat := bt.foldl (· + ·) 0
+    let sc : Nat := ct.foldl (· + ·) 0
+    let ratio : Rat := if sb == 0 then 1 else mkRat sc sb
+    spds := spds.push ((1 - ratio) * 10000).floor
+    let zSpeed := linearPairedDiffs bt ct winRatio
+    let zRegNeg := (linearPairedDiffs bt ct regRatio).map (- ·)
+    rhos := rhos.push (marriottPopeRho zSpeed)
+    winCaches := winCaches.push (mkCaseTailCache zSpeed)
+    regCaches := regCaches.push (mkCaseTailCache zRegNeg)
+  let regRej := holmStepDown m plan.alphaReg fun i a => rejectLowerCached regCaches[i]! a
+  let winRej := match plan.alphaWin? with
+    | some aWin => holmStepDown m aWin fun i a => rejectLowerCached winCaches[i]! a
+    | none      => List.replicate m false
+  let regArr := regRej.toArray
+  let winArr := winRej.toArray
+  let mut out : Array SuiteCaseEval := Array.mkEmpty m
+  for i in [0:m] do
+    let wc := winCaches[i]!
+    let rc := regCaches[i]!
+    out := out.push {
+      speedupBps := spds[i]!
+      rhoCorr := rhos[i]!
+      dfEff := match wc.dfEff, rc.dfEff with
+        | some d1, some d2 => some (min d1 d2)
+        | _, _             => none
+      driftBlocked := wc.driftBlocked || rc.driftBlocked
+      winCert := winArr.getD i false
+      regCert := regArr.getD i false
+    }
+  return out
+
+/-- Early-stopping rule for multi-case suites (`m ≥ 2`): stop immediately on any certified
+    regression (aggregate or per-case Holm), or stop on a clean aggregate dominant win once
+    `blocksUsed ≥ minWin` with no case drifted, missing `dfEff`, or showing a raw slowdown
+    beyond `regBps`. Equivalence and targeted single-case wins always run to full `uMax` so
+    subtle per-case regressions retain full detection power. -/
+def suiteEarlyStopVerdict (agg : LookEval) (caseEvals : Array SuiteCaseEval)
+    (minWin regBps layoutFloorBps : Nat) : Option Verdict :=
+  if agg.regCert || caseEvals.any (·.regCert) then some .regression
+  else if agg.driftBlocked || caseEvals.any (·.driftBlocked) then none
+  else if agg.dfEff.isNone || caseEvals.any (·.dfEff.isNone) then none
+  else if agg.blocksUsed >= minWin && agg.speedCert &&
+      agg.speedupBps >= (layoutFloorBps : Int) &&
+      caseEvals.all (fun c => c.speedupBps >= -(regBps : Int)) then
+    some .dominantWin
+  else none
+
+/-- Fail-closed final verdict for a multi-case suite combining equal-weighted aggregate evaluation
+    and per-case Holm–Bonferroni outcomes. Any certified regression fails closed first; any
+    aggregate or per-case drift or missing `dfEff` blocks wins and equivalence so untestable
+    cases can never mask regressions. -/
+def finalizeSuiteDecision (agg : LookEval) (caseEvals : Array SuiteCaseEval)
+    (looksEvaluated minWin ropeBps layoutFloorBps : Nat) : CompareDecision :=
+  let anyReg := agg.regCert || caseEvals.any (·.regCert)
+  let anyDrift := agg.driftBlocked || caseEvals.any (·.driftBlocked)
+  let anyMissingDf := agg.dfEff.isNone || caseEvals.any (·.dfEff.isNone)
+  let maxCaseWinSpd? : Option Int := caseEvals.foldl (fun acc c =>
+    if c.winCert then
+      match acc with
+      | none     => some c.speedupBps
+      | some cur => some (max cur c.speedupBps)
+    else acc) none
+  let v :=
+    if anyReg then .regression
+    else if anyDrift then .inconclusive "differential_drift"
+    else if anyMissingDf then .inconclusive "insufficient_df_eff"
+    else if agg.blocksUsed >= minWin && agg.speedCert then
+      if agg.speedupBps >= (layoutFloorBps : Int) then .dominantWin else .provisionalWin
+    else match maxCaseWinSpd? with
+      | some maxSpd =>
+        if agg.blocksUsed >= minWin then
+          if agg.speedupBps < -(ropeBps : Int) then .inconclusive "mixed_shifts"
+          else if maxSpd >= (layoutFloorBps : Int) then .dominantWin else .provisionalWin
+        else .inconclusive "underpowered"
+      | none =>
+        if agg.blocksUsed >= minWin && agg.equivCert then .equivalent
+        else .inconclusive "underpowered"
+  { verdict := v, blocksUsed := agg.blocksUsed, looksEvaluated,
+    speedupBps := agg.speedupBps, rhoCorr := agg.rhoCorr,
+    dfEff := agg.dfEff, driftBlocked := anyDrift }
+
+structure SuiteGroupSummary where
+  group         : String
+  count         : Nat
+  geoMeanFactor : Float
+  minFactor     : Float
+  maxFactor     : Float
+  deriving Repr, Inhabited
+
+/-- Geometric mean of speedup factors `base / cand` (`> 1.0` = faster, `< 1.0` = slower),
+    computed in log-space for numerical stability across large suites. Returns `none` when no
+    positive `(base, cand)` pairs exist. -/
+def geoMeanFactor (pairs : List (Nat × Nat)) : Option Float := Id.run do
+  let mut logSum : Float := 0.0
+  let mut cnt : Nat := 0
+  let mut firstF : Float := 1.0
+  for (b, c) in pairs do
+    if b > 0 && c > 0 then
+      let f := Float.ofNat b / Float.ofNat c
+      if cnt == 0 then firstF := f
+      logSum := logSum + Float.log f
+      cnt := cnt + 1
+  if cnt == 0 then return none
+  if cnt == 1 then return some firstF
+  return some (Float.exp (logSum / Float.ofNat cnt))
+
+/-- Convert a speedup factor `base / cand` (`> 1.0` = faster) to signed basis points `(1 - 1/f) * 10000`,
+    clamping extreme subnormal/overflow factors safely before integer conversion. -/
+def factorToSpeedupBps (f : Float) : Int :=
+  if f <= 0.0 || f.isNaN || f.isInf then 0
+  else
+    let bps := (1.0 - 1.0 / f) * 10000.0
+    if bps.isNaN then 0
+    else if bps >= 1.0e12 then 1000000000000
+    else if bps <= -1.0e12 then -1000000000000
+    else if bps >= 0.0 then (Float.floor (bps + 0.5)).toUInt64.toNat
+    else -((Float.floor (-bps + 0.5)).toUInt64.toNat : Int)
+
+/-- Compute per-group geometric-mean speedup rollups sorted alphabetically by group name. -/
+def computeGroupRollups (items : Array (String × Nat × Nat)) : Array SuiteGroupSummary := Id.run do
+  let mut groups : Array (String × Array (Nat × Nat)) := #[]
+  for (grp, b, c) in items do
+    if b > 0 && c > 0 then
+      match groups.findIdx? (·.1 == grp) with
+      | some idx =>
+        groups := groups.modify idx fun (g, ps) => (g, ps.push (b, c))
+      | none =>
+        groups := groups.push (grp, #[(b, c)])
+  let mut out : Array SuiteGroupSummary := Array.mkEmpty groups.size
+  for (grp, ps) in groups do
+    if let some gm := geoMeanFactor ps.toList then
+      let mut lo := Float.ofNat ps[0]!.1 / Float.ofNat ps[0]!.2
+      let mut hi := lo
+      for (b, c) in ps do
+        let f := Float.ofNat b / Float.ofNat c
+        if f < lo then lo := f
+        if f > hi then hi := f
+      out := out.push { group := grp, count := ps.size, geoMeanFactor := gm, minFactor := lo, maxFactor := hi }
+  return out.qsort (·.group < ·.group)
 
 end Melpomene.Stats

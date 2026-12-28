@@ -595,6 +595,606 @@ theorem buildLookPlan_win_none_below_minWin (uMax minWin : Nat) (alpha : Rat) (b
   have hNotGe : ¬ (u ≥ minWin) := by omega
   simp [hNotGe]
 
+private theorem holmStepOnce_length (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool)
+    (rej : List Bool) (hLen : rej.length = n) :
+    (holmStepOnce n alpha rejectAt rej).length = n := by
+  unfold holmStepOnce
+  dsimp only
+  split
+  · exact hLen
+  · simp
+
+private theorem holmStepDown_go_length (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool) :
+    ∀ (fuel : Nat) (rej : List Bool), rej.length = n →
+      (holmStepDown.go n alpha rejectAt fuel rej).length = n := by
+  intro fuel
+  induction fuel with
+  | zero => intro rej hLen; exact hLen
+  | succ f ih =>
+    intro rej hLen
+    unfold holmStepDown.go
+    dsimp only
+    split
+    · exact hLen
+    · exact ih _ (holmStepOnce_length n alpha rejectAt rej hLen)
+
+theorem holmStepDown_length (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool) :
+    (holmStepDown n alpha rejectAt).length = n := by
+  unfold holmStepDown
+  exact holmStepDown_go_length n alpha rejectAt n (List.replicate n false) (List.length_replicate)
+
+private theorem holmStepOnce_mono (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool)
+    (rej : List Bool) (i : Nat) (hi : i < n) (hTrue : rej.getD i false = true) :
+    (holmStepOnce n alpha rejectAt rej).getD i false = true := by
+  unfold holmStepOnce
+  dsimp only
+  split
+  · exact hTrue
+  · simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range, hi,
+      Option.map_some, Option.getD_some]
+    rw [← List.getD_eq_getElem?_getD, hTrue]
+    rfl
+
+private theorem holmStepDown_go_mono (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool) :
+    ∀ (fuel : Nat) (rej : List Bool) (i : Nat), i < n → rej.getD i false = true →
+      (holmStepDown.go n alpha rejectAt fuel rej).getD i false = true := by
+  intro fuel
+  induction fuel with
+  | zero => intro rej i _ hTrue; exact hTrue
+  | succ f ih =>
+    intro rej i hi hTrue
+    unfold holmStepDown.go
+    dsimp only
+    split
+    · exact hTrue
+    · exact ih _ i hi (holmStepOnce_mono n alpha rejectAt rej i hi hTrue)
+
+theorem holmStepDown_dominates_bonferroni (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool)
+    (i : Nat) (hi : i < n) (hBonf : rejectAt i (alpha / (n : Rat)) = true) :
+    (holmStepDown n alpha rejectAt).getD i false = true := by
+  cases n with
+  | zero => omega
+  | succ m =>
+    unfold holmStepDown
+    unfold holmStepDown.go
+    dsimp only
+    have hCount0 : (List.replicate (m + 1) false).count true = 0 := by
+      simp [List.count_replicate]
+    have hStep : (holmStepOnce (m + 1) alpha rejectAt (List.replicate (m + 1) false)).getD i false = true := by
+      unfold holmStepOnce
+      dsimp only
+      rw [hCount0, Nat.sub_zero]
+      have hNe : (m + 1 == 0) = false := beq_false_of_ne (Nat.succ_ne_zero m)
+      simp only [hNe, Bool.false_eq_true, ↓reduceIte, List.getD_eq_getElem?_getD,
+        List.getElem?_map, List.getElem?_range, hi, Option.map_some, Option.getD_some,
+        hBonf, Bool.or_true]
+    split
+    · rename_i hEq
+      have hEq' : holmStepOnce (m + 1) alpha rejectAt (List.replicate (m + 1) false) =
+          List.replicate (m + 1) false := beq_iff_eq.mp hEq
+      rw [← hEq']; exact hStep
+    · exact holmStepDown_go_mono (m + 1) alpha rejectAt m _ i hi hStep
+
+private theorem list_count_true_eq_filter_range (rej : List Bool) :
+    rej.count true = ((List.range rej.length).filter fun i => rej.getD i false).length := by
+  induction rej with
+  | nil => rfl
+  | cons b bs ih =>
+    rw [List.length_cons, List.range_succ_eq_map, List.filter_cons, List.filter_map]
+    have hComp : (fun x => (b :: bs).getD x false) ∘ Nat.succ = (fun x => bs.getD x false) := by
+      funext x; rfl
+    rw [hComp]
+    cases b <;> simp [ih]
+
+private theorem disjoint_filter_length_le {α : Type} (l : List α) (p q : α → Bool)
+    (hDisj : ∀ x ∈ l, p x = true → q x = false) :
+    (l.filter p).length + (l.filter q).length ≤ l.length := by
+  induction l with
+  | nil => simp
+  | cons x xs ih =>
+    have ih' := ih (fun y hy => hDisj y (List.mem_cons_of_mem x hy))
+    cases hp : p x <;> cases hq : q x
+    · simp [hp, hq]; omega
+    · simp [hp, hq]; omega
+    · simp [hp, hq]; omega
+    · exact absurd hq (by rw [hDisj x (List.mem_cons_self ..) hp]; decide)
+
+private theorem rat_div_antitone_pos (alpha : Rat) (m0 rem : Nat)
+    (hAlpha : 0 ≤ alpha) (hM0 : 0 < m0) (hLe : m0 ≤ rem) :
+    alpha / (rem : Rat) ≤ alpha / (m0 : Rat) := by
+  have hM0Pos : (0 : Rat) < (m0 : Rat) := Rat.natCast_pos.mpr hM0
+  have hRemPos : (0 : Rat) < (rem : Rat) := Rat.natCast_pos.mpr (Nat.lt_of_lt_of_le hM0 hLe)
+  have hDiff : alpha / (m0 : Rat) - alpha / (rem : Rat) =
+      (alpha * ((rem : Rat) - (m0 : Rat))) / ((m0 : Rat) * (rem : Rat)) := by
+    have hm : (m0 : Rat) ≠ 0 := Rat.ne_of_gt hM0Pos
+    have hr : (rem : Rat) ≠ 0 := Rat.ne_of_gt hRemPos
+    rw [Rat.div_def, Rat.div_def, Rat.div_def]
+    grind
+  have hSubNonneg : (0 : Rat) ≤ (rem : Rat) - (m0 : Rat) := by
+    have hCast : (m0 : Rat) ≤ (rem : Rat) := by exact_mod_cast hLe
+    have h1 := Rat.add_le_add_right (c := -(m0 : Rat)).mpr hCast
+    have hL : (m0 : Rat) + -(m0 : Rat) = 0 := by grind
+    have hR : (rem : Rat) + -(m0 : Rat) = (rem : Rat) - (m0 : Rat) := by grind
+    rw [hL, hR] at h1
+    exact h1
+  have hNonneg : 0 ≤ alpha / (m0 : Rat) - alpha / (rem : Rat) := by
+    rw [hDiff]
+    exact rat_div_nonneg (rat_mul_nonneg hAlpha hSubNonneg) (rat_mul_pos hM0Pos hRemPos)
+  have h2 := Rat.add_le_add_right (c := alpha / (rem : Rat)).mpr hNonneg
+  have hL : 0 + alpha / (rem : Rat) = alpha / (rem : Rat) := by grind
+  have hR : alpha / (m0 : Rat) - alpha / (rem : Rat) + alpha / (rem : Rat) = alpha / (m0 : Rat) := by grind
+  rw [hL, hR] at h2
+  exact h2
+
+theorem holmStepDown_first_null_threshold (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool)
+    (isNull : Nat → Bool) (hAlpha : 0 ≤ alpha)
+    (hM0Pos : 0 < ((List.range n).filter isNull).length)
+    (hRejNull : ∃ i < n, isNull i = true ∧ (holmStepDown n alpha rejectAt).getD i false = true) :
+    ∃ j < n, isNull j = true ∧ ∃ a, a ≤ alpha / (((List.range n).filter isNull).length : Rat) ∧
+      rejectAt j a = true := by
+  let m0 := ((List.range n).filter isNull).length
+  suffices hGo : ∀ (fuel : Nat) (rej : List Bool),
+      rej.length = n →
+      (∀ i < n, isNull i = true → rej.getD i false = false) →
+      (∃ i < n, isNull i = true ∧ (holmStepDown.go n alpha rejectAt fuel rej).getD i false = true) →
+      ∃ j < n, isNull j = true ∧ ∃ a, a ≤ alpha / (m0 : Rat) ∧ rejectAt j a = true by
+    apply hGo n (List.replicate n false) List.length_replicate
+    · intro i hi _; simp [List.getD_eq_getElem?_getD, hi]
+    · exact hRejNull
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro rej _ hClean hEx
+    rcases hEx with ⟨i, hi, hNull, hTrue⟩
+    unfold holmStepDown.go at hTrue
+    have hF := hClean i hi hNull
+    rw [hF] at hTrue; cases hTrue
+  | succ f ih =>
+    intro rej hLen hClean hEx
+    unfold holmStepDown.go at hEx
+    dsimp only at hEx
+    by_cases hEq : (holmStepOnce n alpha rejectAt rej == rej) = true
+    · simp only [hEq, ↓reduceIte] at hEx
+      rcases hEx with ⟨i, hi, hNull, hTrue⟩
+      have hF := hClean i hi hNull
+      rw [hF] at hTrue; cases hTrue
+    · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hEx
+      have hCountBound : m0 + rej.count true ≤ n := by
+        have hDisj := disjoint_filter_length_le (List.range n) isNull (fun i => rej.getD i false)
+          (fun x hx hNx => hClean x (List.mem_range.mp hx) hNx)
+        rw [List.length_range] at hDisj
+        have hCnt := list_count_true_eq_filter_range rej
+        rw [hLen] at hCnt
+        rw [hCnt]
+        exact hDisj
+      let next := holmStepOnce n alpha rejectAt rej
+      by_cases hNextClean : ∀ i < n, isNull i = true → next.getD i false = false
+      · exact ih next (holmStepOnce_length n alpha rejectAt rej hLen) hNextClean hEx
+      · have hExists : ∃ j < n, isNull j = true ∧ next.getD j false = true := by
+          have hNot := Classical.not_forall.mp hNextClean
+          rcases hNot with ⟨j, hj⟩
+          have hNot2 := Classical.not_forall.mp hj
+          rcases hNot2 with ⟨hjLt, hj2⟩
+          have hNot3 := Classical.not_forall.mp hj2
+          rcases hNot3 with ⟨hjNull, hjNotFalse⟩
+          cases hVal : next.getD j false with
+          | false => exact absurd hVal hjNotFalse
+          | true => exact ⟨j, hjLt, hjNull, hVal⟩
+        rcases hExists with ⟨j, hjLt, hjNull, hjNext⟩
+        have hRemGe : m0 ≤ n - rej.count true := by omega
+        have hRemNe : (n - rej.count true == 0) = false := by
+          have : 0 < n - rej.count true := by omega
+          exact beq_false_of_ne (Nat.ne_of_gt this)
+        have hRejJ : rej.getD j false = false := hClean j hjLt hjNull
+        have hNextEval : next.getD j false = (rej.getD j false || rejectAt j (alpha / ((n - rej.count true : Nat) : Rat))) := by
+          dsimp only [next]
+          unfold holmStepOnce
+          dsimp only
+          simp [hRemNe, List.getD_eq_getElem?_getD, hjLt]
+        rw [hNextEval, hRejJ, Bool.false_or] at hjNext
+        exact ⟨j, hjLt, hjNull, alpha / ((n - rej.count true : Nat) : Rat),
+          rat_div_antitone_pos alpha m0 (n - rej.count true) hAlpha hM0Pos hRemGe, hjNext⟩
+
+/-- Abstract sample-space probability measure with event-inclusion monotonicity and countable
+    (finite-list) sub-additivity, used to prove Holm–Bonferroni FWER directly over `holmStepDown`. -/
+structure SampleProb (Ω : Type) where
+  prob    : (Ω → Prop) → Rat
+  mono    : ∀ (e1 e2 : Ω → Prop), (∀ ω, e1 ω → e2 ω) → prob e1 ≤ prob e2
+  unionLe : ∀ (es : List (Ω → Prop)), prob (fun ω => ∃ e ∈ es, e ω) ≤ sumRat (es.map prob)
+
+/-- Exact Holm–Bonferroni family-wise error rate bound under arbitrary dependence, proved
+    directly over `holmStepDown`: for any monotone test family `rejectAt` where each true null
+    `j` is level-valid at `alpha / m0`, the probability that `holmStepDown` rejects any true
+    null is at most `alpha`. -/
+theorem holmStepDown_fwer_bound {Ω : Type} (P : SampleProb Ω) (n : Nat) (alpha : Rat)
+    (rejectAt : Ω → Nat → Rat → Bool) (isNull : Nat → Bool)
+    (hAlpha : 0 ≤ alpha)
+    (hM0Pos : 0 < ((List.range n).filter isNull).length)
+    (hMono : ∀ ω i a1 a2, a1 ≤ a2 → rejectAt ω i a1 = true → rejectAt ω i a2 = true)
+    (hCalib : ∀ j < n, isNull j = true →
+      P.prob (fun ω => rejectAt ω j (alpha / (((List.range n).filter isNull).length : Rat)) = true) ≤
+      alpha / (((List.range n).filter isNull).length : Rat)) :
+    P.prob (fun ω => ∃ i < n, isNull i = true ∧ (holmStepDown n alpha (rejectAt ω)).getD i false = true) ≤
+    alpha := by
+  let nulls := (List.range n).filter isNull
+  let m0 := nulls.length
+  let nullEvents : List (Ω → Prop) :=
+    nulls.map fun j => fun ω => rejectAt ω j (alpha / (m0 : Rat)) = true
+  have hSub : ∀ ω,
+      (∃ i < n, isNull i = true ∧ (holmStepDown n alpha (rejectAt ω)).getD i false = true) →
+      (∃ e ∈ nullEvents, e ω) := by
+    intro ω hEx
+    rcases holmStepDown_first_null_threshold n alpha (rejectAt ω) isNull hAlpha hM0Pos hEx with
+      ⟨j, hjLt, hjNull, a, haLe, hRej⟩
+    have hjMem : j ∈ nulls := List.mem_filter.mpr ⟨List.mem_range.mpr hjLt, hjNull⟩
+    refine ⟨(fun ω' => rejectAt ω' j (alpha / (m0 : Rat)) = true), ?_, hMono ω j a _ haLe hRej⟩
+    exact List.mem_map.mpr ⟨j, hjMem, rfl⟩
+  have h1 := P.mono _ _ hSub
+  have h2 := P.unionLe nullEvents
+  have h3 : sumRat (nullEvents.map P.prob) ≤ sumRat (List.replicate m0 (alpha / (m0 : Rat))) := by
+    apply sumRat_le_of_pointwise (by simp [nullEvents, m0])
+    intro idx hx hy
+    have hIdx : idx < nulls.length := by simpa [nullEvents] using hx
+    have hjMem : nulls[idx] ∈ nulls := List.getElem_mem hIdx
+    have hjProp := List.mem_filter.mp hjMem
+    have hjLt : nulls[idx] < n := List.mem_range.mp hjProp.1
+    have hjNull : isNull nulls[idx] = true := hjProp.2
+    simpa [nullEvents, List.getElem_map, List.getElem_replicate] using hCalib nulls[idx] hjLt hjNull
+  rw [sumRat_replicate] at h3
+  have hNz : (m0 : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr hM0Pos)
+  have hEq : (m0 : Rat) * (alpha / (m0 : Rat)) = alpha := by rw [Rat.div_def]; grind
+  rw [hEq] at h3
+  exact Rat.le_trans h1 (Rat.le_trans h2 h3)
+
+private theorem assignFinalWinAlpha_map_alphaReg (finalAlpha? : Option Rat) (ps : List LookPlan) :
+    (assignFinalWinAlpha finalAlpha? ps).map LookPlan.alphaReg = ps.map LookPlan.alphaReg := by
+  induction ps with
+  | nil => rfl
+  | cons p rest ih =>
+    cases rest with
+    | nil => rfl
+    | cons p2 rest2 => simp [assignFinalWinAlpha, ih]
+
+private theorem assignFinalWinAlpha_sum_alphaWin (finalAlpha? : Option Rat) (ps : List LookPlan)
+    (hNonneg : ∀ a, finalAlpha? = some a → 0 ≤ a) :
+    sumRat ((assignFinalWinAlpha finalAlpha? ps).filterMap LookPlan.alphaWin?) ≤
+    finalAlpha?.getD 0 := by
+  induction ps with
+  | nil =>
+    cases finalAlpha? with
+    | none => exact Rat.le_refl
+    | some a => simpa [assignFinalWinAlpha, sumRat] using hNonneg a rfl
+  | cons p rest ih =>
+    cases rest with
+    | nil =>
+      cases finalAlpha? with
+      | none => simp [assignFinalWinAlpha, sumRat]
+      | some a => simp [assignFinalWinAlpha, sumRat, Rat.zero_add]
+    | cons p2 rest2 =>
+      simpa [assignFinalWinAlpha] using ih
+
+private theorem buildLookPlan_win_fwer_le (uMax minWin : Nat) (alpha : Rat) (batchK : PosNat)
+    (hPos : 0 < uMax) (hAlpha : 0 ≤ alpha) :
+    sumRat ((buildLookPlan uMax minWin alpha batchK).filterMap LookPlan.alphaWin?) ≤
+    alpha / (batchK.val : Rat) := by
+  unfold buildLookPlan
+  dsimp only
+  let winLooks := buildWinLooks uMax minWin
+  let winSpends := kimDeMetsSchedule alpha batchK winLooks uMax
+  have hWinLen : winSpends.length = winLooks.length :=
+    kimDeMetsSchedule_go_length alpha batchK uMax 0 winLooks
+  have hWinLast : winLooks.getLastD 0 = uMax := by
+    have hFilterLast : ∀ (l : List Nat) (p : Nat → Bool),
+        l ≠ [] → p (l.getLastD 0) = true → (l.filter p).getLastD 0 = l.getLastD 0 := by
+      intro l p
+      induction l with
+      | nil => intro h; exact absurd rfl h
+      | cons x xs ih =>
+        cases xs with
+        | nil =>
+          intro _ hp
+          simp only [List.getLastD_cons, List.getLastD_nil] at hp ⊢
+          simp [hp]
+        | cons y ys =>
+          intro _ hp
+          have hSub : (x :: y :: ys).getLastD 0 = (y :: ys).getLastD 0 := rfl
+          rw [hSub] at hp ⊢
+          have hIh := ih (List.cons_ne_nil y ys) hp
+          have hNonEmpty : (y :: ys).filter p ≠ [] := by
+            intro hNil
+            have hMem : (y :: ys).getLastD 0 ∈ (y :: ys) := by
+              have hRec : ∀ (a : Nat) (tl : List Nat), (a :: tl).getLastD 0 ∈ a :: tl := by
+                intro a tl; induction tl generalizing a with
+                | nil => simp
+                | cons b bs ih2 => exact List.mem_cons_of_mem a (ih2 b)
+              exact hRec y ys
+            have hInF : (y :: ys).getLastD 0 ∈ (y :: ys).filter p := List.mem_filter.mpr ⟨hMem, hp⟩
+            rw [hNil] at hInF; cases hInF
+          cases hpx : p x with
+          | false =>
+            rw [List.filter_cons, hpx]; exact hIh
+          | true =>
+            rw [List.filter_cons, hpx]
+            cases hf : (y :: ys).filter p with
+            | nil => exact absurd hf hNonEmpty
+            | cons z zs =>
+              rw [hf] at hIh
+              exact hIh
+    have hAllLe : ∀ x ∈ buildAllLooks uMax, x ≤ uMax := by
+      unfold buildAllLooks
+      split
+      · simp
+      · split
+        · intro x hx; simp at hx; rcases hx with rfl | rfl <;> omega
+        · split
+          · intro x hx; simp at hx; rcases hx with rfl | rfl | rfl <;> omega
+          · split
+            · intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega
+            · intro x hx; simp at hx; rcases hx with rfl | rfl | rfl | rfl <;> omega
+    have hAllNe : buildAllLooks uMax ≠ [] := by
+      unfold buildAllLooks
+      split
+      · exact List.cons_ne_nil _ _
+      · split
+        · exact List.cons_ne_nil _ _
+        · split
+          · exact List.cons_ne_nil _ _
+          · split <;> exact List.cons_ne_nil _ _
+    unfold winLooks buildWinLooks
+    dsimp only
+    split
+    · rfl
+    · rename_i hNotEmpty
+      have hEx : ∃ x ∈ buildAllLooks uMax, minWin ≤ x := by
+        cases hf : (buildAllLooks uMax).filter (fun x => decide (x ≥ minWin)) with
+        | nil => simp [hf] at hNotEmpty
+        | cons z zs =>
+          have hz : z ∈ (buildAllLooks uMax).filter (fun x => decide (x ≥ minWin)) := by
+            rw [hf]; exact List.mem_cons_self ..
+          rcases List.mem_filter.mp hz with ⟨hzMem, hzGe⟩
+          exact ⟨z, hzMem, decide_eq_true_eq.mp hzGe⟩
+      rcases hEx with ⟨x, hxMem, hxGe⟩
+      have huGe : minWin ≤ uMax := Nat.le_trans hxGe (hAllLe x hxMem)
+      have hLast := buildAllLooks_getLastD uMax
+      have hpLast : decide ((buildAllLooks uMax).getLastD 0 ≥ minWin) = true := by
+        rw [hLast]; exact decide_eq_true_eq.mpr huGe
+      rw [hFilterLast (buildAllLooks uMax) (fun x => decide (x ≥ minWin)) hAllNe hpLast, hLast]
+  have hSpendsNonneg : ∀ s ∈ winSpends, 0 ≤ s := by
+    intro s hs
+    have hGo : ∀ (prev : Nat) (ls : List Nat),
+        (∀ x ∈ ls, prev ≤ x) → List.Pairwise (· ≤ ·) ls →
+        ∀ r ∈ kimDeMetsSchedule.go alpha batchK uMax prev ls, 0 ≤ r := by
+      intro prev ls
+      induction ls generalizing prev with
+      | nil => intro _ _ r hr; cases hr
+      | cons x xs ih =>
+        intro hGe hPw r hr
+        simp only [kimDeMetsSchedule.go, List.mem_cons] at hr
+        rcases hr with rfl | hrTail
+        · exact kimDeMetsSpend_nonneg alpha batchK prev x uMax hAlpha (hGe x (List.mem_cons_self ..))
+        · cases hPw with
+          | cons hHead hTail => exact ih x hHead hTail r hrTail
+    have hSorted : List.Pairwise (· ≤ ·) winLooks := by
+      have hAllSorted : List.Pairwise (· ≤ ·) (buildAllLooks uMax) := by
+        unfold buildAllLooks
+        split
+        · simp
+        · split
+          · simp; omega
+          · split
+            · simp; omega
+            · split
+              · simp; omega
+              · simp; omega
+      unfold winLooks buildWinLooks
+      dsimp only
+      split
+      · simp
+      · exact hAllSorted.filter _
+    exact hGo 0 winLooks (fun _ _ => Nat.zero_le _) hSorted s hs
+  have hFilterSub : ∀ (us : List (Nat × Rat)) (wm : List (Nat × Rat)),
+      List.Pairwise (· ≠ ·) (us.map Prod.fst) →
+      (∀ p ∈ wm, 0 ≤ p.2) →
+      sumRat (us.filterMap fun p => if p.1 >= minWin then (wm.find? (fun q => q.1 == p.1)).map Prod.snd else none) ≤
+      sumRat (wm.map Prod.snd) := by
+    intro us
+    induction us with
+    | nil =>
+      intro wm _ hNn
+      have hSumNn : ∀ (ls : List Rat), (∀ x ∈ ls, 0 ≤ x) → 0 ≤ sumRat ls := by
+        intro ls; induction ls with
+        | nil => intro _; exact Rat.le_refl
+        | cons x xs ih =>
+          intro h; rw [sumRat_cons]
+          have hAdd := rat_add_le_add (h x (List.mem_cons_self ..)) (ih (fun y hy => h y (List.mem_cons_of_mem x hy)))
+          simpa [Rat.zero_add] using hAdd
+      exact hSumNn _ (fun x hx => by rcases List.mem_map.mp hx with ⟨p, hp, rfl⟩; exact hNn p hp)
+    | cons u rest ih =>
+      intro wm hNodup hNn
+      cases hNodup with
+      | cons hNeRest hPwRest =>
+        by_cases hHit : u.1 >= minWin
+        · cases hFind : wm.find? (fun q => q.1 == u.1) with
+          | none =>
+            simpa [hHit, hFind] using ih wm hPwRest hNn
+          | some q =>
+            have hqEq : (q.1 == u.1) = true := by simpa using List.find?_some hFind
+            have hqFst : q.1 = u.1 := beq_iff_eq.mp hqEq
+            have hqMem : q ∈ wm := List.mem_of_find?_eq_some hFind
+            let wm' := wm.erase q
+            have hSubRest :
+                rest.filterMap (fun p => if p.1 >= minWin then (wm.find? (fun r => r.1 == p.1)).map Prod.snd else none) =
+                rest.filterMap (fun p => if p.1 >= minWin then (wm'.find? (fun r => r.1 == p.1)).map Prod.snd else none) := by
+              have hErase : ∀ (l : List (Nat × Rat)) (k : Nat),
+                  (q.1 == k) = false → (l.erase q).find? (fun r => r.1 == k) = l.find? (fun r => r.1 == k) := by
+                intro l k hqp
+                induction l with
+                | nil => rfl
+                | cons hd tl ihL =>
+                  cases hHd : (hd == q) with
+                  | true =>
+                    have hEqHd : hd = q := beq_iff_eq.mp hHd
+                    simp [hEqHd, hqp]
+                  | false =>
+                    rw [List.erase_cons, hHd]
+                    simp only [Bool.false_eq_true, ↓reduceIte, List.find?_cons]
+                    cases hP : (hd.1 == k) <;> simp [ihL]
+              have hCongr : ∀ (rs : List (Nat × Rat)),
+                  (∀ p ∈ rs, u.1 ≠ p.1) →
+                  rs.filterMap (fun p => if p.1 >= minWin then (wm.find? (fun r => r.1 == p.1)).map Prod.snd else none) =
+                  rs.filterMap (fun p => if p.1 >= minWin then (wm'.find? (fun r => r.1 == p.1)).map Prod.snd else none) := by
+                intro rs
+                induction rs with
+                | nil => intro _; rfl
+                | cons hd tl ihR =>
+                  intro hNe
+                  have hqp : (q.1 == hd.1) = false := beq_false_of_ne (hqFst ▸ hNe hd (List.mem_cons_self ..))
+                  have hF := hErase wm hd.1 hqp
+                  simp only [List.filterMap_cons, wm', hF]
+                  rw [ihR (fun p hp => hNe p (List.mem_cons_of_mem hd hp))]
+              exact hCongr rest (fun p hp => hNeRest p.1 (List.mem_map.mpr ⟨p, hp, rfl⟩))
+            have hEraseSum : sumRat (wm.map Prod.snd) = q.2 + sumRat (wm'.map Prod.snd) := by
+              have hAux : ∀ (l : List (Nat × Rat)), q ∈ l →
+                  sumRat (l.map Prod.snd) = q.2 + sumRat ((l.erase q).map Prod.snd) := by
+                intro l hMem
+                induction l with
+                | nil => cases hMem
+                | cons hd tl ihL =>
+                  cases hHd : (hd == q) with
+                  | true =>
+                    have hEqHd : hd = q := beq_iff_eq.mp hHd
+                    simp [hEqHd, sumRat_cons]
+                  | false =>
+                    have hNeHd : hd ≠ q := fun h => by rw [beq_iff_eq.mpr h] at hHd; cases hHd
+                    have hInTl : q ∈ tl := (List.mem_cons.mp hMem).resolve_left hNeHd.symm
+                    rw [List.erase_cons, hHd]
+                    simp only [Bool.false_eq_true, ↓reduceIte, List.map_cons, sumRat_cons]
+                    rw [ihL hInTl, ← Rat.add_assoc, Rat.add_comm hd.2 q.2, Rat.add_assoc]
+              exact hAux wm hqMem
+            have hNn' : ∀ p ∈ wm', 0 ≤ p.2 := fun p hp => hNn p (List.mem_of_mem_erase hp)
+            have hTailLe := ih wm' hPwRest hNn'
+            simp only [List.filterMap_cons, hHit, ↓reduceIte, hFind, Option.map_some, sumRat_cons]
+            rw [hSubRest, hEraseSum]
+            exact Rat.add_le_add_left.mpr hTailLe
+        · simpa [hHit] using ih wm hPwRest hNn
+  have hMapFilter :
+      List.filterMap LookPlan.alphaWin?
+        (((buildAllLooks uMax).zip (kimDeMetsSchedule alpha batchK (buildAllLooks uMax) uMax)).map
+          fun p => LookPlan.mk p.1 p.2
+            (if p.1 >= minWin then ((winLooks.zip winSpends).find? (fun q => q.1 == p.1)).map Prod.snd else none)) =
+      ((buildAllLooks uMax).zip (kimDeMetsSchedule alpha batchK (buildAllLooks uMax) uMax)).filterMap
+        (fun p => if p.1 >= minWin then ((winLooks.zip winSpends).find? (fun q => q.1 == p.1)).map Prod.snd else none) := by
+    rw [List.filterMap_map]; rfl
+  rw [hMapFilter]
+  have hAllNodup : List.Pairwise (· ≠ ·) (buildAllLooks uMax) := by
+    unfold buildAllLooks
+    split
+    · simp
+    · split
+      · simp; omega
+      · split
+        · simp; omega
+        · split
+          · simp; omega
+          · simp; omega
+  have hZipFst : (((buildAllLooks uMax).zip (kimDeMetsSchedule alpha batchK (buildAllLooks uMax) uMax)).map Prod.fst) =
+      buildAllLooks uMax := by
+    have hLen := kimDeMetsSchedule_go_length alpha batchK uMax 0 (buildAllLooks uMax)
+    exact List.map_fst_zip (Nat.le_of_eq hLen.symm)
+  have hStep := hFilterSub _ (winLooks.zip winSpends) (by rw [hZipFst]; exact hAllNodup)
+    (fun p hp => hSpendsNonneg p.2 (List.of_mem_zip hp).2)
+  have hZipSnd : (winLooks.zip winSpends).map Prod.snd = winSpends :=
+    List.map_snd_zip (Nat.le_of_eq hWinLen)
+  rw [hZipSnd, kimDeMetsSchedule_sum alpha batchK winLooks uMax hPos hWinLast] at hStep
+  exact hStep
+
+/-- Split-α budget conservation for `buildSuiteLookPlan`: across both aggregate and per-case
+    Holm–Bonferroni schedules, total sequential regression spend equals `alpha / batchK` and
+    total win/equivalence spend is at most `alpha / batchK`. -/
+theorem buildSuiteLookPlan_fwer_budget (uMax minWin : Nat) (alpha : Rat) (batchK : PosNat)
+    (hPos : 0 < uMax) (hAlpha : 0 ≤ alpha) :
+    let (aggPlans, casePlans) := buildSuiteLookPlan uMax minWin alpha batchK
+    sumRat (aggPlans.map LookPlan.alphaReg) + sumRat (casePlans.map LookPlan.alphaReg) =
+      alpha / (batchK.val : Rat) ∧
+    sumRat (aggPlans.filterMap LookPlan.alphaWin?) + sumRat (casePlans.filterMap LookPlan.alphaWin?) ≤
+      alpha / (batchK.val : Rat) := by
+  unfold buildSuiteLookPlan
+  dsimp only
+  have hHalfNonneg : 0 ≤ alpha / 2 := rat_div_nonneg hAlpha (by decide)
+  have hHalfDivNonneg : 0 ≤ alpha / 2 / (batchK.val : Rat) :=
+    rat_div_nonneg hHalfNonneg (Rat.natCast_pos.mpr batchK.pos)
+  have hNz : (batchK.val : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr batchK.pos)
+  have hSumHalf : alpha / 2 / (batchK.val : Rat) + alpha / 2 / (batchK.val : Rat) = alpha / (batchK.val : Rat) := by
+    rw [Rat.div_def, Rat.div_def, Rat.div_def]; grind
+  constructor
+  · rw [assignFinalWinAlpha_map_alphaReg, buildLookPlan_reg_fwer_bound uMax minWin (alpha / 2) batchK hPos]
+    exact hSumHalf
+  · have hAgg := buildLookPlan_win_fwer_le uMax minWin (alpha / 2) batchK hPos hHalfNonneg
+    have hCase := assignFinalWinAlpha_sum_alphaWin
+      (if uMax ≥ minWin then some (alpha / 2 / (batchK.val : Rat)) else none)
+      (buildLookPlan uMax minWin (alpha / 2) batchK)
+      (fun a ha => by split at ha <;> simp_all)
+    have hOptLe : (if uMax ≥ minWin then some (alpha / 2 / (batchK.val : Rat)) else none).getD 0 ≤
+        alpha / 2 / (batchK.val : Rat) := by
+      split
+      · exact Rat.le_refl
+      · exact hHalfDivNonneg
+    have hCase' := Rat.le_trans hCase hOptLe
+    have hComb := rat_add_le_add hAgg hCase'
+    rw [hSumHalf] at hComb
+    exact hComb
+
+theorem finalizeSuiteDecision_regression_fail_closed (agg : LookEval) (caseEvals : Array SuiteCaseEval)
+    (looks minWin ropeBps floorBps : Nat)
+    (hReg : agg.regCert = true ∨ caseEvals.any (·.regCert) = true) :
+    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict = .regression := by
+  unfold finalizeSuiteDecision
+  have hOr : (agg.regCert || caseEvals.any (·.regCert)) = true := by
+    rcases hReg with h | h <;> simp [h]
+  simp [hOr]
+
+theorem finalizeSuiteDecision_drift_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
+    (looks minWin ropeBps floorBps : Nat)
+    (hDrift : agg.driftBlocked = true ∨ caseEvals.any (·.driftBlocked) = true) :
+    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict
+    v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
+  unfold finalizeSuiteDecision
+  dsimp only
+  have hDriftOr : (agg.driftBlocked || caseEvals.any (·.driftBlocked)) = true := by
+    rcases hDrift with h | h <;> simp [h]
+  by_cases hReg : (agg.regCert || caseEvals.any (·.regCert)) = true
+  · simp [hReg]
+  · simp [hReg, hDriftOr]
+
+theorem suiteEarlyStopVerdict_consistent_with_finalize (agg : LookEval) (caseEvals : Array SuiteCaseEval)
+    (looks minWin ropeBps regBps floorBps : Nat) (v : Verdict)
+    (hStop : suiteEarlyStopVerdict agg caseEvals minWin regBps floorBps = some v) :
+    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict = v := by
+  unfold suiteEarlyStopVerdict at hStop
+  unfold finalizeSuiteDecision
+  dsimp only
+  by_cases hReg : (agg.regCert || caseEvals.any (·.regCert)) = true
+  · simp [hReg] at hStop ⊢
+    cases hStop; rfl
+  · simp only [hReg, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
+    by_cases hDrift : (agg.driftBlocked || caseEvals.any (·.driftBlocked)) = true
+    · simp [hDrift] at hStop
+    · simp only [hDrift, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
+      by_cases hDf : (agg.dfEff.isNone || caseEvals.any (·.dfEff.isNone)) = true
+      · simp [hDf] at hStop
+      · simp only [hDf, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
+        split at hStop
+        · rename_i hCond
+          cases hStop
+          have h1 : (agg.blocksUsed ≥ minWin && agg.speedCert) = true := by
+            simp only [Bool.and_eq_true] at hCond ⊢
+            exact ⟨hCond.1.1.1, hCond.1.1.2⟩
+          have h2 : agg.speedupBps ≥ (floorBps : Int) := by
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+            exact hCond.1.2
+          simp [h1, h2]
+        · cases hStop
+
 /-! ### 2. Owned-Code Attribution Conservation, Amdahl Ceilings & McKenney Diffs -/
 
 theorem deepestOwnedAncestor_is_owned (ir : ProfileIR) (idx sid : Nat)
@@ -1341,6 +1941,14 @@ run_cmd do
     ``earlyStopVerdict_equiv_requires_minWin,
     ``buildLookPlan_reg_fwer_bound,
     ``buildLookPlan_win_none_below_minWin,
+    ``holmStepDown_length,
+    ``holmStepDown_dominates_bonferroni,
+    ``holmStepDown_first_null_threshold,
+    ``holmStepDown_fwer_bound,
+    ``buildSuiteLookPlan_fwer_budget,
+    ``finalizeSuiteDecision_regression_fail_closed,
+    ``finalizeSuiteDecision_drift_blocks_win,
+    ``suiteEarlyStopVerdict_consistent_with_finalize,
     ``deepestOwnedAncestor_is_owned,
     ``aggregateCctArr_eq_spec,
     ``computeOwnedAttribution_exact_conservation,

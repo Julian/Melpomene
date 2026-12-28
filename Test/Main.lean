@@ -588,6 +588,143 @@ private def testStats : IO Unit := do
     (speedupCi95Bps [100, 100, 100] [90, 90, 90]).isNone &&
     (speedupCi95Bps [0, 0, 0, 0] [0, 0, 0, 0]).isNone)
 
+  -- ratToFloat handles coprime >2^1200 numerators and denominators without DBL_MAX overflow or NaN
+  let bigNum : Nat := (1 <<< 1200) + 1
+  let bigDen : Nat := 1 <<< 1201
+  let rBig := mkRat bigNum bigDen
+  let rBigNeg := -rBig
+  let rBigPos := mkRat ((1 <<< 1210) + 1) (1 <<< 1200)
+  check "ratToFloat scales coprime >2^1200 numerators/denominators without DBL_MAX overflow" (
+    rBig.den == bigDen &&
+    Float.abs (ratToFloat rBig - 0.5) < 1.0e-12 &&
+    Float.abs (ratToFloat rBigNeg + 0.5) < 1.0e-12 &&
+    Float.abs (ratToFloat rBigPos - 1024.0) < 1.0e-9 &&
+    ratToFloat 0 == 0.0)
+
+  -- Holm–Bonferroni step-down strictly dominates flat Bonferroni, handles unsorted inputs & edge cases
+  let pvals1 : Array Rat := #[mkRat 5 1000, mkRat 15 1000, mkRat 24 1000, mkRat 40 1000]
+  let pvals2 : Array Rat := #[mkRat 5 1000, mkRat 15 1000, mkRat 30 1000, mkRat 40 1000]
+  let pvalsUnsorted : Array Rat := #[mkRat 40 1000, mkRat 15 1000, mkRat 30 1000, mkRat 5 1000]
+  let pvalsMulti : Array Rat := #[mkRat 10 1000, mkRat 10 1000, mkRat 24 1000, mkRat 60 1000]
+  let hRej1 := holmStepDown 4 (mkRat 1 20) (fun i a => pvals1[i]! <= a)
+  let hRej2 := holmStepDown 4 (mkRat 1 20) (fun i a => pvals2[i]! <= a)
+  let hRejUnsorted := holmStepDown 4 (mkRat 1 20) (fun i a => pvalsUnsorted[i]! <= a)
+  let hRejMulti := holmStepDown 4 (mkRat 1 20) (fun i a => pvalsMulti[i]! <= a)
+  let hRejNone := holmStepDown 3 (mkRat 1 20) (fun _ _ => false)
+  let hRejOne := holmStepDown 1 (mkRat 1 20) (fun _ a => mkRat 4 100 <= a)
+  let hRejZeroAlpha := holmStepDown 2 0 (fun _ a => a > 0)
+  check "holmStepDown covers sorted, unsorted, multi-reject, none, singleton, zero-alpha, and empty" (
+    hRej1 == [true, true, true, true] &&
+    hRej2 == [true, true, false, false] &&
+    hRejUnsorted == [false, true, false, true] &&
+    hRejMulti == [true, true, true, false] &&
+    hRejNone == [false, false, false] &&
+    hRejOne == [true] &&
+    hRejZeroAlpha == [false, false] &&
+    holmStepDown 0 (mkRat 1 20) (fun _ _ => true) == [])
+
+  -- buildSuiteLookPlan splits alpha evenly and concentrates per-case win budget on final look
+  let (aggPs, casePs) := buildSuiteLookPlan 32 16 (mkRat 1 20) ⟨2, by omega⟩
+  let suitePlanOk :=
+    aggPs.length == 4 && casePs.length == 4 &&
+    (casePs.take 3).all (·.alphaWin?.isNone) &&
+    casePs[3]?.bind (·.alphaWin?) == some (mkRat 1 80) &&
+    aggPs.map LookPlan.alphaReg == casePs.map LookPlan.alphaReg
+  check "buildSuiteLookPlan splits regression alpha and concentrates case win alpha on final look" suitePlanOk
+
+  -- Multi-case suite fixed-integer normalization, noisy Holm evaluation, early stop, and finalizeSuiteDecision
+  let w2 := suiteCaseWeights #[1000, 500000]
+  let normEq := normalizeSuiteBlock #[1000, 500000] #[1000, 500000] w2
+  let normFast := normalizeSuiteBlock #[1000, 500000] #[500, 500000] w2
+  -- 16-case wide dynamic range (100ns .. 100ms): verify finite Nat sums and non-overflowing CI
+  let wideWarm : Array Nat := (List.range 16).toArray.map fun i => 100 * (1 <<< (i + 5))
+  let wideW := suiteCaseWeights wideWarm
+  let mut wideBaseAgg : List Nat := []
+  let mut wideCandAgg : List Nat := []
+  for blk in [0:16] do
+    let jitter : Nat := if blk % 2 == 0 then 101 else 99
+    let bRow := wideWarm.map fun w => (w * jitter) / 100
+    let cRow := wideWarm.map fun w => (w * (jitter - 10)) / 100
+    let (bAgg, cAgg) := normalizeSuiteBlock bRow cRow wideW
+    wideBaseAgg := wideBaseAgg ++ [bAgg]
+    wideCandAgg := wideCandAgg ++ [cAgg]
+  let wideCiOk := match speedupCi95Bps wideBaseAgg wideCandAgg with
+    | some (lo, hi) => lo > 800 && hi < 1200 && lo <= hi
+    | none => false
+  check "suiteCaseWeights + normalizeSuiteBlock equalize wide dynamic ranges with finite Nat sums and valid CI" (
+    normEq.1 == normEq.2 && normEq.1 > 0 &&
+    normFast.1 == normEq.1 && normFast.2 * 4 == normFast.1 * 3 && wideCiOk)
+
+  let (_, casePlans16) := buildSuiteLookPlan 16 16 (mkRat 1 20)
+  let sPlan := casePlans16.getLast!
+  let sPlanNoWin : LookPlan := { sPlan with alphaWin? := none }
+  -- Noisy (seSq > 0) paired series for case-level Holm and aggregate tests
+  let bNoisy16 := [1000, 1020, 990, 1010, 1005, 995, 1015, 985, 1002, 1018, 988, 1012, 1004, 996, 1014, 986]
+  let cFast16  := [820,  835,  812, 828,  824,  816, 831,  809, 822,  833,  810, 829,  823,  817, 830,  808]
+  let cEq16    := [1002, 1018, 992, 1008, 1004, 996, 1014, 986, 1000, 1020, 990, 1010, 1005, 995, 1015, 985]
+  let cReg16   := [1200, 1222, 1188, 1212, 1206, 1194, 1218, 1182, 1202, 1220, 1186, 1214, 1205, 1195, 1217, 1183]
+  let cDrift16 := [1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090, 1100, 1110, 1120, 1130, 1140, 1150]
+  let evalsWin := evalSuiteCasesHolm #[bNoisy16, bNoisy16] #[cFast16, cEq16] sPlan 100 200
+  let evalsNoWin := evalSuiteCasesHolm #[bNoisy16, bNoisy16] #[cFast16, cEq16] sPlanNoWin 100 200
+  let evalsReg := evalSuiteCasesHolm #[bNoisy16, bNoisy16] #[cFast16, cReg16] sPlan 100 200
+  let evalsDrift := evalSuiteCasesHolm #[bNoisy16, bNoisy16] #[cFast16, cDrift16] sPlan 100 200
+  let evalsEq := evalSuiteCasesHolm #[bNoisy16, bNoisy16] #[cEq16, cEq16] sPlan 100 200
+  let aggWin := evalLook bNoisy16 cFast16 sPlan 100 200
+  let aggEq := evalLook bNoisy16 cEq16 sPlan 100 200
+  let aggDrift := evalLook bNoisy16 cDrift16 sPlan 100 200
+  let aggNoDf : LookEval := { aggWin with dfEff := none }
+  let aggShort : LookEval := { aggWin with blocksUsed := 8 }
+  -- suiteEarlyStopVerdict tests
+  let esRegAgg := suiteEarlyStopVerdict { aggEq with regCert := true } evalsEq 16 200 0 == some .regression
+  let esRegCase := suiteEarlyStopVerdict aggWin evalsReg 16 200 0 == some .regression
+  let esDomWin := suiteEarlyStopVerdict aggWin evalsWin 16 200 300 == some .dominantWin
+  let esBlockedFloor := suiteEarlyStopVerdict aggWin evalsWin 16 200 5000 == none
+  let esBlockedMinWin := suiteEarlyStopVerdict aggShort evalsWin 16 200 0 == none
+  let esBlockedDrift := suiteEarlyStopVerdict aggWin evalsDrift 16 200 0 == none
+  let esBlockedDf := suiteEarlyStopVerdict aggNoDf evalsWin 16 200 0 == none
+  let esBlockedRawReg :=
+    suiteEarlyStopVerdict aggWin #[evalsWin[0]!, { evalsEq[1]! with speedupBps := -250 }] 16 200 0 == none
+  let esNoEarlyEq := suiteEarlyStopVerdict aggEq evalsEq 16 200 0 == none
+  let esNoEarlyTargeted := suiteEarlyStopVerdict aggEq evalsWin 16 200 0 == none
+  check "suiteEarlyStopVerdict stops on reg/clean agg win and refuses drift, missing df, floor, minWin, raw reg, equiv, and targeted win" (
+    esRegAgg && esRegCase && esDomWin && esBlockedFloor && esBlockedMinWin &&
+    esBlockedDrift && esBlockedDf && esBlockedRawReg && esNoEarlyEq && esNoEarlyTargeted)
+
+  -- finalizeSuiteDecision tests (broad win, provisional win, targeted win/provisional, reg, drift, dfEff=none, mixed, equiv, underpowered)
+  check "evalSuiteCasesHolm and finalizeSuiteDecision cover noisy Holm, drift, dfEff=none, provisional, mixed, equiv, and underpowered" (
+    evalsWin.size == 2 && evalsWin[0]!.winCert && !evalsWin[1]!.winCert &&
+    !evalsNoWin[0]!.winCert && evalsReg[1]!.regCert && evalsDrift[1]!.driftBlocked &&
+    (finalizeSuiteDecision aggWin evalsWin 1 16 100 0).verdict == .dominantWin &&
+    (finalizeSuiteDecision aggWin evalsWin 1 16 100 5000).verdict == .provisionalWin &&
+    (finalizeSuiteDecision aggEq evalsWin 1 16 100 0).verdict == .dominantWin &&
+    (finalizeSuiteDecision aggEq evalsWin 1 16 100 5000).verdict == .provisionalWin &&
+    (finalizeSuiteDecision aggWin evalsReg 1 16 100 0).verdict == .regression &&
+    (finalizeSuiteDecision aggDrift evalsWin 1 16 100 0).verdict == .inconclusive "differential_drift" &&
+    (finalizeSuiteDecision aggWin evalsDrift 1 16 100 0).verdict == .inconclusive "differential_drift" &&
+    (finalizeSuiteDecision aggNoDf evalsWin 1 16 100 0).verdict == .inconclusive "insufficient_df_eff" &&
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with dfEff := none }] 1 16 100 0).verdict == .inconclusive "insufficient_df_eff" &&
+    (finalizeSuiteDecision { aggEq with speedupBps := -250 } evalsWin 1 16 100 0).verdict == .inconclusive "mixed_shifts" &&
+    (finalizeSuiteDecision aggEq evalsEq 1 16 100 0).verdict == .equivalent &&
+    (finalizeSuiteDecision aggShort evalsWin 1 16 100 0).verdict == .inconclusive "underpowered")
+
+  let gmOpt := geoMeanFactor [(200, 100), (100, 200)]
+  let gmFast := geoMeanFactor [(200, 100), (400, 200)]
+  let gmSingle := geoMeanFactor [(300, 200)]
+  let rollups := computeGroupRollups #[("b", 100, 200), ("a", 100, 100), ("a", 400, 100)]
+  check "geoMeanFactor, factorToSpeedupBps, and computeGroupRollups handle edge cases and min/max bounds" (
+    (match gmOpt with | some f => Float.abs (f - 1.0) < 1.0e-9 | none => false) &&
+    (match gmFast with | some f => Float.abs (f - 2.0) < 1.0e-9 && factorToSpeedupBps f == 5000 | none => false) &&
+    (match gmSingle with | some f => f == 1.5 | none => false) &&
+    factorToSpeedupBps 0.5 == -10000 && factorToSpeedupBps 0.0 == 0 &&
+    factorToSpeedupBps (-2.0) == 0 && factorToSpeedupBps (0.0 / 0.0) == 0 &&
+    factorToSpeedupBps (1.0 / 0.0) == 0 && factorToSpeedupBps 1.0e-310 == -1000000000000 &&
+    (geoMeanFactor [(0, 100)]).isNone &&
+    (computeGroupRollups #[]).isEmpty && (computeGroupRollups #[("x", 0, 100)]).isEmpty &&
+    rollups.size == 2 && rollups[0]!.group == "a" && rollups[0]!.count == 2 &&
+    Float.abs (rollups[0]!.geoMeanFactor - 2.0) < 1.0e-9 &&
+    rollups[0]!.minFactor == 1.0 && rollups[0]!.maxFactor == 4.0 &&
+    rollups[1]!.group == "b" && rollups[1]!.count == 1 && rollups[1]!.geoMeanFactor == 0.5)
+
 private def testProfile : IO Unit := do
   let folded := "main;app::parse;libc::malloc 60\nmain;app::parse;libc::memcpy 20\nmain;runtime_gc 20\n"
   let irScoped := importFoldedStacks folded 1000000 (makeOwnershipFn ["app::"])
