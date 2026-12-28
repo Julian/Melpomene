@@ -2495,9 +2495,10 @@ private def testSuite : IO Unit := do
         "compare", "--config", s!"{repoDir}/subproj/melpomene.toml", "--base", shaPkg, "--cand", "WORKTREE",
         "--harness-from", "base", "--blocks", "4", "--min-win-blocks", "4", "--json"
       ]
-      -- Diverge `mypkg/core.py` AND colocated `mypkg/sub/lib.py` in WORKTREE: BOTH must return PARITY_MISMATCH (exit 5)
-      -- under `--harness-from cand`, proving neither `mypkg.core` nor colocated `mypkg.sub.lib` is shadowed!
-      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/core.py"⟩ "def calc(n): return n + 2\n"
+      -- Diverge `mypkg/core.py` AND colocated `mypkg/sub/lib.py` in WORKTREE (changing byte lengths so
+      -- CPython's 1-second `(mtime, size)` `.pyc` cache always invalidates): BOTH must return PARITY_MISMATCH
+      -- (exit 5) under `--harness-from cand`, proving neither `mypkg.core` nor colocated `mypkg.sub.lib` is shadowed!
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/core.py"⟩ "def calc(n): return n + 100\n"
       IO.FS.writeFile ⟨s!"{repoDir}/mypkg/benches/bench_pkg.py"⟩ (
         "from mypkg.benches.helper import VAL\n" ++
         "import mypkg.core\n" ++
@@ -2507,7 +2508,7 @@ private def testSuite : IO Unit := do
         "compare", "--config", pkgCfg, "--base", shaPkg, "--cand", "WORKTREE",
         "--harness-from", "cand", "-k", "bench_pkg", "--blocks", "4", "--min-win-blocks", "4", "--json"
       ]
-      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/sub/lib.py"⟩ "def val(): return 99\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/mypkg/sub/lib.py"⟩ "def val(): return 999\n"
       let colocCfg := s!"{repoDir}/coloc_harness.toml"
       IO.FS.writeFile ⟨colocCfg⟩ (
         "build_cmd = false\n" ++
