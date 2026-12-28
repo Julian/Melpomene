@@ -2459,6 +2459,7 @@ private def testSuite : IO Unit := do
         "    b.case('s', lambda: 7, expect=7, iters=5, warmup=1)\n")
       IO.FS.writeFile ⟨s!"{repoDir}/subproj/melpomene.toml"⟩ (
         "build_cmd = false\n" ++
+        "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
         "[[benchmarks]]\nid = \"sub\"\ncommand = \"python3 {py_suite} {repo_root}/benches\"\nsuite = true\n")
       let _ ← runGit #["add", "mypkg", "subproj"]
       let _ ← runGit #["commit", "-m", "add mypkg and subproj base"]
@@ -2474,6 +2475,7 @@ private def testSuite : IO Unit := do
       let pkgCfg := s!"{repoDir}/pkg_harness.toml"
       IO.FS.writeFile ⟨pkgCfg⟩ (
         "build_cmd = false\n" ++
+        "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
         "[[benchmarks]]\nid = \"pkg\"\ncommand = \"python3 {py_suite} {repo_root}/mypkg/benches\"\nsuite = true\n")
       let rcPkgHarness ← Melpomene.Cli.runCli [
         "compare", "--config", pkgCfg, "--base", shaPkg, "--cand", "WORKTREE",
@@ -2567,6 +2569,10 @@ private def testSuite : IO Unit := do
       --    reordered cases aligned by id, fd-1 stdout parity (init + per-case), all-skipped failure,
       --    and SIGALRM worker timeout enforcement.
       IO.FS.withTempDir fun wDir => do
+        let wCfg := (wDir / "relaxed.toml").toString
+        IO.FS.writeFile ⟨wCfg⟩ (
+          "build_cmd = false\n" ++
+          "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n")
         let bLambda := (wDir / "bench_lambda.py").toString
         IO.FS.writeFile ⟨bLambda⟩ (
           "import functools\n" ++
@@ -2590,7 +2596,7 @@ private def testSuite : IO Unit := do
           "        b.case(f'mut{k}', _even, 4, expect=k, iters=5, warmup=1)\n" ++
           "    b.case('kw', _kw_target, name='ok_kw', expect='ok_kw', iters=5, warmup=1)\n")
         let rcLambda ← Melpomene.Cli.runCli [
-          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "compare", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
           "--cmd-base", s!"python3 \{py_suite} {bLambda}",
           "--cmd-cand", s!"python3 \{py_suite} {bLambda}"
         ]
@@ -2610,7 +2616,7 @@ private def testSuite : IO Unit := do
           "    def f():\n        print('same_out')\n        return 42\n" ++
           "    b.case('p', f, expect=42)\n")
         let rcStdSame ← Melpomene.Cli.runCli [
-          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "compare", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
           "--cmd-base", s!"python3 \{py_suite} {bStdSame}",
           "--cmd-cand", s!"python3 \{py_suite} {bStdSame}"
         ]
@@ -2626,7 +2632,7 @@ private def testSuite : IO Unit := do
           "    b.case('second', lambda: 2, expect=2, iters=5, warmup=1)\n" ++
           "    b.case('first', lambda: 1, expect=1, iters=5, warmup=1)\n")
         let rcReorder ← Melpomene.Cli.runCli [
-          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "compare", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
           "--cmd-base", s!"python3 \{py_suite} {bOrdA}",
           "--cmd-cand", s!"python3 \{py_suite} {bOrdB}"
         ]
@@ -2675,7 +2681,7 @@ private def testSuite : IO Unit := do
           "        def run_k(): return k * 7\n" ++
           "        b.case(f'd{k}', run_k, expect=k * 7, iters=3, warmup=1)\n")
         let rcDefLoop ← Melpomene.Cli.runCli [
-          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "compare", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
           "--cmd-base", s!"python3 \{py_suite} {bDefLoop}",
           "--cmd-cand", s!"python3 \{py_suite} {bDefLoop}"
         ]
@@ -2846,6 +2852,9 @@ private def testStoreAndWorkflow : IO Unit := do
       let cfgPath := (projDir / "melpomene.toml").toString
       IO.FS.writeFile ⟨cfgPath⟩ (
         "build_cmd = false\n" ++
+        "[objectives]\n" ++
+        "rope_percent = 500\n" ++
+        "max_regression_percent = 500\n" ++
         "[runtimes]\n" ++
         s!"rt_a = \"{wrapA}\"\n" ++
         s!"rt_b = \"{wrapB}\"\n" ++
