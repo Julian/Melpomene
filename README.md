@@ -22,16 +22,17 @@ mel doctor
 # Measure wall/CPU/off-CPU breakdown, owned-code hotspots, and hot call paths
 mel diagnose --cmd "./my-app input.txt"
 mel diagnose --bench attrib
-mel diagnose --bench macro --runtime pypy
+mel diagnose --bench suite -k "is_valid,!fhir"
 mel diagnose --profile profile.json.gz --owned-prefix "my_crate::"
 
 # Fast iteration probe: wall/RSS delta + owned-code McKenney profile diff (HEAD vs WORKTREE)
 mel probe
-mel probe --bench macro --runtime cpython --reps 3
+mel probe --bench suite --runtime cpython -k is_valid --reps 3
 
 # Paired A/B comparison (defaults to git HEAD vs WORKTREE using melpomene.toml)
 mel compare
 mel compare --all
+mel compare --bench suite -k "is_valid,contains"
 mel compare --bench macro --runtime pypy --no-verify
 mel compare --base main --cand HEAD --bench attrib
 mel compare --cmd-base "./old input" --cmd-cand "./new input" --blocks 32
@@ -79,6 +80,7 @@ command = "{runtime} bench.py --n {input}"
 scales = ["1000", "2000", "4000", "8000"]
 runtimes = ["cpython", "pypy"]        # JIT runtimes (e.g. PyPy) automatically enforce >= 32 blocks
 # jit = true                          # optional explicit JIT override
+# suite = true                        # multi-case suite reporting per-case timings via MEL_SUITE_OUT
 # env = { EXTRA = "1" }               # optional per-benchmark env overrides
 
 [[verify]]
@@ -102,3 +104,12 @@ if fd >= 0: os.write(fd, b"DONE\n")
 ```
 
 Benchmarks that ignore `MEL_TIMING_FD` are timed full-process as usual. Signals must be newline-terminated (`\n` or `\r\n`); lines over 64 bytes, unknown lines, `DONE` before `READY`, and duplicate signals are ignored. In `compare` and `probe`, baseline and candidate must consistently agree on emitting `READY` across all runs (otherwise `PARITY_MISMATCH`, exit `5`); `diagnose` and `scale` also require consistent `READY` usage across runs (exit `1` on mismatch). `MEL_TIMING_FD` is unset for `build_cmd` and `[[verify]]`; Python live profiling automatically scopes samples to `[READY, DONE]` when steady-state timing is active, while native live profilers (`samply`, `perf`, `xctrace`) capture whole-process execution.
+
+### Multi-Case Suites (`suite = true`, `{py_suite}`, `-k` / `--filter`)
+
+Set `suite = true` on a `[[benchmarks]]` entry (or pass `--suite`) when a single process measures multiple benchmark cases and writes `{"cases": [{"id": "...", "group": "...", "total_ns": 12345, "iters": 100, "parity": "...", "extra_info": {...}, "skipped": null}]}` to `MEL_SUITE_OUT`.
+
+- **Locked calibration**: Block 0 calibrates per-case `iters` on baseline and passes `{id: iters}` via `MEL_SUITE_CALIBRATION` to candidate warmup and every randomized measured block, checking case-set, `iters`, `parity`, `extra_info`, and skip-status parity fail-closed (`PARITY_MISMATCH`, exit `5`).
+- **Statistics & reporting**: Multi-case suites split `α` evenly between an equal-weighted linear aggregate test and exact-`Rat` Holm–Bonferroni step-down across all active cases, reporting equal-weighted aggregate + 95% CI, overall & per-group geometric means, certified regressions/speedups, and skipped cases.
+- **Filtering (`-k` / `--filter`)**: Comma-separated case-insensitive include/`!exclude` substrings (e.g. `-k "is_valid,!fhir"`) forwarded via `MEL_SUITE_FILTER` (or filtering `[[benchmarks]]` IDs under `compare --all` on non-suite configs).
+- **Zero-dependency Python runner (`{py_suite}`)**: Commands containing `{py_suite}` (e.g. `command = "{runtime} {py_suite} benchmarks"`) expand to Melpomene's bundled stdlib Python suite driver, which discovers `bench_*.py` files and `bench_*(b)` functions (`b.selected(name)`, `b.case(name, fn, *args, expect=..., iters=..., extra_info=...)`, `b.skip(name, reason)`), warms up CPython/PyPy JITs, auto-calibrates/locks iterations, and signals `MEL_TIMING_FD` for scoped Python live profiling. `MEL_SUITE_*` variables are scrubbed from `build_cmd` and `[[verify]]`.
