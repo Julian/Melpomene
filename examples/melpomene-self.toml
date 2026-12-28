@@ -1,0 +1,28 @@
+# Melpomene self-hosted — Lean 4 binary + Lake-compiled POSIX C shim + formal proof verification
+
+build_cmd = "lake build"
+share_caches = true
+owned_prefixes = ["Melpomene", "c_shim/"]
+
+[objectives]
+rope_percent = 1.0
+max_regression_percent = 2.0
+layout_floor_percent = 3.0
+max_memory_regression_pct = 25.0
+blocks = 32
+
+[[benchmarks]]
+id = "diff_profiles"
+command = "./.lake/build/bin/mel diff-profiles fixtures/{input}_a.folded fixtures/{input}_b.folded"
+scales = ["1000", "4000", "16000"]
+timeout_seconds = 120
+
+[[verify]]
+name = "proofs"
+command = "lake build MelpomeneProofs"
+timeout_seconds = 300
+
+[[verify]]
+name = "tests"
+command = "lake test"
+timeout_seconds = 300

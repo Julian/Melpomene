@@ -33,34 +33,728 @@ def resolveLocalVenvPath? (relExe anchorDir : String) : IO (Option String) := do
   if !(← (venvRoot / "pyvenv.cfg").pathExists) then return none
   return some (binReal / leaf).toString
 
-/-- Resolve a runtime identifier or `[runtimes]` alias (e.g. `"pypy"`, `"cpython3.15"`, or
-    `".nox/bench-pypy/bin/python"`) to an executable. Bare names are verified in `PATH` and
-    absolute paths via `isExecutable` up front; relative paths containing `'/'` are preserved
-    so each worktree executes its own binary/venv (falling back to live PEP 405 venvs per
-    worktree only when `shareCaches` is enabled and the worktree has no local executable). -/
-def resolveRuntimeExe (rt : String) (aliases : List (String × String) := []) :
-    IO (Except String String) := do
+private def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
+  try return some (← p.symlinkMetadata).type catch _ => return none
+
+private def ensureDirRaceSafe (d : System.FilePath) : IO (Except String Unit) := do
+  match ← lstatType? d with
+  | none =>
+    try
+      IO.FS.createDir d
+      return .ok ()
+    catch e =>
+      match ← lstatType? d with
+      | some .dir => return .ok ()
+      | some _    => return .error s!"refusing to use '{d}': not a real directory"
+      | none      => return .error s!"failed to create '{d}': {e}"
+  | some .dir => return .ok ()
+  | some _    => return .error s!"refusing to use '{d}': not a real directory"
+
+private def fnv1a64Update (h : UInt64) (bs : ByteArray) : UInt64 := Id.run do
+  let mut acc := h
+  for b in bs.data do
+    acc := (acc ^^^ UInt64.ofNat b.toNat) * 0x100000001b3
+  return acc
+
+private def u64ToHex16 (v : UInt64) : String := Id.run do
+  let digits := "0123456789abcdef".toList.toArray
+  let mut out : List Char := []
+  let mut cur := v
+  for _ in [0:16] do
+    out := digits[(cur &&& 0xf).toNat]! :: out
+    cur := cur >>> 4
+  return String.ofList out
+
+private def sanitizeVenvTag (s : String) : String :=
+  let cleaned := String.ofList <| s.toList.map fun c =>
+    if c.toNat < 128 && (c.isAlphanum || c == '_' || c == '-' || c == '.') then c else '_'
+  let trimmed := (cleaned.dropWhile (· == '.')).take 32 |>.toString
+  if trimmed.isEmpty then "rt" else trimmed
+
+private def uvManifestFiles : List String := [
+  "pyproject.toml", "uv.lock", "uv.toml", "requirements.txt", "setup.py", "setup.cfg", ".python-version"
+]
+
+private def uvProjectManifestFiles : List String := [
+  "pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg"
+]
+
+private def uvScrubEnvBase : Array String := #[
+  "UV_PROJECT_ENVIRONMENT", "UV_PYTHON", "UV_NO_SYNC",
+  "UV_SYSTEM_PYTHON", "UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON",
+  "UV_PYTHON_DOWNLOADS", "UV_OFFLINE", "UV_PROJECT", "UV_CONFIG_FILE", "UV_NO_CONFIG",
+  "UV_DEV", "UV_NO_DEV", "UV_NO_DEFAULT_GROUPS", "UV_ONLY_GROUP",
+  "UV_NO_EDITABLE", "UV_NO_INSTALL_PROJECT", "UV_NO_INSTALL_WORKSPACE", "UV_INEXACT",
+  "UV_EXTRAS", "UV_ALL_EXTRAS", "UV_GROUP", "UV_NO_GROUP", "UV_ALL_GROUPS",
+  "UV_FROZEN", "UV_LOCKED", "UV_WORKING_DIR", "UV_DIRECTORY",
+  "PIP_REQUIRE_VIRTUALENV", "CONDA_PREFIX", "PYTHONPATH", "PYTHONHOME"
+]
+
+private def uvScrubEnvAll : Array String := uvScrubEnvBase.push "VIRTUAL_ENV"
+
+private def uvPrefArgs (spec : UvRuntimeSpec) : Array String :=
+  let a1 := match spec.pythonPreference with
+    | some pref => #["--python-preference", pref]
+    | none      => #[]
+  if spec.offline then a1.push "--offline" else a1
+
+private def dirHasUvProjectManifest (dir : String) : IO Bool := do
+  let p : System.FilePath := if dir.isEmpty then ⟨"."⟩ else ⟨dir⟩
+  for mf in uvProjectManifestFiles do
+    if ← (p / mf).pathExists then return true
+  return false
+
+private def queryUvVersion (uvBin : String) : IO String := do
+  let res ← execTimed #[uvBin, "--version"] "" 10000 #[] uvScrubEnvAll
+  if res.succeeded then
+    return res.stdout.trimAscii.toString
+  return ""
+
+private def queryUvResolvedPython (uvBin : String) (spec : UvRuntimeSpec) (projCwd : String) :
+    IO (Option String) := do
+  let args := #[uvBin, "python", "find", "--no-python-downloads", "--resolve-links"] ++
+              uvPrefArgs spec ++ #[spec.python]
+  let res ← execTimed args projCwd 15000 #[] uvScrubEnvAll
+  if !res.succeeded then return none
+  let p := res.stdout.trimAscii.toString
+  if p.isEmpty then return none
+  return some p
+
+private def hashStrField (h : UInt64) (s : String) : UInt64 :=
+  fnv1a64Update (fnv1a64Update h s.toUTF8) "\x00".toUTF8
+
+private def hashListField (h : UInt64) (xs : List String) : UInt64 := Id.run do
+  let sorted := xs.toArray.qsort (· < ·)
+  let mut acc := hashStrField h (toString sorted.size)
+  for x in sorted do
+    acc := hashStrField acc x
+  return acc
+
+private def isIgnoredFingerprintSeg (nm : String) : Bool :=
+  nm == ".git" || nm == ".melpomene" || nm == ".venv" || nm == "__pycache__" ||
+  nm == "build" || nm == "target" || nm == "dist" || nm == ".mypy_cache" || nm == ".pytest_cache"
+
+private def isIgnoredFingerprintPath (rel : String) : Bool :=
+  (rel.splitOn "/").any isIgnoredFingerprintSeg
+
+/-- Fast content fingerprint of source files in `projDir` used ONLY when a `uv`-provisioned
+    project installs compiled native extensions (`.so`/`.pyd`/`.dylib`/`.dll`) or nested
+    workspace/path dependencies, ensuring different git refs and local edits never silently share
+    stale wheels across `v1` vs `WORKTREE` or local rebuilds. Uses hermetic git flags/scrubbing
+    (safe under `git bisect`/`rebase -x`), hashes changed/untracked file bytes directly (handling
+    binary edits and >4 MiB diffs), and always excludes `.melpomene/`, `.venv/`, and caches. -/
+private def nativeSourceFingerprint (projDir : String) : IO String := do
+  let dir := if projDir.isEmpty then "." else projDir
+  let runGitFPAt (cwd : String) (args : Array String) (timeoutMs : Nat := 10000) : IO ExecResult :=
+    execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+                 "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false",
+                 "-c", "core.sparseCheckout=false"] ++ args)
+      cwd timeoutMs gitHardenedEnv gitLocalEnvVars
+  let rec walk (root relDir : System.FilePath) (depth : Nat) (acc0 : UInt64) : IO UInt64 := do
+    match depth with
+    | 0 => return acc0
+    | d + 1 =>
+      let cur := if relDir.toString.isEmpty then root else root / relDir
+      let entries ← try cur.readDir catch _ => return acc0
+      let sorted := entries.qsort (·.fileName < ·.fileName)
+      let mut acc := acc0
+      for e in sorted do
+        let nm := e.fileName
+        if isIgnoredFingerprintSeg nm then
+          continue
+        let nextRel := if relDir.toString.isEmpty then ⟨nm⟩ else relDir / nm
+        match ← lstatType? e.path with
+        | some .dir => acc ← walk root nextRel d acc
+        | some .file =>
+          acc := hashStrField acc nextRel.toString
+          let bs ← try IO.FS.readBinFile e.path catch _ => pure ByteArray.empty
+          acc := fnv1a64Update acc bs
+          acc := fnv1a64Update acc "\x00".toUTF8
+        | _ => pure ()
+      return acc
+  let mut h : UInt64 := 0xcbf29ce484222325
+  let headRes ← runGitFPAt dir #["rev-parse", "HEAD"] 5000
+  let topRes ← runGitFPAt dir #["rev-parse", "--show-toplevel"] 5000
+  if headRes.succeeded && topRes.succeeded then
+    let topDir := topRes.stdout.trimAscii.toString
+    let topRoot : System.FilePath := ⟨topDir⟩
+    h := hashStrField h "git"
+    h := hashStrField h headRes.stdout.trimAscii.toString
+    let mut dirtyPaths : Array String := #[]
+    let diffRes ← runGitFPAt topDir #["diff", "--name-only", "--no-renames", "-z", "HEAD"] 15000
+    let untrackedRes ← runGitFPAt topDir #["ls-files", "--others", "--exclude-standard", "--full-name", "-z"] 10000
+    if !diffRes.succeeded || !untrackedRes.succeeded || diffRes.stdoutTruncated || untrackedRes.stdoutTruncated then
+      h := hashStrField h "fs-fallback"
+      h ← walk topRoot ⟨""⟩ 12 h
+      return u64ToHex16 h
+    for rel in diffRes.stdout.splitOn "\x00" do
+      if !rel.isEmpty && !isIgnoredFingerprintPath rel && !dirtyPaths.contains rel then
+        dirtyPaths := dirtyPaths.push rel
+    for rel in untrackedRes.stdout.splitOn "\x00" do
+      if !rel.isEmpty && !isIgnoredFingerprintPath rel && !dirtyPaths.contains rel then
+        dirtyPaths := dirtyPaths.push rel
+    for rel in dirtyPaths.qsort (· < ·) do
+      h := hashStrField h rel
+      let fp := topRoot / rel
+      match ← lstatType? fp with
+      | some .file =>
+        h := hashStrField h "F"
+        let bs ← try IO.FS.readBinFile fp catch _ => pure ByteArray.empty
+        h := fnv1a64Update h bs
+        h := fnv1a64Update h "\x00".toUTF8
+      | some .symlink =>
+        h := hashStrField h "L"
+        let target ← try pure (← IO.FS.realPath fp).toString catch _ => pure ""
+        h := hashStrField h target
+      | some .dir =>
+        h := hashStrField h "M"
+        let subHead ← runGitFPAt fp.toString #["rev-parse", "HEAD"] 5000
+        h := hashStrField h (if subHead.succeeded then subHead.stdout.trimAscii.toString else "")
+        let subStat ← runGitFPAt fp.toString #["status", "--porcelain", "-z"] 5000
+        h := hashStrField h (if subStat.succeeded then subStat.stdout else "")
+      | _ =>
+        h := hashStrField h "D"
+    return u64ToHex16 h
+  -- Non-git directory fallback: hash sorted relative paths + contents of source files.
+  h := hashStrField h "fs"
+  h ← walk ⟨dir⟩ ⟨""⟩ 12 h
+  return u64ToHex16 h
+
+/-- True when `exe` points to a `uv`-managed virtualenv whose root project installed compiled
+    native extensions (`.mel_uv_has_native`), so `PYTHONPATH` must not shadow `site-packages/`. -/
+def uvVenvHasNative (exe : String) : IO Bool := do
+  let p : System.FilePath := ⟨exe⟩
+  match p.parent.bind (·.parent) with
+  | some venvRoot => (venvRoot / ".mel_uv_has_native").pathExists
+  | none          => return false
+
+/-- True when any argument token in `argv` invokes a `uv`-managed native-extension virtualenv
+    (covers wrapped commands like `env FOO=1 {runtime} ...` as well as direct `{runtime}`). -/
+def argvHasNativeUv (argv : Array String) : IO Bool :=
+  argv.anyM uvVenvHasNative
+
+/-- True when `exe` points to a `uv`-managed virtualenv that requires source-fingerprinted caching
+    (either native extensions or unstripped nested workspace/path dependencies under `projCwd`). -/
+def uvVenvNeedsSourceKey (exe : String) : IO Bool := do
+  let p : System.FilePath := ⟨exe⟩
+  match p.parent.bind (·.parent) with
+  | some venvRoot =>
+    return (← (venvRoot / ".mel_uv_source_keyed").pathExists) || (← (venvRoot / ".mel_uv_has_native").pathExists)
+  | none => return false
+
+/-- Content-addressed cache key for a `uv`-provisioned virtualenv, hashing NUL-delimited raw
+    fields (`uv --version`, every field of `UvRuntimeSpec`, optional native source fingerprint,
+    and all manifest files including `uv.toml` from canonical `projectDir`). Uses a canonical
+    tag derived from `spec.python` so equivalent specs (different aliases or reordered extras)
+    deduplicate to a single cached virtualenv on disk. -/
+def computeUvVenvKey (rtLabel : String) (spec : UvRuntimeSpec) (projectDir : String)
+    (uvVersion : String := "") (repoRootDir : String := "") (sourceFingerprint : String := "") : IO String := do
+  let _ := (rtLabel, repoRootDir)
+  let mut h : UInt64 := 0xcbf29ce484222325
+  h := hashStrField h "mel-uv-v3"
+  h := hashStrField h uvVersion
+  h := hashStrField h spec.python
+  h := hashStrField h (spec.pythonPreference.getD "")
+  h := hashListField h spec.extras
+  h := hashStrField h (if spec.allExtras then "1" else "0")
+  h := hashListField h spec.groups
+  h := hashListField h spec.packages
+  h := hashStrField h (if spec.noDev then "1" else "0")
+  h := hashStrField h (if spec.noDefaultGroups then "1" else "0")
+  h := hashStrField h (if spec.noProject then "1" else "0")
+  h := hashStrField h (if spec.noInstallProject then "1" else "0")
+  h := hashStrField h (if spec.offline then "1" else "0")
+  h := hashStrField h sourceFingerprint
+  if !spec.noProject then
+    let mut acc := hashStrField h "proj"
+    let base : System.FilePath := if projectDir.isEmpty then ⟨"."⟩ else ⟨projectDir⟩
+    for mf in uvManifestFiles do
+      let p := base / mf
+      acc := hashStrField acc mf
+      if ← p.pathExists then
+        let bytes ← try IO.FS.readBinFile p catch _ => pure ByteArray.empty
+        acc := hashStrField acc "1"
+        acc := fnv1a64Update acc bytes
+        acc := fnv1a64Update acc "\x00".toUTF8
+      else
+        acc := hashStrField acc "0"
+    h := acc
+  let pyTag := sanitizeVenvTag ((System.FilePath.mk spec.python).fileName.getD spec.python)
+  return s!"{pyTag}_{u64ToHex16 h}"
+
+private def pyprojectHasSection (pyprojectPath : System.FilePath) (sec : String) : IO Bool := do
+  if !(← pyprojectPath.pathExists) then return false
+  let text ← try IO.FS.readFile pyprojectPath catch _ => return false
+  let hdr := s!"[{sec}]"
+  let hdrSp := hdr ++ " "
+  let hdrHash := hdr ++ "#"
+  return text.splitOn "\n" |>.any fun line =>
+    let t := line.trimAscii.toString
+    t == hdr || t.startsWith hdrSp || t.startsWith hdrHash
+
+private def pyprojectHasBuildSystem (pyprojectPath : System.FilePath) : IO Bool :=
+  pyprojectHasSection pyprojectPath "build-system"
+
+private def pyprojectHasProjectSection (pyprojectPath : System.FilePath) : IO Bool :=
+  pyprojectHasSection pyprojectPath "project"
+
+/-- Post-install cleanup inside a cached `uv` venv: removes any editable `.pth` / `_editable_*` /
+    `__editable__*` shims referencing `projCwd` (so temp worktree paths can never poison
+    `.melpomene/venvs/`), strips pure-Python project and workspace-member source files (including
+    subpackages named `bin/`, while preserving venv entrypoint scripts starting with `..` and
+    `*.dist-info/` so `importlib.metadata.version(...)` keeps working), and records
+    `.mel_uv_has_native` whenever any local project/workspace package contains compiled native
+    extensions (`.so`/`.pyd`/`.dylib`/`.dll`). -/
+private def stripInstalledProjectCodeScript : String :=
+  "import csv, json, os, sys, sysconfig\n" ++
+  "from pathlib import Path\n" ++
+  "from urllib.parse import unquote, urlparse\n" ++
+  "proj_real = os.path.realpath(sys.argv[1])\n" ++
+  "venv_dir = Path(sys.argv[2])\n" ++
+  "roots = []\n" ++
+  "for k in ('purelib', 'platlib'):\n" ++
+  "    p = sysconfig.get_path(k)\n" ++
+  "    if p:\n" ++
+  "        rp = os.path.realpath(p)\n" ++
+  "        if rp not in roots and os.path.isdir(rp):\n" ++
+  "            roots.append(rp)\n" ++
+  "native_exts = ('.so', '.pyd', '.dylib', '.dll')\n" ++
+  "found_root_native = False\n" ++
+  "needs_source_key = False\n" ++
+  "source_key_pkgs = set()\n" ++
+  "def _dist_name(di):\n" ++
+  "    meta = di / 'METADATA'\n" ++
+  "    if meta.is_file():\n" ++
+  "        try:\n" ++
+  "            for line in meta.read_text(encoding='utf-8', errors='replace').splitlines():\n" ++
+  "                if line.startswith('Name:'):\n" ++
+  "                    nm = line.split(':', 1)[1].strip()\n" ++
+  "                    if nm:\n" ++
+  "                        return nm\n" ++
+  "        except OSError:\n" ++
+  "            pass\n" ++
+  "    stem = di.name[:-len('.dist-info')] if di.name.endswith('.dist-info') else di.name\n" ++
+  "    return stem.rsplit('-', 1)[0]\n" ++
+  "for root in roots:\n" ++
+  "    root_p = Path(root)\n" ++
+  "    to_prune = set()\n" ++
+  "    for di in root_p.glob('*.dist-info'):\n" ++
+  "        du = di / 'direct_url.json'\n" ++
+  "        if not du.is_file():\n" ++
+  "            continue\n" ++
+  "        try:\n" ++
+  "            info = json.loads(du.read_text(encoding='utf-8'))\n" ++
+  "        except Exception:\n" ++
+  "            continue\n" ++
+  "        url = info.get('url', '')\n" ++
+  "        if not url.startswith('file://'):\n" ++
+  "            continue\n" ++
+  "        u_real = os.path.realpath(unquote(urlparse(url).path))\n" ++
+  "        is_exact = (u_real == proj_real)\n" ++
+  "        is_nested = u_real.startswith(proj_real + os.sep)\n" ++
+  "        if not (is_exact or is_nested):\n" ++
+  "            continue\n" ++
+  "        rec = di / 'RECORD'\n" ++
+  "        if not rec.is_file():\n" ++
+  "            continue\n" ++
+  "        entries = []\n" ++
+  "        with rec.open('r', encoding='utf-8', errors='replace', newline='') as rf:\n" ++
+  "            for row in csv.reader(rf):\n" ++
+  "                if row:\n" ++
+  "                    rel = row[0].strip()\n" ++
+  "                    if rel:\n" ++
+  "                        entries.append(rel)\n" ++
+  "        di_prefix = di.name + '/'\n" ++
+  "        has_native = any(rel.lower().endswith(native_exts) for rel in entries)\n" ++
+  "        if is_exact and has_native:\n" ++
+  "            found_root_native = True\n" ++
+  "            needs_source_key = True\n" ++
+  "            source_key_pkgs.add(_dist_name(di))\n" ++
+  "        if is_nested:\n" ++
+  "            needs_source_key = True\n" ++
+  "            source_key_pkgs.add(_dist_name(di))\n" ++
+  "        for rel in entries:\n" ++
+  "            if rel == di.name or rel.startswith(di_prefix):\n" ++
+  "                continue\n" ++
+  "            if rel.startswith('..') or rel.startswith('/'):\n" ++
+  "                continue\n" ++
+  "            base = os.path.basename(rel)\n" ++
+  "            is_shim = rel.endswith('.pth') or base.startswith('_editable_') or base.startswith('__editable__')\n" ++
+  "            if is_shim or (is_exact and not has_native):\n" ++
+  "                target = (root_p / rel).resolve()\n" ++
+  "                try:\n" ++
+  "                    target.relative_to(root_p)\n" ++
+  "                except ValueError:\n" ++
+  "                    continue\n" ++
+  "                if target.is_file() or target.is_symlink():\n" ++
+  "                    try:\n" ++
+  "                        target.unlink()\n" ++
+  "                        to_prune.add(target.parent)\n" ++
+  "                    except OSError:\n" ++
+  "                        pass\n" ++
+  "    for pth in root_p.glob('*.pth'):\n" ++
+  "        try:\n" ++
+  "            txt = pth.read_text(encoding='utf-8', errors='replace')\n" ++
+  "        except OSError:\n" ++
+  "            continue\n" ++
+  "        if proj_real in txt:\n" ++
+  "            try:\n" ++
+  "                pth.unlink()\n" ++
+  "            except OSError:\n" ++
+  "                pass\n" ++
+  "    for d in sorted(to_prune, key=lambda x: len(x.parts), reverse=True):\n" ++
+  "        cur = d\n" ++
+  "        while cur != root_p and root_p in cur.parents:\n" ++
+  "            pc = cur / '__pycache__'\n" ++
+  "            if pc.is_dir():\n" ++
+  "                for f in pc.iterdir():\n" ++
+  "                    try:\n" ++
+  "                        f.unlink()\n" ++
+  "                    except OSError:\n" ++
+  "                        pass\n" ++
+  "                try:\n" ++
+  "                    pc.rmdir()\n" ++
+  "                except OSError:\n" ++
+  "                    pass\n" ++
+  "            try:\n" ++
+  "                cur.rmdir()\n" ++
+  "            except OSError:\n" ++
+  "                break\n" ++
+  "            cur = cur.parent\n" ++
+  "native_flag = venv_dir / '.mel_uv_has_native'\n" ++
+  "if found_root_native:\n" ++
+  "    native_flag.write_text('1\\n', encoding='utf-8')\n" ++
+  "else:\n" ++
+  "    try:\n" ++
+  "        native_flag.unlink()\n" ++
+  "    except OSError:\n" ++
+  "        pass\n" ++
+  "src_flag = venv_dir / '.mel_uv_source_keyed'\n" ++
+  "if needs_source_key:\n" ++
+  "    body = '\\n'.join(sorted(p for p in source_key_pkgs if p and not p.startswith('-'))) + '\\n'\n" ++
+  "    src_flag.write_text(body if body.strip() else '1\\n', encoding='utf-8')\n" ++
+  "else:\n" ++
+  "    try:\n" ++
+  "        src_flag.unlink()\n" ++
+  "    except OSError:\n" ++
+  "        pass\n"
+
+private def warnIfFreeThreadedUnexpected (rtLabel : String) (spec : UvRuntimeSpec)
+    (venvPy projCwd : String) (quiet : Bool) : IO Unit := do
+  if quiet then return
+  let pyLow := spec.python.toLower
+  if pyLow.endsWith "t" || (pyLow.splitOn "freethread").length > 1 || (pyLow.splitOn "+gil").length > 1 then
+    return
+  let checkCode := "import sys; print('FT:' + sys.version.split()[0] if not getattr(sys, '_is_gil_enabled', lambda: True)() else 'GIL')"
+  let res ← execTimed #[venvPy, "-c", checkCode] projCwd 10000 #[] uvScrubEnvBase
+  if res.succeeded then
+    let out := res.stdout.trimAscii.toString
+    if out.startsWith "FT:" then
+      let ver := (out.drop 3).toString
+      IO.eprintln s!"[mel] Note: runtime '{rtLabel}' (python='{spec.python}') resolved to free-threaded Python {ver}t (GIL disabled); use python = \"{spec.python}+gil\" (or python_preference = \"system\") for standard GIL CPython."
+
+/-- Provision (or reuse a content-addressed cache of) a `uv`-managed virtual environment under
+    `<anchorDir>/.melpomene/venvs/<key>/`, serialized via `flock(LOCK_EX)`.
+    - Uses `uv sync --active --frozen --no-editable` when `uv.lock` + `pyproject.toml` are present.
+    - Uses non-editable `uv pip install` when no `uv.lock` exists.
+    - Strips any editable `.pth` shims and copied pure-Python project code (preserving `*.dist-info`)
+      so cached venvs never contain dangling temp-worktree paths or shadow `PYTHONPATH` isolation. -/
+def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anchorDir : String)
+    (quiet : Bool := false) (repoRootDir : String := "") : IO (Except String String) := do
+  let some uvBin ← findInPath "uv"
+    | return .error s!"runtime '{rtLabel}' ({spec.summary}) requires 'uv' for auto-provisioning, but 'uv' was not found in PATH"
+  let anchorBase : System.FilePath := if anchorDir.isEmpty then ⟨"."⟩ else ⟨anchorDir⟩
+  let anchorReal ← try IO.FS.realPath anchorBase catch _ => pure anchorBase
+  let melDir := anchorReal / ".melpomene"
+  let venvsDir := melDir / "venvs"
+  if let .error e := ← ensureDirRaceSafe melDir then return .error e
+  if let .error e := ← ensureDirRaceSafe venvsDir then return .error e
+  let rawProj := if projectDir.isEmpty then "." else projectDir
+  let projCwd ←
+    if spec.noProject then pure rawProj
+    else if ← dirHasUvProjectManifest rawProj then pure rawProj
+    else if !repoRootDir.isEmpty && repoRootDir != rawProj && (← dirHasUvProjectManifest repoRootDir) then
+      pure repoRootDir
+    else pure rawProj
+  let uvVer ← queryUvVersion uvBin
+  let baseKey ← computeUvVenvKey rtLabel spec projCwd uvVer repoRootDir
+  let nativeMarkerPath := venvsDir / s!".{baseKey}.native"
+  let lockPath := (melDir / ".venvs.lock").toString
+  let checkCacheHit (vKey : String) (vDir : System.FilePath) (vPy : String) : IO Bool := do
+    let stampPath := vDir / ".mel_uv_ready"
+    if !(← stampPath.pathExists) || !(← isExecutable vPy) then return false
+    let curVenvReal ← try pure (← IO.FS.realPath ⟨vPy⟩).toString catch _ => return false
+    if !(← isExecutable curVenvReal) then return false
+    let stampedRaw ← try IO.FS.readFile stampPath catch _ => return false
+    let lines := stampedRaw.splitOn "\n"
+    let stampedKey := (lines[0]?.getD "").trimAscii.toString
+    if stampedKey != vKey then return false
+    let stampedFind := (lines[1]?.getD "").trimAscii.toString
+    let stampedReal := (lines[2]?.getD "").trimAscii.toString
+    if !stampedReal.isEmpty && stampedReal != curVenvReal then return false
+    if !stampedFind.isEmpty then
+      if let some curFind ← queryUvResolvedPython uvBin spec projCwd then
+        if curFind != stampedFind && curFind != curVenvReal then
+          return false
+    return true
+  let parseSourceKeyPkgs (marker : System.FilePath) : IO (List String) := do
+    if !(← marker.pathExists) then return []
+    let raw ← try IO.FS.readFile marker catch _ => return []
+    let mut pkgs : Array String := #[]
+    for line in raw.splitOn "\n" do
+      let t := line.trimAscii.toString
+      if !t.isEmpty && t != "1" && !t.startsWith "-" && !pkgs.contains t then
+        pkgs := pkgs.push t
+    return pkgs.toList
+  let buildIntoVenv (vKey : String) (vDir : System.FilePath) (announce : Bool)
+      (reinstallPkgs : List String := []) : IO (Except String (String × Bool × List String)) := do
+    let vPy := (vDir / "bin" / "python").toString
+    let stampPath := vDir / ".mel_uv_ready"
+    match ← lstatType? vDir with
+    | none | some .dir => pure ()
+    | some _ => return .error s!"refusing to provision into non-directory '{vDir}'"
+    if ← stampPath.pathExists then
+      try IO.FS.removeFile stampPath catch _ => pure ()
+    if announce && !quiet then
+      IO.eprintln s!"[mel] Provisioning {spec.summary} for runtime '{rtLabel}'..."
+    let venvArgs := #[uvBin, "venv", "--python", spec.python] ++ uvPrefArgs spec ++ #["--clear", vDir.toString]
+    let venvRes ← execTimed venvArgs projCwd 300000 #[] uvScrubEnvAll
+    if !venvRes.succeeded then
+      return .error s!"uv venv failed for runtime '{rtLabel}' (python='{spec.python}') {venvRes.errSummary}"
+    if !(← isExecutable vPy) then
+      return .error s!"uv venv succeeded for runtime '{rtLabel}' but '{vPy}' is not executable"
+    if announce then
+      warnIfFreeThreadedUnexpected rtLabel spec vPy projCwd quiet
+    let projPath : System.FilePath := ⟨projCwd⟩
+    let hasPyproj ← (projPath / "pyproject.toml").pathExists
+    let hasUvLock ← (projPath / "uv.lock").pathExists
+    let hasSetup := (← (projPath / "setup.py").pathExists) || (← (projPath / "setup.cfg").pathExists)
+    let hasReqs ← (projPath / "requirements.txt").pathExists
+    let hasBuildSys ← pyprojectHasBuildSystem (projPath / "pyproject.toml")
+    let hasProjSec ← pyprojectHasProjectSection (projPath / "pyproject.toml")
+    let hasDepGroups ← pyprojectHasSection (projPath / "pyproject.toml") "dependency-groups"
+    let isToolOnlyPyproj := hasPyproj && !hasUvLock && !hasSetup && !hasBuildSys && !hasProjSec && !hasDepGroups
+    let offlineArgs : Array String := if spec.offline then #["--offline"] else #[]
+    let mut reinstallArgs : Array String := #[]
+    for pkg in reinstallPkgs do
+      reinstallArgs := reinstallArgs.push "--reinstall-package" |>.push pkg
+    let mut detectedSourceKey := false
+    let mut discoveredPkgs : List String := []
+    if !spec.noProject then
+      if hasUvLock && hasPyproj then
+        let mut syncArgs : Array String :=
+          #[uvBin, "sync", "--active", "--frozen", "--no-editable", "--python", vPy] ++ offlineArgs ++ reinstallArgs
+        if spec.allExtras then syncArgs := syncArgs.push "--all-extras"
+        else
+          for ex in spec.extras do syncArgs := syncArgs.push "--extra" |>.push ex
+        if spec.noDefaultGroups || !spec.groups.isEmpty then
+          syncArgs := syncArgs.push "--no-default-groups"
+          for g in spec.groups do syncArgs := syncArgs.push "--group" |>.push g
+        else if spec.noDev then
+          syncArgs := syncArgs.push "--no-dev"
+        if spec.noInstallProject then
+          syncArgs := syncArgs.push "--no-install-project"
+        if !spec.packages.isEmpty then
+          syncArgs := syncArgs.push "--inexact"
+        let syncRes ← execTimed syncArgs projCwd 300000 #[("VIRTUAL_ENV", vDir.toString)] uvScrubEnvBase
+        if !syncRes.succeeded then
+          return .error s!"uv sync failed for runtime '{rtLabel}' {syncRes.errSummary}"
+        if !spec.packages.isEmpty then
+          let pipArgs := #[uvBin, "pip", "install", "--python", vPy] ++ offlineArgs ++ spec.packages.toArray
+          let pipRes ← execTimed pipArgs projCwd 300000 #[("VIRTUAL_ENV", vDir.toString)] uvScrubEnvBase
+          if !pipRes.succeeded then
+            return .error s!"uv pip install (packages) failed for runtime '{rtLabel}' {pipRes.errSummary}"
+      else if (hasPyproj && !isToolOnlyPyproj) || hasSetup then
+        let installProject := !spec.noInstallProject && (hasSetup || hasBuildSys)
+        if spec.allExtras && !hasPyproj then
+          return .error s!"runtime '{rtLabel}': 'all_extras = true' requires pyproject.toml (cannot enumerate extras from setup.py/setup.cfg alone)"
+        let mut pipArgs : Array String := #[uvBin, "pip", "install", "--python", vPy] ++ offlineArgs ++ reinstallArgs
+        let mut hasTarget := false
+        if installProject then
+          if spec.allExtras then
+            pipArgs := pipArgs ++ #["-r", "pyproject.toml", "--all-extras", "."]
+            hasTarget := true
+          else if !spec.extras.isEmpty then
+            pipArgs := pipArgs ++ #[s!".[{String.intercalate "," spec.extras}]"]
+            hasTarget := true
+          else
+            pipArgs := pipArgs ++ #["."]
+            hasTarget := true
+        else if hasPyproj then
+          pipArgs := pipArgs ++ #["-r", "pyproject.toml"]
+          if spec.allExtras then
+            pipArgs := pipArgs.push "--all-extras"
+          else
+            for ex in spec.extras do pipArgs := pipArgs.push "--extra" |>.push ex
+          hasTarget := true
+        for g in spec.groups do
+          pipArgs := pipArgs.push "--group" |>.push g
+          hasTarget := true
+        for pkg in spec.packages do
+          pipArgs := pipArgs.push pkg
+          hasTarget := true
+        if hasTarget then
+          let pipRes ← execTimed pipArgs projCwd 300000 #[("VIRTUAL_ENV", vDir.toString)] uvScrubEnvBase
+          if !pipRes.succeeded then
+            return .error s!"uv pip install failed for runtime '{rtLabel}' {pipRes.errSummary}"
+      else if hasReqs then
+        let pipArgs := #[uvBin, "pip", "install", "--python", vPy] ++ offlineArgs ++
+                       #["-r", "requirements.txt"] ++ spec.packages.toArray
+        let pipRes ← execTimed pipArgs projCwd 300000 #[("VIRTUAL_ENV", vDir.toString)] uvScrubEnvBase
+        if !pipRes.succeeded then
+          return .error s!"uv pip install failed for runtime '{rtLabel}' {pipRes.errSummary}"
+      else if !spec.packages.isEmpty then
+        let pipArgs := #[uvBin, "pip", "install", "--python", vPy] ++ offlineArgs ++ spec.packages.toArray
+        let pipRes ← execTimed pipArgs projCwd 300000 #[("VIRTUAL_ENV", vDir.toString)] uvScrubEnvBase
+        if !pipRes.succeeded then
+          return .error s!"uv pip install failed for runtime '{rtLabel}' {pipRes.errSummary}"
+      if !spec.noInstallProject then
+        let stripRes ← execTimed #[vPy, "-c", stripInstalledProjectCodeScript, projCwd, vDir.toString]
+          projCwd 30000 #[("VIRTUAL_ENV", vDir.toString)] uvScrubEnvBase
+        if !stripRes.succeeded then
+          return .error s!"failed to sanitize cached uv venv for runtime '{rtLabel}' {stripRes.errSummary}"
+        let srcFlag := vDir / ".mel_uv_source_keyed"
+        detectedSourceKey ← srcFlag.pathExists
+        if detectedSourceKey then
+          discoveredPkgs ← parseSourceKeyPkgs srcFlag
+    else if !spec.packages.isEmpty then
+      let pipArgs := #[uvBin, "pip", "install", "--python", vPy] ++ offlineArgs ++ spec.packages.toArray
+      let pipRes ← execTimed pipArgs projCwd 300000 #[("VIRTUAL_ENV", vDir.toString)] uvScrubEnvBase
+      if !pipRes.succeeded then
+        return .error s!"uv pip install failed for runtime '{rtLabel}' {pipRes.errSummary}"
+    let postFindPy := (← queryUvResolvedPython uvBin spec projCwd).getD ""
+    let postVenvReal ← try pure (← IO.FS.realPath ⟨vPy⟩).toString catch _ => pure ""
+    let stampBody := s!"{vKey}\n{postFindPy}\n{postVenvReal}\n"
+    match ← writeFileAtomicLocked vDir.toString ".mel_uv_ready" stampBody.toUTF8 (overwrite := true) with
+    | .ok => return .ok (vPy, detectedSourceKey, discoveredPkgs)
+    | .nonRegularTarget => return .error s!"refusing to write uv venv stamp '{stampPath}': target is not a regular file"
+    | .alreadyExists => return .error s!"failed to write uv venv stamp '{stampPath}': already exists"
+    | .ioError msg => return .error s!"failed to write uv venv stamp '{stampPath}': {msg}"
+  let res ← withFileLock lockPath do
+    let knownNative ← nativeMarkerPath.pathExists
+    let knownReinstallPkgs ← if knownNative then parseSourceKeyPkgs nativeMarkerPath else pure []
+    let venvKey ←
+      if knownNative && !spec.noProject && !spec.noInstallProject then
+        let fp ← nativeSourceFingerprint projCwd
+        computeUvVenvKey rtLabel spec projCwd uvVer repoRootDir fp
+      else pure baseKey
+    let venvDir := venvsDir / venvKey
+    let venvPy := (venvDir / "bin" / "python").toString
+    if ← checkCacheHit venvKey venvDir venvPy then
+      return .ok venvPy
+    match ← buildIntoVenv venvKey venvDir true knownReinstallPkgs with
+    | .error e => return .error e
+    | .ok (builtPy, hasSourceKey, discoveredPkgs) =>
+      if hasSourceKey && !knownNative && !spec.noProject && !spec.noInstallProject then
+        -- First-time discovery of compiled native extensions or nested workspace/path deps:
+        -- record local distribution names into `.{baseKey}.native` (so future edits pass
+        -- `--reinstall-package` to bypass uv's global wheel cache) and move provisioning to a
+        -- source-fingerprinted venv so distinct git refs and local edits never share stale wheels.
+        let markerBody :=
+          if discoveredPkgs.isEmpty then "1\n"
+          else String.intercalate "\n" discoveredPkgs ++ "\n"
+        let _ ← writeFileAtomicLocked venvsDir.toString s!".{baseKey}.native" markerBody.toUTF8 (overwrite := true)
+        let _ ← chmodTreeNoFollow venvDir.toString
+        try IO.FS.removeDirAll venvDir catch _ => pure ()
+        let fp ← nativeSourceFingerprint projCwd
+        let natKey ← computeUvVenvKey rtLabel spec projCwd uvVer repoRootDir fp
+        let natDir := venvsDir / natKey
+        let natPy := (natDir / "bin" / "python").toString
+        if ← checkCacheHit natKey natDir natPy then
+          return .ok natPy
+        match ← buildIntoVenv natKey natDir false discoveredPkgs with
+        | .error e          => return .error e
+        | .ok (finalPy, _, _) => return .ok finalPy
+      return .ok builtPy
+  match res with
+  | .error lockErr => return .error s!"failed to lock uv venv cache: {lockErr}"
+  | .ok inner      => return inner
+
+/-- Sentinel prefix for deferred `uv` runtime executables that will be provisioned per target
+    git worktree inside `withGitRefPair` (avoiding eagerly provisioning an unused `WORKTREE` venv
+    when comparing `--base v1 --cand v2`). -/
+def uvDeferredPrefix : String := "__MEL_UV_DEFERRED__:"
+
+def isDeferredUvExe (exe : String) : Bool :=
+  exe.startsWith uvDeferredPrefix
+
+private def uvDeferredExe (rt : String) (extras? : Option MatrixExtrasOpt) : String :=
+  match extras? with
+  | none    => s!"{uvDeferredPrefix}{rt}"
+  | some ex => s!"{uvDeferredPrefix}{rt}::extras={ex.tag}"
+
+/-- Resolve a runtime identifier, `[runtimes]` alias, `[runtimes.<name>]` `uv` spec, or inline
+    `uv:<python>` spec (inheriting `[uv]` defaults and applying any orthogonal `extrasOverride?`
+    from `[benchmarks.matrix]` or CLI `--extra`/`--all-extras`/`--no-extras`) to
+    `(executable, uvSpec?)`. When `deferUvProvision = true`, validates the `uv` spec and confirms
+    `uv` is in `PATH` without creating a virtualenv yet. -/
+def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := [])
+    (uvRuntimes : List (String × UvRuntimeSpec) := [])
+    (projectDir : String := ".") (anchorDir : String := ".") (quiet : Bool := false)
+    (deferUvProvision : Bool := false) (repoRootDir : String := "")
+    (uvDefaults : UvDefaults := {}) (extrasOverride? : Option MatrixExtrasOpt := none) :
+    IO (Except String (String × Option UvRuntimeSpec)) := do
   let trimmed := rt.trimAscii.toString
   if trimmed.isEmpty then return .error "runtime cannot be empty"
+  let resolveUvSpec (baseSpec : UvRuntimeSpec) : IO (Except String (String × Option UvRuntimeSpec)) := do
+    let spec ← match extrasOverride? with
+      | none    => pure baseSpec
+      | some ex =>
+        match baseSpec.applyExtrasOverride ex with
+        | .ok s    => pure s
+        | .error e => return .error s!"runtime '{trimmed}': {e}"
+    if deferUvProvision then
+      if (← findInPath "uv").isNone then
+        return .error s!"runtime '{trimmed}' ({spec.summary}) requires 'uv' for auto-provisioning, but 'uv' was not found in PATH"
+      return .ok (uvDeferredExe trimmed extrasOverride?, some spec)
+    match ← provisionUvRuntime trimmed spec projectDir anchorDir quiet repoRootDir with
+    | .ok exe  => return .ok (exe, some spec)
+    | .error e => return .error e
+  if let some spec := uvRuntimes.find? (·.1 == trimmed) |>.map Prod.snd then
+    return ← resolveUvSpec spec
   let target := (aliases.find? (·.1 == trimmed) |>.map Prod.snd).getD trimmed
-  if target.contains '/' then
-    if target.startsWith "/" then
-      if !(← isExecutable target) then
-        if target == trimmed then
-          return .error s!"runtime '{trimmed}' is not an executable file"
+  match parseInlineUvRuntimeSpec target with
+  | .error e => return .error e
+  | .ok (some rawSpec) =>
+    match rawSpec.applyDefaults uvDefaults with
+    | .error e => return .error s!"runtime '{trimmed}': {e}"
+    | .ok spec => return ← resolveUvSpec spec
+  | .ok none =>
+    if !trimmed.contains '/' && (trimmed.contains '[' || trimmed.contains ']') then
+      let basePart := ((trimmed.splitOn "[").headD "").trimAscii.toString
+      let hint :=
+        if !basePart.isEmpty && (uvRuntimes.any (·.1 == basePart) || aliases.any (·.1 == basePart)) then
+          s!" (pass '--runtime {basePart}' with '--extra <name>' / '--all-extras' / '--no-extras')"
         else
-          return .error s!"runtime '{trimmed}' ('{target}') is not an executable file"
-    return .ok target
-  if let some bin ← findInPath target then return .ok bin
-  if target.startsWith "cpython" then
-    let suffix := (target.drop 7).toString
-    let candidates := if suffix.isEmpty then ["python3", "python"] else ["python" ++ suffix]
-    for cand in candidates do
-      if let some bin ← findInPath cand then return .ok bin
-    let tried := String.intercalate "' or '" candidates
-    return .error s!"runtime '{trimmed}' (resolved as '{tried}') not found in PATH"
-  if target == trimmed then return .error s!"runtime '{trimmed}' not found in PATH"
-  return .error s!"runtime '{trimmed}' (aliased to '{target}') not found in PATH"
+          " (pass '--extra <name>' / '--all-extras' / '--no-extras' separately from '--runtime')"
+      return .error s!"runtime '{trimmed}': bracketed '[extras]' syntax is not supported{hint}"
+    if let some ex := extrasOverride? then
+      if ex.allExtras || !ex.extras.isEmpty then
+        return .error s!"runtime '{trimmed}': {ex.display} (--extra/--all-extras) requires a uv-managed runtime (e.g. 'uv:3.15' or [runtimes.<name>])"
+    if target.contains '/' then
+      if target.startsWith "/" then
+        if !(← isExecutable target) then
+          if target == trimmed then
+            return .error s!"runtime '{trimmed}' is not an executable file"
+          else
+            return .error s!"runtime '{trimmed}' ('{target}') is not an executable file"
+      return .ok (target, none)
+    if let some bin ← findInPath target then return .ok (bin, none)
+    if target.startsWith "cpython" then
+      let suffix := (target.drop 7).toString
+      let candidates := if suffix.isEmpty then ["python3", "python"] else ["python" ++ suffix]
+      for cand in candidates do
+        if let some bin ← findInPath cand then return .ok (bin, none)
+      let tried := String.intercalate "' or '" candidates
+      return .error s!"runtime '{trimmed}' (resolved as '{tried}') not found in PATH"
+    if target == trimmed then return .error s!"runtime '{trimmed}' not found in PATH"
+    return .error s!"runtime '{trimmed}' (aliased to '{target}') not found in PATH"
+
+def resolveRuntimeExe (rt : String) (aliases : List (String × String) := []) :
+    IO (Except String String) := do
+  match ← resolveRuntimeExeWithUv rt aliases with
+  | .ok (exe, _) => return .ok exe
+  | .error e     => return .error e
 
 /-- Inspect a PEP 405 `pyvenv.cfg` file for JIT vs non-JIT implementation.
     `implementation` is authoritative (e.g. `CPython` -> `some false`, `PyPy` -> `some true`),
@@ -129,11 +823,15 @@ def detectRuntimeIsJit (explicitJit? : Option Bool) (rtLabel? rtExe? : Option St
   return false
 
 /-- Validate `{runtime}` placeholder presence before resolving the runtime executable so
-    misplaced `--runtime` flags report a placeholder error rather than a `PATH` lookup error. -/
-def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Option String)
+    misplaced `--runtime` or `--extra` flags report a placeholder error rather than a `PATH` lookup error. -/
+def resolveRuntimeInTokensWithUv (rawTokens : Array String) (runtimeName? : Option String)
     (explicitRuntime : Bool) (aliases : List (String × String) := [])
-    (label : String := "benchmark") :
-    IO (Except String (Array String × Option String × Option String)) := do
+    (uvRuntimes : List (String × UvRuntimeSpec) := [])
+    (projectDir : String := ".") (anchorDir : String := ".") (quiet : Bool := false)
+    (label : String := "benchmark") (deferUvProvision : Bool := false)
+    (repoRootDir : String := "") (uvDefaults : UvDefaults := {})
+    (extrasOverride? : Option MatrixExtrasOpt := none) :
+    IO (Except String (Array String × Option String × Option String × Option UvRuntimeSpec)) := do
   let hasRuntime := rawTokens.any (·.contains "{runtime}")
   if hasRuntime then
     match runtimeName? with
@@ -141,29 +839,54 @@ def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Option Str
       return .error s!"{label} command contains '\{runtime}' but neither --runtime nor runtimes is set"
     | some rt =>
       let trimmed := rt.trimAscii.toString
-      match ← resolveRuntimeExe trimmed aliases with
+      match ← resolveRuntimeExeWithUv trimmed aliases uvRuntimes projectDir anchorDir quiet deferUvProvision repoRootDir uvDefaults extrasOverride? with
       | .error e => return .error e
-      | .ok exe  => return .ok (rawTokens.map (·.replace "{runtime}" exe), some trimmed, some exe)
+      | .ok (exe, uvSpec?) =>
+        return .ok (rawTokens.map (·.replace "{runtime}" exe), some trimmed, some exe, uvSpec?)
   else
     if explicitRuntime then
       return .error s!"a runtime flag (--runtime/--base-runtime/--cand-runtime) was specified but {label} command does not contain '\{runtime}'"
-    return .ok (rawTokens, none, none)
+    if extrasOverride?.isSome then
+      return .error s!"an extras flag (--extra/--all-extras/--no-extras) was specified but {label} command does not contain '\{runtime}'"
+    return .ok (rawTokens, none, none, none)
+
+def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Option String)
+    (explicitRuntime : Bool) (aliases : List (String × String) := [])
+    (label : String := "benchmark") :
+    IO (Except String (Array String × Option String × Option String)) := do
+  match ← resolveRuntimeInTokensWithUv rawTokens runtimeName? explicitRuntime aliases [] "." "." false label with
+  | .ok (toks, rt?, exe?, _) => return .ok (toks, rt?, exe?)
+  | .error e                 => return .error e
 
 def expandRepoRootTokens (toks : Array String) (repoRoot : String) : Array String :=
   if repoRoot.isEmpty then toks else toks.map (·.replace "{repo_root}" repoRoot)
 
-def resolveTemplateArgvIO (cmdTemplate : String) (scales : List String)
+def applyMatrixPointArgs (argv : Array String) (varSubsts : List (String × String))
+    (extraArgs : String) : Array String :=
+  let withVars := varSubsts.foldl (fun acc (k, v) => acc.map (·.replace s!"\{{k}}" v)) argv
+  let trimmed := extraArgs.trimAscii.toString
+  if trimmed.isEmpty then withVars
+  else
+    let extraToks := splitArgv trimmed
+    if withVars.any (·.contains "{py_suite}") then appendSuiteArgs withVars extraToks
+    else withVars ++ extraToks
+
+def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
     (inputFlag? : Option String) (allowLastScale : Bool)
     (runtimeName? : Option String) (explicitRuntime : Bool)
-    (aliases : List (String × String) := []) (repoRoot : String := "") :
-    IO (Except String (Array String × Option String × Option String)) := do
+    (aliases : List (String × String) := []) (uvRuntimes : List (String × UvRuntimeSpec) := [])
+    (repoRoot : String := "") (projectDir : String := ".") (anchorDir : String := ".")
+    (quiet : Bool := false) (deferUvProvision : Bool := false)
+    (uvDefaults : UvDefaults := {}) (varSubsts : List (String × String) := [])
+    (extraArgs : String := "") (extrasOverride? : Option MatrixExtrasOpt := none) :
+    IO (Except String (Array String × Option String × Option String × Option UvRuntimeSpec)) := do
   let rawTokens := expandRepoRootTokens (splitArgv cmdTemplate) repoRoot
-  let (rtTokens, resolvedRt?, resolvedExe?) ←
-    match ← resolveRuntimeInTokens rawTokens runtimeName? explicitRuntime aliases with
+  let (rtTokens, resolvedRt?, resolvedExe?, uvSpec?) ←
+    match ← resolveRuntimeInTokensWithUv rawTokens runtimeName? explicitRuntime aliases uvRuntimes projectDir anchorDir quiet "benchmark" deferUvProvision repoRoot uvDefaults extrasOverride? with
     | .ok x    => pure x
     | .error e => return .error e
   let hasPlaceholder := rtTokens.any (·.contains "{input}")
-  let argv ←
+  let argv0 ←
     if hasPlaceholder then
       let val? := inputFlag?.orElse fun _ => if allowLastScale then scales.getLast? else none
       match val? with
@@ -177,9 +900,19 @@ def resolveTemplateArgvIO (cmdTemplate : String) (scales : List String)
       if inputFlag?.isSome then
         return .error "--input was specified but benchmark command does not contain '{input}'"
       pure rtTokens
+  let argv := applyMatrixPointArgs argv0 varSubsts extraArgs
   if !hasValidExe argv then
     return .error "benchmark command must be non-empty"
-  return .ok (argv, resolvedRt?, resolvedExe?)
+  return .ok (argv, resolvedRt?, resolvedExe?, uvSpec?)
+
+def resolveTemplateArgvIO (cmdTemplate : String) (scales : List String)
+    (inputFlag? : Option String) (allowLastScale : Bool)
+    (runtimeName? : Option String) (explicitRuntime : Bool)
+    (aliases : List (String × String) := []) (repoRoot : String := "") :
+    IO (Except String (Array String × Option String × Option String)) := do
+  match ← resolveTemplateArgvWithUvIO cmdTemplate scales inputFlag? allowLastScale runtimeName? explicitRuntime aliases [] repoRoot with
+  | .ok (a, rt?, exe?, _) => return .ok (a, rt?, exe?)
+  | .error e              => return .error e
 
 /-- Resolve `(config, projectAnchorDir, configLabel, buildAtRepoRoot)` for git-ref comparison:
     - With `--config <p>`: anchor to `<p>`'s parent dir when inside a git repo, else CWD.
@@ -275,7 +1008,7 @@ private def isVenvEntrypointIn (argv : Array String) (cwdDir : String) : IO Bool
 
 private def dirHasPythonManifest (dir : String) : IO Bool := do
   let p : System.FilePath := ⟨dir⟩
-  for mf in ["pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg",
+  for mf in ["pyproject.toml", "uv.lock", "uv.toml", "requirements.txt", "setup.py", "setup.cfg",
              "poetry.lock", "pdm.lock", "Pipfile.lock", ".python-version"] do
     if ← (p / mf).pathExists then return true
   return false
@@ -298,20 +1031,54 @@ private def mergeWorktreePyEnv (userEnv : Array (String × String)) (wtRoot wtCw
   let pyEnv ← pythonWorktreeEnv wtRoot wtCwd (lastEnvVal? userEnv "PYTHONPATH")
   return userEnv ++ pyEnv
 
+private def addNativeUvEnv (env : Array (String × String)) : Array (String × String) :=
+  let e1 := env.push ("MEL_UV_NATIVE", "1")
+  if (lastEnvVal? env "PYTHONSAFEPATH").isNone then e1.push ("PYTHONSAFEPATH", "1") else e1
+
+/-- Prepend `projectDir` (and `rootDir` + PEP-517 `src/`) to `PYTHONPATH` whenever a pure-Python
+    `uv` project runtime (`no_project = false`, no compiled native extensions in site-packages)
+    is active, ensuring non-editable stripped venvs always resolve the target project directory
+    without shadowing compiled `.so`/`.pyd` extensions installed inside `site-packages/`. -/
+def ensureUvProjectPythonPath (uvSpec? : Option UvRuntimeSpec) (rootDir cwdDir : String)
+    (env : Array (String × String)) (argv : Array String := #[]) : IO (Array (String × String)) := do
+  match uvSpec? with
+  | some spec =>
+    if spec.noProject then return env.push ("MEL_UV_NATIVE", "0")
+    if ← argvHasNativeUv argv then return addNativeUvEnv env
+    let effCwd := if cwdDir.isEmpty then "." else cwdDir
+    let effRoot := if rootDir.isEmpty then effCwd else rootDir
+    let merged ← mergeWorktreePyEnv env effRoot effCwd
+    return merged.push ("MEL_UV_NATIVE", "0")
+  | none => return env.push ("MEL_UV_NATIVE", "0")
+
+def isUvManagedVenvExe (exe : String) : Bool :=
+  (exe.splitOn "/.melpomene/venvs/").length > 1 || exe.startsWith ".melpomene/venvs/"
+
 def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
     (gitMeta? : Option (GitRefPair × Option String))
-    (extraEnv : Array (String × String) := #[]) :
+    (extraEnvB : Array (String × String) := #[])
+    (extraEnvC? : Option (Array (String × String)) := none) :
     IO (Array (String × String) × Array (String × String)) := do
-  let userEnv := cfg.env.toArray ++ extraEnv
+  let userEnvB := cfg.env.toArray ++ extraEnvB
+  let userEnvC := cfg.env.toArray ++ extraEnvC?.getD extraEnvB
   match gitMeta? with
-  | none => return (userEnv, userEnv)
+  | none => return (userEnvB, userEnvC)
   | some (pair, _) =>
-    let needB ← needsPythonWorktreeEnv cfg argvB pair.baseRoot pair.baseCwd
-    let needC ← needsPythonWorktreeEnv cfg argvC pair.candRoot pair.candCwd
-    if needB || needC then
-      return (← mergeWorktreePyEnv userEnv pair.baseRoot pair.baseCwd,
-              ← mergeWorktreePyEnv userEnv pair.candRoot pair.candCwd)
-    return (userEnv, userEnv)
+    let natB ← argvHasNativeUv argvB
+    let natC ← argvHasNativeUv argvC
+    let needB ← if natB then pure false else needsPythonWorktreeEnv cfg argvB pair.baseRoot pair.baseCwd
+    let needC ← if natC then pure false else needsPythonWorktreeEnv cfg argvC pair.candRoot pair.candCwd
+    let outB ← if natB then pure (addNativeUvEnv userEnvB)
+               else if needB then do
+                 let m ← mergeWorktreePyEnv userEnvB pair.baseRoot pair.baseCwd
+                 pure (m.push ("MEL_UV_NATIVE", "0"))
+               else pure (userEnvB.push ("MEL_UV_NATIVE", "0"))
+    let outC ← if natC then pure (addNativeUvEnv userEnvC)
+               else if needC then do
+                 let m ← mergeWorktreePyEnv userEnvC pair.candRoot pair.candCwd
+                 pure (m.push ("MEL_UV_NATIVE", "0"))
+               else pure (userEnvC.push ("MEL_UV_NATIVE", "0"))
+    return (outB, outC)
 
 /-- Per-worktree PEP 405 virtualenv fallback for relative paths like `.nox/.../bin/python` or
     `.nox/.../bin/pytest`. Only runs when `shareCaches` is enabled, Python manifests/lockfiles match
@@ -368,7 +1135,9 @@ def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Ar
 structure CompareCell where
   benchId?       : Option String
   runtime?       : Option String
+  extras?        : Option MatrixExtrasOpt := none
   runtimeExe?    : Option String
+  uvSpec?        : Option UvRuntimeSpec := none
   argv           : Array String
   isJit          : Bool
   isSuite        : Bool := false
@@ -376,9 +1145,45 @@ structure CompareCell where
   timeoutSeconds : Option Nat := none
   env            : Array (String × String) := #[]
 
+/-- Provision (if deferred) or re-provision a `uv`-managed runtime for a git worktree whenever
+    that worktree's Python manifests differ from `anchorDir` (checking `wtRoot`/`liveRoot` when
+    invoked from a subdirectory without its own `pyproject.toml`), replacing `anchorExe?` in `argv`. -/
+def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option String)
+    (uvSpec? : Option UvRuntimeSpec) (wtCwd anchorDir : String) (quiet : Bool := false)
+    (wtRoot : String := "") (liveRoot : String := "") :
+    IO (Except String (Array String × Option String)) := do
+  match uvSpec?, anchorExe? with
+  | some spec, some oldExe =>
+    let effWtProj ←
+      if spec.noProject then pure wtCwd
+      else if ← dirHasUvProjectManifest wtCwd then pure wtCwd
+      else if !wtRoot.isEmpty && wtRoot != wtCwd && (← dirHasUvProjectManifest wtRoot) then pure wtRoot
+      else pure wtCwd
+    let lbl := rtLabel?.getD spec.python
+    if isDeferredUvExe oldExe then
+      match ← provisionUvRuntime lbl spec effWtProj anchorDir quiet wtRoot with
+      | .error e   => return .error e
+      | .ok newExe => return .ok (argv.map (·.replace oldExe newExe), some newExe)
+    if spec.noProject then
+      return .ok (argv, some oldExe)
+    let effAnchorProj ←
+      if ← dirHasUvProjectManifest anchorDir then pure anchorDir
+      else if !liveRoot.isEmpty && liveRoot != anchorDir && (← dirHasUvProjectManifest liveRoot) then pure liveRoot
+      else pure anchorDir
+    let needsSourceKey ← uvVenvNeedsSourceKey oldExe
+    if effWtProj == effAnchorProj && !needsSourceKey then
+      return .ok (argv, some oldExe)
+    if !needsSourceKey && (← pythonManifestsMatch effWtProj effAnchorProj) then
+      return .ok (argv, some oldExe)
+    match ← provisionUvRuntime lbl spec effWtProj anchorDir quiet wtRoot with
+    | .error e   => return .error e
+    | .ok newExe => return .ok (argv.map (·.replace oldExe newExe), some newExe)
+  | _, _ => return .ok (argv, anchorExe?)
+
 structure ResolvedVerifyGate where
   name      : String
   runtime?  : Option String
+  extras?   : Option MatrixExtrasOpt := none
   command   : String
   argv      : Array String
   timeoutMs : Nat
@@ -387,6 +1192,7 @@ structure ResolvedVerifyGate where
 structure VerifyOutcome where
   name     : String
   runtime? : Option String
+  extras?  : Option MatrixExtrasOpt := none
   command  : String
   passed   : Bool
   wallNs   : Nat
@@ -399,6 +1205,7 @@ def verifyOutcomeToJson (v : VerifyOutcome) : Json :=
   ]
   Json.mkObj (base ++
     (match v.runtime? with | some rt => [("runtime", Json.str rt)] | none => []) ++
+    extrasJsonFields "" v.extras? ++
     (match v.error? with | some e => [("error", Json.str e)] | none => []))
 
 private def checkVerifyExePreflight (gateName : String) (argv : Array String)
@@ -406,6 +1213,8 @@ private def checkVerifyExePreflight (gateName : String) (argv : Array String)
   if !hasValidExe argv then
     return .error s!"verify gate '{gateName}': command must be non-empty"
   let exe := argv[0]!
+  if isDeferredUvExe exe then
+    return .ok ()
   if !exe.contains '/' then
     if (← findInPath exe).isNone then
       return .error s!"verify gate '{gateName}': executable '{exe}' not found in PATH"
@@ -419,15 +1228,16 @@ private def checkVerifyExePreflight (gateName : String) (argv : Array String)
   return .ok ()
 
 /-- Expand and pre-validate `[[verify]]` gates before creating git worktrees. Gates containing
-    `{runtime}` expand once per distinct active runtime across `cells`. -/
+    `{runtime}` expand once per distinct active `(runtime, extras)` pair across `cells`. -/
 def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     (anchorDir : String := ".") (checkLocalRelative : Bool := false) :
     IO (Except String (Array ResolvedVerifyGate)) := do
-  let mut activeRts : Array (String × String) := #[]
+  let mut activeRts : Array (String × Option MatrixExtrasOpt × String) := #[]
   for cell in cells do
     if let (some rt, some exe) := (cell.runtime?, cell.runtimeExe?) then
-      if !activeRts.any (·.1 == rt) then
-        activeRts := activeRts.push (rt, exe)
+      let canonEx? := cell.extras?.map MatrixExtrasOpt.canonical
+      if !activeRts.any (fun (r, e?, _) => r == rt && e? == canonEx?) then
+        activeRts := activeRts.push (rt, canonEx?, exe)
   let mut gates : Array ResolvedVerifyGate := Array.mkEmpty cfg.verify.length
   for v in cfg.verify do
     let vName := v.name.getD v.command
@@ -437,19 +1247,26 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     if rawToks.any (·.contains "{runtime}") then
       if activeRts.isEmpty then
         return .error s!"[[verify]] entry '{vName}' contains '\{runtime}' but no active runtime is configured for this comparison"
-      for (rt, exe) in activeRts do
+      for (rt, ex?, exe) in activeRts do
         let expandedCmd := (v.command.replace "{runtime}" rt).replace "{repo_root}" cfg.repoRoot
-        let gName := match v.name with | some n => s!"{n}@{rt}" | none => expandedCmd
+        let multiEx := (activeRts.filter (·.1 == rt)).size > 1
+        let exSuffix := match ex? with
+          | some ex =>
+            if ex.allExtras || !ex.extras.isEmpty || multiEx then s!"[extras={ex.tag}]" else ""
+          | none => ""
+        let gName := match v.name with
+          | some n => s!"{n}{exSuffix}@{rt}"
+          | none   => if exSuffix.isEmpty then expandedCmd else s!"{expandedCmd} {exSuffix}"
         let argv := rawToks.map (·.replace "{runtime}" exe)
         if let .error e := ← checkVerifyExePreflight gName argv anchorDir checkLocalRelative then return .error e
         gates := gates.push {
-          name := gName, runtime? := some rt,
+          name := gName, runtime? := some rt, extras? := ex?,
           command := expandedCmd, argv, timeoutMs, env := vEnv
         }
     else
       if let .error e := ← checkVerifyExePreflight vName rawToks anchorDir checkLocalRelative then return .error e
       gates := gates.push {
-        name := vName, runtime? := none,
+        name := vName, runtime? := none, extras? := none,
         command := v.command.replace "{repo_root}" cfg.repoRoot,
         argv := rawToks, timeoutMs, env := vEnv
       }
@@ -466,13 +1283,17 @@ def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : Git
   for g in gates do
     let argv ← resolveWorktreeVenvArgv g.argv pair.candCwd anchorDir shareCaches pair.candRoot pair.liveRoot
     let userEnv := stripSuiteEnv (cfg.env.toArray ++ g.env)
-    let needPy ← needsPythonWorktreeEnv cfg argv pair.candRoot pair.candCwd
+    let isNativeUv ← argvHasNativeUv argv
+    let needPy ← if isNativeUv then pure false else needsPythonWorktreeEnv cfg argv pair.candRoot pair.candCwd
     let env ←
-      if needPy then mergeWorktreePyEnv userEnv pair.candRoot pair.candCwd
-      else pure userEnv
+      if isNativeUv then pure (addNativeUvEnv userEnv)
+      else if needPy then do
+        let m ← mergeWorktreePyEnv userEnv pair.candRoot pair.candCwd
+        pure (m.push ("MEL_UV_NATIVE", "0"))
+      else pure (userEnv.push ("MEL_UV_NATIVE", "0"))
     let res ← execTimed argv pair.candCwd g.timeoutMs env scrubSuiteEnvKeys
     let err? := if res.succeeded then none else some res.errSummary
-    outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, command := g.command,
+    outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, extras? := g.extras?, command := g.command,
                                 passed := res.succeeded, wallNs := res.wallNs, error? := err? }
     if !res.succeeded && firstFailed?.isNone then
       firstFailed? := some g.name
@@ -501,17 +1322,33 @@ def resolveAnchorVenvArgv (argv : Array String) (anchorDir : String) (useAnchor 
   return argv
 
 /-- Run resolved `[[verify]]` gates locally in `cwd` (used for non-git `--base-runtime`/`--cand-runtime`
-    comparisons without worktree creation). -/
+    comparisons without worktree creation), prepending project `PYTHONPATH` ONLY for gates whose
+    resolved `(runtime, extras)` is in `uvPyPathRuntimes` (`uv` project runtimes with `no_project = false`). -/
 def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
-    (cwd anchorDir : String) : IO (Array VerifyOutcome × Option String) := do
+    (cwd anchorDir : String)
+    (uvPyPathRuntimes : Array (String × Option MatrixExtrasOpt) := #[]) :
+    IO (Array VerifyOutcome × Option String) := do
   let mut outcomes : Array VerifyOutcome := Array.mkEmpty gates.size
   let mut firstFailed? : Option String := none
+  let effCwd := if cwd.isEmpty then "." else cwd
+  let effRoot := if cfg.repoRoot.isEmpty then anchorDir else cfg.repoRoot
   for g in gates do
     let argv ← resolveAnchorVenvArgv g.argv anchorDir true
-    let env := stripSuiteEnv (cfg.env.toArray ++ g.env)
+    let baseEnv := stripSuiteEnv (cfg.env.toArray ++ g.env)
+    let isNativeUv ← argvHasNativeUv argv
+    let canonEx? := g.extras?.map MatrixExtrasOpt.canonical
+    let needsPy := !isNativeUv && match g.runtime? with
+      | some rt => uvPyPathRuntimes.any fun (r, e?) => r == rt && e?.map MatrixExtrasOpt.canonical == canonEx?
+      | none    => false
+    let env ←
+      if isNativeUv then pure (addNativeUvEnv baseEnv)
+      else if needsPy then do
+        let m ← mergeWorktreePyEnv baseEnv effRoot effCwd
+        pure (m.push ("MEL_UV_NATIVE", "0"))
+      else pure (baseEnv.push ("MEL_UV_NATIVE", "0"))
     let res ← execTimed argv cwd g.timeoutMs env scrubSuiteEnvKeys
     let err? := if res.succeeded then none else some res.errSummary
-    outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, command := g.command,
+    outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, extras? := g.extras?, command := g.command,
                                 passed := res.succeeded, wallNs := res.wallNs, error? := err? }
     if !res.succeeded && firstFailed?.isNone then
       firstFailed? := some g.name
@@ -526,25 +1363,117 @@ def printVerifyOutcomes (outcomes : Array VerifyOutcome) : IO Unit := do
       IO.println s!"  Verify [{v.name}]: FAIL ({fmtMs v.wallNs}) {eStr}"
 
 def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
-    (inputFlag? runtimeFlag? : Option String) (anchorDir : String := ".") :
+    (inputFlag? runtimeFlag? : Option String) (anchorDir : String := ".") (quiet : Bool := false)
+    (deferUvProvision : Bool := false) (extrasFlag? : Option MatrixExtrasOpt := none) :
     IO (Except String (Array CompareCell)) := do
-  let rtList : List (Option String) :=
-    match runtimeFlag? with
-    | some rt => [some rt]
-    | none    => if b.runtimes.isEmpty then [none] else b.runtimes.map some
-  let mut cells : Array CompareCell := Array.mkEmpty rtList.length
-  for rt? in rtList do
-    match ← resolveTemplateArgvIO b.command b.scales inputFlag? true rt? runtimeFlag?.isSome cfg.runtimeAliases cfg.repoRoot with
-    | .ok (argv, resolvedRt?, resolvedExe?) =>
-      let isJit ← detectRuntimeIsJit b.jit resolvedRt? (resolvedExe?.orElse fun _ => argv[0]?) anchorDir
+  let pts ← match expandBenchmarkMatrix cfg b inputFlag? runtimeFlag? extrasFlag? with
+    | .ok xs   => pure xs
+    | .error e => return .error e
+  let mut cells : Array CompareCell := Array.mkEmpty pts.size
+  for pt in pts do
+    match ← resolveTemplateArgvWithUvIO b.command b.scales pt.inputOverride? true pt.runtime?
+        runtimeFlag?.isSome cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir
+        quiet deferUvProvision cfg.uvDefaults pt.varSubsts pt.extraArgs pt.extras? with
+    | .ok (argv, resolvedRt?, resolvedExe?, uvSpec?) =>
+      let jitOv := b.jit.orElse fun _ =>
+        uvSpec?.bind fun s => s.jit.orElse fun _ =>
+          if runtimeLooksLikeJit s.python then some true else none
+      let exeForJit := match resolvedExe? with
+        | some e => if isDeferredUvExe e then none else some e
+        | none   => argv[0]?.filter (!isDeferredUvExe ·)
+      let isJit ← detectRuntimeIsJit jitOv (resolvedRt?.orElse fun _ => uvSpec?.map (·.python))
+        exeForJit anchorDir
       cells := cells.push {
-        benchId? := some b.id, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
-        argv, isJit, isSuite := b.suite, timeoutSeconds := b.timeoutSeconds,
-        env := b.env.toArray
+        benchId? := some pt.displayId, runtime? := resolvedRt?, extras? := pt.extras?,
+        runtimeExe? := resolvedExe?, uvSpec?, argv, isJit, isSuite := b.suite,
+        timeoutSeconds := b.timeoutSeconds, env := pt.env.toArray
       }
     | .error e =>
-      let label := match rt? with | some rt => s!"{b.id}@{rt}" | none => b.id
+      let label := match pt.runtime? with | some rt => s!"{pt.displayId}@{rt}" | none => pt.displayId
       return .error s!"benchmark '{label}': {e}"
   return .ok cells
+
+structure CachedUvVenv where
+  name      : String
+  path      : String
+  ready     : Bool
+  sizeBytes : Nat := 0
+  deriving Repr, BEq
+
+private partial def dirSizeBytesNoFollow (p : System.FilePath) : IO Nat := do
+  match ← lstatType? p with
+  | some .file =>
+    try return (← p.symlinkMetadata).byteSize.toNat catch _ => return 0
+  | some .dir =>
+    let entries ← try p.readDir catch _ => return 0
+    let mut tot : Nat := 0
+    for e in entries do
+      tot := tot + (← dirSizeBytesNoFollow e.path)
+    return tot
+  | _ => return 0
+
+private def resolveUvVenvsDirSafe (anchorDir : String) : IO (Except String (Option System.FilePath)) := do
+  let anchorBase : System.FilePath := if anchorDir.isEmpty then ⟨"."⟩ else ⟨anchorDir⟩
+  let anchorReal ← try IO.FS.realPath anchorBase catch _ => pure anchorBase
+  let melDir := anchorReal / ".melpomene"
+  match ← lstatType? melDir with
+  | none      => return .ok none
+  | some .dir => pure ()
+  | some _    => return .error s!"refusing to inspect '{melDir}': not a real directory"
+  let venvsDir := melDir / "venvs"
+  match ← lstatType? venvsDir with
+  | none      => return .ok none
+  | some .dir => return .ok (some venvsDir)
+  | some _    => return .error s!"refusing to inspect '{venvsDir}': not a real directory"
+
+/-- List cached `uv` virtualenvs under `<anchorDir>/.melpomene/venvs/`. -/
+def listUvVenvCache (anchorDir : String) : IO (Except String (Array CachedUvVenv)) := do
+  let venvsDir? ← match ← resolveUvVenvsDirSafe anchorDir with
+    | .ok d    => pure d
+    | .error e => return .error e
+  let some venvsDir := venvsDir? | return .ok #[]
+  let entries ← try venvsDir.readDir catch e => return .error s!"failed to read '{venvsDir}': {e}"
+  let mut out : Array CachedUvVenv := #[]
+  for entry in entries do
+    if entry.fileName.startsWith "." then continue
+    if (← lstatType? entry.path) != some .dir then continue
+    let ready ← (entry.path / ".mel_uv_ready").pathExists
+    let sz ← dirSizeBytesNoFollow entry.path
+    out := out.push { name := entry.fileName, path := entry.path.toString, ready, sizeBytes := sz }
+  return .ok (out.qsort (·.name < ·.name))
+
+/-- Remove all cached `uv` virtualenvs (and legacy `.lock` files inside `venvs/`) under
+    `<anchorDir>/.melpomene/venvs/`, serialized via `<anchorDir>/.melpomene/.venvs.lock` and
+    never following symlinks. Returns `(removedVenvCount, freedBytes)`. -/
+def cleanUvVenvCache (anchorDir : String) : IO (Except String (Nat × Nat)) := do
+  let venvsDir? ← match ← resolveUvVenvsDirSafe anchorDir with
+    | .ok d    => pure d
+    | .error e => return .error e
+  let some venvsDir := venvsDir? | return .ok (0, 0)
+  let melDir := venvsDir.parent.getD venvsDir
+  let lockPath := (melDir / ".venvs.lock").toString
+  let res ← withFileLock lockPath do
+    let entries ← try venvsDir.readDir catch e => return .error s!"failed to read '{venvsDir}': {e}"
+    let mut removed : Nat := 0
+    let mut freedBytes : Nat := 0
+    for entry in entries do
+      match ← lstatType? entry.path with
+      | some .dir =>
+        let sz ← dirSizeBytesNoFollow entry.path
+        let _ ← chmodTreeNoFollow entry.path.toString
+        try
+          IO.FS.removeDirAll entry.path
+          removed := removed + 1
+          freedBytes := freedBytes + sz
+        catch e =>
+          return .error s!"failed to remove cached venv '{entry.path}': {e}"
+      | some .file =>
+        if entry.fileName.startsWith "." && (entry.fileName.endsWith ".lock" || entry.fileName.endsWith ".native") then
+          try IO.FS.removeFile entry.path catch _ => pure ()
+      | _ => pure ()
+    return .ok (removed, freedBytes)
+  match res with
+  | .error lockErr => return .error s!"failed to lock uv venv cache: {lockErr}"
+  | .ok inner      => return inner
 
 end Melpomene.Runtime

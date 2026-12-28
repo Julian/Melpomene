@@ -12,6 +12,7 @@ eliminating any constant startup/import overhead `c₀` identically.
 inductive ScalingClass where
   | insufficientData
   | flatOrNoise
+  | sublinear
   | linear
   | logLinear
   | mixedQuadratic (quadShareBps : Nat)
@@ -25,6 +26,7 @@ private def pad2 (n : Nat) : String :=
 def ScalingClass.toString : ScalingClass → String
   | .insufficientData   => "insufficient_data"
   | .flatOrNoise        => "flat_or_noise"
+  | .sublinear          => "sublinear"
   | .linear             => "linear"
   | .logLinear          => "n_log_n"
   | .mixedQuadratic bps => s!"quadratic_mixed ({bps / 100}.{pad2 (bps % 100)}% quad at N_max)"
@@ -272,7 +274,23 @@ def isExponentialSecants (ns cy : List Rat) : Bool := Id.run do
       p := pNew
   let spanN := ratToFloatSafe (tail[tail.size - 1]!.2.1 - tail[0]!.1)
   if spanN <= 0.0 || k * spanN < 0.45 then return false
+  -- On 4-point grids (3 secant segments = 1 residual df) with low apparent polynomial degree
+  -- (`p < 5.0`), require tighter exponential dominance so noisy `O(N³)` doesn't masquerade as `bᴺ`.
+  if tail.size == 3 && p < 5.0 then
+    return rssExp * 12.0 < rssPow && rssExp <= sstL * 0.0020
   return rssExp * 3.0 < rssPow && rssExp <= sstL * 0.015
+
+def sqrtNRat (n : Nat) : Rat :=
+  if n == 0 then 0
+  else
+    let f := Float.sqrt (Float.ofNat n)
+    mkRat (f * 1000.0 + 0.5).toUInt64.toNat 1000
+
+def log2NRat (n : Nat) : Rat :=
+  if n <= 1 then 0
+  else
+    let f := Float.log (Float.ofNat n) / Float.log 2.0
+    mkRat (f * 1000.0 + 0.5).toUInt64.toNat 1000
 
 def nLog2NRat (n : Nat) : Rat :=
   if n <= 1 then 0
@@ -288,7 +306,7 @@ structure ScalingDiagnosis where
 private def quadClass (quadShareBps : Nat) : ScalingClass :=
   if quadShareBps >= 8000 then .superlinear quadShareBps else .mixedQuadratic quadShareBps
 
-private def classifyThreePoints (ns cy : List Rat) (b2 rssLin sst : Rat) (quadShareBps : Nat) :
+private def classifyThreePoints (ns cy : List Rat) (b2 rssSub rssLin sst : Rat) (quadShareBps : Nat) :
     ScalingDiagnosis :=
   match ns, cy with
   | [n1, n2, n3], [y1, y2, y3] =>
@@ -300,6 +318,8 @@ private def classifyThreePoints (ns cy : List Rat) (b2 rssLin sst : Rat) (quadSh
       let accel := (dy2 / dn2) / (dy1 / dn1)
       if b2 > 0 && accel >= mkRat 8 5 && quadShareBps >= 3500 then
         { cls := quadClass quadShareBps, quadShareBps }
+      else if b2 < 0 && accel <= mkRat 7 10 && rssSub * 10 <= sst && rssSub * 4 < rssLin then
+        { cls := .sublinear, quadShareBps := 0 }
       else if rssLin * 10 <= sst then
         { cls := .linear, quadShareBps }
       else
@@ -313,29 +333,47 @@ def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
     let nPts  := sortedPts.length
     let ns    := sortedPts.map fun (n, _) => (n : Rat)
     let ws    := weightsForN ns
+    let sqrts := sortedPts.map fun (n, _) => sqrtNRat n
+    let log2s := sortedPts.map fun (n, _) => log2NRat n
     let nlogn := sortedPts.map fun (n, _) => nLog2NRat n
     let n2s   := sortedPts.map fun (n, _) => (n : Rat) * (n : Rat)
     let cy    := wCenterRat (sortedPts.map Prod.snd) ws
     let sst   := wDotRat cy cy ws
     if sst == 0 then { cls := .flatOrNoise, quadShareBps := 0 }
     else
+      let (bSqrt, rssSqrt) := wFitCentered1D (wCenterRat sqrts ws) cy ws
+      let (bLog2, rssLog2) := wFitCentered1D (wCenterRat log2s ws) cy ws
+      let ws1 := List.replicate nPts (1 : Rat)
+      let cyUnw := wCenterRat (sortedPts.map Prod.snd) ws1
+      let sstUnw := wDotRat cyUnw cyUnw ws1
+      let (bLog2Unw, rssLog2Unw) := wFitCentered1D (wCenterRat log2s ws1) cyUnw ws1
       let (bLin, rssLin) := wFitCentered1D (wCenterRat ns ws) cy ws
       let (bLog, rssLog) := wFitCentered1D (wCenterRat nlogn ws) cy ws
       let (_, b2, rssMix) := wFitCentered2D (wCenterRat ns ws) (wCenterRat n2s ws) cy ws
       let netGrowth := cy.getLastD 0 - cy.headD 0
       if netGrowth <= 0 then { cls := .flatOrNoise, quadShareBps := 0 }
       else
+        -- On decade grids `1/N` weights put 99% weight on the smallest two points, allowing flat
+        -- `O(1) + jitter` noise to overfit `log2(N)`; require unweighted `R²_adj ≥ 0.70` as well.
+        let log2UnwOk :=
+          bLog2 > 0 && bLog2Unw > 0 && sstUnw > 0 &&
+          (if nPts == 3 then rssLog2Unw * 10 <= sstUnw
+           else rssLog2Unw * 10 * ((nPts - 1 : Nat) : Rat) <= 3 * sstUnw * ((nPts - 2 : Nat) : Rat))
+        let rssSub := if log2UnwOk then min rssSqrt rssLog2 else rssSqrt
+        let bSubPos := if log2UnwOk && rssLog2 < rssSqrt then bLog2 > 0 else bSqrt > 0
         let nMin := ns.headD 0; let nMax := ns.getLastD 0
         let quadShareBps : Nat :=
           if b2 <= 0 then 0
           else min 10000 (max 0 (((b2 * (nMax * nMax - nMin * nMin)) * 10000) / netGrowth).floor).toNat
-        if nPts == 3 then classifyThreePoints ns cy b2 rssLin sst quadShareBps
+        if nPts == 3 then classifyThreePoints ns cy b2 rssSub rssLin sst quadShareBps
         else
-          let bestSimpleRss := min rssLin rssLog
+          let bestSimpleRss := min rssSub (min rssLin rssLog)
           -- Adjusted-R² noise gates accounting for residual degrees of freedom (n - 2 and n - 3):
           -- 1-param fit requires R²_adj ≥ 0.70; 2-param fit requires R²_adj ≥ 0.80.
           let simpleOk := bestSimpleRss * 10 * ((nPts - 1 : Nat) : Rat) <= 3 * sst * ((nPts - 2 : Nat) : Rat)
           let mixOk := rssMix * 5 * ((nPts - 1 : Nat) : Rat) <= sst * ((nPts - 3 : Nat) : Rat)
+          let subOk := rssSub * 10 * ((nPts - 1 : Nat) : Rat) <= 3 * sst * ((nPts - 2 : Nat) : Rat)
+          let linOk := rssLin * 10 * ((nPts - 1 : Nat) : Rat) <= 3 * sst * ((nPts - 2 : Nat) : Rat)
           let cls :=
             if b2 > 0 && quadShareBps >= 7000 && rssMix * 1000 > sst && isExponentialSecants ns cy then
               .exponential
@@ -345,9 +383,12 @@ def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
                 (mixOk || (rssMix * 2 <= sst && secantSlopesIncreasing ns cy)) then
               .superlinear quadShareBps
             else if !simpleOk then .flatOrNoise
-            else if bLog > 0 && rssLog * 4 < rssLin && secantSlopesIncreasing ns cy then .logLinear
-            else if bLin <= 0 && b2 <= 0 then .flatOrNoise
-            else .linear
+            else if bSubPos && b2 < 0 && subOk && rssSub * 2 < rssLin then .sublinear
+            else if bLog > 0 && b2 > 0 &&
+                (rssLog * 2 < rssLin || (rssLog * 5 < rssLin * 4 && secantSlopesIncreasing ns cy)) then
+              .logLinear
+            else if linOk && bLin > 0 then .linear
+            else .flatOrNoise
           { cls, quadShareBps }
 
 end Melpomene.Scaling

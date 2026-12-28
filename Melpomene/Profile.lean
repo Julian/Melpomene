@@ -102,13 +102,15 @@ private def normMacAliasPath (s : String) : String :=
     `/private/var`-aliased source paths. -/
 def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String := []) :
     String → Option String → Bool :=
+  let isDegeneratePrefix (p : String) : Bool :=
+    p.isEmpty || p == "/" || p == "." || p == "./"
   let cleaned := ownedPrefixes.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
   let excludes := cleaned.filterMap fun p =>
     if p.startsWith "!" then
       let rest := (p.drop 1).trimAscii.toString
-      if rest.isEmpty then none else some rest
+      if isDegeneratePrefix rest then none else some rest
     else none
-  let includes := cleaned.filter fun p => !p.startsWith "!"
+  let includes := cleaned.filter fun p => !p.startsWith "!" && !isDegeneratePrefix p
   if includes.isEmpty && excludes.isEmpty then defaultSymbolIsOwned
   else
     let rootPrefixes : List String := projectRoots.filterMap fun r =>
@@ -1378,10 +1380,11 @@ private def melPyProfScript : String :=
   "    _flush()\n"
 
 /-- CPython 3.15 Tachyon steady-state attach wrapper: spawns the target Python command with an
-    inheritable `MEL_TIMING_FD` pipe, keeps draining repeatable `READY`/`DONE` messages until EOF,
-    toggles `collector.running` so `SampleProfiler.sample` halts within one 200 µs tick on `DONE`,
-    scales `collector.last_sample_time` to summed active window duration (excluding paused gaps),
-    and exports Firefox Profiler Gecko JSON. -/
+    inheritable `MEL_TIMING_FD` pipe, attaches `SampleProfiler` immediately on startup (before
+    `READY` to eliminate post-`READY` attach blind-spots), wraps `GeckoCollector` in a
+    non-aggregating `_GatedCollector` whose `running` property and `collect()` gate dynamically
+    on `state['active']` (eliminating `collector.running` TOCTOU and cross-window sample leaks),
+    scales `collector.last_sample_time` to summed active window duration, and exports Gecko JSON. -/
 private def melTachyonAttachScript : String :=
   "import os, subprocess, sys, threading, time\n" ++
   "from profiling.sampling.sample import GeckoCollector, SampleProfiler\n" ++
@@ -1404,9 +1407,33 @@ private def melTachyonAttachScript : String :=
   "os.close(w_fd)\n" ++
   "r_file = os.fdopen(r_fd, 'rb', buffering=0)\n" ++
   "collector = GeckoCollector(200)\n" ++
-  "collector.running = False\n" ++
   "cond = threading.Condition()\n" ++
   "state = {'active': False, 'eof': False, 'saw_ready': False, 'active_ms': 0.0, 'seg_start': 0.0}\n" ++
+  "class _GatedCollector:\n" ++
+  "    def __init__(self, inner):\n" ++
+  "        self._inner = inner\n" ++
+  "        self.aggregating = False\n" ++
+  "    @property\n" ++
+  "    def running(self):\n" ++
+  "        return state['active'] and not state['eof']\n" ++
+  "    @running.setter\n" ++
+  "    def running(self, _val):\n" ++
+  "        pass\n" ++
+  "    def __getattr__(self, name):\n" ++
+  "        return getattr(self._inner, name)\n" ++
+  "    def collect(self, stack_frames, timestamps_us=None):\n" ++
+  "        if state['active']:\n" ++
+  "            if timestamps_us is not None:\n" ++
+  "                try:\n" ++
+  "                    self._inner.collect(stack_frames, timestamps_us)\n" ++
+  "                except TypeError:\n" ++
+  "                    self._inner.collect(stack_frames)\n" ++
+  "            else:\n" ++
+  "                self._inner.collect(stack_frames)\n" ++
+  "    def collect_failed_sample(self):\n" ++
+  "        if state['active']:\n" ++
+  "            self._inner.collect_failed_sample()\n" ++
+  "gated = _GatedCollector(collector)\n" ++
   "def _watch():\n" ++
   "    try:\n" ++
   "        for raw in r_file:\n" ++
@@ -1418,13 +1445,11 @@ private def melTachyonAttachScript : String :=
   "                        state['active'] = True\n" ++
   "                        state['saw_ready'] = True\n" ++
   "                        state['seg_start'] = now_ms\n" ++
-  "                        collector.running = True\n" ++
   "                        cond.notify_all()\n" ++
   "                elif tok == b'DONE':\n" ++
   "                    if state['active']:\n" ++
   "                        state['active_ms'] += max(0.0, now_ms - state['seg_start'])\n" ++
   "                        state['active'] = False\n" ++
-  "                        collector.running = False\n" ++
   "                        cond.notify_all()\n" ++
   "    except BaseException:\n" ++
   "        pass\n" ++
@@ -1435,7 +1460,6 @@ private def melTachyonAttachScript : String :=
   "                state['active_ms'] += max(0.0, now_ms - state['seg_start'])\n" ++
   "                state['active'] = False\n" ++
   "            state['eof'] = True\n" ++
-  "            collector.running = False\n" ++
   "            cond.notify_all()\n" ++
   "        try: r_file.close()\n" ++
   "        except OSError: pass\n" ++
@@ -1452,7 +1476,23 @@ private def melTachyonAttachScript : String :=
   "    except subprocess.TimeoutExpired:\n" ++
   "        return False\n" ++
   "try:\n" ++
-  "    while True:\n" ++
+  "    # Attach immediately after spawn (before READY) so _PyRuntime discovery finishes during\n" ++
+  "    # child startup/warmup and zero samples are lost at the start of [READY, DONE].\n" ++
+  "    attach_deadline = time.monotonic() + 2.0\n" ++
+  "    while profiler is None:\n" ++
+  "        if proc.poll() is not None or state['eof']:\n" ++
+  "            break\n" ++
+  "        try:\n" ++
+  "            profiler = SampleProfiler(proc.pid, 200, all_threads=True, native=True)\n" ++
+  "            break\n" ++
+  "        except Exception:\n" ++
+  "            if time.monotonic() >= attach_deadline:\n" ++
+  "                if _child_exiting():\n" ++
+  "                    break\n" ++
+  "                _write_status('attach_failed')\n" ++
+  "                raise\n" ++
+  "            time.sleep(0.005)\n" ++
+  "    while profiler is not None:\n" ++
   "        with cond:\n" ++
   "            while not state['active'] and not state['eof']:\n" ++
   "                cond.wait(timeout=0.05)\n" ++
@@ -1462,17 +1502,9 @@ private def melTachyonAttachScript : String :=
   "                if state['eof'] or proc.poll() is not None:\n" ++
   "                    break\n" ++
   "                continue\n" ++
-  "        if profiler is None:\n" ++
-  "            try:\n" ++
-  "                profiler = SampleProfiler(proc.pid, 200, all_threads=True, native=True)\n" ++
-  "            except BaseException:\n" ++
-  "                if _child_exiting():\n" ++
-  "                    break\n" ++
-  "                _write_status('attach_failed')\n" ++
-  "                raise\n" ++
   "        try:\n" ++
-  "            profiler.sample(collector, duration_sec=None)\n" ++
-  "        except (ProcessLookupError, RuntimeError, OSError, SystemExit):\n" ++
+  "            profiler.sample(gated, duration_sec=None)\n" ++
+  "        except (Exception, SystemExit):\n" ++
   "            if _child_exiting():\n" ++
   "                break\n" ++
   "            _write_status('attach_failed')\n" ++
@@ -1584,9 +1616,10 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
               let statusTrim := statusStr.trimAscii.toString
               if rt.timedOut || statusTrim.startsWith "child_failed:" then
                 return .targetFailed s!"python profile capture failed {rt.errSummary}"
-              if pyLock? == some true then
-                return .targetFailed s!"python tachyon steady-state attach failed {rt.errSummary}"
-              if statusTrim != "attach_failed" && statusTrim != "no_ready" then
+              if statusTrim == "attach_failed" || statusTrim == "no_ready" then
+                if pyLock? == some true then
+                  return .unavailable s!"python tachyon steady-state attach unavailable ({statusTrim})"
+              else
                 return .targetFailed s!"python tachyon steady-state attach failed {rt.errSummary}"
           else
             let tachArgv :=
@@ -1774,7 +1807,9 @@ def captureLiveProfile (cmdArgv : Array String)
     match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv with
     | .captured ir note? usedTach isScoped => return .captured .python ir note? (some usedTach) isScoped
     | .targetFailed err                    => return .failed err
-    | .unavailable err                     => return .failed err
+    | .unavailable err                     =>
+      if pyLock? == some true then return .unavailable err
+      else return .failed err
   | .samply  => runOne .samply captureWithSamply
   | .perf    => runOne .perf captureWithPerf
   | .xctrace => runOne .xctrace captureWithXctrace
@@ -1784,7 +1819,9 @@ def captureLiveProfile (cmdArgv : Array String)
       match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv with
       | .captured ir note? usedTach isScoped => return .captured .python ir note? (some usedTach) isScoped
       | .targetFailed err                    => return .failed err
-      | .unavailable err                     => errs := errs.push err
+      | .unavailable err                     =>
+        if pyLock? == some true then return .unavailable err
+        errs := errs.push err
     captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv errs
 
 private def filterMergedNote (merged : ProfileIR) (note? : Option String) : Option String :=
@@ -1827,6 +1864,7 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     | .targetFailed err =>
       return .failed err
     | .unavailable err =>
+      if pyLock? == some true then return .unavailable err
       if backend == .python then return .failed err
       pyErrs := pyErrs.push err
   let firstRes ←
@@ -1848,9 +1886,6 @@ def captureLiveProfileMulti (cmdArgv : Array String)
         if noteK.isSome then lastNote := noteK
         allScoped := allScoped && scopedK
       | .failed err =>
-        if backend == .auto then
-          return .captured opt (scaleProfileIR (mergeProfileIRs irs) irs.size)
-            (some s!"stopped after {irs.size}/{n} captures: {err}") usedTach? allScoped
         return .failed err
       | .unavailable r =>
         return .captured opt (scaleProfileIR (mergeProfileIRs irs) irs.size)

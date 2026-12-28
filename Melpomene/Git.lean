@@ -45,7 +45,7 @@ private def joinSubdir (root relPrefix : String) : String :=
 /-- Repo-local Git environment variables (`git rev-parse --local-env-vars`) cleared on every
     internal git invocation so running inside `git rebase -x`, `git bisect`, hooks, or submodule
     shells cannot hijack repository discovery, index paths, or object lookup. -/
-private def gitLocalEnvVars : Array String := #[
+def gitLocalEnvVars : Array String := #[
   "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
   "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
   "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE",
@@ -54,7 +54,7 @@ private def gitLocalEnvVars : Array String := #[
   "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE"
 ]
 
-private def gitHardenedEnv : Array (String × String) := #[
+def gitHardenedEnv : Array (String × String) := #[
   ("GIT_OPTIONAL_LOCKS", "0"),
   ("GIT_NO_LAZY_FETCH", "1"),
   ("GIT_TERMINAL_PROMPT", "0"),
@@ -217,7 +217,7 @@ private def linkLakePackagesIfCompatible (wtRoot liveProject wtProject relPrefix
     return none
 
 private def pythonManifestNames : List String := [
-  "pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg",
+  "pyproject.toml", "uv.lock", "uv.toml", "requirements.txt", "setup.py", "setup.cfg",
   "poetry.lock", "pdm.lock", "Pipfile.lock", ".python-version"
 ]
 
@@ -264,8 +264,13 @@ private def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.Fil
         }
         IO.FS.writeBinFile p data
       catch _ => pure ()
+  let isPythonInterp (interp : String) : Bool :=
+    let base := ((System.FilePath.mk interp).fileName.getD interp).toLower
+    base.startsWith "python" || base.startsWith "pypy" ||
+    base.startsWith "graalpy" || base.startsWith "jython"
   let entries ← try binDir.readDir catch _ => return
   for entry in entries do
+    if entry.fileName.startsWith "." then continue
     if (← lstatType? entry.path) != some .file then continue
     let raw ← try IO.FS.readBinFile entry.path catch _ => continue
     if raw.size < 3 || raw.get! 0 != 0x23 || raw.get! 1 != 0x21 then continue -- `#!`
@@ -293,22 +298,33 @@ private def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.Fil
     let replaced := replaceRoot firstLine newRoot
     if replaced != firstLine then
       let bodyNoCr := (firstLine.drop 2).trimAscii.toString
-      let updated :=
-        if hasWs newRoot || replaced.toUTF8.size > 125 then
-          -- Convert to POSIX `#!/bin/sh` + `'''exec'` trampoline when the rewritten `#!` line
-          -- contains whitespace or exceeds Linux `BINPRM_BUF_SIZE` (127 bytes).
-          let spIdx := (bodyNoCr.splitOn " ")
-          let (origInterp, origArgs) := match spIdx with
-            | []       => (bodyNoCr, "")
-            | h :: rest =>
-              let argsStr := String.intercalate " " (rest.filter (!·.isEmpty))
-              (h, if argsStr.isEmpty then "" else " " ++ argsStr)
-          let newInterp := replaceRoot origInterp newRoot
+      if hasWs newRoot || replaced.toUTF8.size > 125 then
+        let tokenBody := replaceRoot bodyNoCr "__MEL_VENV_ROOT__"
+        let (tokInterp, tokArgs) := match tokenBody.splitOn " " with
+          | []       => (tokenBody, "")
+          | h :: rest =>
+            let argsStr := String.intercalate " " (rest.filter (!·.isEmpty))
+            (h, if argsStr.isEmpty then "" else " " ++ argsStr)
+        let newInterp := tokInterp.replace "__MEL_VENV_ROOT__" newRoot
+        let origArgs := tokArgs.replace "__MEL_VENV_ROOT__" newRoot
+        if isPythonInterp newInterp then
+          -- Python-safe polyglot `#!/bin/sh` + `'''exec'` trampoline (matches `uv`/`pip`).
           let tramp := s!"#!/bin/sh\n'''exec' {shQuote newInterp}{origArgs} \"$0\" \"$@\"\n' '''"
-          tramp.toUTF8 ++ raw.extract nl1 raw.size
+          writeUpdated entry.path (tramp.toUTF8 ++ raw.extract nl1 raw.size)
         else
-          replaced.toUTF8 ++ raw.extract nl1 raw.size
-      writeUpdated entry.path updated
+          -- Non-Python scripts (Node, Perl, Ruby, shell, etc.): preserve the original script in a
+          -- hidden sibling file and exec it via a universal POSIX `/bin/sh` trampoline so
+          -- Python-only `'''exec'` syntax never breaks non-Python interpreters.
+          let targetPath := binDir / s!".{entry.fileName}.mel_target"
+          if (← lstatType? targetPath).isNone then
+            try
+              IO.FS.writeBinFile targetPath raw
+              let absTarget := (binReal / s!".{entry.fileName}.mel_target").toString
+              let tramp := s!"#!/bin/sh\nexec {shQuote newInterp}{origArgs} {shQuote absTarget} \"$@\"\n"
+              writeUpdated entry.path tramp.toUTF8
+            catch _ => pure ()
+      else
+        writeUpdated entry.path (replaced.toUTF8 ++ raw.extract nl1 raw.size)
 
 /-- Copy or CoW-clone a regular file into `dst` so worktree writes cannot mutate the live file. -/
 private def tryCloneOrCopyFile (srcReal dst : System.FilePath) : IO Bool := do
@@ -692,7 +708,8 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
       | .error e => return .error e
   if baseSha?.isNone && candSha?.isNone then
     return ← action { baseRef, candRef, baseSha? := none, candSha? := none,
-                      baseRoot := repoRoot, candRoot := repoRoot, baseCwd := liveCwd, candCwd := liveCwd }
+                      baseRoot := repoRoot, candRoot := repoRoot, baseCwd := liveCwd, candCwd := liveCwd,
+                      liveRoot := repoRoot }
   let needPruneRef ← IO.mkRef false
   let actionResRef ← IO.mkRef (none : Option (Except String α))
   try

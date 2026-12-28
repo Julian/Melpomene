@@ -23,6 +23,8 @@ structure SavedCaseStat where
   medianPerIterNs?  : Option Nat := none
   minPerIterNs?     : Option Nat := none
   iqrPerIterNs?     : Option Nat := none
+  parity?           : Option String := none
+  extraInfo?        : Option String := none
   deriving Repr, BEq
 
 structure SavedBaseline where
@@ -35,7 +37,17 @@ structure SavedBaseline where
   arch           : String := ""
   benchmarkId?   : Option String := none
   runtime?       : Option String := none
+  extras?        : Option (Array String) := none
+  allExtras?     : Option Bool := none
+  runtimeSpec?   : Option String := none
+  input?         : Option String := none
+  cmd?           : Option String := none
+  timingMode?    : Option String := none
   suiteMode      : Bool := false
+  filter?        : Option String := none
+  suiteArgs      : Array String := #[]
+  verdict?       : Option String := none
+  verdictReason? : Option String := none
   wallNs         : Nat := 0
   medianWallNs?  : Option Nat := none
   minWallNs?     : Option Nat := none
@@ -133,7 +145,9 @@ private def savedCaseToJson (c : SavedCaseStat) : Json :=
   let opt : List (String × Json) :=
     (match c.medianPerIterNs? with | some v => [("median_per_iter_ns", toJson v)] | none => []) ++
     (match c.minPerIterNs? with | some v => [("min_per_iter_ns", toJson v)] | none => []) ++
-    (match c.iqrPerIterNs? with | some v => [("iqr_per_iter_ns", toJson v)] | none => [])
+    (match c.iqrPerIterNs? with | some v => [("iqr_per_iter_ns", toJson v)] | none => []) ++
+    (match c.parity? with | some v => [("parity", Json.str v)] | none => []) ++
+    (match c.extraInfo? with | some v => [("extra_info", Json.str v)] | none => [])
   Json.mkObj (base ++ opt)
 
 def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
@@ -152,6 +166,16 @@ def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
     (match s.gitDirty? with | some v => [("git_dirty", Json.bool v)] | none => []) ++
     (match s.benchmarkId? with | some v => [("benchmark_id", Json.str v)] | none => []) ++
     (match s.runtime? with | some v => [("runtime", Json.str v)] | none => []) ++
+    (match s.extras? with | some xs => [("extras", Json.arr (xs.map Json.str))] | none => []) ++
+    (match s.allExtras? with | some v => [("all_extras", Json.bool v)] | none => []) ++
+    (match s.runtimeSpec? with | some v => [("runtime_spec", Json.str v)] | none => []) ++
+    (match s.input? with | some v => [("input", Json.str v)] | none => []) ++
+    (match s.cmd? with | some v => [("cmd", Json.str v)] | none => []) ++
+    (match s.timingMode? with | some v => [("timing_mode", Json.str v)] | none => []) ++
+    (match s.filter? with | some v => [("filter", Json.str v)] | none => []) ++
+    (if !s.suiteArgs.isEmpty then [("suite_args", Json.arr (s.suiteArgs.map Json.str))] else []) ++
+    (match s.verdict? with | some v => [("verdict", Json.str v)] | none => []) ++
+    (match s.verdictReason? with | some v => [("verdict_reason", Json.str v)] | none => []) ++
     (match s.medianWallNs? with | some v => [("median_wall_ns", toJson v)] | none => []) ++
     (match s.minWallNs? with | some v => [("min_wall_ns", toJson v)] | none => []) ++
     (match s.iqrWallNs? with | some v => [("iqr_wall_ns", toJson v)] | none => []) ++
@@ -196,6 +220,30 @@ private def jsonOptNatStrict (j : Json) (k : String) : Except String (Option Nat
     if i >= 0 then return some i.toNat
     else throw s!"baseline JSON field '{k}' must be a non-negative integer"
 
+private def jsonOptStrArrStrict (j : Json) (k : String) : Except String (Array String) := do
+  match jsonField? j k with
+  | none | some Json.null => return #[]
+  | some (Json.arr xs) =>
+    let mut out : Array String := Array.mkEmpty xs.size
+    for x in xs do
+      match x with
+      | Json.str s => out := out.push s
+      | _          => throw s!"baseline JSON field '{k}' elements must be strings"
+    return out
+  | some _ => throw s!"baseline JSON field '{k}' must be an array of strings"
+
+private def jsonOptStrArrOptionStrict (j : Json) (k : String) : Except String (Option (Array String)) := do
+  match jsonField? j k with
+  | none | some Json.null => return none
+  | some (Json.arr xs) =>
+    let mut out : Array String := Array.mkEmpty xs.size
+    for x in xs do
+      match x with
+      | Json.str s => out := out.push s
+      | _          => throw s!"baseline JSON field '{k}' elements must be strings"
+    return some out
+  | some _ => throw s!"baseline JSON field '{k}' must be an array of strings"
+
 private def parseSavedCase (j : Json) : Except String SavedCaseStat := do
   let some id := jsonStr? j "id" | throw "saved case missing string 'id'"
   if id.trimAscii.toString.isEmpty then throw "saved case 'id' must be non-empty"
@@ -203,11 +251,20 @@ private def parseSavedCase (j : Json) : Except String SavedCaseStat := do
   let iters := (← jsonOptNatStrict j "iters").getD 1
   if iters == 0 then throw s!"saved case '{id}' has invalid 'iters' = 0"
   let some perIterNs := ← jsonOptNatStrict j "per_iter_ns" | throw s!"saved case '{id}' missing integer 'per_iter_ns'"
+  let parity? : Option String := match jsonField? j "parity" with
+    | none | some Json.null => none
+    | some (Json.str s)     => some s
+    | some other            => some other.compress
+  let extraInfo? : Option String := match jsonField? j "extra_info" with
+    | none | some Json.null => none
+    | some (Json.str s)     => some s
+    | some other            => some other.compress
   return {
     id, group, iters, perIterNs,
     medianPerIterNs? := ← jsonOptNatStrict j "median_per_iter_ns",
     minPerIterNs? := ← jsonOptNatStrict j "min_per_iter_ns",
-    iqrPerIterNs? := ← jsonOptNatStrict j "iqr_per_iter_ns"
+    iqrPerIterNs? := ← jsonOptNatStrict j "iqr_per_iter_ns",
+    parity?, extraInfo?
   }
 
 def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
@@ -251,7 +308,18 @@ def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
     arch := (← jsonOptStrStrict doc "arch").getD "",
     benchmarkId? := ← jsonOptStrStrict doc "benchmark_id",
     runtime? := ← jsonOptStrStrict doc "runtime",
-    suiteMode, wallNs,
+    extras? := ← jsonOptStrArrOptionStrict doc "extras",
+    allExtras? := ← jsonOptBoolStrict doc "all_extras",
+    runtimeSpec? := ← jsonOptStrStrict doc "runtime_spec",
+    input? := ← jsonOptStrStrict doc "input",
+    cmd? := ← jsonOptStrStrict doc "cmd",
+    timingMode? := ← jsonOptStrStrict doc "timing_mode",
+    suiteMode,
+    filter? := ← jsonOptStrStrict doc "filter",
+    suiteArgs := ← jsonOptStrArrStrict doc "suite_args",
+    verdict? := ← jsonOptStrStrict doc "verdict",
+    verdictReason? := ← jsonOptStrStrict doc "verdict_reason",
+    wallNs,
     medianWallNs? := ← jsonOptNatStrict doc "median_wall_ns",
     minWallNs? := ← jsonOptNatStrict doc "min_wall_ns",
     iqrWallNs? := ← jsonOptNatStrict doc "iqr_wall_ns",
@@ -266,24 +334,29 @@ private def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
   try return some (← p.symlinkMetadata).type catch _ => return none
 
 /-- Verify `<anchor>/.melpomene` and `<anchor>/.melpomene/baselines` are real directories (never
-    symlinks or regular files), creating them step-by-step when `createIfMissing = true`. -/
+    symlinks or regular files), creating them step-by-step when `createIfMissing = true` and
+    handling concurrent `mkdir` `EEXIST` races safely. -/
 private def ensureStoreDirsSafe (anchor : String) (createIfMissing : Bool) :
     IO (Except String System.FilePath) := do
   let base := if anchor.isEmpty then System.FilePath.mk "." else System.FilePath.mk anchor
   let melDir := base / ".melpomene"
   let bDir := melDir / "baselines"
-  match ← lstatType? melDir with
-  | none =>
-    if !createIfMissing then return .ok bDir
-    try IO.FS.createDir melDir catch e => return .error s!"failed to create '{melDir}': {e}"
-  | some .dir => pure ()
-  | some _    => return .error s!"refusing to access store: '{melDir}' is not a real directory"
-  match ← lstatType? bDir with
-  | none =>
-    if !createIfMissing then return .ok bDir
-    try IO.FS.createDir bDir catch e => return .error s!"failed to create '{bDir}': {e}"
-  | some .dir => pure ()
-  | some _    => return .error s!"refusing to access store: '{bDir}' is not a real directory"
+  let ensureOne (d : System.FilePath) : IO (Except String Unit) := do
+    match ← lstatType? d with
+    | none =>
+      if !createIfMissing then return .ok ()
+      try
+        IO.FS.createDir d
+        return .ok ()
+      catch e =>
+        match ← lstatType? d with
+        | some .dir => return .ok ()
+        | some _    => return .error s!"refusing to access store: '{d}' is not a real directory"
+        | none      => return .error s!"failed to create '{d}': {e}"
+    | some .dir => return .ok ()
+    | some _    => return .error s!"refusing to access store: '{d}' is not a real directory"
+  if let .error e := ← ensureOne melDir then return .error e
+  if let .error e := ← ensureOne bDir then return .error e
   return .ok bDir
 
 /-- Check up front (before running a long benchmark) that `name` is valid, the store directories
@@ -304,7 +377,9 @@ def checkSaveBaselinePrecondition (anchor name : String) (overwrite : Bool) : IO
   | some _ =>
     return .error s!"refusing to overwrite non-regular baseline target '{dst}'"
 
-/-- Persist a baseline snapshot atomically under `<anchor>/.melpomene/baselines/<name>.json`. -/
+/-- Persist a baseline snapshot atomically under `<anchor>/.melpomene/baselines/<name>.json`
+    using an exclusive directory `flock(LOCK_EX)` and kernel-enforced `linkat` exclusivity when
+    `overwrite = false` (preventing concurrent `--save` clobbers and symlink swaps). -/
 def saveBaseline (anchor : String) (snap : SavedBaseline) (overwrite : Bool := false) :
     IO (Except String System.FilePath) := do
   let dst ← match baselinePath anchor snap.name with
@@ -313,26 +388,12 @@ def saveBaseline (anchor : String) (snap : SavedBaseline) (overwrite : Bool := f
   let dir ← match ← ensureStoreDirsSafe anchor (createIfMissing := true) with
     | .ok d    => pure d
     | .error e => return .error e
-  match ← lstatType? dst with
-  | none => pure ()
-  | some .file =>
-    if !overwrite then
-      return .error s!"baseline '{snap.name}' already exists at '{dst}' (pass --overwrite to replace)"
-  | some _ =>
-    return .error s!"refusing to overwrite non-regular baseline target '{dst}'"
-  let pid ← getPid
-  let mono ← IO.monoNanosNow
-  let r ← IO.rand 0 999999999
-  let tmp := dir / s!".{snap.name}.{pid}.{mono}.{r}.tmp"
-  if (← lstatType? tmp).isSome then
-    return .error s!"refusing to overwrite existing temp baseline file '{tmp}'"
-  try
-    IO.FS.writeFile tmp (snap.toJsonObj.pretty ++ "\n")
-    IO.FS.rename tmp dst
-    return .ok dst
-  catch e =>
-    try IO.FS.removeFile tmp catch _ => pure ()
-    return .error s!"failed to save baseline '{snap.name}': {e}"
+  let payload := (snap.toJsonObj.pretty ++ "\n").toUTF8
+  match ← writeFileAtomicLocked dir.toString s!"{snap.name}.json" payload overwrite with
+  | .ok               => return .ok dst
+  | .alreadyExists    => return .error s!"baseline '{snap.name}' already exists at '{dst}' (pass --overwrite to replace)"
+  | .nonRegularTarget => return .error s!"refusing to overwrite non-regular baseline target '{dst}'"
+  | .ioError msg      => return .error s!"failed to save baseline '{snap.name}': {msg}"
 
 def loadBaseline (anchor name : String) : IO (Except String SavedBaseline) := do
   let p ← match baselinePath anchor name with
@@ -367,10 +428,19 @@ def listBaselines (anchor : String) : IO (Except String (Array SavedBaseline)) :
       let fn := entry.fileName
       if fn.startsWith "." || !fn.endsWith ".json" then continue
       if (← lstatType? entry.path) != some .file then continue
-      let raw ← IO.FS.readFile entry.path
+      let raw ← try IO.FS.readFile entry.path
+        catch e =>
+          IO.eprintln s!"warning: skipping unreadable baseline '{entry.path}': {e}"
+          continue
+      let stem := (fn.dropEnd 5).toString
       match parseSavedBaseline raw with
-      | .ok s    => out := out.push s
-      | .error e => return .error s!"corrupt baseline '{entry.path}': {e}"
+      | .ok s    =>
+        if s.name != stem then
+          IO.eprintln s!"warning: skipping baseline '{entry.path}': internal name '{s.name}' does not match filename '{stem}'"
+        else
+          out := out.push s
+      | .error e =>
+        IO.eprintln s!"warning: skipping corrupt baseline '{entry.path}': {e}"
     let sorted := out.qsort fun a b =>
       if a.createdEpochS != b.createdEpochS then a.createdEpochS < b.createdEpochS
       else a.name < b.name
@@ -398,6 +468,13 @@ def deleteBaseline (anchor name : String) : IO (Except String Unit) := do
 private def caseMetricNs (c : SavedCaseStat) (preferMedian : Bool) : Nat :=
   if preferMedian then c.medianPerIterNs?.getD c.perIterNs else c.perIterNs
 
+private def fmtSuiteArgsSummary (args : Array String) : String :=
+  if args.isEmpty then "none" else String.intercalate " " args.toList
+
+private def summarizeCaseList (xs : Array String) (cap : Nat := 4) : String :=
+  let shown := String.intercalate ", " (xs.extract 0 cap).toList
+  if xs.size > cap then s!"{shown}, ... (+{xs.size - cap})" else shown
+
 def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
     Except String BaselineDiffReport := do
   if a.suiteMode != b.suiteMode then
@@ -407,12 +484,40 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
     warnings := warnings.push s!"host differs ({a.os}/{a.arch} vs {b.os}/{b.arch})"
   if a.runtime? != b.runtime? then
     warnings := warnings.push s!"runtime differs ({a.runtime?.getD "unspecified"} vs {b.runtime?.getD "unspecified"})"
+  let normEx (s : SavedBaseline) : Bool × Array String :=
+    if s.allExtras? == some true then (true, #[])
+    else
+      let sorted := (s.extras?.getD #[]).qsort (· < ·)
+      let dedup := sorted.foldl (fun acc x => if acc.contains x then acc else acc.push x) #[]
+      (false, dedup)
+  let fmtNormEx (nx : Bool × Array String) : String :=
+    if nx.1 then "all"
+    else if nx.2.isEmpty then "none"
+    else String.intercalate "," nx.2.toList
+  let nxA := normEx a
+  let nxB := normEx b
+  if nxA != nxB then
+    warnings := warnings.push s!"extras differ ({fmtNormEx nxA} vs {fmtNormEx nxB})"
+  if a.runtimeSpec? != b.runtimeSpec? then
+    warnings := warnings.push s!"runtime spec differs ({a.runtimeSpec?.getD "unspecified"} vs {b.runtimeSpec?.getD "unspecified"})"
   if a.benchmarkId? != b.benchmarkId? then
     warnings := warnings.push s!"benchmark id differs ({a.benchmarkId?.getD "unspecified"} vs {b.benchmarkId?.getD "unspecified"})"
+  if a.input? != b.input? then
+    warnings := warnings.push s!"input differs ({a.input?.getD "unspecified"} vs {b.input?.getD "unspecified"})"
+  if a.cmd? != b.cmd? then
+    warnings := warnings.push s!"command differs ({a.cmd?.getD "unspecified"} vs {b.cmd?.getD "unspecified"})"
+  if a.timingMode? != b.timingMode? then
+    warnings := warnings.push s!"timing mode differs ({a.timingMode?.getD "unspecified"} vs {b.timingMode?.getD "unspecified"})"
+  if a.filter? != b.filter? then
+    warnings := warnings.push s!"suite filter differs ({a.filter?.getD "none"} vs {b.filter?.getD "none"})"
+  if a.suiteArgs != b.suiteArgs then
+    warnings := warnings.push s!"suite args differ ({fmtSuiteArgsSummary a.suiteArgs} vs {fmtSuiteArgsSummary b.suiteArgs})"
   if a.gitDirty? == some true then
     warnings := warnings.push s!"baseline '{a.name}' was captured from a dirty working tree"
   if b.gitDirty? == some true then
     warnings := warnings.push s!"candidate '{b.name}' was captured from a dirty working tree"
+  if let some pw := pCoreSkewWarning? a.pCoreShareBps? b.pCoreShareBps? then
+    warnings := warnings.push pw
   let memDeltaBps : Int :=
     if a.peakMemBytes == 0 then 0
     else (((mkRat b.peakMemBytes a.peakMemBytes) - 1) * 10000).floor
@@ -423,6 +528,12 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
   if !a.suiteMode then
     if filter?.isSome then
       throw "--filter requires suite snapshots"
+    if let some iqrA := a.iqrWallNs? then
+      if baseWall > 0 && iqrA * 100 >= baseWall * 15 then
+        warnings := warnings.push s!"high timing variance in '{a.name}' (IQR {fmtFixed2 ((iqrA * 10000) / baseWall)}% of wall)"
+    if let some iqrB := b.iqrWallNs? then
+      if candWall > 0 && iqrB * 100 >= candWall * 15 then
+        warnings := warnings.push s!"high timing variance in '{b.name}' (IQR {fmtFixed2 ((iqrB * 10000) / candWall)}% of wall)"
     return {
       baseSnap := a, candSnap := b, suiteMode := false,
       baseWallNs := baseWall, candWallNs := candWall,
@@ -442,6 +553,10 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
   let mut grpItems : Array (String × Nat × Nat) := #[]
   let mut minFac? : Option Float := none
   let mut maxFac? : Option Float := none
+  let mut parityDiffs : Array String := #[]
+  let mut extraInfoDiffs : Array String := #[]
+  let mut itersDiffs : Array String := #[]
+  let mut highVarCases : Array String := #[]
   for ca in aCases do
     if aSeen.contains ca.id then continue
     aSeen := aSeen.insert ca.id true
@@ -453,6 +568,12 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
       let cNs := caseMetricNs cb useMed
       let fac := if bNs > 0 && cNs > 0 then Float.ofNat bNs / Float.ofNat cNs else 0.0
       let spd := if bNs > 0 && cNs > 0 then factorToSpeedupBps fac else 0
+      if ca.parity? != cb.parity? then parityDiffs := parityDiffs.push ca.id
+      if ca.extraInfo? != cb.extraInfo? then extraInfoDiffs := extraInfoDiffs.push ca.id
+      if ca.iters != cb.iters then itersDiffs := itersDiffs.push s!"{ca.id} ({ca.iters} vs {cb.iters})"
+      let highVarA := match ca.iqrPerIterNs? with | some q => bNs > 0 && q * 100 >= bNs * 15 | none => false
+      let highVarB := match cb.iqrPerIterNs? with | some q => cNs > 0 && q * 100 >= cNs * 15 | none => false
+      if highVarA || highVarB then highVarCases := highVarCases.push ca.id
       if bNs > 0 && cNs > 0 then
         gmPairs := gmPairs.push (bNs, cNs)
         grpItems := grpItems.push (ca.group, bNs, cNs)
@@ -467,6 +588,18 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
       onlyInCand := onlyInCand.push cb.id
   if diffs.isEmpty then
     throw s!"no matching suite cases in common between '{a.name}' and '{b.name}'"
+  if !parityDiffs.isEmpty then
+    warnings := warnings.push s!"case parity differs on {parityDiffs.size} matched case(s): {summarizeCaseList parityDiffs}"
+  if !extraInfoDiffs.isEmpty then
+    warnings := warnings.push s!"case extra_info differs on {extraInfoDiffs.size} matched case(s): {summarizeCaseList extraInfoDiffs}"
+  if !itersDiffs.isEmpty then
+    warnings := warnings.push s!"calibration iters differ on {itersDiffs.size} matched case(s): {summarizeCaseList itersDiffs}"
+  if !highVarCases.isEmpty then
+    warnings := warnings.push s!"high per-case variance (IQR >= 15%) on {highVarCases.size} matched case(s): {summarizeCaseList highVarCases}"
+  if !onlyInBase.isEmpty || !onlyInCand.isEmpty then
+    warnings := warnings.push s!"suite case sets differ ({onlyInBase.size} only in '{a.name}', {onlyInCand.size} only in '{b.name}'); whole-suite wall_ns and peak_mem_bytes reflect different workloads"
+  else if filter?.isSome && (aCases.size < a.cases.size || bCases.size < b.cases.size) then
+    warnings := warnings.push "filtered subset diff; whole-suite wall_ns and peak_mem_bytes reflect full saved snapshots"
   return {
     baseSnap := a, candSnap := b, suiteMode := true,
     baseWallNs := baseWall, candWallNs := candWall,
@@ -520,11 +653,23 @@ def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : 
     return
   let shaS := shortShaStr s.gitSha? s.gitDirty?
   let rtTag := match s.runtime? with | some r => s!" | runtime={r}" | none => ""
+  let exTag :=
+    if s.allExtras? == some true then " | all-extras"
+    else match s.extras? with
+      | some xs => if xs.isEmpty then " | no-extras" else s!" | extras={String.intercalate "," xs.toList}"
+      | none    => ""
+  let rsTag := match s.runtimeSpec? with | some rs => s!" ({rs})" | none => ""
   let bTag := match s.benchmarkId? with | some b => s!" | bench={b}" | none => ""
-  IO.println s!"Saved Baseline '{s.name}' (git={shaS}{bTag}{rtTag}, {s.os}/{s.arch})"
+  IO.println s!"Saved Baseline '{s.name}' (git={shaS}{bTag}{rtTag}{exTag}{rsTag}, {s.os}/{s.arch})"
+  if s.filter?.isSome || !s.suiteArgs.isEmpty then
+    let fPart := match s.filter? with | some f => s!"filter={f}" | none => ""
+    let aPart := if s.suiteArgs.isEmpty then "" else s!"args={fmtSuiteArgsSummary s.suiteArgs}"
+    let metaParts := [fPart, aPart].filter (!·.isEmpty)
+    IO.println s!"  Workload: {String.intercalate " | " metaParts}"
   if s.wallNs > 0 || s.peakMemBytes > 0 then
     let wStr := if s.wallNs > 0 then fmtDurationNs s.wallNs else "n/a"
-    IO.println s!"  Wall: {wStr} | Peak RSS: {s.peakMemBytes / 1024} KiB"
+    let pPart := match s.pCoreShareBps? with | some p => s!" | P-core {fmtFixed2 p}%" | none => ""
+    IO.println s!"  Wall: {wStr} | Peak RSS: {s.peakMemBytes / 1024} KiB{pPart}"
   if s.suiteMode then
     let sorted := keptCases.qsort (fun a b => a.perIterNs > b.perIterNs)
     IO.println s!"  Suite Cases ({sorted.size} active, slowest per-iter first):"

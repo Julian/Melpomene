@@ -136,6 +136,41 @@ def kimDeMetsSchedule (alpha : Rat) (batchK : PosNat) (looks : List Nat) (uMax :
 def linearPairedDiffs (base cand : List Nat) (ratio : Rat) : List Rat :=
   (base.zip cand).map fun (b, c) => (c : Rat) - ratio * (b : Rat)
 
+/-- Welch–Satterthwaite effective degrees of freedom of baseline block weights `bᵢ`,
+    `max 1 (min (n - 1) ⌊(∑ bᵢ²)² / ∑ bᵢ⁴⌋)`. Equals `n - 1` under uniform timings and degrades
+    conservatively under severe common-mode stalls so delete-1 jackknife tests preserve `H₀` FPR. -/
+def dfBaseWeights (base : List Nat) : Nat :=
+  let n := base.length
+  if n <= 1 then 1
+  else
+    let s2 : Nat := base.foldl (fun acc b => acc + b * b) 0
+    let s4 : Nat := base.foldl (fun acc b => let b2 := b * b; acc + b2 * b2) 0
+    if s4 == 0 then n - 1
+    else max 1 (min (n - 1) ((s2 * s2) / s4))
+
+/-- Delete-1 jackknife ratio-residual paired series with exact arithmetic-ratio mean
+    `meanRat = meanRat (linearPairedDiffs base cand ratio)` (zero Jensen bias) and residuals
+    `uᵢ = ((n - 1)/n) · (candᵢ - r̂ · baseᵢ) / max(1/20, 1 - baseᵢ / sum(base))`.
+    Cancels arbitrary multiplicative common-mode stalls (`candᵢ = r · baseᵢ`) identically even
+    under large true shifts, while leverage-unshrinking high-weight stalled blocks under `H₀`. -/
+def ratioJackknifeDiffs (base cand : List Nat) (ratio : Rat) : List Rat :=
+  let n := min base.length cand.length
+  let b := base.take n; let c := cand.take n
+  let sb : Nat := b.foldl (· + ·) 0
+  let sc : Nat := c.foldl (· + ·) 0
+  if n < 2 || sb == 0 then linearPairedDiffs b c ratio
+  else
+    let muZ : Rat := ((sc : Rat) - ratio * (sb : Rat)) / (n : Rat)
+    let rHat : Rat := mkRat sc sb
+    let scale : Rat := mkRat (n - 1) n
+    let floorDen : Rat := mkRat 1 20
+    let us : List Rat := (b.zip c).map fun (bi, ci) =>
+      let ei : Rat := (ci : Rat) - rHat * (bi : Rat)
+      let den : Rat := max floorDen (1 - mkRat bi sb)
+      (ei * scale) / den
+    let muU := meanRat us
+    us.map fun u => muZ + (u - muU)
+
 /-- Scale-invariant paired residuals `Eᵢ = sum(base) · candᵢ - sum(cand) · baseᵢ` (exact integer
     multiple `sum(base) · (candᵢ - r̂ · baseᵢ)` when `sum(base) > 0`, keeping `den = 1` with zero
     per-element GCD overhead while yielding identical `marriottPopeRho`). Cancels arbitrary
@@ -242,11 +277,27 @@ def tCritSqRat (alpha : Rat) (df : Nat) : Rat :=
   let sq := min tCritSqCap (tc * tc)
   mkRat (sq * tCritSqScale + 1.0).toUInt64.toNat 1000000
 
+/-- Conservative monotone skewness-adjusted mean for lower-tail test (`H₁: E[X] < 0`) computed
+    from precomputed moments `(n, mu, g0, mu3)`. Combines Johnson (1978) with Hall's (1992)
+    exact-`Rat` monotone cubic transformation using the unbiased Fisher–Pearson 3rd central moment
+    `mu3Unb = mu3 · n² / ((n - 1)(n - 2))`, taking `max jEff hEff` so `eff ≥ jEff ≥ mu` always
+    holds while cutting strongly right-skewed null anti-conservatism ~3–4×. -/
+def johnsonLowerMeanFromStats (n : Nat) (mu g0 mu3 tCritSq seSq : Rat) : Rat :=
+  if n < 3 || g0 <= 0 || mu3 <= 0 || tCritSq < 0 || seSq < 0 then mu
+  else
+    let mu3Unb : Rat := (mu3 * ((n * n : Nat) : Rat)) / (((n - 1) * (n - 2) : Nat) : Rat)
+    let g0Sq : Rat := g0 * g0
+    let jEff : Rat :=
+      mu + mu3Unb / (6 * g0 * (n : Rat)) + (mu3Unb * (tCritSq * seSq)) / (3 * g0Sq)
+    let hEff : Rat :=
+      mu + (mu3Unb * mu * mu) / (2 * g0Sq) +
+           (mu3Unb * mu3Unb * mu * mu * mu) / (12 * g0Sq * g0Sq) +
+           (mu3Unb * seSq) / (4 * g0Sq)
+    max jEff hEff
+
 /-- Conservative monotone skewness-adjusted mean for lower-tail test (`H₁: E[X] < 0`). -/
 def johnsonLowerMean (xs : List Rat) (tCritSq seSq : Rat) : Rat :=
-  let mu := meanRat xs; let g0 := sampleVarRat xs; let mu3 := thirdCentralMomentRat xs
-  if xs.length < 3 || g0 <= 0 || mu3 <= 0 || tCritSq < 0 || seSq < 0 then mu
-  else mu + mu3 / (6 * g0 * (xs.length : Rat)) + (mu3 * (tCritSq * seSq)) / (3 * g0 * g0)
+  johnsonLowerMeanFromStats xs.length (meanRat xs) (sampleVarRat xs) (thirdCentralMomentRat xs) tCritSq seSq
 
 def rejectLowerTailWithRho (xs : List Rat) (rho tCritSq : Rat) : Bool :=
   if xs.length < 2 then false
@@ -260,14 +311,24 @@ def rejectLowerTailWithRho (xs : List Rat) (rho tCritSq : Rat) : Bool :=
 def rejectLowerTailExact (xs : List Rat) (tCritSq : Rat) : Bool :=
   rejectLowerTailWithRho xs (marriottPopeRho xs) tCritSq
 
-def guardedRejectLowerWithRho (xs : List Rat) (rho alpha : Rat) : Bool :=
+def guardedRejectLowerWithRhoDf (xs : List Rat) (rho alpha : Rat) (dfCap? : Option Nat := none) : Bool :=
   if alpha <= 0 || isDriftRho rho then false
   else match dfEffFromRho xs.length rho with
     | none    => false
-    | some df => rejectLowerTailWithRho xs rho (tCritSqRat alpha df)
+    | some df =>
+      let dfUse := match dfCap? with
+        | some cap => max 1 (min df cap)
+        | none     => df
+      rejectLowerTailWithRho xs rho (tCritSqRat alpha dfUse)
+
+def guardedRejectLowerWithRho (xs : List Rat) (rho alpha : Rat) : Bool :=
+  guardedRejectLowerWithRhoDf xs rho alpha none
 
 def guardedRejectLower (xs : List Rat) (alpha : Rat) : Bool :=
   guardedRejectLowerWithRho xs (marriottPopeRho xs) alpha
+
+def guardedRejectUpperWithRhoDf (xs : List Rat) (rho alpha : Rat) (dfCap? : Option Nat := none) : Bool :=
+  guardedRejectLowerWithRhoDf (xs.map (- ·)) rho alpha dfCap?
 
 /-- Upper-tail test (`H₁: E[X] > 0`) via exact negation into `guardedRejectLowerWithRho`,
     inheriting all lower-tail skewness, drift, and effective-df guarantees. -/
@@ -390,15 +451,16 @@ def evalLook (base cand : List Nat) (plan : LookPlan) (ropeBps regBps : Nat) : L
   let rho := marriottPopeRho resid
   let dfEff := dfEffFromRho n rho
   let driftBlocked := isDriftRho rho
-  let zSpeed := linearPairedDiffs b c (1 - mkRat ropeBps 10000)
-  let zReg   := linearPairedDiffs b c (1 + mkRat regBps 10000)
-  let zEqHi  := linearPairedDiffs b c (1 + mkRat ropeBps 10000)
+  let dfCap := some (dfBaseWeights b)
+  let zSpeed := ratioJackknifeDiffs b c (1 - mkRat ropeBps 10000)
+  let zReg   := ratioJackknifeDiffs b c (1 + mkRat regBps 10000)
+  let zEqHi  := ratioJackknifeDiffs b c (1 + mkRat ropeBps 10000)
   let speedOk := match plan.alphaWin? with
-    | some aWin => guardedRejectLowerWithRho zSpeed rho aWin
+    | some aWin => guardedRejectLowerWithRhoDf zSpeed rho aWin dfCap
     | none      => false
-  let regOk   := guardedRejectUpperWithRho zReg rho plan.alphaReg
+  let regOk   := guardedRejectUpperWithRhoDf zReg rho plan.alphaReg dfCap
   let eqOk    := match plan.alphaWin? with
-    | some aEq => guardedRejectUpperWithRho zSpeed rho aEq && guardedRejectLowerWithRho zEqHi rho aEq
+    | some aEq => guardedRejectUpperWithRhoDf zSpeed rho aEq dfCap && guardedRejectLowerWithRhoDf zEqHi rho aEq dfCap
     | none     => false
   { blocksUsed := n, speedupBps := spdBps, rhoCorr := rho,
     dfEff, driftBlocked, speedCert := speedOk, regCert := regOk, equivCert := eqOk }
@@ -483,6 +545,45 @@ def applyVerifyGate (perfVerdict : Verdict) (failedGate? : Option String) : Verd
     match perfVerdict with
     | .parityMismatch => .parityMismatch
     | _               => .verifyFailed gate
+
+/-- Asymmetric Apple Silicon P-core cycle share skew threshold in basis points (`300` = 3%,
+    corresponding to ~3.2% wall-time bias on heterogeneous Apple Silicon). -/
+def eCoreSkewThresholdBps : Nat := 300
+
+/-- True when Apple Silicon P-core cycle shares exhibit persistent asymmetric scheduling between
+    baseline and candidate (`|basePCore - candPCore| ≥ eCoreSkewThresholdBps` = 3%). Symmetric
+    Low Power Mode (`0%` vs `0%`) has `|diff| = 0` and is not flagged as asymmetric skew. -/
+def hasPersistentECoreSkew (basePCore? candPCore? : Option Nat) : Bool :=
+  match basePCore?, candPCore? with
+  | some bp, some cp =>
+    let diff := if bp >= cp then bp - cp else cp - bp
+    diff >= eCoreSkewThresholdBps
+  | _, _ => false
+
+/-- True when the candidate suffered significantly lower Apple Silicon P-core cycle share than
+    baseline (`candPCore + eCoreSkewThresholdBps ≤ basePCore`), which could artificially cause a
+    spurious regression. Conversely, if candidate had higher P-core share than baseline and still
+    regressed, the regression is strictly genuine and must not be silenced. -/
+def hasCandDisadvantagedECoreSkew (basePCore? candPCore? : Option Nat) : Bool :=
+  match basePCore?, candPCore? with
+  | some bp, some cp => cp + eCoreSkewThresholdBps <= bp
+  | _, _             => false
+
+/-- Gate performance verdicts to `INCONCLUSIVE (e_core_skew)` when persistent asymmetric E-core
+    scheduling could explain the result:
+    - Positive/equivalence verdicts (`DOMINANT_WIN`, `PROVISIONAL_WIN`, `EQUIVALENT`) are gated
+      on any symmetric asymmetry (`|basePCore - candPCore| ≥ eCoreSkewThresholdBps`);
+    - `REGRESSION` is gated ONLY when the candidate was disadvantaged on P-core share
+      (`candPCore + eCoreSkewThresholdBps ≤ basePCore`), never silencing a genuine regression
+      where the candidate had equal or higher P-core share than baseline;
+    - Correctness, memory, and existing `INCONCLUSIVE` verdicts are always preserved unchanged. -/
+def applyECoreGate (v : Verdict) (basePCore? candPCore? : Option Nat) : Verdict :=
+  match v with
+  | .dominantWin | .provisionalWin | .equivalent =>
+    if hasPersistentECoreSkew basePCore? candPCore? then .inconclusive "e_core_skew" else v
+  | .regression =>
+    if hasCandDisadvantagedECoreSkew basePCore? candPCore? then .inconclusive "e_core_skew" else v
+  | other => other
 
 /-- Effective `(uMax, minWin)` block budget for a comparison cell: enforces `uMax ≥ max 4 minWin`
     and raises `minWin` (and `uMax`) to at least `32` for JIT runtimes (e.g. PyPy). -/
@@ -595,19 +696,8 @@ private def rejectLowerCached (c : CaseTailCache) (alpha : Rat) : Bool :=
       if c.seSq == 0 then true
       else
         let tCritSq := tCritSqRat alpha df
-        let eff :=
-          if c.len < 3 || c.g0 <= 0 || c.mu3 <= 0 || tCritSq < 0 || c.seSq < 0 then c.mu
-          else c.mu + c.mu3 / (6 * c.g0 * (c.len : Rat)) +
-               (c.mu3 * (tCritSq * c.seSq)) / (3 * c.g0 * c.g0)
+        let eff := johnsonLowerMeanFromStats c.len c.mu c.g0 c.mu3 tCritSq c.seSq
         eff < 0 && (eff * eff >= tCritSq * c.seSq)
-
-private def rejectLowerCachedPlain (c : CaseTailCache) (alpha : Rat) : Bool :=
-  if alpha <= 0 || c.driftBlocked || c.len < 2 || c.mu >= 0 then false
-  else match c.dfEff with
-    | none => false
-    | some df =>
-      if c.seSq == 0 then true
-      else c.mu * c.mu >= tCritSqRat alpha df * c.seSq
 
 /-- Flag an untestable (drifted or low-`dfEff`) case as `slowUntestable` when `zRegNeg` shows a
     slowdown beyond `-regBps` exceeding 2 uninflated standard errors (`mu < 0` and
@@ -631,14 +721,18 @@ def isSlowUntestable (zRegNeg : List Rat) (untestable : Bool) : Bool :=
     with lag-1 autocorrelation (`rhoCorr`), `dfEff`, and `driftBlocked` computed once per case on
     scale-invariant residuals `Eᵢ = sum(base) · candᵢ - sum(cand) · baseᵢ`. Also computes:
     - `slowUntestable`: `isSlowUntestable zRegNeg (drift || dfEff.isNone)`;
-    - `regWarn`: Tier-2 per-case regression screen (observed slowdown beyond `-regBps` AND neutral
-      `H₀: ratio ≤ 1` rejected at plain Student-t `0.05 / m`) guarding positive certifications
-      against underpowered regressions without inflating `REGRESSION` (exit 3) or `H₀` FWER. -/
+    - `regWarn`: skewness-guarded Bonferroni Tier-2 per-case regression screen (observed slowdown
+      beyond `-regBps` AND `H₀: ratio ≤ 1 + min(ropeBps, regBps)/10000` rejected via
+      `rejectLowerCached` at `0.05 / m`), controlling familywise false-`INCONCLUSIVE` rate `≤ 5%`
+      across all suite sizes `m`, sample sizes `n`, noise levels, skewed nulls, and harmless
+      in-ROPE shifts while catching genuine single-case regressions below the full Holm `REGRESSION`
+      (exit 3) threshold. -/
 def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan)
     (ropeBps regBps : Nat) : Array SuiteCaseEval := Id.run do
   let m := min baseCases.size candCases.size
   let regRatio := 1 + mkRat regBps 10000
   let winRatio := 1 - mkRat ropeBps 10000
+  let warnRatio := 1 + mkRat (min ropeBps regBps) 10000
   let slowThr : Int := -(regBps : Int)
   let warnAlpha := mkRat 1 20 / (max 1 m : Rat)
   let mut regCaches : Array CaseTailCache := Array.mkEmpty m
@@ -661,19 +755,21 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
     let resid := pairedResiduals bt ct
     let rho := marriottPopeRho resid
     let dfEff := dfEffFromRho n rho
+    let dfUse := dfEff.map fun d => max 1 (min d (dfBaseWeights bt))
     let drift := isDriftRho rho
     rhos := rhos.push rho
     dfs := dfs.push dfEff
     drifts := drifts.push drift
-    let zSpeed := linearPairedDiffs bt ct winRatio
-    let zRegNeg := (linearPairedDiffs bt ct regRatio).map (- ·)
-    let zZeroNeg := (linearPairedDiffs bt ct 1).map (- ·)
-    let rc := mkCaseTailCacheWithRho zRegNeg rho dfEff drift
+    let zSpeed := ratioJackknifeDiffs bt ct winRatio
+    let zRegNeg := (ratioJackknifeDiffs bt ct regRatio).map (- ·)
+    let zWarnNeg := (ratioJackknifeDiffs bt ct warnRatio).map (- ·)
+    let rc := mkCaseTailCacheWithRho zRegNeg rho dfUse drift
     slowUntestFlags := slowUntestFlags.push (isSlowUntestable zRegNeg (drift || dfEff.isNone))
-    winCaches := winCaches.push (mkCaseTailCacheWithRho zSpeed rho dfEff drift)
+    winCaches := winCaches.push (mkCaseTailCacheWithRho zSpeed rho dfUse drift)
     regCaches := regCaches.push rc
-    let wc := mkCaseTailCacheWithRho zZeroNeg rho dfEff drift
-    warnFlags := warnFlags.push (spd < slowThr && rejectLowerCachedPlain wc warnAlpha)
+    let wc := mkCaseTailCacheWithRho zWarnNeg rho dfUse drift
+    let warnHit := spd < slowThr && rejectLowerCached wc warnAlpha
+    warnFlags := warnFlags.push warnHit
   let regRej := holmStepDown m plan.alphaReg fun i a => rejectLowerCached regCaches[i]! a
   let winRej := match plan.alphaWin? with
     | some aWin => holmStepDown m aWin fun i a => rejectLowerCached winCaches[i]! a
@@ -696,10 +792,12 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
   return out
 
 /-- Maximum isolated non-slowing untestable (drifted or low-`dfEff`) cases tolerated in a suite
-    of size `m` (`⌊m / 10⌋`, i.e. `0` for `m < 10`), preventing white-noise multiplicity vetoes
-    on large suites while failing closed whenever `> 10%` of the suite is untestable. -/
+    of size `m` (`0` for `m < 3`, otherwise `⌊(m + 4) / 7⌋`, i.e. `1` for `m = 3..9`, `2` for
+    `m = 10..16`, `~14%` asymptotically), eliminating the `m = 9` cliff while failing closed
+    well below systemic contamination (and any single slowing untestable case or drifted aggregate
+    always fails closed immediately). -/
 def suiteDriftThreshold (m : Nat) : Nat :=
-  m / 10
+  if m < 3 then 0 else (m + 4) / 7
 
 def caseUntestable (c : SuiteCaseEval) : Bool :=
   c.driftBlocked || c.dfEff.isNone
@@ -743,10 +841,11 @@ def suiteEarlyStopVerdict (agg : LookEval) (caseEvals : Array SuiteCaseEval)
 
 /-- Fail-closed final verdict for a multi-case suite combining equal-weighted aggregate evaluation
     and per-case Holm–Bonferroni outcomes. Any certified regression fails closed first; any
-    suite-level untestable drift/low-`dfEff` or Tier-2 suspected case regression (`regWarn`)
-    blocks positive certifications (`DOMINANT_WIN`, `PROVISIONAL_WIN`, `EQUIVALENT`). -/
+    suite-level untestable drift/low-`dfEff` or calibrated Tier-2 suspected case regression
+    (`regWarn`) blocks positive certifications (`DOMINANT_WIN`, `PROVISIONAL_WIN`, `EQUIVALENT`),
+    remaining 100% consistent with `suiteEarlyStopVerdict`. -/
 def finalizeSuiteDecision (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looksEvaluated minWin ropeBps _regBps layoutFloorBps : Nat) : CompareDecision :=
+    (looksEvaluated minWin ropeBps layoutFloorBps : Nat) : CompareDecision :=
   let anyReg := agg.regCert || caseEvals.any (·.regCert)
   let untest? := suiteUntestableReason? agg caseEvals
   let anyRegWarn := caseEvals.any (·.regWarn)

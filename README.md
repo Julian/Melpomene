@@ -16,7 +16,7 @@ lake build MelpomeneProofs  # verifies formal proofs
 ## Usage
 
 ```sh
-# Check environment, available profilers (samply, perf, xctrace), and noise floor
+# Check environment, available profilers (samply, perf, xctrace), uv, and noise floor
 mel doctor
 
 # Measure wall/CPU/off-CPU breakdown, owned-code hotspots, and hot call paths
@@ -25,20 +25,23 @@ mel diagnose --bench attrib
 mel diagnose --bench suite -k "is_valid+openapi,!zuora" --owned-prefix "my_pkg/,!my_pkg/benchmarks/"
 mel diagnose --bench suite --list -k is_valid
 mel diagnose --bench suite --smoke -k is_valid -- --max-docs 5
-mel diagnose --bench suite --runtime cpython --save 0001_baseline
+mel diagnose --bench suite --runtime cpython --extra format --save 0001_baseline
 mel diagnose --profile profile.json.gz --owned-prefix "my_crate::"
 
 # Fast iteration probe: wall/RSS delta + owned-code McKenney profile diff
 mel probe
 mel probe --bench suite --runtime cpython -k is_valid --reps 3 --harness-from cand
 mel probe --bench suite --base-runtime cpython --cand-runtime pypy -k is_valid --reps 3
+mel probe --bench suite --runtime cpython --cand-extra format -k is_valid --reps 3
 
-# Paired A/B comparison (git refs, runtime-vs-runtime, or explicit --cmd-base/--cmd-cand)
+# Paired A/B comparison (git refs, local runtime/extras A/B, or explicit --cmd-base/--cmd-cand)
 mel compare
 mel compare --all -v
 mel compare --bench suite -k "is_valid+fast,contains" --harness-from cand -- --max-docs 10
 mel compare --bench suite --smoke --runtime cpython
 mel compare --bench suite --base-runtime cpython --cand-runtime pypy -k is_valid
+mel compare --bench suite --runtime cpython --cand-extra format --verify
+mel compare --bench suite --base-runtime cpython --cand-runtime cpython-ft -k is_valid
 mel compare --bench macro --runtime pypy --no-verify --save 0002_fast_types
 mel compare --base main --cand HEAD --bench attrib
 mel compare --cmd-base "./old input" --cmd-cand "./new input" --blocks 32
@@ -49,10 +52,14 @@ mel history show 0001_baseline
 mel history diff 0001_baseline 0002_fast_types -v
 mel history delete 0001_baseline
 
+# Inspect or clean cached uv virtualenvs in .melpomene/venvs/
+mel cache list
+mel cache clean
+
 # Diff owned-code costs between two offline profiles
 mel diff-profiles before.folded after.folded
 
-# Classify runtime scaling across >= 3 input sizes (linear, n_log_n, quadratic, superlinear, exponential)
+# Classify runtime scaling across >= 3 input sizes (constant, sublinear [O(log N)/O(√N)], linear, n_log_n, quadratic, superlinear, exponential)
 mel scale --bench attrib
 mel scale --cmd "./my-app {input}" --scales 1000,2000,4000,8000
 ```
@@ -61,7 +68,7 @@ Every subcommand accepts `--json` (`--format json`) for machine-readable output.
 
 Live profiling supports `samply`, Linux `perf`, macOS `xctrace`, and Python (`--profiler python` or auto-detected for Python commands; CPython 3.15 Tachyon `--native --all-threads` with `[READY, DONE]` attach when permitted, falling back to repeatable `[READY, DONE]` `ITIMER_PROF`). Offline profiles support folded stacks, `perf script`, `samply`/Firefox Profiler JSON (`.json`/`.json.gz` with optional `.syms.json` sidecar), and `xctrace show --format json`.
 
-`mel compare` checks stdout and timing-mode parity, peak-RSS regressions, and (when perf and parity pass) configured `[[verify]]` gates, exiting `0` (win, equivalent, or inconclusive), `1` (CLI/config/execution error), `3` (`REGRESSION`), `4` (`MEMORY_REGRESSION`), `5` (`PARITY_MISMATCH`), or `6` (`VERIFY_FAILED`). Detached git worktrees isolate `HEAD`/ref commits, safely share compatible `.lake/packages`/`.venv` caches (using APFS/reflink CoW clones with rewritten `.venv/bin/*` shebangs when available) and explicit `share_paths` (disable with `--no-share-caches`), and populate local git submodules hermetically.
+`mel compare` checks stdout and timing-mode parity, persistent asymmetric Apple Silicon E-core skew (`INCONCLUSIVE (e_core_skew)`), peak-RSS regressions, and (when perf and parity pass) configured `[[verify]]` gates, exiting `0` (win, equivalent, or inconclusive), `1` (CLI/config/execution error), `3` (`REGRESSION`), `4` (`MEMORY_REGRESSION`), `5` (`PARITY_MISMATCH`), or `6` (`VERIFY_FAILED`). Detached git worktrees isolate `HEAD`/ref commits, safely share compatible `.lake/packages`/`.venv` caches (using APFS/reflink CoW clones with rewritten `.venv/bin/*` shebangs when available) and explicit `share_paths` (disable with `--no-share-caches`), and populate local git submodules hermetically.
 
 ## Configuration
 
@@ -73,9 +80,19 @@ share_caches = true                   # share matching .lake/packages / .venv in
 share_paths = [".cache/benchmarks"]   # extra relative paths to CoW-clone/share into worktrees
 owned_prefixes = ["my_pkg/", "!my_pkg/benchmarks/"]  # optional ! exclusions
 
+# Shared defaults for all uv-managed runtimes (structured, inline, and CLI uv:... specs)
+[uv]
+groups = ["test"]                     # optional: python_preference, extras, all_extras, packages, no_dev, no_default_groups, no_project, no_install_project, offline
+
 [runtimes]
-cpython = "${CPYTHON_BIN:-{repo_root}/.nox/tests-3-15/bin/python}"
-pypy    = ".nox/tests-pypy3-12/bin/python"
+cpython    = "uv:3.15"                # use "uv:3.15+gil" to force GIL; "uv:3.15t" for free-threaded
+cpython-ft = "uv:3.15t"
+pypy       = "uv:pypy3.12"            # JIT auto-detected from python spec (enforces >= 32 blocks)
+
+# Optional structured override for a single uv runtime (inherits omitted keys from [uv])
+# [runtimes.cpython_fmt]
+# python = "3.15+gil"
+# extras = ["format"]
 
 [env]
 MY_DATA = "${DATA_DIR:-{repo_root}/.cache/fixtures}"  # applied to build_cmd, benchmarks, and [[verify]]
@@ -91,11 +108,17 @@ blocks = 32
 id = "parse"
 command = "{runtime} bench.py --n {input}"
 scales = ["1000", "2000", "4000", "8000"]
-runtimes = ["cpython", "pypy"]        # JIT runtimes (e.g. PyPy) automatically enforce >= 32 blocks
+# runtimes = ["cpython", "pypy"]      # simple runtime list, OR use [benchmarks.matrix] / top-level [matrix]
 # jit = true                          # optional explicit JIT override
 # suite = true                        # multi-case suite reporting per-case timings via MEL_SUITE_OUT
 # timeout_seconds = 600               # optional per-benchmark timeout (default: 300s suite, 120s single)
 # env = { EXTRA = "1" }               # optional per-benchmark env overrides
+
+# Cartesian-product matrix (runtime x extras x args x env x custom {var} axes, with optional exclude)
+[benchmarks.matrix]
+runtime = ["cpython", "cpython-ft", "pypy"]
+extras  = [[], ["format"]]            # expands to parse@cpython, parse[extras=format]@cpython, ...
+# exclude = [{ runtime = "pypy", extras = ["format"] }]
 
 [[verify]]
 name = "tests"
@@ -128,6 +151,6 @@ Set `suite = true` on a `[[benchmarks]]` entry (or pass `--suite`) when a single
 - **Filtering (`-k` / `--filter`), discovery (`--list`), & smoke checks (`--smoke`)**: Supports comma-separated OR, `+` AND, and `!` NOT clauses (e.g. `-k "is_valid+openapi,!zuora"`) on `{py_suite}` suites and mixed `--all -k` configs. Pass `--list` on `diagnose`, `compare`, or `probe` to inspect matched active/skipped cases without executing benchmark bodies; pass `--smoke` on `diagnose` or `compare` to run each matched case once (`iters = 1`) and verify `expect`/parity checks without timing loops.
 - **Custom script arguments (`-- <args...>`)**: Pass extra arguments after `--` on `diagnose`, `compare`, or `probe` (or in `melpomene.toml` after `--`) to forward custom CLI flags to `{py_suite}` scripts via `sys.argv[1:]` and `b.args` (e.g. `mel compare --bench suite -- --max-docs 50`).
 - **Harness pinning (`--harness-from <base|cand>`)**: Run the same `{py_suite}` benchmark harness (and its subpackage helper imports) from either `cand` or `base` against both git refs so adding or editing benchmarks in `WORKTREE` works cleanly without triggering case-count `PARITY_MISMATCH`.
-- **Runtime-vs-runtime comparisons (`--base-runtime` / `--cand-runtime`)**: Compare any two configured `[runtimes]` aliases (e.g. CPython vs PyPy, or two Python versions/extras) directly in the working tree with full `{repo_root}`, `[env]`, `{py_suite}`, JIT `minWin ≥ 32`, and `[[verify]]` support—no git worktrees required.
-- **Saved baselines (`--save` & `mel history`)**: Persist snapshots to `.melpomene/baselines/<name>.json` from `diagnose --save <name>` or `compare --save <name>` (use `--overwrite` to replace), then inspect or cross-compare campaign milestones offline via `mel history [list|show|diff|delete]`.
+- **Local runtime/extras A/B comparisons (`--base-runtime`/`--cand-runtime`, `--extra`/`--all-extras`/`--no-extras`, `--base-extra`/`--cand-extra`), `[uv]` defaults, & matrix products**: Compare any two configured `[runtimes]` entries (`--base-runtime cpython --cand-runtime pypy`), inline `uv:<python>` specs, or orthogonal project extras (`--runtime cpython --cand-extra format`, repeatable `--extra`, `--all-extras`, `--no-extras`, `--base-no-extras`) directly in the working tree with `{repo_root}`, `[env]`, `{py_suite}`, and JIT `minWin ≥ 32`—no git worktrees required. Shared `[uv]` defaults (`groups`, `extras`, `python_preference`, `offline`, etc.) apply automatically to structured `[runtimes.<name>]`, inline `uv:...`, and CLI runtime specs; `[benchmarks.matrix]` (or top-level `[matrix]`) expands Cartesian products over orthogonal `runtime`, `extras`, `args`, `env`, and custom `{var}` axes with `exclude` rules. `uv`-managed runtimes provision content-addressed, `flock`-serialized, non-editable virtualenvs under `.melpomene/venvs/` (stripping editable `.pth` shims and copied pure-Python project sources while preserving `*.dist-info` metadata, always prepending the target worktree via `PYTHONPATH`, and source-fingerprinting/reinstalling compiled native extensions so cached venvs stay strictly isolated across git commits and worktrees; manage with `mel cache list|clean`). Because code is unchanged in local runtime/extras A/B mode, `[[verify]]` is skipped by default (opt in with `--verify`) and explicit per-runtime `b.skip(...)` cases are intersected without triggering `PARITY_MISMATCH`.
+- **Saved baselines (`--save` & `mel history`)**: Persist snapshots atomically (`flock`-locked, no-clobber unless `--overwrite`, written before emitting JSON stdout) to `.melpomene/baselines/<name>.json` from `diagnose --save <name>` or `compare --save <name>`, recording workload identity (`runtime_spec`, `filter`, `suite_args`, per-case `parity`/`extra_info`) and measurement quality (`p_core_share_bps`, medians/IQRs, `iters`). `diagnose --save` and `compare --save` refuse saving E-core-contaminated (`< 90%` P-core) or drifted/low-`df_eff` baselines, and `mel history diff` flags any workload-identity, subset, or quality mismatch.
 - **Zero-dependency Python runner (`{py_suite}`)**: Commands containing `{py_suite}` (e.g. `command = "{runtime} {py_suite} benchmarks"`) expand to Melpomene's bundled stdlib Python suite driver (`b.args`, `b.selected(name)`, `b.case(name, fn, *args, expect=..., iters=..., extra_info=...)`, `b.skip(name, reason)`), warming CPython/PyPy JITs (`pypyjit.set_compile_hook`), auto-calibrating/locking iterations, and emitting contiguous `[READY, DONE]` windows for scoped Python profiling. `MEL_SUITE_*` variables are scrubbed from `build_cmd` and `[[verify]]`.

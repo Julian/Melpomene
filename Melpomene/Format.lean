@@ -1,11 +1,12 @@
 import Lean.Data.Json
+import Melpomene.Config
 import Melpomene.Stats
 import Melpomene.Profile
 import Melpomene.Git
 
 namespace Melpomene.Format
 
-open Lean Melpomene.Stats Melpomene.Profile Melpomene.Git
+open Lean Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Git
 
 private def pad2 (n : Nat) : String :=
   if n < 10 then s!"0{n}" else toString n
@@ -148,47 +149,80 @@ def mcKenneyEntryToJson (e : McKenneyEntry) : Json :=
   ]
   Json.mkObj (match e.file with | some f => base ++ [("file", Json.str f)] | none => base)
 
-def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := false) : String :=
+/-- Metadata for a local non-git runtime/extras A/B comparison (`--base-runtime`/`--cand-runtime`
+    and/or `--base-extra`/`--cand-extra`). -/
+structure RuntimePairMeta where
+  baseRt      : String
+  candRt      : String
+  benchId?    : Option String := none
+  baseExtras? : Option MatrixExtrasOpt := none
+  candExtras? : Option MatrixExtrasOpt := none
+  deriving Repr, BEq
+
+def extrasJsonFields (pfx : String) (ex? : Option MatrixExtrasOpt) : List (String × Json) :=
+  match ex? with
+  | none => []
+  | some ex =>
+    let c := ex.canonical
+    if c.allExtras then [(s!"{pfx}all_extras", Json.bool true)]
+    else [(s!"{pfx}extras", Json.arr (c.extras.toArray.map Json.str))]
+
+def formatRuntimeLabel (rt : String) (ex? : Option MatrixExtrasOpt) : String :=
+  match ex? with
+  | none    => rt
+  | some ex => s!"{rt} ({ex.display})"
+
+def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := false)
+    (extras? : Option MatrixExtrasOpt := none) : String :=
   let base? := match benchId?, runtime? with
     | some b, some rt => some s!"{b}@{rt}"
     | some b, none    => some b
     | none, some rt   => some rt
     | none, none      => none
-  match base?, isJit with
-  | some s, true  => s!" [{s}, jit]"
-  | some s, false => s!" [{s}]"
-  | none, true    => " [jit]"
-  | none, false   => ""
+  let showEx := match extras? with
+    | none => none
+    | some ex =>
+      if (benchId?.map fun (b : String) => b.contains "extras=").getD false then none
+      else some ex.display
+  let parts : List String :=
+    base?.toList ++ showEx.toList ++ (if isJit then ["jit"] else [])
+  if parts.isEmpty then "" else s!" [{String.intercalate ", " parts}]"
 
 def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option String))
     (runtime? : Option String := none) (isJit : Bool := false)
-    (runtimePair? : Option (String × String × Option String) := none) :
+    (runtimePair? : Option RuntimePairMeta := none)
+    (extras? : Option MatrixExtrasOpt := none) :
     String × String × String :=
   match runtimePair? with
-  | some (baseRt, candRt, benchId?) =>
-    let bTag := formatTargetTag benchId? none isJit
-    (s!"{verb} {baseRt} vs {candRt}{bTag}",
-     s!"baseline ({baseRt})",
-     s!"candidate ({candRt})")
+  | some rp =>
+    let bLbl := formatRuntimeLabel rp.baseRt rp.baseExtras?
+    let cLbl := formatRuntimeLabel rp.candRt rp.candExtras?
+    let bTag := formatTargetTag rp.benchId? none isJit
+    (s!"{verb} {bLbl} vs {cLbl}{bTag}",
+     s!"baseline ({bLbl})",
+     s!"candidate ({cLbl})")
   | none =>
     match gitMeta? with
     | none =>
-      let tag := formatTargetTag none runtime? isJit
+      let tag := formatTargetTag none runtime? isJit extras?
       (s!"{verb}{tag}", "baseline", "candidate")
     | some (pair, benchId?) =>
-      let bTag := formatTargetTag benchId? runtime? isJit
+      let bTag := formatTargetTag benchId? runtime? isJit extras?
       (s!"{verb} {pair.baseLabel} vs {pair.candLabel}{bTag}",
        s!"baseline ({pair.baseLabel})",
        s!"candidate ({pair.candLabel})")
 
 def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String))
     (runtime? : Option String := none)
-    (runtimePair? : Option (String × String × Option String) := none) :
+    (runtimePair? : Option RuntimePairMeta := none)
+    (extras? : Option MatrixExtrasOpt := none) :
     List (String × Json) :=
   match runtimePair? with
-  | some (baseRt, candRt, benchId?) =>
-    [("base_runtime", Json.str baseRt), ("cand_runtime", Json.str candRt)] ++
-    (match benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
+  | some rp =>
+    [("base_runtime", Json.str rp.baseRt), ("cand_runtime", Json.str rp.candRt)] ++
+    extrasJsonFields "base_" rp.baseExtras? ++
+    extrasJsonFields "cand_" rp.candExtras? ++
+    (match rp.benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
   | none =>
     let base := match gitMeta? with
       | none => []
@@ -197,13 +231,15 @@ def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String))
         (match pair.baseSha? with | some s => [("base_sha", Json.str s)] | none => []) ++
         (match pair.candSha? with | some s => [("cand_sha", Json.str s)] | none => []) ++
         (match benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
-    base ++ (match runtime? with | some rt => [("runtime", Json.str rt)] | none => [])
+    base ++
+    (match runtime? with | some rt => [("runtime", Json.str rt)] | none => []) ++
+    extrasJsonFields "" extras?
 
 def pCoreSkewWarning? (basePCore? candPCore? : Option Nat) : Option String :=
   match basePCore?, candPCore? with
   | some bp, some cp =>
     let diff := if bp >= cp then bp - cp else cp - bp
-    if bp < 9000 || cp < 9000 || diff >= 500 then
+    if bp < 9000 || cp < 9000 || diff >= eCoreSkewThresholdBps then
       some s!"P-core share {fmtFixed2 bp}% -> {fmtFixed2 cp}% (macOS may have scheduled runs on E-cores)"
     else none
   | some bp, none =>
@@ -225,6 +261,8 @@ structure SuiteCaseReport where
   group                : String
   iters                : Nat
   singleRoundIters?    : Option Nat := none
+  parity?              : Option String := none
+  extraInfo?           : Option String := none
   basePerIterNs       : Nat
   candPerIterNs       : Nat
   baseMedianPerIterNs? : Option Nat := none

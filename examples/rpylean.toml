@@ -1,0 +1,30 @@
+# rpylean — RPython->C binary with embedded JIT, scaling inputs, and post-compare verification
+
+build_cmd = "just translate --batch"
+owned_prefixes = ["rpylean/"]
+
+[objectives]
+rope_percent = 0.5
+max_regression_percent = 2.0
+layout_floor_percent = 3.0
+max_memory_regression_pct = 20.0
+blocks = 32
+
+[[benchmarks]]
+id = "check_st"
+command = "./rpylean-c check -j 1 {repo_root}/../lean-kernel-arena/_build/tests/good/{input}.ndjson"
+scales = ["init", "std", "cedar", "cslib", "navier-stokes-euler"]
+jit = true
+timeout_seconds = 300
+
+[[benchmarks]]
+id = "check_parallel"
+command = "./rpylean-c check -j auto {repo_root}/../lean-kernel-arena/_build/tests/good/{input}.ndjson"
+scales = ["cslib", "navier-stokes-euler"]
+jit = true
+timeout_seconds = 300
+
+[[verify]]
+name = "test_translated"
+command = "just test-translated"
+timeout_seconds = 300

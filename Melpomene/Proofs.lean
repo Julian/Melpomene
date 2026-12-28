@@ -284,10 +284,10 @@ theorem dfEffFromRho_ge_three (n : Nat) (rho : Rat) (df : Nat) (h : dfEffFromRho
 theorem dfEffOpt_ge_three (xs : List Rat) (df : Nat) (h : dfEffOpt xs = some df) : 3 ≤ df :=
   dfEffFromRho_ge_three xs.length (marriottPopeRho xs) df h
 
-theorem guardedRejectLowerWithRho_sound (xs : List Rat) (rho alpha : Rat)
-    (h : guardedRejectLowerWithRho xs rho alpha = true) :
+theorem guardedRejectLowerWithRhoDf_sound (xs : List Rat) (rho alpha : Rat) (dfCap? : Option Nat)
+    (h : guardedRejectLowerWithRhoDf xs rho alpha dfCap? = true) :
     0 < alpha ∧ isDriftRho rho = false ∧ ∃ df, dfEffFromRho xs.length rho = some df ∧ 3 ≤ df ∧ df ≤ xs.length - 1 := by
-  unfold guardedRejectLowerWithRho at h
+  unfold guardedRejectLowerWithRhoDf at h
   by_cases hA : alpha ≤ 0
   · simp [hA] at h
   · have hPos : 0 < alpha := Rat.not_le.mp hA
@@ -301,11 +301,21 @@ theorem guardedRejectLowerWithRho_sound (xs : List Rat) (rho alpha : Rat)
         have hb := dfEffFromRho_bounds xs.length rho df hDf
         exact ⟨hPos, rfl, df, rfl, hb.1, hb.2⟩
 
+theorem guardedRejectUpperWithRhoDf_sound (xs : List Rat) (rho alpha : Rat) (dfCap? : Option Nat)
+    (h : guardedRejectUpperWithRhoDf xs rho alpha dfCap? = true) :
+    0 < alpha ∧ isDriftRho rho = false ∧ ∃ df, dfEffFromRho xs.length rho = some df ∧ 3 ≤ df ∧ df ≤ xs.length - 1 := by
+  have hL := guardedRejectLowerWithRhoDf_sound (xs.map (- ·)) rho alpha dfCap? h
+  simpa [List.length_map] using hL
+
+theorem guardedRejectLowerWithRho_sound (xs : List Rat) (rho alpha : Rat)
+    (h : guardedRejectLowerWithRho xs rho alpha = true) :
+    0 < alpha ∧ isDriftRho rho = false ∧ ∃ df, dfEffFromRho xs.length rho = some df ∧ 3 ≤ df ∧ df ≤ xs.length - 1 :=
+  guardedRejectLowerWithRhoDf_sound xs rho alpha none h
+
 theorem guardedRejectUpperWithRho_sound (xs : List Rat) (rho alpha : Rat)
     (h : guardedRejectUpperWithRho xs rho alpha = true) :
-    0 < alpha ∧ isDriftRho rho = false ∧ ∃ df, dfEffFromRho xs.length rho = some df ∧ 3 ≤ df ∧ df ≤ xs.length - 1 := by
-  have hL := guardedRejectLowerWithRho_sound (xs.map (- ·)) rho alpha h
-  simpa [List.length_map] using hL
+    0 < alpha ∧ isDriftRho rho = false ∧ ∃ df, dfEffFromRho xs.length rho = some df ∧ 3 ≤ df ∧ df ≤ xs.length - 1 :=
+  guardedRejectUpperWithRhoDf_sound xs rho alpha none h
 
 theorem guardedRejectLower_sound (xs : List Rat) (alpha : Rat)
     (h : guardedRejectLower xs alpha = true) :
@@ -526,6 +536,238 @@ theorem pairedResiduals_common_mode_zero (base cand : List Nat) (r : Rat)
   refine ⟨hAllZero, hRhoZero, ?_⟩
   unfold hasDifferentialDrift isDriftRho; rw [hRhoZero]; decide
 
+private theorem list_all_const_sampleVarRat (xs : List Rat) (c : Rat) (hc : ∀ x ∈ xs, x = c) :
+    sampleVarRat xs = 0 := by
+  have hSum : ∀ (ys : List Rat), (∀ y ∈ ys, y = c) → sumRat ys = (ys.length : Rat) * c := by
+    intro ys; induction ys with
+    | nil => intro _; simp [sumRat]
+    | cons h t ih =>
+      intro hy
+      rw [sumRat_cons, hy h List.mem_cons_self, ih (fun y hy' => hy y (List.mem_cons_of_mem h hy'))]
+      have hLenCast : ((t.length + 1 : Nat) : Rat) = (t.length : Rat) + 1 := by
+        rw [Rat.natCast_add]; rfl
+      simp only [List.length_cons, hLenCast]
+      grind
+  unfold sampleVarRat
+  by_cases hLt : xs.length < 2
+  · simp [hLt]
+  · simp only [hLt, ↓reduceIte]
+    have hNe : xs.isEmpty = false := by cases xs with | nil => simp at hLt | cons _ _ => rfl
+    have hLenNe : (xs.length : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr (by omega))
+    have hMu : meanRat xs = c := by
+      unfold meanRat; simp only [hNe, Bool.false_eq_true, ↓reduceIte]
+      rw [hSum xs hc, Rat.div_def]
+      grind
+    rw [hMu]
+    have hFold : ∀ (ys : List Rat), (∀ y ∈ ys, y = c) →
+        ys.foldl (fun acc x => let d := x - c; acc + d * d) 0 = 0 := by
+      intro ys; induction ys with
+      | nil => intro _; rfl
+      | cons h t ih =>
+        intro hy
+        have hh : h = c := hy h List.mem_cons_self
+        have h0 : (0 : Rat) + (c - c) * (c - c) = 0 := by grind
+        simp only [List.foldl_cons, hh, h0]
+        exact ih (fun y hy' => hy y (List.mem_cons_of_mem h hy'))
+    rw [hFold xs hc, Rat.div_def, Rat.zero_mul]
+
+private theorem zip_take_min (xs ys : List Nat) :
+    xs.zip ys = (xs.take (min xs.length ys.length)).zip (ys.take (min xs.length ys.length)) := by
+  induction xs generalizing ys with
+  | nil => simp
+  | cons x xt ih =>
+    cases ys with
+    | nil => simp
+    | cons y yt =>
+      have hMin : min (xt.length + 1) (yt.length + 1) = min xt.length yt.length + 1 := by omega
+      simp only [List.length_cons, hMin, List.take_succ_cons, List.zip_cons_cons]
+      exact congrArg ((x, y) :: ·) (ih yt)
+
+private theorem sumRat_linearPairedDiffs (ratio : Rat) :
+    ∀ (b c : List Nat), b.length = c.length →
+      sumRat (linearPairedDiffs b c ratio) =
+      ((c.foldl (· + ·) 0 : Nat) : Rat) - ratio * ((b.foldl (· + ·) 0 : Nat) : Rat) := by
+  intro b; induction b with
+  | nil =>
+    intro c hLen; cases c with
+    | nil => simp [linearPairedDiffs, sumRat]; grind
+    | cons _ _ => simp at hLen
+  | cons bh bt ih =>
+    intro c hLen; cases c with
+    | nil => simp at hLen
+    | cons ch ct =>
+      simp only [linearPairedDiffs, List.zip_cons_cons, List.map_cons, sumRat_cons,
+                 List.foldl_cons, Nat.zero_add]
+      rw [listFoldl_add_nat_shift ct ch, listFoldl_add_nat_shift bt bh]
+      have hT := ih ct (Nat.succ.inj hLen)
+      unfold linearPairedDiffs at hT
+      rw [hT]; push_cast; grind
+
+private theorem sumRat_map_shift_const (k : Rat) (xs : List Rat) :
+    sumRat (xs.map fun u => k + u) = (xs.length : Rat) * k + sumRat xs := by
+  induction xs with
+  | nil => simp [sumRat]; grind
+  | cons h t ih =>
+    rw [List.map_cons, sumRat_cons, sumRat_cons, ih, List.length_cons, rat_natCast_succ]
+    grind
+
+/-- Exact zero Jensen bias: `ratioJackknifeDiffs` preserves the arithmetic-ratio paired mean
+    `meanRat (linearPairedDiffs base cand ratio)` identically for all `base`, `cand`, `ratio`. -/
+theorem ratioJackknifeDiffs_mean_eq_linearPairedDiffs (base cand : List Nat) (ratio : Rat) :
+    meanRat (ratioJackknifeDiffs base cand ratio) = meanRat (linearPairedDiffs base cand ratio) := by
+  let n := min base.length cand.length
+  let b := base.take n
+  let c := cand.take n
+  have hLinTake : linearPairedDiffs base cand ratio = linearPairedDiffs b c ratio := by
+    unfold linearPairedDiffs; rw [zip_take_min base cand]
+  rw [hLinTake]
+  unfold ratioJackknifeDiffs
+  dsimp only
+  change meanRat (if (decide (n < 2) || (b.foldl (· + ·) 0 == 0)) = true then linearPairedDiffs b c ratio else _) =
+         meanRat (linearPairedDiffs b c ratio)
+  split
+  · rfl
+  · rename_i hCond
+    simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or] at hCond
+    rcases hCond with ⟨hGe2, _⟩
+    have hBLen : b.length = n := by simp [b, n]
+    have hCLen : c.length = n := by simp [c, n]
+    have hZipLen : (b.zip c).length = n := by simp [List.length_zip, hBLen, hCLen]
+    have hNPos : 0 < n := by omega
+    have hNRatNe : (n : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr hNPos)
+    let sb : Nat := b.foldl (· + ·) 0
+    let sc : Nat := c.foldl (· + ·) 0
+    let muZ : Rat := ((sc : Rat) - ratio * (sb : Rat)) / (n : Rat)
+    let us : List Rat := (b.zip c).map fun (bi, ci) =>
+      let ei : Rat := (ci : Rat) - mkRat sc sb * (bi : Rat)
+      let den : Rat := max (mkRat 1 20) (1 - mkRat bi sb)
+      (ei * mkRat (n - 1) n) / den
+    have hUsLen : us.length = n := by simp [us, hZipLen]
+    have hUsNe : us.isEmpty = false := by
+      cases hEq : us with
+      | nil => rw [hEq] at hUsLen; simp at hUsLen; omega
+      | cons _ _ => rfl
+    have hMappedNe : (us.map fun u => (muZ - meanRat us) + u).isEmpty = false := by
+      cases hEq : us with
+      | nil => rw [hEq] at hUsLen; simp at hUsLen; omega
+      | cons _ _ => rfl
+    have hLinLen : (linearPairedDiffs b c ratio).length = n := by
+      simp [linearPairedDiffs, hZipLen]
+    have hLinNe : (linearPairedDiffs b c ratio).isEmpty = false := by
+      cases hEq : linearPairedDiffs b c ratio with
+      | nil => rw [hEq] at hLinLen; simp at hLinLen; omega
+      | cons _ _ => rfl
+    have hMeanUs : (n : Rat) * meanRat us = sumRat us := by
+      unfold meanRat; simp only [hUsNe, Bool.false_eq_true, ↓reduceIte, hUsLen]
+      rw [Rat.div_def]; grind
+    have hRewrite : (us.map fun u => muZ + (u - meanRat us)) = us.map (fun u => (muZ - meanRat us) + u) := by
+      apply List.map_congr_left; intro u _; grind
+    have hLhs : meanRat (us.map fun u => muZ + (u - meanRat us)) = muZ := by
+      rw [hRewrite]
+      generalize hMU : meanRat us = mU at hMappedNe hMeanUs ⊢
+      unfold meanRat
+      simp only [hMappedNe, Bool.false_eq_true, ↓reduceIte, List.length_map, hUsLen]
+      rw [sumRat_map_shift_const, hUsLen]
+      have hSumEq : (n : Rat) * (muZ - mU) + sumRat us = (n : Rat) * muZ := by
+        rw [← hMeanUs]; grind
+      rw [hSumEq, Rat.div_def]; grind
+    have hRhs : meanRat (linearPairedDiffs b c ratio) = muZ := by
+      unfold meanRat
+      simp only [hLinNe, Bool.false_eq_true, ↓reduceIte, hLinLen]
+      rw [sumRat_linearPairedDiffs ratio b c (by rw [hBLen, hCLen])]
+    exact hLhs.trans hRhs.symm
+
+/-- Exact common-mode stall invariance of `ratioJackknifeDiffs`: whenever `candᵢ = r · baseᵢ`
+    (for any positive `base` sum, arbitrary stall magnitudes, and any shift `r` vs hypothesis
+    `ratio`), every jackknife residual vanishes identically so `sampleVarRat = 0` and
+    `seEffSqWithRho = 0`. -/
+theorem ratioJackknifeDiffs_common_mode_zero_var (base cand : List Nat) (r ratio rho : Rat)
+    (hLen : base.length = cand.length)
+    (hGe2 : 2 ≤ base.length)
+    (hPos : 0 < base.foldl (· + ·) 0)
+    (hProp : ∀ (i : Nat) (hb : i < base.length) (hc : i < cand.length), (cand[i] : Rat) = r * (base[i] : Rat)) :
+    sampleVarRat (ratioJackknifeDiffs base cand ratio) = 0 ∧
+    seEffSqWithRho (ratioJackknifeDiffs base cand ratio) rho = 0 := by
+  have hMin : min base.length cand.length = base.length := by omega
+  have hB : base.take (min base.length cand.length) = base := by rw [hMin]; exact List.take_length
+  have hC : cand.take (min base.length cand.length) = cand := by rw [hMin, hLen]; exact List.take_length
+  let sb : Nat := base.foldl (· + ·) 0
+  let sc : Nat := cand.foldl (· + ·) 0
+  have hSbNe : sb ≠ 0 := Nat.ne_of_gt hPos
+  have hSumEq : (sc : Rat) = r * (sb : Rat) := sum_nat_mul_ratio r base cand hLen hProp
+  have hRHat : mkRat (sc : Int) sb = r := by
+    have hSbPos : (0 : Rat) < (sb : Rat) := Rat.natCast_pos.mpr hPos
+    have hSbRatNe : (sb : Rat) ≠ 0 := Rat.ne_of_gt hSbPos
+    have hMk : mkRat (sc : Int) sb = (sc : Rat) / (sb : Rat) := by
+      have hInt : ((sc : Int) : Rat) = (sc : Rat) := rfl
+      rw [← hInt, Rat.mkRat_eq_div]
+    rw [hMk, hSumEq, Rat.div_def]
+    grind
+  have hUsZero : ∀ (bs cs : List Nat), bs.length = cs.length →
+      (∀ (i : Nat) (hb : i < bs.length) (hc : i < cs.length), (cs[i] : Rat) = r * (bs[i] : Rat)) →
+      ∀ u ∈ (bs.zip cs).map (fun (bi, ci) =>
+        let ei : Rat := (ci : Rat) - r * (bi : Rat)
+        let den : Rat := max (mkRat 1 20) (1 - mkRat (bi : Int) sb)
+        (ei * mkRat ((base.length : Int) - 1) base.length) / den), u = 0 := by
+    intro bs; induction bs with
+    | nil => intro cs hL _ u hu; simp at hu
+    | cons bh bt ih =>
+      intro cs hL hP u hu
+      cases cs with
+      | nil => simp at hL
+      | cons ch ct =>
+        simp only [List.zip_cons_cons, List.map_cons, List.mem_cons] at hu
+        rcases hu with rfl | huT
+        · have h0 := hP 0 (Nat.zero_lt_succ _) (Nat.zero_lt_succ _)
+          simp only [List.getElem_cons_zero] at h0
+          rw [h0]; simp [Rat.sub_self, Rat.zero_mul, Rat.div_def]
+        · exact ih ct (Nat.succ.inj hL)
+            (fun i hb hc => by
+              have hi := hP (i + 1) (Nat.succ_lt_succ hb) (Nat.succ_lt_succ hc)
+              simpa only [List.getElem_cons_succ] using hi) u huT
+  have hNotLt2 : ¬ (base.length < 2) := by omega
+  let muZ : Rat := ((sc : Rat) - ratio * (sb : Rat)) / (base.length : Rat)
+  have hAllConst : ∀ x ∈ ratioJackknifeDiffs base cand ratio, x = muZ := by
+    intro x hx
+    unfold ratioJackknifeDiffs at hx
+    dsimp only at hx
+    rw [hB, hC, hMin] at hx
+    have hCond : (decide (base.length < 2) || sb == 0) = false := by
+      simp [hNotLt2, beq_false_of_ne hSbNe]
+    change x ∈ (if (decide (base.length < 2) || sb == 0) = true then linearPairedDiffs base cand ratio else _) at hx
+    rw [hCond] at hx
+    simp only [Bool.false_eq_true, ↓reduceIte] at hx
+    change x ∈ (let us := (base.zip cand).map (fun (bi, ci) =>
+      let ei : Rat := (ci : Rat) - mkRat (sc : Int) sb * (bi : Rat)
+      let den : Rat := max (mkRat 1 20) (1 - mkRat (bi : Int) sb)
+      (ei * mkRat ((base.length : Int) - 1) base.length) / den);
+      us.map fun u => muZ + (u - meanRat us)) at hx
+    rw [hRHat] at hx
+    dsimp only at hx
+    rcases List.mem_map.mp hx with ⟨u, hu, rfl⟩
+    have hUZ := hUsZero base cand hLen hProp
+    have hU0 : u = 0 := hUZ u hu
+    have hMeanU : meanRat ((base.zip cand).map (fun (bi, ci) =>
+        let ei : Rat := (ci : Rat) - r * (bi : Rat)
+        let den : Rat := max (mkRat 1 20) (1 - mkRat (bi : Int) sb)
+        (ei * mkRat ((base.length : Int) - 1) base.length) / den)) = 0 := by
+      have hSum0 : ∀ (ys : List Rat), (∀ y ∈ ys, y = 0) → sumRat ys = 0 := by
+        intro ys; induction ys with
+        | nil => intro _; rfl
+        | cons h t ih =>
+          intro hy; rw [sumRat_cons, hy h List.mem_cons_self, Rat.zero_add]
+          exact ih (fun y hy' => hy y (List.mem_cons_of_mem h hy'))
+      unfold meanRat; split
+      · rfl
+      · rw [hSum0 _ hUZ, Rat.div_def, Rat.zero_mul]
+    rw [hU0, hMeanU]; grind
+  have hVar : sampleVarRat (ratioJackknifeDiffs base cand ratio) = 0 :=
+    list_all_const_sampleVarRat _ muZ hAllConst
+  refine ⟨hVar, ?_⟩
+  unfold seEffSqWithRho; dsimp only; split
+  · rfl
+  · rw [hVar, Rat.div_def, Rat.zero_mul, Rat.zero_mul]
+
 private theorem sumRat_map_neg (xs : List Rat) : sumRat (xs.map (- ·)) = -sumRat xs := by
   induction xs with
   | nil => simp [sumRat]
@@ -590,28 +832,54 @@ theorem guardedRejectUpper_sound (xs : List Rat) (alpha : Rat)
 
 theorem johnsonLowerMean_ge_meanRat (xs : List Rat) (tCritSq seSq : Rat) :
     meanRat xs ≤ johnsonLowerMean xs tCritSq seSq := by
-  unfold johnsonLowerMean; dsimp only; split
+  unfold johnsonLowerMean johnsonLowerMeanFromStats; dsimp only; split
   · exact Rat.le_refl
   · rename_i hCond
     simp only [Bool.or_eq_true, decide_eq_true_eq, not_or, Rat.not_le, Rat.not_lt] at hCond
     rcases hCond with ⟨⟨⟨⟨hLen, hG0⟩, hMu3⟩, hTc⟩, hSe⟩
+    have hNPos : (0 : Rat) < (xs.length : Rat) := Rat.natCast_pos.mpr (by omega)
+    have hNSqPos : (0 : Rat) < ((xs.length * xs.length : Nat) : Rat) :=
+      Rat.natCast_pos.mpr (Nat.mul_pos (by omega) (by omega))
+    have hDenUnbPos : (0 : Rat) < (((xs.length - 1) * (xs.length - 2) : Nat) : Rat) :=
+      Rat.natCast_pos.mpr (Nat.mul_pos (by omega) (by omega))
+    have hMu3UnbPos : 0 < (thirdCentralMomentRat xs * ((xs.length * xs.length : Nat) : Rat)) /
+        (((xs.length - 1) * (xs.length - 2) : Nat) : Rat) := by
+      rw [Rat.div_def]
+      exact rat_mul_pos (rat_mul_pos hMu3 hNSqPos) (Rat.inv_pos.mpr hDenUnbPos)
     have hD1 : (0 : Rat) < 6 * sampleVarRat xs * (xs.length : Rat) :=
-      rat_mul_pos (rat_mul_pos (by decide) hG0) (Rat.natCast_pos.mpr (by omega))
-    have hD2 : (0 : Rat) < 3 * sampleVarRat xs * sampleVarRat xs :=
-      rat_mul_pos (rat_mul_pos (by decide) hG0) hG0
-    have hT1 : 0 ≤ thirdCentralMomentRat xs / (6 * sampleVarRat xs * (xs.length : Rat)) :=
-      rat_div_nonneg (Rat.le_of_lt hMu3) hD1
-    have hT2 : 0 ≤ (thirdCentralMomentRat xs * (tCritSq * seSq)) / (3 * sampleVarRat xs * sampleVarRat xs) :=
-      rat_div_nonneg (rat_mul_nonneg (Rat.le_of_lt hMu3) (rat_mul_nonneg hTc hSe)) hD2
-    have hSum : 0 ≤ thirdCentralMomentRat xs / (6 * sampleVarRat xs * (xs.length : Rat)) +
-        (thirdCentralMomentRat xs * (tCritSq * seSq)) / (3 * sampleVarRat xs * sampleVarRat xs) := by
+      rat_mul_pos (rat_mul_pos (by decide) hG0) hNPos
+    have hG0SqPos : (0 : Rat) < sampleVarRat xs * sampleVarRat xs := rat_mul_pos hG0 hG0
+    have hD2 : (0 : Rat) < 3 * (sampleVarRat xs * sampleVarRat xs) :=
+      rat_mul_pos (by decide) hG0SqPos
+    have hT1 : 0 ≤ ((thirdCentralMomentRat xs * ((xs.length * xs.length : Nat) : Rat)) /
+        (((xs.length - 1) * (xs.length - 2) : Nat) : Rat)) / (6 * sampleVarRat xs * (xs.length : Rat)) :=
+      rat_div_nonneg (Rat.le_of_lt hMu3UnbPos) hD1
+    have hT2 : 0 ≤ (((thirdCentralMomentRat xs * ((xs.length * xs.length : Nat) : Rat)) /
+        (((xs.length - 1) * (xs.length - 2) : Nat) : Rat)) * (tCritSq * seSq)) /
+        (3 * (sampleVarRat xs * sampleVarRat xs)) :=
+      rat_div_nonneg (rat_mul_nonneg (Rat.le_of_lt hMu3UnbPos) (rat_mul_nonneg hTc hSe)) hD2
+    have hSum : 0 ≤ ((thirdCentralMomentRat xs * ((xs.length * xs.length : Nat) : Rat)) /
+        (((xs.length - 1) * (xs.length - 2) : Nat) : Rat)) / (6 * sampleVarRat xs * (xs.length : Rat)) +
+        (((thirdCentralMomentRat xs * ((xs.length * xs.length : Nat) : Rat)) /
+        (((xs.length - 1) * (xs.length - 2) : Nat) : Rat)) * (tCritSq * seSq)) /
+        (3 * (sampleVarRat xs * sampleVarRat xs)) := by
       simpa [Rat.add_zero] using rat_add_le_add hT1 hT2
     have hStep := Rat.add_le_add_left (c := meanRat xs).mpr hSum
-    have hEq : meanRat xs + (thirdCentralMomentRat xs / (6 * sampleVarRat xs * (xs.length : Rat)) +
-        (thirdCentralMomentRat xs * (tCritSq * seSq)) / (3 * sampleVarRat xs * sampleVarRat xs)) =
-        meanRat xs + thirdCentralMomentRat xs / (6 * sampleVarRat xs * (xs.length : Rat)) +
-        (thirdCentralMomentRat xs * (tCritSq * seSq)) / (3 * sampleVarRat xs * sampleVarRat xs) := by grind
-    rw [Rat.add_zero, hEq] at hStep; exact hStep
+    rw [Rat.add_zero] at hStep
+    have hJGe : meanRat xs ≤
+        meanRat xs + ((thirdCentralMomentRat xs * ((xs.length * xs.length : Nat) : Rat)) /
+        (((xs.length - 1) * (xs.length - 2) : Nat) : Rat)) / (6 * sampleVarRat xs * (xs.length : Rat)) +
+        (((thirdCentralMomentRat xs * ((xs.length * xs.length : Nat) : Rat)) /
+        (((xs.length - 1) * (xs.length - 2) : Nat) : Rat)) * (tCritSq * seSq)) /
+        (3 * (sampleVarRat xs * sampleVarRat xs)) := by
+      have hAssoc : ∀ a b c : Rat, a + (b + c) = a + b + c := fun a b c => by grind
+      rwa [hAssoc] at hStep
+    have hLeMax : ∀ a b : Rat, a ≤ max a b := by
+      intro a b; change a ≤ if a ≤ b then b else a
+      split
+      · assumption
+      · exact Rat.le_refl
+    exact Rat.le_trans hJGe (hLeMax _ _)
 
 theorem rejectLowerTailWithRho_conservative_vs_studentT (xs : List Rat) (rho tCritSq : Rat)
     (hNz : seEffSqWithRho xs rho ≠ 0) (hRej : rejectLowerTailWithRho xs rho tCritSq = true) :
@@ -829,6 +1097,47 @@ theorem applyVerifyGate_fail_blocks_win (v : Verdict) (gate : String) :
     (applyVerifyGate v (some gate) = .parityMismatch ∨ applyVerifyGate v (some gate) = .verifyFailed gate) ∧
     (applyVerifyGate v (some gate)).exitCode ≠ 0 := by
   cases v <;> simp [applyVerifyGate, Verdict.exitCode]
+
+theorem hasPersistentECoreSkew_iff (bp cp : Nat) :
+    hasPersistentECoreSkew (some bp) (some cp) = true ↔
+      (if bp ≥ cp then bp - cp else cp - bp) ≥ eCoreSkewThresholdBps := by
+  unfold hasPersistentECoreSkew
+  simp only [ge_iff_le, decide_eq_true_eq]
+
+theorem hasCandDisadvantagedECoreSkew_iff (bp cp : Nat) :
+    hasCandDisadvantagedECoreSkew (some bp) (some cp) = true ↔
+      cp + eCoreSkewThresholdBps ≤ bp := by
+  unfold hasCandDisadvantagedECoreSkew
+  simp only [decide_eq_true_eq]
+
+theorem applyECoreGate_skew_blocks_perf_verdicts (v : Verdict) (bp? cp? : Option Nat)
+    (hSkew : hasPersistentECoreSkew bp? cp? = true) :
+    let out := applyECoreGate v bp? cp?
+    out ≠ .dominantWin ∧ out ≠ .provisionalWin ∧ out ≠ .equivalent := by
+  unfold applyECoreGate
+  cases v with
+  | regression =>
+    by_cases hD : hasCandDisadvantagedECoreSkew bp? cp? <;> simp [hD]
+  | _ => simp [hSkew]
+
+theorem applyECoreGate_cand_disadvantaged_blocks_regression (bp? cp? : Option Nat)
+    (hDis : hasCandDisadvantagedECoreSkew bp? cp? = true) :
+    applyECoreGate .regression bp? cp? = .inconclusive "e_core_skew" := by
+  simp [applyECoreGate, hDis]
+
+theorem applyECoreGate_preserves_regression_when_cand_advantaged (bp cp : Nat) (hLe : bp ≤ cp) :
+    applyECoreGate .regression (some bp) (some cp) = .regression := by
+  unfold applyECoreGate hasCandDisadvantagedECoreSkew eCoreSkewThresholdBps
+  have hNot : ¬ (cp + 300 ≤ bp) := by omega
+  simp [hNot]
+
+theorem applyECoreGate_preserves_inconclusive (r : String) (bp? cp? : Option Nat) :
+    applyECoreGate (.inconclusive r) bp? cp? = .inconclusive r := rfl
+
+theorem applyECoreGate_preserves_correctness (v : Verdict) (bp? cp? : Option Nat)
+    (hCorr : v = .parityMismatch ∨ (∃ g, v = .verifyFailed g) ∨ (∃ d, v = .memRegression d)) :
+    applyECoreGate v bp? cp? = v := by
+  rcases hCorr with rfl | ⟨g, rfl⟩ | ⟨d, rfl⟩ <;> rfl
 
 theorem effectiveBlockParams_sound (uMax minWin : Nat) (isJit : Bool) :
     let (u, m) := effectiveBlockParams uMax minWin isJit
@@ -1446,9 +1755,9 @@ theorem buildSuiteLookPlan_fwer_budget (uMax minWin : Nat) (alpha : Rat) (batchK
     exact hComb
 
 theorem finalizeSuiteDecision_regression_fail_closed (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looks minWin ropeBps regBps floorBps : Nat)
+    (looks minWin ropeBps floorBps : Nat)
     (hReg : agg.regCert = true ∨ caseEvals.any (·.regCert) = true) :
-    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict = .regression := by
+    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict = .regression := by
   unfold finalizeSuiteDecision
   have hOr : (agg.regCert || caseEvals.any (·.regCert)) = true := by
     rcases hReg with h | h <;> simp [h]
@@ -1470,9 +1779,9 @@ theorem isSlowUntestable_of_two_se (zRegNeg : List Rat) (untestable : Bool)
   exact ⟨hNeg, hSe⟩
 
 theorem finalizeSuiteDecision_drift_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looks minWin ropeBps regBps floorBps : Nat) (reason : String)
+    (looks minWin ropeBps floorBps : Nat) (reason : String)
     (hUntest : suiteUntestableReason? agg caseEvals = some reason) :
-    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
+    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict
     v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
   unfold finalizeSuiteDecision
   dsimp only
@@ -1481,9 +1790,9 @@ theorem finalizeSuiteDecision_drift_blocks_win (agg : LookEval) (caseEvals : Arr
   · simp [hReg, hUntest]
 
 theorem finalizeSuiteDecision_agg_untestable_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looks minWin ropeBps regBps floorBps : Nat)
+    (looks minWin ropeBps floorBps : Nat)
     (hAgg : agg.driftBlocked = true ∨ agg.dfEff = none) :
-    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
+    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict
     v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
   have hSome : ∃ r, suiteUntestableReason? agg caseEvals = some r := by
     unfold suiteUntestableReason?; dsimp only
@@ -1493,12 +1802,12 @@ theorem finalizeSuiteDecision_agg_untestable_blocks_win (agg : LookEval) (caseEv
       · exact ⟨"differential_drift", rfl⟩
       · exact ⟨"insufficient_df_eff", by simp [hN]⟩
   rcases hSome with ⟨r, hr⟩
-  exact finalizeSuiteDecision_drift_blocks_win agg caseEvals looks minWin ropeBps regBps floorBps r hr
+  exact finalizeSuiteDecision_drift_blocks_win agg caseEvals looks minWin ropeBps floorBps r hr
 
 theorem finalizeSuiteDecision_slow_untestable_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looks minWin ropeBps regBps floorBps : Nat)
+    (looks minWin ropeBps floorBps : Nat)
     (hSlow : caseEvals.any (fun c => (c.driftBlocked || c.dfEff.isNone) && c.slowUntestable) = true) :
-    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
+    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict
     v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
   have hSome : ∃ r, suiteUntestableReason? agg caseEvals = some r := by
     rw [Array.any_eq_true] at hSlow
@@ -1516,12 +1825,12 @@ theorem finalizeSuiteDecision_slow_untestable_blocks_win (agg : LookEval) (caseE
       · exact ⟨"differential_drift", rfl⟩
       · exact ⟨"insufficient_df_eff", by simp [hAnyN]⟩
   rcases hSome with ⟨r, hr⟩
-  exact finalizeSuiteDecision_drift_blocks_win agg caseEvals looks minWin ropeBps regBps floorBps r hr
+  exact finalizeSuiteDecision_drift_blocks_win agg caseEvals looks minWin ropeBps floorBps r hr
 
 theorem finalizeSuiteDecision_regWarn_blocks_win (agg : LookEval) (caseEvals : Array SuiteCaseEval)
-    (looks minWin ropeBps regBps floorBps : Nat)
+    (looks minWin ropeBps floorBps : Nat)
     (hWarn : caseEvals.any (·.regWarn) = true) :
-    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict
+    let v := (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict
     v ≠ .dominantWin ∧ v ≠ .provisionalWin ∧ v ≠ .equivalent := by
   unfold finalizeSuiteDecision
   dsimp only
@@ -1534,7 +1843,7 @@ theorem finalizeSuiteDecision_regWarn_blocks_win (agg : LookEval) (caseEvals : A
 theorem suiteEarlyStopVerdict_consistent_with_finalize (agg : LookEval) (caseEvals : Array SuiteCaseEval)
     (looks minWin ropeBps regBps floorBps : Nat) (v : Verdict)
     (hStop : suiteEarlyStopVerdict agg caseEvals minWin regBps floorBps = some v) :
-    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps regBps floorBps).verdict = v := by
+    (finalizeSuiteDecision agg caseEvals looks minWin ropeBps floorBps).verdict = v := by
   unfold suiteEarlyStopVerdict at hStop
   unfold finalizeSuiteDecision
   dsimp only
@@ -2261,6 +2570,10 @@ theorem classifyScaling_offset_invariant (points : List (Nat × Rat)) (c0 : Rat)
   · simp only [hShort, ↓reduceIte, sortByN_map_shift]
     have h1 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => (n : Rat)) =
               ((sortByN points).map fun (n, _) => (n : Rat)) := by rw [List.map_map]; rfl
+    have hSqrt : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => sqrtNRat n) =
+                 ((sortByN points).map fun (n, _) => sqrtNRat n) := by rw [List.map_map]; rfl
+    have hLog2 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => log2NRat n) =
+                 ((sortByN points).map fun (n, _) => log2NRat n) := by rw [List.map_map]; rfl
     have h2 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => nLog2NRat n) =
               ((sortByN points).map fun (n, _) => nLog2NRat n) := by rw [List.map_map]; rfl
     have h3 : (((sortByN points).map fun p => (p.1, p.2 + c0)).map fun (n, _) => (n : Rat) * (n : Rat)) =
@@ -2277,7 +2590,18 @@ theorem classifyScaling_offset_invariant (points : List (Nat × Rat)) (c0 : Rat)
       omega
     have hSwPos : 0 < (weightsForN ((sortByN points).map fun (n, _) => (n : Rat))).foldl (· + ·) 0 :=
       foldl_rat_sum_pos _ hWNe (weightsForN_pos _)
-    simp only [h1, h2, h3, h4, List.length_map, wCenterRat_shift_invariant _ _ c0 hWLen hSwPos]
+    have hW1Len : (List.replicate (sortByN points).length (1 : Rat)).length =
+                  ((sortByN points).map Prod.snd).length := by simp
+    have hW1Ne : List.replicate (sortByN points).length (1 : Rat) ≠ [] := by
+      intro hNil
+      have hLen0 : (List.replicate (sortByN points).length (1 : Rat)).length = 0 := by rw [hNil]; rfl
+      rw [List.length_replicate, sortByN_length] at hLen0
+      omega
+    have hSw1Pos : 0 < (List.replicate (sortByN points).length (1 : Rat)).foldl (· + ·) 0 :=
+      foldl_rat_sum_pos _ hW1Ne fun w hw => by rw [(List.mem_replicate.mp hw).2]; decide
+    simp only [h1, hSqrt, hLog2, h2, h3, h4, List.length_map,
+               wCenterRat_shift_invariant _ _ c0 hWLen hSwPos,
+               wCenterRat_shift_invariant _ _ c0 hW1Len hSw1Pos]
 
 /-! ### 4. Compile-Time Axiom Audit (Zero `sorryAx`) -/
 
@@ -2293,6 +2617,8 @@ run_cmd do
     ``dfEffFromRho_bounds,
     ``dfEffFromRho_ge_three,
     ``dfEffOpt_ge_three,
+    ``guardedRejectLowerWithRhoDf_sound,
+    ``guardedRejectUpperWithRhoDf_sound,
     ``guardedRejectLowerWithRho_sound,
     ``guardedRejectUpperWithRho_sound,
     ``guardedRejectLower_sound,
@@ -2300,6 +2626,8 @@ run_cmd do
     ``marriottPopeRho_scale_pos,
     ``marriottPopeRho_pairedResiduals_eq,
     ``pairedResiduals_common_mode_zero,
+    ``ratioJackknifeDiffs_mean_eq_linearPairedDiffs,
+    ``ratioJackknifeDiffs_common_mode_zero_var,
     ``johnsonLowerMean_ge_meanRat,
     ``rejectLowerTailWithRho_conservative_vs_studentT,
     ``rejectLowerTailExact_conservative_vs_studentT,
@@ -2312,6 +2640,13 @@ run_cmd do
     ``aggregateSuiteVerdict_dominantWin_sound,
     ``applyVerifyGate_pass_preserves,
     ``applyVerifyGate_fail_blocks_win,
+    ``hasPersistentECoreSkew_iff,
+    ``hasCandDisadvantagedECoreSkew_iff,
+    ``applyECoreGate_skew_blocks_perf_verdicts,
+    ``applyECoreGate_cand_disadvantaged_blocks_regression,
+    ``applyECoreGate_preserves_regression_when_cand_advantaged,
+    ``applyECoreGate_preserves_inconclusive,
+    ``applyECoreGate_preserves_correctness,
     ``effectiveBlockParams_sound,
     ``earlyStopVerdict_equiv_requires_minWin,
     ``buildLookPlan_reg_fwer_bound,

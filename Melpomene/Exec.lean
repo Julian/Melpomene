@@ -87,6 +87,50 @@ private opaque workerReadLineRaw (w : @& WorkerHandle) (timeoutMs : UInt64) :
 private opaque workerCloseRaw (w : @& WorkerHandle) (graceMs : UInt64) :
   IO (Int × ByteArray)
 
+@[extern "lean_mel_write_file_atomic"]
+private opaque writeFileAtomicRaw (dir : @& String) (fileName : @& String)
+  (content : @& ByteArray) (overwrite : Bool) : IO (UInt32 × String)
+
+private opaque FlockHandlePointed : NonemptyType
+
+/-- Exclusive advisory `flock(LOCK_EX)` handle backed by `c_shim/mel_exec.c`. -/
+def FlockHandle : Type := FlockHandlePointed.type
+
+instance : Nonempty FlockHandle := FlockHandlePointed.property
+
+@[extern "lean_mel_flock_open"]
+private opaque flockOpenRaw (path : @& String) : IO FlockHandle
+
+@[extern "lean_mel_flock_close"]
+private opaque flockCloseRaw (h : @& FlockHandle) : IO Unit
+
+inductive AtomicWriteResult where
+  | ok
+  | alreadyExists
+  | nonRegularTarget
+  | ioError (msg : String)
+  deriving Repr, BEq
+
+/-- Atomically write `content` to `dir/fileName` under an exclusive `flock(LOCK_EX)` on `dir`,
+    refusing symlinks/non-regular targets and enforcing kernel-level `EEXIST` via `linkat` when
+    `overwrite = false`. -/
+def writeFileAtomicLocked (dir fileName : String) (content : ByteArray)
+    (overwrite : Bool := false) : IO AtomicWriteResult := do
+  let (code, msg) ← writeFileAtomicRaw dir fileName content overwrite
+  match code with
+  | 0 => return .ok
+  | 1 => return .alreadyExists
+  | 2 => return .nonRegularTarget
+  | _ => return .ioError msg
+
+/-- Run `k` while holding an exclusive `flock(LOCK_EX)` on `lockPath`, always releasing in `finally`. -/
+def withFileLock (lockPath : String) (k : IO α) : IO (Except String α) := do
+  let h ← try flockOpenRaw lockPath catch e => return .error (toString e)
+  try
+    return .ok (← k)
+  finally
+    flockCloseRaw h
+
 inductive WorkerReadLine where
   | line (text : String)
   | eof

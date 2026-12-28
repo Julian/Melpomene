@@ -1,0 +1,33 @@
+# jsonschema — multi-runtime Python suite with shared [uv] defaults and matrix product
+
+owned_prefixes = ["jsonschema/", "!jsonschema/tests/", "!jsonschema/benchmarks/"]
+
+[uv]
+groups = ["test"]          # default for all uv runtimes (structured & inline)
+
+[runtimes]
+cpython    = "uv:3.15"
+cpython-ft = "uv:3.15t"
+pypy       = "uv:pypy3.12"
+
+[objectives]
+rope_percent = 1.0
+max_regression_percent = 2.0
+layout_floor_percent = 0.0
+max_memory_regression_pct = 25.0
+blocks = 32
+
+[[benchmarks]]
+id = "validate"
+command = "{runtime} {py_suite} jsonschema/benchmarks"
+suite = true
+timeout_seconds = 600
+
+[benchmarks.matrix]
+runtime = ["cpython", "cpython-ft", "pypy"]
+extras  = [[], ["format"]]
+
+[[verify]]
+name = "virtue"
+command = "{runtime} -m virtue jsonschema"
+timeout_seconds = 300

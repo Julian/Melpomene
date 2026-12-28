@@ -4,11 +4,168 @@ namespace Melpomene.Config
 
 open Lean Lake.Toml
 
+/-- Declarative `uv`-provisioned Python runtime specification (from `[runtimes.<name>]` in
+    `melpomene.toml` or inline `uv:<python>`). -/
+structure UvRuntimeSpec where
+  python           : String
+  pythonPreference : Option String := none
+  extras           : List String := []
+  allExtras        : Bool := false
+  groups           : List String := []
+  packages         : List String := []
+  noDev            : Bool := false
+  noDefaultGroups  : Bool := false
+  noProject        : Bool := false
+  noInstallProject : Bool := false
+  offline          : Bool := false
+  jit              : Option Bool := none
+  deriving Repr, BEq
+
+def UvRuntimeSpec.summary (s : UvRuntimeSpec) : String :=
+  let exPart :=
+    if s.allExtras then "+all-extras"
+    else if s.extras.isEmpty then ""
+    else s!"+extras({String.intercalate "," (s.extras.toArray.qsort (· < ·)).toList})"
+  let grpPart :=
+    if s.groups.isEmpty then ""
+    else s!"+groups({String.intercalate "," (s.groups.toArray.qsort (· < ·)).toList})"
+  let pkgPart :=
+    if s.packages.isEmpty then ""
+    else s!"+pkgs({String.intercalate "," (s.packages.toArray.qsort (· < ·)).toList})"
+  let prefPart := match s.pythonPreference with
+    | some p => s!"+pref({p})"
+    | none   => ""
+  let flags :=
+    prefPart ++
+    (if s.noDev then "+no-dev" else "") ++
+    (if s.noDefaultGroups then "+no-default-groups" else "") ++
+    (if s.noProject then "+no-project" else "") ++
+    (if s.noInstallProject then "+no-install-project" else "") ++
+    (if s.offline then "+offline" else "")
+  s!"uv:{s.python}{exPart}{grpPart}{pkgPart}{flags}"
+
+/-- Parse an inline `uv:` runtime spec such as `"uv:3.15"`, `"uv:3.15t"`, `"uv:3.15+gil"`, or
+    `"uv:pypy3.12"`. Returns `.ok none` when `raw` does not start with `"uv:"`.
+    Extras are configured orthogonally via `[uv]`, `[runtimes.<name>]`, `[benchmarks.matrix]`,
+    or CLI `--extra` / `--all-extras` / `--no-extras` flags (never bracketed onto the Python spec). -/
+def parseInlineUvRuntimeSpec (raw : String) : Except String (Option UvRuntimeSpec) := do
+  let t := raw.trimAscii.toString
+  if !t.startsWith "uv:" then return none
+  let body := (t.drop 3).toString.trimAscii.toString
+  if body.isEmpty then
+    throw s!"invalid uv runtime spec '{raw}': missing Python version after 'uv:'"
+  if body.contains '\x00' then
+    throw s!"invalid uv runtime spec '{raw}': cannot contain NUL"
+  if body.contains '[' || body.contains ']' then
+    throw s!"invalid uv runtime spec '{raw}': bracketed '[extras]' syntax is not supported; configure extras via '[runtimes.<name>]' / '[benchmarks.matrix]' or pass '--extra <name>' / '--all-extras' / '--no-extras'"
+  if body.startsWith "-" || body.any (fun c => c == ' ' || c == '\t' || c == '\n') then
+    throw s!"invalid uv runtime spec '{raw}': invalid Python spec '{body}'"
+  return some { python := body }
+
+/-- Shared default options for all `uv`-managed runtimes (structured `[runtimes.<name>]`,
+    inline `[runtimes] alias = "uv:..."`, and CLI `uv:...`). -/
+structure UvDefaults where
+  pythonPreference : Option String := none
+  extras           : List String := []
+  allExtras        : Bool := false
+  groups           : List String := []
+  packages         : List String := []
+  noDev            : Bool := false
+  noDefaultGroups  : Bool := false
+  noProject        : Bool := false
+  noInstallProject : Bool := false
+  offline          : Bool := false
+  deriving Repr, BEq
+
+def UvRuntimeSpec.applyDefaults (s : UvRuntimeSpec) (d : UvDefaults) :
+    Except String UvRuntimeSpec := do
+  return {
+    s with
+    pythonPreference := s.pythonPreference.orElse fun _ => d.pythonPreference
+    extras := if s.allExtras || !s.extras.isEmpty then s.extras else d.extras
+    allExtras := s.allExtras || (s.extras.isEmpty && d.allExtras)
+    groups := if s.groups.isEmpty then d.groups else s.groups
+    packages := if s.packages.isEmpty then d.packages else s.packages
+    noDev := s.noDev || d.noDev
+    noDefaultGroups := s.noDefaultGroups || d.noDefaultGroups
+    noProject := s.noProject || d.noProject
+    noInstallProject := s.noInstallProject || d.noInstallProject
+    offline := s.offline || d.offline
+  }
+
+/-- Extras selection used in `[matrix]` / `[benchmarks.matrix]` `extras` axes and CLI
+    `--extra` / `--all-extras` / `--no-extras` overrides. -/
+structure MatrixExtrasOpt where
+  extras    : List String := []
+  allExtras : Bool := false
+  deriving Repr, BEq
+
+def MatrixExtrasOpt.canonical (e : MatrixExtrasOpt) : MatrixExtrasOpt :=
+  if e.allExtras then { extras := [], allExtras := true }
+  else
+    let sorted := (e.extras.toArray.qsort (· < ·)).foldl (fun acc x =>
+      if acc.contains x then acc else acc.push x) #[]
+    { extras := sorted.toList, allExtras := false }
+
+def MatrixExtrasOpt.isEmpty (e : MatrixExtrasOpt) : Bool :=
+  !e.allExtras && e.extras.isEmpty
+
+def MatrixExtrasOpt.tag (e : MatrixExtrasOpt) : String :=
+  let c := e.canonical
+  if c.allExtras then "all"
+  else if c.extras.isEmpty then "none"
+  else String.intercalate "," c.extras
+
+def MatrixExtrasOpt.display (e : MatrixExtrasOpt) : String :=
+  let c := e.canonical
+  if c.allExtras then "all-extras"
+  else if c.extras.isEmpty then "no-extras"
+  else s!"extras={String.intercalate "," c.extras}"
+
+def UvRuntimeSpec.applyExtrasOverride (s : UvRuntimeSpec) (ex : MatrixExtrasOpt) :
+    Except String UvRuntimeSpec := do
+  let c := ex.canonical
+  if s.noProject && (c.allExtras || !c.extras.isEmpty) then
+    throw s!"cannot apply {c.display} to '{s.summary}' when 'no_project = true'"
+  return { s with extras := c.extras, allExtras := c.allExtras }
+
+/-- Single exclusion rule inside `matrix.exclude = [ { ... }, ... ]`. Every specified field in
+    the rule must match a candidate matrix point for that point to be excluded. -/
+structure MatrixExcludeRule where
+  runtime? : Option String := none
+  extras?  : Option MatrixExtrasOpt := none
+  args?    : Option String := none
+  env      : List (String × String) := []
+  vars     : List (String × String) := []
+  deriving Repr, BEq
+
+/-- Cartesian-product matrix specification (`[matrix]` or `[benchmarks.matrix]`). -/
+structure MatrixSpec where
+  runtimes : List String := []
+  extras   : List MatrixExtrasOpt := []
+  args     : List String := []
+  envAxes  : List (String × List String) := []
+  varAxes  : List (String × List String) := []
+  exclude  : List MatrixExcludeRule := []
+  deriving Repr, BEq
+
+/-- One concrete benchmark invocation expanded from `[[benchmarks]]` and its `MatrixSpec`. -/
+structure ExpandedBenchPoint where
+  displayId      : String
+  runtime?       : Option String := none
+  extras?        : Option MatrixExtrasOpt := none
+  inputOverride? : Option String := none
+  varSubsts      : List (String × String) := []
+  extraArgs      : String := ""
+  env            : List (String × String) := []
+  deriving Repr, BEq, Inhabited
+
 structure BenchmarkSpec where
   id             : String
   command        : String
   scales         : List String := []
   runtimes       : List String := []
+  matrix?        : Option MatrixSpec := none
   jit            : Option Bool := none
   suite          : Bool := false
   timeoutSeconds : Option Nat := none
@@ -56,7 +213,10 @@ structure Config where
   shareCaches    : Bool := true
   sharePaths     : List String := []
   ownedPrefixes  : List String := []
+  uvDefaults     : UvDefaults := {}
+  matrix?        : Option MatrixSpec := none
   runtimeAliases : List (String × String) := []
+  uvRuntimes     : List (String × UvRuntimeSpec) := []
   env            : List (String × String) := []
   benchmarks     : List BenchmarkSpec := []
   verify         : List VerifySpec := []
@@ -69,6 +229,149 @@ structure Config where
 
 def Config.lookupRuntimeAlias (cfg : Config) (name : String) : Option String :=
   cfg.runtimeAliases.find? (·.1 == name) |>.map Prod.snd
+
+def Config.lookupUvRuntime (cfg : Config) (name : String) : Option UvRuntimeSpec :=
+  cfg.uvRuntimes.find? (·.1 == name) |>.map Prod.snd
+
+/-- Effective matrix for benchmark `b`: uses `b.matrix?`, or inherits top-level `cfg.matrix?`
+    when `b` does not specify its own `runtimes` and satisfies the matrix's placeholders. -/
+def Config.effectiveMatrixFor (cfg : Config) (b : BenchmarkSpec) : Option MatrixSpec :=
+  match b.matrix? with
+  | some m => some m
+  | none   =>
+    if !b.runtimes.isEmpty then none
+    else match cfg.matrix? with
+      | none => none
+      | some m =>
+        let rtOk := m.runtimes.isEmpty || b.command.contains "{runtime}"
+        let varsOk := m.varAxes.all fun (k, _) => b.command.contains s!"\{{k}}"
+        if rtOk && varsOk then some m else none
+
+private def matrixRuleMatches (rule : MatrixExcludeRule) (rt? : Option String)
+    (ex? : Option MatrixExtrasOpt) (args? : Option String)
+    (envKvs varsKvs : List (String × String)) : Bool :=
+  let rtOk := match rule.runtime? with | none => true | some r => rt? == some r
+  let exOk := match rule.extras? with
+    | none   => true
+    | some e => ex?.map MatrixExtrasOpt.canonical == some e.canonical
+  let argsOk := match rule.args? with | none => true | some a => args? == some a
+  let envOk := rule.env.all fun (k, v) => envKvs.any fun (ek, ev) => ek == k && ev == v
+  let varOk := rule.vars.all fun (k, v) => varsKvs.any fun (vk, vv) => vk == k && vv == v
+  rtOk && exOk && argsOk && envOk && varOk
+
+private def boundedProdAxes (axes : List (String × List String)) (cap : Nat) :
+    Except String (List (List (String × String))) := do
+  let mut rows : List (List (String × String)) := [[]]
+  for (k, vs) in axes.reverse do
+    if rows.length * vs.length > cap then
+      throw "matrix expansion exceeds maximum of 256 cells"
+    rows := vs.flatMap fun v => rows.map fun row => (k, v) :: row
+  return rows
+
+/-- Expand `b` (combining `b.runtimes`, `[benchmarks.matrix]` / `[matrix]`, and CLI `--runtime` /
+    `--extra` / `--all-extras` / `--no-extras` / `--input` overrides) into concrete
+    `ExpandedBenchPoint`s. Explicit `--runtime` and `--extra` flags constrain their respective
+    orthogonal axes; an `exclude` rule is bypassed only when every axis it constrains was
+    explicitly forced on the CLI, while compound exclusions involving remaining axes still apply. -/
+def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
+    (inputFlag? runtimeFlag? : Option String)
+    (extrasFlag? : Option MatrixExtrasOpt := none)
+    (ignoreExtrasAxis : Bool := false) : Except String (Array ExpandedBenchPoint) := do
+  match cfg.effectiveMatrixFor b with
+  | none =>
+    let rtList : List (Option String) :=
+      match runtimeFlag? with
+      | some rt => [some rt]
+      | none    => if b.runtimes.isEmpty then [none] else b.runtimes.map some
+    let ex? := extrasFlag?.map MatrixExtrasOpt.canonical
+    return rtList.toArray.map fun rt? => {
+      displayId := b.id, runtime? := rt?, extras? := ex?, inputOverride? := inputFlag?, env := b.env
+    }
+  | some mat =>
+    let explicitRt := runtimeFlag?.isSome
+    let explicitEx := extrasFlag?.isSome
+    let rtAxis : List (Option String) :=
+      match runtimeFlag? with
+      | some rt => [some rt]
+      | none =>
+        let rts := if !mat.runtimes.isEmpty then mat.runtimes else b.runtimes
+        if rts.isEmpty then [none] else rts.map some
+    let exAxis : List (Option MatrixExtrasOpt) :=
+      if ignoreExtrasAxis then [none]
+      else match extrasFlag? with
+        | some ex => [some ex.canonical]
+        | none    => if mat.extras.isEmpty then [none] else mat.extras.map (some ·.canonical)
+    let argsAxis : List (Option String) :=
+      if mat.args.isEmpty then [none] else mat.args.map some
+    let effVarAxes : List (String × List String) :=
+      mat.varAxes.map fun (k, vs) =>
+        if k == "input" then
+          match inputFlag? with
+          | some inp => (k, [inp])
+          | none     => (k, vs)
+        else (k, vs)
+    let rawPreCap := if mat.exclude.isEmpty then 256 else 4096
+    let varCombos ← match boundedProdAxes effVarAxes rawPreCap with
+      | .ok xs   => pure xs
+      | .error e => throw s!"benchmark '{b.id}': {e}"
+    let envCombos ← match boundedProdAxes mat.envAxes rawPreCap with
+      | .ok xs   => pure xs
+      | .error e => throw s!"benchmark '{b.id}': {e}"
+    let rawTotal := rtAxis.length * exAxis.length * argsAxis.length * varCombos.length * envCombos.length
+    if mat.exclude.isEmpty && rawTotal > 256 then
+      throw s!"benchmark '{b.id}': matrix expansion exceeds maximum of 256 cells"
+    let mut out : Array ExpandedBenchPoint := #[]
+    for rt? in rtAxis do
+      for ex? in exAxis do
+        for arg? in argsAxis do
+          for vars in varCombos do
+            for envRow in envCombos do
+              let excluded := mat.exclude.any fun rule =>
+                let ruleForcedByCli :=
+                  rule.args?.isNone && rule.env.isEmpty && rule.vars.isEmpty &&
+                  (rule.runtime?.isNone || explicitRt) &&
+                  (rule.extras?.isNone || explicitEx)
+                if ruleForcedByCli then false
+                else matrixRuleMatches rule rt? ex? arg? envRow vars
+              if excluded then continue
+              if out.size >= 256 then
+                throw s!"benchmark '{b.id}': matrix expansion exceeds maximum of 256 cells"
+              let mut tags : Array String := #[]
+              if let some ex := ex? then
+                if !mat.extras.isEmpty then
+                  let baseHasDefaultExtras := match rt? with
+                    | some baseRt =>
+                      match cfg.lookupUvRuntime baseRt with
+                      | some spec => spec.allExtras || !spec.extras.isEmpty
+                      | none => baseRt.startsWith "uv:" && (cfg.uvDefaults.allExtras || !cfg.uvDefaults.extras.isEmpty)
+                    | none => false
+                  if ex.allExtras || !ex.extras.isEmpty || baseHasDefaultExtras then
+                    tags := tags.push s!"extras={ex.tag}"
+              for (k, v) in vars do tags := tags.push s!"{k}={v}"
+              for (k, v) in envRow do tags := tags.push s!"{k}={v}"
+              if let some a := arg? then
+                let trimmed := a.trimAscii.toString
+                if !trimmed.isEmpty then tags := tags.push s!"args={trimmed}"
+              let displayId :=
+                if tags.isEmpty then b.id
+                else s!"{b.id}[{String.intercalate "," tags.toList}]"
+              let mut inputOv? := inputFlag?
+              let mut substs : Array (String × String) := #[]
+              for (k, v) in vars do
+                if k == "input" then inputOv? := some v
+                else substs := substs.push (k, v)
+              out := out.push {
+                displayId
+                runtime? := rt?
+                extras? := ex?
+                inputOverride? := inputOv?
+                varSubsts := substs.toList
+                extraArgs := arg?.getD ""
+                env := b.env ++ envRow
+              }
+    if out.isEmpty then
+      throw s!"benchmark '{b.id}': matrix produced 0 cells after exclusions"
+    return out
 
 private def tblGet (t : Table) (k : String) : Option Value :=
   t.find? (Name.mkSimple k)
@@ -169,6 +472,397 @@ private def parseStringTable (fileName sectionName : String) (v : Value)
     out := out.push (k, storedVal)
   return out.toList
 
+private def parseUvArgListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
+  let xs ← parseStrListStrict fileName fieldName v
+  let mut out : Array String := Array.mkEmpty xs.length
+  for s in xs do
+    if s.startsWith "-" then
+      throw s!"{fileName}: '{fieldName}' entry '{s}' cannot start with '-'"
+    if !out.contains s then out := out.push s
+  return out.toList
+
+private def validPythonPreferences : List String := [
+  "only-managed", "managed", "system", "only-system"
+]
+
+private def hasWhitespace (s : String) : Bool :=
+  s.any fun c => c == ' ' || c == '\t' || c == '\n' || c == '\r'
+
+private def validateUvPythonSpec (fileName ctx py : String) : Except String String := do
+  let t := py.trimAscii.toString
+  if t.isEmpty || t.contains '\x00' || t.startsWith "-" || hasWhitespace t then
+    throw s!"{fileName}: {ctx} 'python' must be a non-empty Python version/spec (no whitespace/NUL, not starting with '-')"
+  return t
+
+private def validateUvPackageEntry (fileName ctx pkg : String) : Except String String := do
+  let t := pkg.trimAscii.toString
+  if t.isEmpty || t.contains '\x00' || t.startsWith "-" then
+    throw s!"{fileName}: {ctx} package entry '{t}' must be non-empty (no NUL, not starting with '-')"
+  return t
+
+private def validateUvArgEntry (fileName ctx field entry : String) : Except String String := do
+  let t := entry.trimAscii.toString
+  if t.isEmpty || t.contains '\x00' || t.startsWith "-" || hasWhitespace t then
+    throw s!"{fileName}: {ctx} '{field}' entry '{t}' must be non-empty (no whitespace/NUL, not starting with '-')"
+  return t
+
+private def validateUvPythonPreference (fileName ctx rawPref : String) : Except String String := do
+  let pref := rawPref.trimAscii.toString
+  if !validPythonPreferences.contains pref then
+    throw s!"{fileName}: '{ctx}.python_preference' must be one of {String.intercalate ", " validPythonPreferences} (got '{pref}')"
+  return pref
+
+private def parseUvDefaultsTable (fileName : String) (v : Value) : Except String UvDefaults := do
+  let some tbl := asTable? v
+    | throw s!"{fileName}: 'uv' must be a table"
+  let ctx := "[uv]"
+  checkAllowedKeys fileName ctx tbl
+    ["python_preference", "extras", "all_extras", "groups", "packages",
+     "no_dev", "no_default_groups", "no_project", "no_install_project", "offline"]
+  let pythonPreference ← match tblGet tbl "python_preference" with
+    | none => pure none
+    | some pv =>
+      let some rawPref := asStr? pv
+        | throw s!"{fileName}: '{ctx}.python_preference' must be a string"
+      let pref := rawPref.trimAscii.toString
+      if pref.contains "${" then pure (some pref)
+      else pure (some (← validateUvPythonPreference fileName ctx pref))
+  let extras ← match tblGet tbl "extras" with
+    | none    => pure ([] : List String)
+    | some ev => parseUvArgListStrict fileName "uv.extras" ev
+  let allExtras ← match tblGet tbl "all_extras" with
+    | none                => pure false
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.all_extras' must be a boolean"
+  if allExtras && !extras.isEmpty then
+    throw s!"{fileName}: {ctx} cannot set both 'all_extras = true' and non-empty 'extras'"
+  let groups ← match tblGet tbl "groups" with
+    | none    => pure ([] : List String)
+    | some gv => parseUvArgListStrict fileName "uv.groups" gv
+  let packages ← match tblGet tbl "packages" with
+    | none    => pure ([] : List String)
+    | some pv => parseUvArgListStrict fileName "uv.packages" pv
+  let noDev ← match tblGet tbl "no_dev" with
+    | none                => pure false
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.no_dev' must be a boolean"
+  let noDefaultGroups ← match tblGet tbl "no_default_groups" with
+    | none                => pure false
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.no_default_groups' must be a boolean"
+  let noProject ← match tblGet tbl "no_project" with
+    | none                => pure false
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.no_project' must be a boolean"
+  let noInstallProject ← match tblGet tbl "no_install_project" with
+    | none                => pure false
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.no_install_project' must be a boolean"
+  let offline ← match tblGet tbl "offline" with
+    | none                => pure false
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.offline' must be a boolean"
+  if noProject && (allExtras || !extras.isEmpty || !groups.isEmpty || noDefaultGroups || noInstallProject) then
+    throw s!"{fileName}: {ctx} cannot combine 'no_project = true' with extras, all_extras, groups, no_default_groups, or no_install_project"
+  return { pythonPreference, extras, allExtras, groups, packages,
+           noDev, noDefaultGroups, noProject, noInstallProject, offline }
+
+private def parseUvRuntimeTable (fileName name : String) (tbl : Table) (d : UvDefaults := {}) :
+    Except String UvRuntimeSpec := do
+  let ctx := s!"[runtimes.{name}]"
+  checkAllowedKeys fileName ctx tbl
+    ["python", "python_preference", "extras", "all_extras", "groups", "packages",
+     "no_dev", "no_default_groups", "no_project", "no_install_project", "offline", "jit"]
+  let some rawPy := tblGet tbl "python" >>= asStr?
+    | throw s!"{fileName}: {ctx} missing string 'python'"
+  let py ← validateUvPythonSpec fileName ctx rawPy
+  let pythonPreference ← match tblGet tbl "python_preference" with
+    | none => pure d.pythonPreference
+    | some v =>
+      let some rawPref := asStr? v
+        | throw s!"{fileName}: '{ctx}.python_preference' must be a string"
+      let pref := rawPref.trimAscii.toString
+      if pref.contains "${" then pure (some pref)
+      else pure (some (← validateUvPythonPreference fileName ctx pref))
+  let hasEx := (tblGet tbl "extras").isSome
+  let hasAllEx := (tblGet tbl "all_extras").isSome
+  let hasGroups := (tblGet tbl "groups").isSome
+  let hasNoDefGrps := (tblGet tbl "no_default_groups").isSome
+  let hasNoInst := (tblGet tbl "no_install_project").isSome
+  let hasNoProj := (tblGet tbl "no_project").isSome
+  let noProject ← match tblGet tbl "no_project" with
+    | none                => pure d.noProject
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.no_project' must be a boolean"
+  -- If `no_project = true` was explicitly set on this table, clear inherited project-only fields
+  -- from `[uv]` unless also explicitly set on this table (which triggers the conflict error below).
+  let clearInheritedProj := hasNoProj && noProject
+  let allExtras ← match tblGet tbl "all_extras" with
+    | none                => pure (if clearInheritedProj || hasEx then false else d.allExtras)
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.all_extras' must be a boolean"
+  let extras ← match tblGet tbl "extras" with
+    | none   => pure (if clearInheritedProj || allExtras then ([] : List String) else d.extras)
+    | some v => parseUvArgListStrict fileName s!"runtimes.{name}.extras" v
+  let _ := hasAllEx
+  if allExtras && !extras.isEmpty then
+    throw s!"{fileName}: {ctx} cannot set both 'all_extras = true' and non-empty 'extras'"
+  let groups ← match tblGet tbl "groups" with
+    | none   => pure (if clearInheritedProj then ([] : List String) else d.groups)
+    | some v => parseUvArgListStrict fileName s!"runtimes.{name}.groups" v
+  let packages ← match tblGet tbl "packages" with
+    | none   => pure d.packages
+    | some v => parseUvArgListStrict fileName s!"runtimes.{name}.packages" v
+  let noDev ← match tblGet tbl "no_dev" with
+    | none                => pure d.noDev
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.no_dev' must be a boolean"
+  let noDefaultGroups ← match tblGet tbl "no_default_groups" with
+    | none                => pure (if clearInheritedProj then false else d.noDefaultGroups)
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.no_default_groups' must be a boolean"
+  let noInstallProject ← match tblGet tbl "no_install_project" with
+    | none                => pure (if clearInheritedProj then false else d.noInstallProject)
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.no_install_project' must be a boolean"
+  let offline ← match tblGet tbl "offline" with
+    | none                => pure d.offline
+    | some (.boolean _ b) => pure b
+    | some _              => throw s!"{fileName}: '{ctx}.offline' must be a boolean"
+  if noProject && (allExtras || !extras.isEmpty || !groups.isEmpty || noDefaultGroups || noInstallProject) then
+    let _ := (hasGroups, hasNoDefGrps, hasNoInst)
+    throw s!"{fileName}: {ctx} cannot combine 'no_project = true' with extras, all_extras, groups, no_default_groups, or no_install_project"
+  let jit ← match tblGet tbl "jit" with
+    | none                => pure none
+    | some (.boolean _ b) => pure (some b)
+    | some _              => throw s!"{fileName}: '{ctx}.jit' must be a boolean"
+  return { python := py, pythonPreference, extras, allExtras, groups, packages,
+           noDev, noDefaultGroups, noProject, noInstallProject, offline, jit }
+
+/-- Parse `[runtimes]` supporting both string executable aliases (`cpython = "/path/to/python"`,
+    or `"uv:3.15"`) and structured `[runtimes.<name>]` `uv` provisioning tables,
+    inheriting shared defaults from `[uv]`. -/
+private def parseRuntimesSection (fileName : String) (v : Value) (uvDefaults : UvDefaults := {}) :
+    Except String (List (String × String) × List (String × UvRuntimeSpec)) := do
+  let some tbl := asTable? v
+    | throw s!"{fileName}: 'runtimes' must be a table"
+  let mut aliases : Array (String × String) := #[]
+  let mut uvRts : Array (String × UvRuntimeSpec) := #[]
+  let mut seen : Array String := #[]
+  for (rawKey, val) in tbl.items do
+    let keyStr ← match rawKey with
+      | .str .anonymous s => pure s
+      | _                 => throw s!"{fileName}: 'runtimes' keys must be simple strings (quote keys containing dots)"
+    let k := keyStr.trimAscii.toString
+    if k.isEmpty then throw s!"{fileName}: 'runtimes' keys must be non-empty"
+    if k.contains '\x00' then throw s!"{fileName}: 'runtimes' key '{k}' cannot contain NUL"
+    if k.contains '[' || k.contains ']' then
+      throw s!"{fileName}: 'runtimes' key '{k}' cannot contain '[' or ']'"
+    if seen.contains k then throw s!"{fileName}: 'runtimes' has duplicate key '{k}'"
+    seen := seen.push k
+    match val with
+    | .string _ str =>
+      if str.contains '\x00' then throw s!"{fileName}: 'runtimes.{k}' cannot contain NUL"
+      let trimmed := str.trimAscii.toString
+      if trimmed.isEmpty then throw s!"{fileName}: 'runtimes.{k}' must be a non-empty string"
+      if trimmed.startsWith "uv:" && !trimmed.contains "${" then
+        if let some rawSpec ← parseInlineUvRuntimeSpec trimmed then
+          let spec ← rawSpec.applyDefaults uvDefaults
+          uvRts := uvRts.push (k, spec)
+        else
+          aliases := aliases.push (k, trimmed)
+      else
+        aliases := aliases.push (k, trimmed)
+    | .table _ subTbl =>
+      let spec ← parseUvRuntimeTable fileName k subTbl uvDefaults
+      uvRts := uvRts.push (k, spec)
+    | _ =>
+      throw s!"{fileName}: 'runtimes.{k}' must be a string or a uv runtime table"
+  return (aliases.toList, uvRts.toList)
+
+private def parseMatrixExtrasItem (fileName ctx : String) (v : Value) :
+    Except String MatrixExtrasOpt := do
+  match v with
+  | .string _ s =>
+    let t := s.trimAscii.toString
+    if t.contains '\x00' then throw s!"{fileName}: {ctx} extras entry cannot contain NUL"
+    if t.isEmpty then return { extras := [], allExtras := false }
+    if t == "*" then return { extras := [], allExtras := true }
+    let mut exs : Array String := #[]
+    for part in t.splitOn "," do
+      let ex := part.trimAscii.toString
+      if ex.isEmpty || ex.startsWith "-" || ex.any (fun c => c == ' ' || c == '\t' || c == '\n' || c == '*') then
+        throw s!"{fileName}: {ctx} invalid extra name '{ex}'"
+      if !exs.contains ex then exs := exs.push ex
+    return { extras := exs.toList, allExtras := false }
+  | .array _ xs =>
+    if xs.isEmpty then return { extras := [], allExtras := false }
+    let mut exs : Array String := #[]
+    let mut sawStar := false
+    for x in xs do
+      let some s := asStr? x
+        | throw s!"{fileName}: {ctx} extras array elements must be strings"
+      let ex := s.trimAscii.toString
+      if ex.isEmpty || ex.contains '\x00' || ex.startsWith "-" || hasWhitespace ex then
+        throw s!"{fileName}: {ctx} invalid extra name '{ex}'"
+      if ex == "*" then sawStar := true
+      else if ex.contains '*' then
+        throw s!"{fileName}: {ctx} invalid extra name '{ex}'"
+      else if !exs.contains ex then exs := exs.push ex
+    if sawStar && !exs.isEmpty then
+      throw s!"{fileName}: {ctx} cannot mix '*' with named extras in one extras option"
+    return if sawStar then { extras := [], allExtras := true } else { extras := exs.toList, allExtras := false }
+  | _ => throw s!"{fileName}: {ctx} each 'extras' element must be an array of strings (e.g. [], [\"format\"]) or a string"
+
+private def parseMatrixAxisStrings (fileName fieldName : String) (v : Value)
+    (allowEmpty : Bool := false) : Except String (List String) := do
+  let .array _ xs := v
+    | throw s!"{fileName}: '{fieldName}' must be a non-empty array"
+  if xs.isEmpty then
+    throw s!"{fileName}: '{fieldName}' must be a non-empty array"
+  let mut out : Array String := Array.mkEmpty xs.size
+  for x in xs do
+    let s ← match x with
+      | .string _ str => pure str
+      | .integer _ n =>
+        if n >= 0 then pure (toString n)
+        else throw s!"{fileName}: '{fieldName}' integers must be non-negative"
+      | _ => throw s!"{fileName}: '{fieldName}' elements must be strings or non-negative integers"
+    if s.contains '\x00' then
+      throw s!"{fileName}: '{fieldName}' elements cannot contain NUL"
+    let stored := if allowEmpty then s else s.trimAscii.toString
+    if !allowEmpty && stored.isEmpty then
+      throw s!"{fileName}: '{fieldName}' cannot contain empty strings"
+    if !out.contains stored then out := out.push stored
+  return out.toList
+
+private def parseMatrixExcludeRule (fileName ctx : String) (v : Value) :
+    Except String MatrixExcludeRule := do
+  let some tbl := asTable? v
+    | throw s!"{fileName}: {ctx}.exclude entries must be tables"
+  if tbl.items.isEmpty then
+    throw s!"{fileName}: {ctx}.exclude entry cannot be empty"
+  let mut runtime? : Option String := none
+  let mut extras? : Option MatrixExtrasOpt := none
+  let mut args? : Option String := none
+  let mut envKvs : Array (String × String) := #[]
+  let mut varsKvs : Array (String × String) := #[]
+  for (rawKey, val) in tbl.items do
+    let keyStr ← match rawKey with
+      | .str .anonymous s => pure s
+      | _ => throw s!"{fileName}: {ctx}.exclude keys must be simple strings"
+    let k := keyStr.trimAscii.toString
+    if k == "runtime" then
+      let some s := asStr? val
+        | throw s!"{fileName}: {ctx}.exclude 'runtime' must be a string"
+      runtime? := some s.trimAscii.toString
+    else if k == "extras" then
+      let ex ← parseMatrixExtrasItem fileName s!"{ctx}.exclude" val
+      extras? := some ex.canonical
+    else if k == "args" then
+      let some s := asStr? val
+        | throw s!"{fileName}: {ctx}.exclude 'args' must be a string"
+      args? := some s
+    else if k == "env" then
+      let kvs ← parseStringTable fileName s!"{ctx}.exclude.env" val (allowEmptyVal := true) (isEnv := true)
+      envKvs := kvs.toArray
+    else
+      if varsKvs.any (·.1 == k) then
+        throw s!"{fileName}: {ctx}.exclude has duplicate key '{k}'"
+      let sv ← match val with
+        | .string _ s  => pure s.trimAscii.toString
+        | .integer _ n =>
+          if n >= 0 then pure (toString n)
+          else throw s!"{fileName}: {ctx}.exclude.{k} integers must be non-negative"
+        | _ => throw s!"{fileName}: {ctx}.exclude.{k} must be a string or non-negative integer"
+      varsKvs := varsKvs.push (k, sv)
+  return { runtime?, extras?, args?, env := envKvs.toList, vars := varsKvs.toList }
+
+private def parseMatrixTable (fileName ctx : String) (v : Value)
+    (hasExternalRuntimes : Bool := false) : Except String MatrixSpec := do
+  let some tbl := asTable? v
+    | throw s!"{fileName}: '{ctx}' must be a table"
+  if tbl.items.isEmpty then
+    throw s!"{fileName}: '{ctx}' cannot be empty"
+  let mut runtimes : List String := []
+  let mut extras : List MatrixExtrasOpt := []
+  let mut args : List String := []
+  let mut envAxes : Array (String × List String) := #[]
+  let mut varAxes : Array (String × List String) := #[]
+  let mut exclude : Array MatrixExcludeRule := #[]
+  for (rawKey, val) in tbl.items do
+    let keyStr ← match rawKey with
+      | .str .anonymous s => pure s
+      | _ => throw s!"{fileName}: {ctx} keys must be simple strings"
+    let k := keyStr.trimAscii.toString
+    if k.isEmpty || k.contains '\x00' then
+      throw s!"{fileName}: {ctx} has invalid axis key '{k}'"
+    if k == "runtime" then
+      runtimes ← parseMatrixAxisStrings fileName s!"{ctx}.runtime" val (allowEmpty := false)
+    else if k == "extras" then
+      let .array _ exs := val
+        | throw s!"{fileName}: '{ctx}.extras' must be a non-empty array of extras options (e.g. [[], [\"format\"]])"
+      if exs.isEmpty then
+        throw s!"{fileName}: '{ctx}.extras' must be a non-empty array"
+      let mut outEx : Array MatrixExtrasOpt := Array.mkEmpty exs.size
+      for exVal in exs do
+        let opt ← parseMatrixExtrasItem fileName ctx exVal
+        let canon := opt.canonical
+        if !outEx.contains canon then outEx := outEx.push canon
+      extras := outEx.toList
+    else if k == "args" then
+      args ← parseMatrixAxisStrings fileName s!"{ctx}.args" val (allowEmpty := true)
+    else if k == "env" then
+      let some envTbl := asTable? val
+        | throw s!"{fileName}: '{ctx}.env' must be a table mapping env var names to arrays of values"
+      for (eKey, eVal) in envTbl.items do
+        let ekStr ← match eKey with
+          | .str .anonymous s => pure s
+          | _ => throw s!"{fileName}: '{ctx}.env' keys must be simple strings"
+        let ek := ekStr.trimAscii.toString
+        if ek.isEmpty || ek.contains '=' || ek.contains '\x00' then
+          throw s!"{fileName}: '{ctx}.env' has invalid variable name '{ek}'"
+        if envAxes.any (·.1 == ek) then
+          throw s!"{fileName}: '{ctx}.env' has duplicate variable name '{ek}'"
+        let vals ← parseMatrixAxisStrings fileName s!"{ctx}.env.{ek}" eVal (allowEmpty := true)
+        envAxes := envAxes.push (ek, vals)
+    else if k == "exclude" then
+      let .array _ rules := val
+        | throw s!"{fileName}: '{ctx}.exclude' must be an array of tables"
+      for rv in rules do
+        exclude := exclude.push (← parseMatrixExcludeRule fileName ctx rv)
+    else
+      if k == "runtimes" then
+        throw s!"{fileName}: {ctx} uses 'runtime' (singular), not 'runtimes'"
+      if k == "repo_root" || k == "py_suite" then
+        throw s!"{fileName}: {ctx} cannot use reserved placeholder name '{k}' as a matrix axis"
+      if varAxes.any (·.1 == k) then
+        throw s!"{fileName}: {ctx} has duplicate axis '{k}'"
+      let vals ← parseMatrixAxisStrings fileName s!"{ctx}.{k}" val (allowEmpty := false)
+      varAxes := varAxes.push (k, vals)
+  if runtimes.isEmpty && extras.isEmpty && args.isEmpty && envAxes.isEmpty && varAxes.isEmpty then
+    throw s!"{fileName}: {ctx} must specify at least one matrix axis (runtime, extras, args, env, or custom variable)"
+  for rt in runtimes do
+    if rt.startsWith "uv:" then
+      let _ ← parseInlineUvRuntimeSpec rt
+    else if !rt.contains '/' && (rt.contains '[' || rt.contains ']') then
+      throw s!"{fileName}: {ctx}.runtime entry '{rt}': bracketed '[extras]' syntax is not supported; use '{ctx}.extras = [...]' instead"
+  let hasRtAxis := !runtimes.isEmpty || hasExternalRuntimes
+  for rule in exclude do
+    if rule.runtime?.isSome && !hasRtAxis then
+      throw s!"{fileName}: {ctx}.exclude references 'runtime', which is not an axis of {ctx}"
+    if rule.extras?.isSome && extras.isEmpty then
+      throw s!"{fileName}: {ctx}.exclude references 'extras', which is not an axis of {ctx}"
+    if rule.args?.isSome && args.isEmpty then
+      throw s!"{fileName}: {ctx}.exclude references 'args', which is not an axis of {ctx}"
+    for (ek, _) in rule.env do
+      if !envAxes.any (·.1 == ek) then
+        throw s!"{fileName}: {ctx}.exclude.env references '{ek}', which is not an axis in {ctx}.env"
+    for (vk, _) in rule.vars do
+      if !varAxes.any (·.1 == vk) then
+        throw s!"{fileName}: {ctx}.exclude references '{vk}', which is not an axis of {ctx}"
+  return { runtimes, extras, args, envAxes := envAxes.toList, varAxes := varAxes.toList, exclude := exclude.toList }
+
 private def normDir (dir : String) : System.FilePath :=
   if dir.isEmpty then ⟨"."⟩ else ⟨dir⟩
 
@@ -260,26 +954,178 @@ def expandEnvAndRepoRoot (s : String) (repoRoot : String) (fuel : Nat := 16)
         i := i + 1
     return flushLit out lit
 
-/-- Expand `${ENV:-default}` + `{repo_root}` across `[runtimes]` and `[env]` values and record
-    `repoRoot` on `Config` so `{repo_root}` inside `command`/`build_cmd`/`[[verify]]` expands
-    per-token after `splitArgv` (preserving paths containing spaces and POSIX shell `${...}`). -/
-def Config.expandPlaceholders (cfg : Config) (repoRoot : String) : IO Config := do
-  let expVal (v : String) : IO String := expandEnvAndRepoRoot v repoRoot
-  let rts ← cfg.runtimeAliases.mapM fun (k, v) => do return (k, ← expVal v)
-  let gEnv ← cfg.env.mapM fun (k, v) => do return (k, ← expVal v)
-  let benches ← cfg.benchmarks.mapM fun b => do
-    let bEnv ← b.env.mapM fun (k, v) => do return (k, ← expVal v)
-    return { b with env := bEnv }
-  let verifies ← cfg.verify.mapM fun v => do
-    let vEnv ← v.env.mapM fun (k, val) => do return (k, ← expVal val)
-    return { v with env := vEnv }
-  return {
+private def expandMatrixPlaceholders (m : MatrixSpec) (fileName ctx : String)
+    (expVal : String → IO String) : IO (Except String MatrixSpec) := do
+  let mut envOut : Array (String × List String) := Array.mkEmpty m.envAxes.length
+  for (k, vs) in m.envAxes do
+    let mut vsOut : Array String := Array.mkEmpty vs.length
+    for v in vs do
+      let ev ← expVal v
+      if ev.contains '\x00' then
+        return .error s!"{fileName}: '{ctx}.env.{k}' expanded value cannot contain NUL"
+      vsOut := vsOut.push ev
+    envOut := envOut.push (k, vsOut.toList)
+  let mut varOut : Array (String × List String) := Array.mkEmpty m.varAxes.length
+  for (k, vs) in m.varAxes do
+    let mut vsOut : Array String := Array.mkEmpty vs.length
+    for v in vs do
+      let ev ← expVal v
+      if ev.contains '\x00' then
+        return .error s!"{fileName}: '{ctx}.{k}' expanded value cannot contain NUL"
+      vsOut := vsOut.push ev
+    varOut := varOut.push (k, vsOut.toList)
+  let mut argsOut : Array String := Array.mkEmpty m.args.length
+  for a in m.args do
+    let ea ← expVal a
+    if ea.contains '\x00' then
+      return .error s!"{fileName}: '{ctx}.args' expanded value cannot contain NUL"
+    argsOut := argsOut.push ea
+  let mut exclOut : Array MatrixExcludeRule := Array.mkEmpty m.exclude.length
+  for r in m.exclude do
+    let mut eEnv : Array (String × String) := Array.mkEmpty r.env.length
+    for (k, v) in r.env do eEnv := eEnv.push (k, ← expVal v)
+    let mut eVars : Array (String × String) := Array.mkEmpty r.vars.length
+    for (k, v) in r.vars do eVars := eVars.push (k, ← expVal v)
+    let eArgs? ← match r.args? with | none => pure none | some a => pure (some (← expVal a))
+    exclOut := exclOut.push { r with env := eEnv.toList, vars := eVars.toList, args? := eArgs? }
+  return .ok { m with args := argsOut.toList, envAxes := envOut.toList, varAxes := varOut.toList, exclude := exclOut.toList }
+
+/-- Expand `${ENV:-default}` + `{repo_root}` across `[uv]`, `[runtimes]`, `[matrix]`, and `[env]`
+    values, re-validating expanded runtime specs (preventing empty or `-`-prefixed CLI flag
+    injection from env vars) and recording `repoRoot` on `Config` so `{repo_root}` inside
+    `command`/`build_cmd`/`[[verify]]` expands per-token after `splitArgv`. -/
+def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
+    (fileName : String := "melpomene.toml")
+    (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO (Except String Config) := do
+  let expVal (v : String) : IO String := expandEnvAndRepoRoot v repoRoot 16 lookupEnv
+  let defPref? ← match cfg.uvDefaults.pythonPreference with
+    | none   => pure none
+    | some p =>
+      let pExp ← expVal p
+      match validateUvPythonPreference fileName "[uv]" pExp with
+      | .ok x    => pure (some x)
+      | .error e => return .error e
+  let mut defExs : Array String := Array.mkEmpty cfg.uvDefaults.extras.length
+  for ex in cfg.uvDefaults.extras do
+    match validateUvArgEntry fileName "[uv]" "extras" (← expVal ex) with
+    | .ok x    => if !defExs.contains x then defExs := defExs.push x
+    | .error e => return .error e
+  let mut defGrps : Array String := Array.mkEmpty cfg.uvDefaults.groups.length
+  for g in cfg.uvDefaults.groups do
+    match validateUvArgEntry fileName "[uv]" "groups" (← expVal g) with
+    | .ok x    => if !defGrps.contains x then defGrps := defGrps.push x
+    | .error e => return .error e
+  let mut defPkgs : Array String := Array.mkEmpty cfg.uvDefaults.packages.length
+  for p in cfg.uvDefaults.packages do
+    let pRaw ← expVal p
+    match validateUvPackageEntry fileName "[uv]" pRaw with
+    | .ok x    => if !defPkgs.contains x then defPkgs := defPkgs.push x
+    | .error e => return .error e
+  let uvDefaults' : UvDefaults := {
+    cfg.uvDefaults with
+    pythonPreference := defPref?
+    extras := defExs.toList
+    groups := defGrps.toList
+    packages := defPkgs.toList
+  }
+  let mut rts : Array (String × String) := #[]
+  let mut uvRts : Array (String × UvRuntimeSpec) := #[]
+  for (k, v) in cfg.runtimeAliases do
+    let expanded := (← expVal v).trimAscii.toString
+    if expanded.isEmpty || expanded.contains '\x00' then
+      return .error s!"{fileName}: 'runtimes.{k}' expanded to an invalid empty or NUL-containing string"
+    if expanded.startsWith "uv:" then
+      match parseInlineUvRuntimeSpec expanded with
+      | .error e => return .error s!"{fileName}: 'runtimes.{k}': {e}"
+      | .ok (some rawSpec) =>
+        match rawSpec.applyDefaults uvDefaults' with
+        | .ok spec => uvRts := uvRts.push (k, spec)
+        | .error e => return .error s!"{fileName}: 'runtimes.{k}': {e}"
+      | .ok none => rts := rts.push (k, expanded)
+    else
+      rts := rts.push (k, expanded)
+  for (k, s) in cfg.uvRuntimes do
+    let ctx := s!"[runtimes.{k}]"
+    let pyRaw ← expVal s.python
+    let py ← match validateUvPythonSpec fileName ctx pyRaw with
+      | .ok x    => pure x
+      | .error e => return .error e
+    let pref? ← match s.pythonPreference with
+      | none   => pure none
+      | some p =>
+        match validateUvPythonPreference fileName ctx (← expVal p) with
+        | .ok x    => pure (some x)
+        | .error e => return .error e
+    let mut exs : Array String := Array.mkEmpty s.extras.length
+    for ex in s.extras do
+      match validateUvArgEntry fileName ctx "extras" (← expVal ex) with
+      | .ok x    => if !exs.contains x then exs := exs.push x
+      | .error e => return .error e
+    let mut grps : Array String := Array.mkEmpty s.groups.length
+    for g in s.groups do
+      match validateUvArgEntry fileName ctx "groups" (← expVal g) with
+      | .ok x    => if !grps.contains x then grps := grps.push x
+      | .error e => return .error e
+    let mut pkgs : Array String := Array.mkEmpty s.packages.length
+    for p in s.packages do
+      let pRaw ← expVal p
+      match validateUvPackageEntry fileName ctx pRaw with
+      | .ok x    => if !pkgs.contains x then pkgs := pkgs.push x
+      | .error e => return .error e
+    uvRts := uvRts.push (k, {
+      s with
+      python := py
+      pythonPreference := pref?
+      extras := exs.toList
+      groups := grps.toList
+      packages := pkgs.toList
+    })
+  let cfgMatrix'? ← match cfg.matrix? with
+    | none   => pure none
+    | some m =>
+      match ← expandMatrixPlaceholders m fileName "matrix" expVal with
+      | .ok m'   => pure (some m')
+      | .error e => return .error e
+  let mut gEnv : Array (String × String) := Array.mkEmpty cfg.env.length
+  for (k, v) in cfg.env do
+    let ev ← expVal v
+    if ev.contains '\x00' then
+      return .error s!"{fileName}: 'env.{k}' expanded value cannot contain NUL"
+    gEnv := gEnv.push (k, ev)
+  let mut benches : Array BenchmarkSpec := Array.mkEmpty cfg.benchmarks.length
+  for b in cfg.benchmarks do
+    let mut bEnv : Array (String × String) := Array.mkEmpty b.env.length
+    for (k, v) in b.env do
+      let ev ← expVal v
+      if ev.contains '\x00' then
+        return .error s!"{fileName}: 'benchmarks.{b.id}.env.{k}' expanded value cannot contain NUL"
+      bEnv := bEnv.push (k, ev)
+    let bMat'? ← match b.matrix? with
+      | none   => pure none
+      | some m =>
+        match ← expandMatrixPlaceholders m fileName s!"benchmarks.{b.id}.matrix" expVal with
+        | .ok m'   => pure (some m')
+        | .error e => return .error e
+    benches := benches.push { b with env := bEnv.toList, matrix? := bMat'? }
+  let mut verifies : Array VerifySpec := Array.mkEmpty cfg.verify.length
+  for v in cfg.verify do
+    let mut vEnv : Array (String × String) := Array.mkEmpty v.env.length
+    for (k, val) in v.env do
+      let ev ← expVal val
+      if ev.contains '\x00' then
+        return .error s!"{fileName}: 'verify.{v.name.getD v.command}.env.{k}' expanded value cannot contain NUL"
+      vEnv := vEnv.push (k, ev)
+    verifies := verifies.push { v with env := vEnv.toList }
+  return .ok {
     cfg with
     repoRoot
-    runtimeAliases := rts
-    env := gEnv
-    benchmarks := benches
-    verify := verifies
+    uvDefaults := uvDefaults'
+    matrix? := cfgMatrix'?
+    runtimeAliases := rts.toList
+    uvRuntimes := uvRts.toList
+    env := gEnv.toList
+    benchmarks := benches.toList
+    verify := verifies.toList
   }
 
 def parseTomlString (input : String) (fileName : String := "melpomene.toml")
@@ -292,7 +1138,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     return .error (String.intercalate "; " msgs)
   | .ok t =>
     if let .error e := checkAllowedKeys fileName "top-level config" t
-        ["build_cmd", "share_caches", "share_paths", "owned_prefixes", "runtimes", "env", "objectives", "benchmarks", "verify"] then
+        ["build_cmd", "share_caches", "share_paths", "owned_prefixes", "uv", "matrix", "runtimes", "env", "objectives", "benchmarks", "verify"] then
       return .error e
     let buildCmd ← match tblGet t "build_cmd" with
       | none                   => pure defaultBuild
@@ -315,10 +1161,25 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         match parseStrListStrict fileName "owned_prefixes" v with
         | .ok xs   => pure xs
         | .error e => return .error e
-    let runtimeAliases ← match tblGet t "runtimes" with
-      | none => pure ([] : List (String × String))
+    let uvDefaults ← match tblGet t "uv" with
+      | none    => pure ({} : UvDefaults)
+      | some uv =>
+        match parseUvDefaultsTable fileName uv with
+        | .ok d    => pure d
+        | .error e => return .error e
+    let topMatrix? ← match tblGet t "matrix" with
+      | none    => pure none
+      | some mv =>
+        match parseMatrixTable fileName "matrix" mv with
+        | .ok m    =>
+          if !m.extras.isEmpty && m.runtimes.isEmpty then
+            return .error s!"{fileName}: [matrix] sets 'extras' without 'runtime'"
+          pure (some m)
+        | .error e => return .error e
+    let (runtimeAliases, uvRuntimes) ← match tblGet t "runtimes" with
+      | none => pure (([] : List (String × String)), ([] : List (String × UvRuntimeSpec)))
       | some rv =>
-        match parseStringTable fileName "runtimes" rv (allowEmptyVal := false) with
+        match parseRuntimesSection fileName rv uvDefaults with
         | .ok xs   => pure xs
         | .error e => return .error e
     let globalEnv ← match tblGet t "env" with
@@ -360,7 +1221,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
-            ["id", "command", "scales", "runtimes", "jit", "suite", "timeout_seconds", "env"] then
+            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "timeout_seconds", "env"] then
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
@@ -397,6 +1258,30 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'runtimes' must be an array of strings"
         if !runtimes.isEmpty && !cmd.contains "{runtime}" then
           return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'runtimes' but 'command' does not contain '\{runtime}'"
+        for rt in runtimes do
+          if rt.startsWith "uv:" then
+            if let .error e := parseInlineUvRuntimeSpec rt then
+              return .error s!"{fileName}: [[benchmarks]] entry '{id}': {e}"
+          else if !rt.contains '/' && (rt.contains '[' || rt.contains ']') then
+            return .error s!"{fileName}: [[benchmarks]] entry '{id}' runtime '{rt}': bracketed '[extras]' syntax is not supported; use '[runtimes.<name>]' or '[benchmarks.matrix] extras = [...]' instead"
+        let bMatrix? ← match tblGet bt "matrix" with
+          | none    => pure none
+          | some mv =>
+            match parseMatrixTable fileName s!"benchmarks.{id}.matrix" mv (hasExternalRuntimes := !runtimes.isEmpty) with
+            | .ok m    => pure (some m)
+            | .error e => return .error e
+        if let some m := bMatrix? then
+          if !runtimes.isEmpty && !m.runtimes.isEmpty then
+            return .error s!"{fileName}: [[benchmarks]] entry '{id}' cannot set both 'runtimes' and 'matrix.runtime'"
+          if !m.runtimes.isEmpty && !cmd.contains "{runtime}" then
+            return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.runtime' but 'command' does not contain '\{runtime}'"
+          if !m.extras.isEmpty && m.runtimes.isEmpty && runtimes.isEmpty then
+            return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.extras' without 'matrix.runtime' or 'runtimes'"
+          if !m.extras.isEmpty && !cmd.contains "{runtime}" then
+            return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.extras' but 'command' does not contain '\{runtime}'"
+          for (vk, _) in m.varAxes do
+            if !cmd.contains s!"\{{vk}}" then
+              return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets matrix axis '{vk}' but 'command' does not contain '\{{vk}}'"
         let jit ← match tblGet bt "jit" with
           | none                => pure none
           | some (.boolean _ b) => pure (some b)
@@ -419,7 +1304,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             match parseStringTable fileName s!"benchmarks.{id}.env" ev (allowEmptyVal := true) (isEnv := true) with
             | .ok xs   => pure xs
             | .error e => return .error e
-        benches := benches.push { id, command := cmd, scales, runtimes, jit, suite, timeoutSeconds, env := bEnv }
+        benches := benches.push { id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, timeoutSeconds, env := bEnv }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     let mut verifies : Array VerifySpec := #[]
     match tblGet t "verify" with
@@ -461,7 +1346,10 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       shareCaches
       sharePaths
       ownedPrefixes := owned
+      uvDefaults
+      matrix? := topMatrix?
       runtimeAliases
+      uvRuntimes
       env := globalEnv
       benchmarks := benches.toList
       verify := verifies.toList
@@ -479,7 +1367,7 @@ def loadConfig (pathOpt : Option String := none) (dir : String := ".") : IO (Exc
     let text ← try IO.FS.readFile path
       catch e => return .error s!"failed to read config '{path}': {e}"
     match ← parseTomlString text path.toString floorBps lang buildCmd with
-    | .ok cfg  => return .ok (← cfg.expandPlaceholders repoRoot)
+    | .ok cfg  => cfg.expandPlaceholders repoRoot path.toString
     | .error e => return .error e
   else if pathOpt.isSome then
     return .error s!"config file not found: {path}"
