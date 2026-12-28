@@ -130,6 +130,87 @@ private def parseFilterFlag (p : Parsed) : Except String (Option String) :=
 private def argvUsesSuite (argv : Array String) : Bool :=
   argv.any (·.contains "{py_suite}")
 
+/-- Prevent macOS idle/system sleep during long comparisons using `caffeinate -i -s -w <pid>`.
+    Automatically exits if `mel` crashes, and is explicitly cleaned up in `finally`. -/
+private def withCaffeinate (k : IO α) : IO α := do
+  if !System.Platform.isOSX then
+    return ← k
+  let pid ← getPid
+  let caff? ← try
+    let child ← IO.Process.spawn {
+      cmd := "/usr/bin/caffeinate"
+      args := #["-i", "-s", "-w", toString pid]
+      stdin := .null
+      stdout := .null
+      stderr := .null
+    }
+    pure (some child)
+  catch _ => pure none
+  try
+    k
+  finally
+    if let some child := caff? then
+      try child.kill catch _ => pure ()
+      try let _ ← child.wait catch _ => pure ()
+
+private def fmtEtaSec (ns : Nat) : String :=
+  let secs := ns / 1000000000
+  if secs >= 3600 then s!"{secs / 3600}h{(secs % 3600) / 60}m"
+  else if secs >= 60 then s!"{secs / 60}m{secs % 60}s"
+  else s!"{secs}s"
+
+private structure ProgressReporter where
+  enabled       : Bool
+  isTty         : Bool
+  label         : String
+  startNs       : Nat
+  lastPrintNs   : IO.Ref Nat
+  printedNonTty : IO.Ref Bool
+  shownTty      : IO.Ref Bool
+
+private def ProgressReporter.create (jsonMode : Bool) (label : String) : IO ProgressReporter := do
+  let enabled := !jsonMode
+  let isTty ← if enabled then stderrIsTty else pure false
+  let now ← IO.monoNanosNow
+  let lastRef ← IO.mkRef now
+  let printedRef ← IO.mkRef false
+  let shownRef ← IO.mkRef false
+  return { enabled, isTty, label, startNs := now, lastPrintNs := lastRef, printedNonTty := printedRef, shownTty := shownRef }
+
+private def ProgressReporter.note (pr : ProgressReporter) (msg : String) : IO Unit := do
+  if !pr.enabled || !pr.isTty then return
+  let now ← IO.monoNanosNow
+  let elapsed := now - pr.startNs
+  IO.eprint s!"\r[mel] {pr.label}: {msg} (elapsed {fmtEtaSec elapsed})\x1b[K"
+  (← IO.getStderr).flush
+  pr.shownTty.set true
+
+private def ProgressReporter.block (pr : ProgressReporter) (done total : Nat) : IO Unit := do
+  if !pr.enabled || done == 0 then return
+  let now ← IO.monoNanosNow
+  let elapsed := now - pr.startNs
+  let eta := if done >= total then 0 else (elapsed / done) * (total - done)
+  if pr.isTty then
+    let already ← pr.shownTty.get
+    if already || elapsed >= 1500000000 then
+      IO.eprint s!"\r[mel] {pr.label}: block {done}/{total} (elapsed {fmtEtaSec elapsed}, ETA ~{fmtEtaSec eta})\x1b[K"
+      (← IO.getStderr).flush
+      pr.shownTty.set true
+  else
+    let printed ← pr.printedNonTty.get
+    let last ← pr.lastPrintNs.get
+    if (!printed && elapsed >= 5000000000) || (printed && now - last >= 15000000000) then
+      IO.eprintln s!"[mel] {pr.label}: block {done}/{total} (elapsed {fmtEtaSec elapsed}, ETA ~{fmtEtaSec eta})"
+      (← IO.getStderr).flush
+      pr.printedNonTty.set true
+      pr.lastPrintNs.set now
+
+private def ProgressReporter.finish (pr : ProgressReporter) : IO Unit := do
+  if pr.enabled && pr.isTty && (← pr.shownTty.get) then
+    IO.eprint "\r\x1b[K"
+    (← IO.getStderr).flush
+    pr.shownTty.set false
+
 private def runDoctor (p : Parsed) : IO UInt32 := do
   let jsonMode := isJsonMode p
   let osRes ← execTimed #["uname", "-s"]
@@ -264,7 +345,10 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
             s!" | P-core {fmtFixed2 pBps}%{warn}"
           | none => ""
         IO.println s!"  CPU: IPC {fmtFixed2 ipc}{pPart} ({fmtCountShort inst} inst, {fmtCountShort cyc} cyc)"
-      | _, _, _ => pure ()
+      | _, _, _ =>
+        if let some pBps := med.pCoreShareBps then
+          let warn := if pBps < 9000 then " [E-core scheduling detected]" else ""
+          IO.println s!"  CPU: P-core {fmtFixed2 pBps}%{warn}"
     if let some note := profileNote? then
       IO.println s!"  Note: {note}"
     if let some (ir, attr, pathsByOwner, extPaths) := attr? then
@@ -342,10 +426,14 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     match ← resolveLocalVenvPath? a[0]! checkBase with
     | some absExe => return a.set! 0 absExe
     | none        => return a
-  let (cmdArgv, diagBenchId?, diagRuntime?, diagEnv, diagIsSuite) ← match cmdFlag? with
+  let (cmdArgv, diagBenchId?, diagRuntime?, diagEnv, diagIsSuite, diagIsJit, diagTimeoutMs) ← match cmdFlag? with
     | some c =>
       match ← resolveTemplateArgvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome cfg.runtimeAliases with
-      | .ok (a, rt?, _) => pure (← resolveDiagVenv a false, none, rt?, cfg.env.toArray, suiteFlag || argvUsesSuite a)
+      | .ok (a, rt?, exe?) =>
+        let a' ← resolveDiagVenv a false
+        let isS := suiteFlag || argvUsesSuite a'
+        let isJ ← detectRuntimeIsJit none rt? (exe?.orElse fun _ => a'[0]?) diagAnchor
+        pure (a', none, rt?, cfg.env.toArray, isS, isJ, if isS then 300000 else 120000)
       | .error e        => IO.eprintln s!"error: {e}"; return 1
     | none =>
       let benchOpt? ← match benchFlag? with
@@ -362,13 +450,16 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         if runtimeFlag?.isSome then
           IO.eprintln "error: --runtime requires --cmd or a benchmark with '{runtime}'"
           return 1
-        pure (#[], none, none, cfg.env.toArray, false)
+        pure (#[], none, none, cfg.env.toArray, false, false, 120000)
       | some b =>
         let chosenRt? := runtimeFlag?.orElse fun _ => b.runtimes.head?
         match ← resolveTemplateArgvIO b.command b.scales inputFlag? true chosenRt? runtimeFlag?.isSome cfg.runtimeAliases with
-        | .ok (a, rt?, _) =>
-          pure (← resolveDiagVenv a true, some b.id, rt?, (cfg.env ++ b.env).toArray,
-                b.suite || suiteFlag || argvUsesSuite a)
+        | .ok (a, rt?, exe?) =>
+          let a' ← resolveDiagVenv a true
+          let isS := b.suite || suiteFlag || argvUsesSuite a'
+          let isJ ← detectRuntimeIsJit b.jit rt? (exe?.orElse fun _ => a'[0]?) diagAnchor
+          let defSec := if isS then 300 else 120
+          pure (a', some b.id, rt?, (cfg.env ++ b.env).toArray, isS, isJ, (b.timeoutSeconds.getD defSec) * 1000)
         | .error e        => IO.eprintln s!"error: {e}"; return 1
   if filter?.isSome && !diagIsSuite then
     IO.eprintln "error: --filter requires a suite benchmark (suite = true or --suite)"
@@ -395,7 +486,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       match repsFlag? with
       | some 1 =>
         let out0 := (tmpDir / "diag_0.json").toString
-        let (res, sr) ← match ← runSuiteOnce runArgv diagCwd out0 none filter? diagEnv with
+        let (res, sr) ← match ← runSuiteOnce runArgv diagCwd out0 none filter? diagEnv "" "" diagTimeoutMs with
           | .ok x    => pure x
           | .error e => IO.eprintln s!"error: {e}"; return 1
         medExec? := some res
@@ -404,30 +495,46 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         writeCalibrationFile calPath refActive
         caseTotals := refActive.map fun c => #[c.totalNs]
       | _ =>
-        let warmOut := (tmpDir / "diag_warm.json").toString
-        let (_, warmSr) ← match ← runSuiteOnce runArgv diagCwd warmOut none filter? diagEnv "" " during warmup" with
-          | .ok x    => pure x
-          | .error e => IO.eprintln s!"error: {e}"; return 1
-        refActive := warmSr.cases.filter (·.isActive)
-        skippedCases := warmSr.cases.filter (!·.isActive)
-        writeCalibrationFile calPath refActive
-        caseTotals := refActive.map fun _ => #[]
         let targetReps := repsFlag?.getD 3
-        let mut runs : Array ExecResult := Array.mkEmpty targetReps
-        for i in [0:targetReps] do
-          let outI := (tmpDir / s!"diag_{i}.json").toString
-          let (res, sr) ← match ← runSuiteOnce runArgv diagCwd outI (some calPath) filter? diagEnv "" s!" on rep {i + 1}" with
+        if argvUsesSuite cmdArgv then
+          match ← runSingleSuiteWorker runArgv diagCwd filter? diagEnv targetReps diagTimeoutMs diagIsJit with
+          | .error e => IO.eprintln s!"error: {e}"; return 1
+          | .ok (rAct, rSkip, rTotals, medWall, medUser, medSys, medMem, cycPair?) =>
+            refActive := rAct
+            skippedCases := rSkip
+            caseTotals := rTotals
+            writeCalibrationFile calPath refActive
+            medExec? := some {
+              exitCode := 0, timedOut := false, spawnErrno := 0, wallNs := medWall,
+              userNs := medUser, sysNs := medSys, peakMemBytes := medMem,
+              cycles := cycPair?.map Prod.fst, pCoreCycles := cycPair?.map Prod.snd,
+              stdoutTruncated := false, stderrTruncated := false,
+              stdoutBytes := ByteArray.empty, stdout := "", stderr := ""
+            }
+        else
+          let warmOut := (tmpDir / "diag_warm.json").toString
+          let (_, warmSr) ← match ← runSuiteOnce runArgv diagCwd warmOut none filter? diagEnv "" " during warmup" diagTimeoutMs with
             | .ok x    => pure x
             | .error e => IO.eprintln s!"error: {e}"; return 1
-          let aligned ← match checkDiagSuiteConsistent warmSr sr with
-            | .ok a    => pure a
-            | .error e => IO.eprintln s!"error: suite consistency error on rep {i + 1}: {e}"; return 1
-          runs := runs.push res
-          for idx in [0:aligned.size] do
-            caseTotals := caseTotals.modify idx (·.push aligned[idx]!.totalNs)
-          if repsFlag?.isNone && i == 0 && res.wallNs > 2000000000 then break
-        let sorted := runs.qsort (fun a b => a.wallNs < b.wallNs)
-        medExec? := sorted[sorted.size / 2]?
+          refActive := warmSr.cases.filter (·.isActive)
+          skippedCases := warmSr.cases.filter (!·.isActive)
+          writeCalibrationFile calPath refActive
+          caseTotals := refActive.map fun _ => #[]
+          let mut runs : Array ExecResult := Array.mkEmpty targetReps
+          for i in [0:targetReps] do
+            let outI := (tmpDir / s!"diag_{i}.json").toString
+            let (res, sr) ← match ← runSuiteOnce runArgv diagCwd outI (some calPath) filter? diagEnv "" s!" on rep {i + 1}" diagTimeoutMs with
+              | .ok x    => pure x
+              | .error e => IO.eprintln s!"error: {e}"; return 1
+            let aligned ← match checkDiagSuiteConsistent warmSr sr with
+              | .ok a    => pure a
+              | .error e => IO.eprintln s!"error: suite consistency error on rep {i + 1}: {e}"; return 1
+            runs := runs.push res
+            for idx in [0:aligned.size] do
+              caseTotals := caseTotals.modify idx (·.push aligned[idx]!.totalNs)
+            if repsFlag?.isNone && i == 0 && res.wallNs > 2000000000 then break
+          let sorted := runs.qsort (fun a b => a.wallNs < b.wallNs)
+          medExec? := sorted[sorted.size / 2]?
       let bd := match medExec? with
         | some med => WallTimeBreakdown.fromExec med
         | none     => { wallNs := 0, userNs := 0, sysNs := 0, offCpuWaitNs := 0 }
@@ -440,7 +547,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         let profOut := (tmpDir / "diag_prof.json").toString
         let (profEnv, profUnset) := buildSuiteRunEnv diagEnv profOut (some calPath) filter?
         let profReps := chooseProfileReps bd.wallNs (repsFlag? == some 1) profilerOpt (isPythonCommand runArgv)
-        match ← captureLiveProfileMulti runArgv isOwned profilerOpt profReps 300000 diagCwd profEnv none true profUnset with
+        match ← captureLiveProfileMulti runArgv isOwned profilerOpt profReps diagTimeoutMs diagCwd profEnv none true profUnset with
         | .captured backend ir note? _ steadyScoped =>
           prof? := some ir; profilerUsed := backend.asStr; profileSteadyScoped := steadyScoped
           let steadyNote? :=
@@ -470,7 +577,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   if !cmdArgv.isEmpty then
     match repsFlag? with
     | some 1 =>
-      let res ← execTimed cmdArgv diagCwd 120000 diagEnv #[] (timingPipe := true)
+      let res ← execTimed cmdArgv diagCwd diagTimeoutMs diagEnv #[] (timingPipe := true)
       if !res.succeeded then
         IO.eprintln s!"error: command failed {res.errSummary}"
         return 1
@@ -479,7 +586,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       let mut runs : Array ExecResult := Array.mkEmpty n
       let mut expectedSteady? : Option Bool := none
       for i in [0:n] do
-        let res ← execTimed cmdArgv diagCwd 120000 diagEnv #[] (timingPipe := true)
+        let res ← execTimed cmdArgv diagCwd diagTimeoutMs diagEnv #[] (timingPipe := true)
         if !res.succeeded then
           IO.eprintln s!"error: command failed on rep {i + 1}/{n} {res.errSummary}"
           return 1
@@ -495,12 +602,12 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     | none =>
       -- Warm up once to absorb cold-cache and macOS Gatekeeper stalls, then decide extra reps
       -- from the first post-warmup measurement (`r0`) rather than the cold warmup duration.
-      let warm ← execTimed cmdArgv diagCwd 120000 diagEnv #[] (timingPipe := true)
+      let warm ← execTimed cmdArgv diagCwd diagTimeoutMs diagEnv #[] (timingPipe := true)
       if !warm.succeeded then
         IO.eprintln s!"error: command failed during warmup {warm.errSummary}"
         return 1
       let expectedSteady := warm.steadyWallNs.isSome
-      let r0 ← execTimed cmdArgv diagCwd 120000 diagEnv #[] (timingPipe := true)
+      let r0 ← execTimed cmdArgv diagCwd diagTimeoutMs diagEnv #[] (timingPipe := true)
       if !r0.succeeded then
         IO.eprintln s!"error: command failed on rep 1 {r0.errSummary}"
         return 1
@@ -510,7 +617,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       let mut runs : Array ExecResult := #[r0]
       if r0.wallNs <= 2000000000 then
         for i in [1:3] do
-          let res ← execTimed cmdArgv diagCwd 120000 diagEnv #[] (timingPipe := true)
+          let res ← execTimed cmdArgv diagCwd diagTimeoutMs diagEnv #[] (timingPipe := true)
           if !res.succeeded then
             IO.eprintln s!"error: command failed on rep {i + 1}/3 {res.errSummary}"
             return 1
@@ -537,7 +644,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   | none =>
     if !cmdArgv.isEmpty && profilerOpt != .none then
       let profReps := chooseProfileReps bd.wallNs (repsFlag? == some 1) profilerOpt (isPythonCommand cmdArgv)
-      match ← captureLiveProfileMulti cmdArgv isOwned profilerOpt profReps 120000 diagCwd diagEnv none steadyWallNs?.isSome with
+      match ← captureLiveProfileMulti cmdArgv isOwned profilerOpt profReps diagTimeoutMs diagCwd diagEnv none steadyWallNs?.isSome with
       | .captured backend ir note? _ steadyScoped =>
         prof? := some ir; profilerUsed := backend.asStr; profileSteadyScoped := steadyScoped
         let steadyNote? :=
@@ -632,14 +739,15 @@ private def resolveSingleGitTarget (p : Parsed) (cfg : Config) (cfgLabel subcmd 
         let isJit ← detectRuntimeIsJit b.jit resolvedRt? (resolvedExe?.orElse fun _ => argv[0]?) anchorDir
         return .ok {
           benchId? := some b.id, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
-          argv, isJit, isSuite := b.suite || suiteFlag || argvUsesSuite argv, env := b.env.toArray
+          argv, isJit, isSuite := b.suite || suiteFlag || argvUsesSuite argv,
+          timeoutSeconds := b.timeoutSeconds, env := b.env.toArray
         }
 
 private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (gitMeta? : Option (GitRefPair × Option String)) (batchK : PosNat := PosNat.one)
     (runtime? : Option String := none) (isJit : Bool := false)
-    (extraEnv : Array (String × String) := #[]) :
+    (extraEnv : Array (String × String) := #[]) (timeoutMs : Nat := 120000) :
     IO (Except String CompareOutcome) := do
   let (uMax, minWin) := effectiveBlockParams uMax0 minWin0 isJit
   let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
@@ -657,6 +765,8 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
       basePeakMemBytes := 0, candPeakMemBytes := 0, memDeltaBps := 0,
       reason? := some reason, headerPrefix, jsonFields := fields }
 
+  let progress ← ProgressReporter.create (isJsonMode p) headerPrefix
+  try
   let plans := (buildLookPlan uMax minWin (batchK := batchK)).toArray
   let mut lookIdx : Nat := 0
   let mut earlyDec? : Option CompareDecision := none
@@ -674,7 +784,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   -- Discard randomized warmup pair(s) so OS page cache, .pyc bytecode cache, Gatekeeper, and CPU
   -- boost state stabilize symmetrically. Cross-invocation JIT variance is guarded by `minWin >= 32`;
   -- extra process-level warmup pairs run only on fast (< 500 ms) full-process JIT workloads.
-  let (warmB0, warmC0) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC with
+  let (warmB0, warmC0) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC timeoutMs with
     | .ok pair => pure pair
     | .error e => return .error e
   if let .error reason := checkStdoutParity warmB0 warmC0 then
@@ -684,7 +794,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     | .error reason => return .ok (mkParityOutcome reason 0)
   if isJit && !useSteady && max warmB0.wallNs warmC0.wallNs < 500000000 then
     for _ in [0:2] do
-      let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC with
+      let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC timeoutMs with
         | .ok pair => pure pair
         | .error e => return .error e
       if let .error reason := checkStdoutParity warmB warmC then
@@ -692,8 +802,8 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
       if let .error reason := checkTimingModeParity (some useSteady) warmB warmC then
         return .ok (mkParityOutcome reason 0)
 
-  for _ in [0:uMax] do
-    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag "" envB envC with
+  for blk in [0:uMax] do
+    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag "" envB envC timeoutMs with
       | .ok pair => pure pair
       | .error e => return .error e
     if let .error reason := checkStdoutParity resB resC then
@@ -709,6 +819,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
       candStartups := candStartups.push (resC.startupWallNs.getD 0)
     if let some bp := resB.pCoreShareBps then basePCores := basePCores.push bp
     if let some cp := resC.pCoreShareBps then candPCores := candPCores.push cp
+    progress.block (blk + 1) uMax
 
     if lookIdx < plans.size then
       let plan := plans[lookIdx]!
@@ -776,19 +887,28 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     memDeltaBps, steadyState := useSteady, baseStartupNs := medBStart, candStartupNs := medCStart,
     pCoreWarning? := pCoreWarn?, reason? := reasonOpt, headerPrefix, jsonFields := fields
   }
+  finally
+    progress.finish
 
 /-- Paired A/B comparison for a multi-case suite (`suite = true` / `--suite` / `{py_suite}`).
-    Block 0 calibrates per-case iterations on baseline and locks them via `MEL_SUITE_CALIBRATION`
-    across candidate warmup and all randomized measured blocks. Uses single-case full-α testing
-    when 1 case is active, and split-α equal-weighted aggregate + per-case Holm–Bonferroni when
-    `m ≥ 2` cases are active. -/
+    For `{py_suite}` commands, each paired block runs as an independent fresh `(base, cand)` worker
+    wave with shared random `PYTHONHASHSEED`, per-case monomorphic runners, `pypyjit`-guided JIT
+    convergence warmup (parallel across waves 1..uMax), and hot interleaved rounds per case (zero
+    process-level pseudoreplication and zero JIT trace-cache eviction). External custom suite
+    commands use one-shot `MEL_SUITE_OUT` + `MEL_SUITE_CALIBRATION` per block. Uses single-case
+    full-α testing when 1 case is active, and split-α equal-weighted aggregate + per-case
+    Holm–Bonferroni when `m ≥ 2` cases are active. -/
 private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (gitMeta? : Option (GitRefPair × Option String)) (batchK : PosNat := PosNat.one)
     (runtime? : Option String := none) (isJit : Bool := false)
-    (extraEnv : Array (String × String) := #[]) (filter? : Option String := none) :
+    (extraEnv : Array (String × String) := #[]) (filter? : Option String := none)
+    (timeoutMs : Nat := 300000) :
     IO (Except String CompareOutcome) := do
-  let (uMax, minWin) := effectiveBlockParams uMax0 minWin0 isJit
+  let useWaveWorkers := argvUsesSuite argvB && argvUsesSuite argvC
+  let (uMax, minWin) :=
+    if useWaveWorkers then (uMax0, minWin0)
+    else effectiveBlockParams uMax0 minWin0 isJit
   let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
   let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.layoutFloorBps
   let gitJsonFields := makeGitJsonFields gitMeta? runtime?
@@ -805,29 +925,58 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       basePeakMemBytes := 0, candPeakMemBytes := 0, memDeltaBps := 0,
       reason? := some reason, headerPrefix, jsonFields := fields }
 
+  let progress ← ProgressReporter.create (isJsonMode p) headerPrefix
+  try
   let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta? extraEnv
   withPySuiteArgvPair argvB argvC fun runArgvB runArgvC => IO.FS.withTempDir fun tmpDir => do
     let calPath := (tmpDir / "cal.json").toString
-    let warmOutB := (tmpDir / "warm_b.json").toString
-    let warmOutC := (tmpDir / "warm_c.json").toString
-    -- Block 0 warmup: calibrate iterations on baseline first, lock via `MEL_SUITE_CALIBRATION`,
-    -- then run candidate warmup with identical iteration counts and verify full suite parity.
-    let (warmExecB, warmSuiteB) ← match ← runSuiteOnce runArgvB cwdB warmOutB none filter? envB baseTag " during warmup" with
-      | .ok x    => pure x
-      | .error e => return .error e
-    let warmBaseAct := warmSuiteB.cases.filter (·.isActive)
-    writeCalibrationFile calPath warmBaseAct
-    let (warmExecC, warmSuiteC) ← match ← runSuiteOnce runArgvC cwdC warmOutC (some calPath) filter? envC candTag " during warmup" with
-      | .ok x    => pure x
-      | .error e => return .error e
-    if let .error reason := checkStdoutParity warmExecB warmExecC then
-      return .ok (mkParityOutcome reason 0)
-    let (baseAct0, _, skipped0) ← match checkSuitePairParity warmSuiteB warmSuiteC none with
-      | .ok aligned => pure aligned
-      | .error reason => return .ok (mkParityOutcome reason 0)
+    -- Initialize calibration, template, independent aggregate weights, and (for wave mode) Block 1.
+    let mut waveCal? : Option SuiteWaveCal := none
+    let mut warmSuiteB : SuiteRunResult := { cases := #[] }
+    let mut baseAct0 : Array SuiteCaseSample := #[]
+    let mut skipped0 : Array SuiteCaseSample := #[]
+    let mut weightBaseNs : Array Nat := #[]
+    let mut firstBlock? : Option (SuiteRunResult × SuiteRunResult × Nat × Nat × Option Nat × Option Nat) := none
+    if useWaveWorkers then
+      progress.note s!"block 1/{uMax} (calibrating)..."
+      let subProg (done tot : Nat) : IO Unit :=
+        if tot >= 10 then progress.note s!"block 1/{uMax} (case {done}/{tot})" else pure ()
+      match ← runPairedSuiteWave runArgvB cwdB envB baseTag runArgvC cwdC envC candTag
+          filter? timeoutMs isJit none none subProg with
+      | .error e          => return .error e
+      | .ok (.error rsn)  => return .ok (mkParityOutcome rsn 1)
+      | .ok (.ok w0) =>
+        waveCal? := some w0.cal
+        warmSuiteB := w0.cal.template
+        baseAct0 := w0.baseSuite.cases.filter (·.isActive)
+        skipped0 := w0.baseSuite.cases.filter (!·.isActive)
+        weightBaseNs := w0.cal.weightBaseNs
+        firstBlock? := some (w0.baseSuite, w0.candSuite, w0.baseMem, w0.candMem, w0.basePCore, w0.candPCore)
+    else
+      let warmOutB := (tmpDir / "warm_b.json").toString
+      let warmOutC := (tmpDir / "warm_c.json").toString
+      progress.note "warming up baseline..."
+      let (warmExecB, wSB) ← match ← runSuiteOnce runArgvB cwdB warmOutB none filter? envB baseTag " during warmup" timeoutMs with
+        | .ok x    => pure x
+        | .error e => return .error e
+      let warmBaseAct := wSB.cases.filter (·.isActive)
+      writeCalibrationFile calPath warmBaseAct
+      progress.note "warming up candidate..."
+      let (warmExecC, wSC) ← match ← runSuiteOnce runArgvC cwdC warmOutC (some calPath) filter? envC candTag " during warmup" timeoutMs with
+        | .ok x    => pure x
+        | .error e => return .error e
+      if let .error reason := checkStdoutParity warmExecB warmExecC then
+        return .ok (mkParityOutcome reason 0)
+      let (bAct, _, sk) ← match checkSuitePairParity wSB wSC none with
+        | .ok aligned   => pure aligned
+        | .error reason => return .ok (mkParityOutcome reason 0)
+      warmSuiteB := wSB
+      baseAct0 := bAct
+      skipped0 := sk
+      weightBaseNs := bAct.map (·.totalNs)
 
     let m := baseAct0.size
-    let weights := suiteCaseWeights (baseAct0.map (·.totalNs))
+    let weights := suiteCaseWeights weightBaseNs
     let (aggPlans, casePlans) : Array LookPlan × Array LookPlan :=
       if m <= 1 then
         let ps := (buildLookPlan uMax minWin (batchK := batchK)).toArray
@@ -850,14 +999,28 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
     let mut lastCaseEvals : Array SuiteCaseEval := #[]
 
     for blk in [0:uMax] do
-      let outB := (tmpDir / s!"blk_{blk}_b.json").toString
-      let outC := (tmpDir / s!"blk_{blk}_c.json").toString
-      let (resB, sB, resC, sC) ← match ← runSuiteRandomizedPair runArgvB cwdB runArgvC cwdC outB outC
-          (some calPath) filter? baseTag candTag "" envB envC with
-        | .ok quad => pure quad
-        | .error e => return .error e
-      if let .error reason := checkStdoutParity resB resC then
-        return .ok (mkParityOutcome reason (blk + 1))
+      let (sB, sC, bMem, cMem, bPCore, cPCore) ←
+        match blk, firstBlock? with
+        | 0, some fb => pure fb
+        | _, _ =>
+          if useWaveWorkers then
+            let subProg (done tot : Nat) : IO Unit :=
+              if tot >= 10 then progress.note s!"block {blk + 1}/{uMax} (case {done}/{tot})" else pure ()
+            match ← runPairedSuiteWave runArgvB cwdB envB baseTag runArgvC cwdC envC candTag
+                filter? timeoutMs isJit waveCal? none subProg with
+            | .error e         => return .error e
+            | .ok (.error rsn) => return .ok (mkParityOutcome rsn (blk + 1))
+            | .ok (.ok w)      => pure (w.baseSuite, w.candSuite, w.baseMem, w.candMem, w.basePCore, w.candPCore)
+          else
+            let outB := (tmpDir / s!"blk_{blk}_b.json").toString
+            let outC := (tmpDir / s!"blk_{blk}_c.json").toString
+            match ← runSuiteRandomizedPair runArgvB cwdB runArgvC cwdC outB outC (some calPath) filter? baseTag candTag "" envB envC timeoutMs with
+            | .error e => return .error e
+            | .ok (resB, sb, resC, sc) =>
+              if let .error reason := checkStdoutParity resB resC then
+                return .ok (mkParityOutcome reason (blk + 1))
+              pure (sb, sc, resB.peakMemBytes, resC.peakMemBytes, resB.pCoreShareBps, resC.pCoreShareBps)
+
       let (bAct, cAct, _) ← match checkSuitePairParity sB sC (some warmSuiteB) with
         | .ok aligned   => pure aligned
         | .error reason => return .ok (mkParityOutcome reason (blk + 1))
@@ -869,10 +1032,11 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       let (bAgg, cAgg) := if m == 1 then (bRow[0]!, cRow[0]!) else normalizeSuiteBlock bRow cRow weights
       aggBaseNs := aggBaseNs.push bAgg
       aggCandNs := aggCandNs.push cAgg
-      baseMems := baseMems.push resB.peakMemBytes
-      candMems := candMems.push resC.peakMemBytes
-      if let some bp := resB.pCoreShareBps then basePCores := basePCores.push bp
-      if let some cp := resC.pCoreShareBps then candPCores := candPCores.push cp
+      baseMems := baseMems.push bMem
+      candMems := candMems.push cMem
+      if let some bp := bPCore then basePCores := basePCores.push bp
+      if let some cp := cPCore then candPCores := candPCores.push cp
+      progress.block (blk + 1) uMax
 
       if lookIdx < aggPlans.size then
         let aPlan := aggPlans[lookIdx]!
@@ -1014,6 +1178,8 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       memDeltaBps, pCoreWarning? := pCoreWarn?, suiteSummary? := some suiteSummary,
       reason? := reasonOpt, headerPrefix, jsonFields := fields
     }
+  finally
+    progress.finish
 
 private def runCompare (p : Parsed) : IO UInt32 := do
   let jsonMode := isJsonMode p
@@ -1038,7 +1204,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       return 1
     let isJitB ← detectRuntimeIsJit none none argvB[0]? "."
     let isJitC ← detectRuntimeIsJit none none argvC[0]? "."
-    let res ←
+    let res ← withCaffeinate do
       if isSuiteCmd then
         runPairedSuiteCompare cfg p uMax minWin argvB "" argvC "" none PosNat.one none (isJitB || isJitC) #[] filter?
       else
@@ -1139,18 +1305,20 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       | .error e => IO.eprintln s!"error: {e}"; return 1
     else pure #[]
 
-  match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
+  match ← withCaffeinate <| withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) fun pair => do
     if let .error e := ← buildGitPair buildArgv? pair buildAtRoot cfg.env.toArray then
       return .error e
     let runCell (cell : CompareCell) (batchK : PosNat) : IO (Except String CompareOutcome) := do
       let argvB ← resolveWorktreeVenvArgv cell.argv pair.baseCwd anchorDir shareCaches
       let argvC ← resolveWorktreeVenvArgv cell.argv pair.candCwd anchorDir shareCaches
       if cell.isSuite then
+        let tMs := (cell.timeoutSeconds.getD 300) * 1000
         runPairedSuiteCompare cfg p uMax minWin argvB pair.baseCwd argvC pair.candCwd
-          (some (pair, cell.benchId?)) batchK cell.runtime? cell.isJit cell.env suiteFilter?
+          (some (pair, cell.benchId?)) batchK cell.runtime? cell.isJit cell.env suiteFilter? tMs
       else
+        let tMs := (cell.timeoutSeconds.getD 120) * 1000
         runPairedCompare cfg p uMax minWin argvB pair.baseCwd argvC pair.candCwd
-          (some (pair, cell.benchId?)) batchK cell.runtime? cell.isJit cell.env
+          (some (pair, cell.benchId?)) batchK cell.runtime? cell.isJit cell.env tMs
     if isMultiCell then
       let batchK : PosNat := ⟨max 1 cells.size, by omega⟩
       let mut outcomes : Array CompareOutcome := Array.mkEmpty cells.size
@@ -1226,7 +1394,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
 private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt : ProfilerOpt)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (gitMeta? : Option (GitRefPair × Option String)) (runtime? : Option String := none)
-    (extraEnv : Array (String × String) := #[]) :
+    (extraEnv : Array (String × String) := #[]) (timeoutMs : Nat := 120000) :
     IO (Except String UInt32) := do
   let jsonMode := isJsonMode p
   let gitJsonFields := makeGitJsonFields gitMeta? runtime?
@@ -1252,7 +1420,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
       IO.println s!"{headerPrefix} — Verdict: PARITY_MISMATCH ({reason})"
     return Verdict.parityMismatch.exitCode
 
-  let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC with
+  let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC timeoutMs with
     | .ok pair => pure pair
     | .error e => return .error e
   if let .error reason := checkStdoutParity warmB warmC then
@@ -1272,7 +1440,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   let mut baseMems : Array Nat := Array.mkEmpty reps
   let mut candMems : Array Nat := Array.mkEmpty reps
   for _ in [0:reps] do
-    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag "" envB envC with
+    let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag "" envB envC timeoutMs with
       | .ok pair => pure pair
       | .error e => return .error e
     if let .error reason := checkStdoutParity resB resC then
@@ -1313,13 +1481,13 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   if profilerOpt != .none then
     let profReps := chooseProfileReps (max medBFull medCFull) (reps == 1) profilerOpt
       (isPythonCommand argvB || isPythonCommand argvC)
-    match ← captureLiveProfileMulti argvB isOwnedB profilerOpt profReps 120000 cwdB envB none useSteady with
+    match ← captureLiveProfileMulti argvB isOwnedB profilerOpt profReps timeoutMs cwdB envB none useSteady with
     | .unavailable reason => profileNote? := some reason
     | .failed err         => return .error s!"{baseTag} profile capture failed: {err}"
     | .captured pB irB nB pyLock? scopedB =>
       -- Lock candidate capture to the same backend `pB`, Python sub-backend `pyLock?`, and `profReps`.
       -- In `auto` mode, degrade candidate capture failures to a note rather than discarding timings.
-      match ← captureLiveProfileMulti argvC isOwnedC pB profReps 120000 cwdC envC pyLock? useSteady with
+      match ← captureLiveProfileMulti argvC isOwnedC pB profReps timeoutMs cwdC envC pyLock? useSteady with
       | .unavailable reason => profileNote? := some s!"{candTag} profile unavailable: {reason}"
       | .failed err =>
         if profilerOpt == .auto then
@@ -1380,9 +1548,11 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
 private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt : ProfilerOpt)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (gitMeta? : Option (GitRefPair × Option String)) (runtime? : Option String := none)
-    (extraEnv : Array (String × String) := #[]) (filter? : Option String := none) :
+    (extraEnv : Array (String × String) := #[]) (filter? : Option String := none)
+    (timeoutMs : Nat := 300000) (isJit : Bool := false) :
     IO (Except String UInt32) := do
   let jsonMode := isJsonMode p
+  let useWaveWorkers := argvUsesSuite argvB && argvUsesSuite argvC
   let gitJsonFields := makeGitJsonFields gitMeta? runtime?
   let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta? runtime?
   let ownedPrefixes := parseOwnedPrefixes p cfg
@@ -1409,53 +1579,89 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
 
   withPySuiteArgvPair argvB argvC fun runArgvB runArgvC => IO.FS.withTempDir fun tmpDir => do
     let calPath := (tmpDir / "cal.json").toString
-    let warmOutB := (tmpDir / "warm_b.json").toString
-    let warmOutC := (tmpDir / "warm_c.json").toString
-    let (warmExecB, warmSuiteB) ← match ← runSuiteOnce runArgvB cwdB warmOutB none filter? envB baseTag " during warmup" with
-      | .ok x    => pure x
-      | .error e => return .error e
-    writeCalibrationFile calPath (warmSuiteB.cases.filter (·.isActive))
-    let (warmExecC, warmSuiteC) ← match ← runSuiteOnce runArgvC cwdC warmOutC (some calPath) filter? envC candTag " during warmup" with
-      | .ok x    => pure x
-      | .error e => return .error e
-    if let .error reason := checkStdoutParity warmExecB warmExecC then
-      return .ok (← emitParityMismatch reason)
-    let (baseAct0, _, skipped0) ← match checkSuitePairParity warmSuiteB warmSuiteC none with
-      | .ok aligned   => pure aligned
-      | .error reason => return .ok (← emitParityMismatch reason)
+    let mut baseAct0 : Array SuiteCaseSample := #[]
+    let mut skipped0 : Array SuiteCaseSample := #[]
+    let mut baseCaseNs : Array (Array Nat) := #[]
+    let mut candCaseNs : Array (Array Nat) := #[]
+    let mut medBWall : Nat := 0
+    let mut medCWall : Nat := 0
+    let mut medBMem : Nat := 0
+    let mut medCMem : Nat := 0
+    let mut basePCore? : Option Nat := none
+    let mut candPCore? : Option Nat := none
 
-    let m := baseAct0.size
-    let mut baseCaseNs : Array (Array Nat) := Array.replicate m (Array.mkEmpty reps)
-    let mut candCaseNs : Array (Array Nat) := Array.replicate m (Array.mkEmpty reps)
-    let mut baseWalls : Array Nat := Array.mkEmpty reps
-    let mut candWalls : Array Nat := Array.mkEmpty reps
-    let mut baseMems : Array Nat := Array.mkEmpty reps
-    let mut candMems : Array Nat := Array.mkEmpty reps
-    let mut basePCores : Array Nat := Array.mkEmpty reps
-    let mut candPCores : Array Nat := Array.mkEmpty reps
-
-    for rep in [0:reps] do
-      let outB := (tmpDir / s!"rep_{rep}_b.json").toString
-      let outC := (tmpDir / s!"rep_{rep}_c.json").toString
-      let (resB, sB, resC, sC) ← match ← runSuiteRandomizedPair runArgvB cwdB runArgvC cwdC outB outC
-          (some calPath) filter? baseTag candTag "" envB envC with
-        | .ok quad => pure quad
+    if useWaveWorkers then
+      match ← runPairedSuiteWave runArgvB cwdB envB baseTag runArgvC cwdC envC candTag
+          filter? timeoutMs isJit none (some reps) with
+      | .error e         => return .error e
+      | .ok (.error rsn) => return .ok (← emitParityMismatch rsn)
+      | .ok (.ok w) =>
+        baseAct0 := w.cal.singleRoundActive
+        skipped0 := w.baseSuite.cases.filter (!·.isActive)
+        writeCalibrationFile calPath baseAct0
+        baseCaseNs := w.baseRoundNs
+        candCaseNs := w.candRoundNs
+        medBWall := w.baseWall / max 1 reps
+        medCWall := w.candWall / max 1 reps
+        medBMem := w.baseMem
+        medCMem := w.candMem
+        basePCore? := w.basePCore
+        candPCore? := w.candPCore
+    else
+      let warmOutB := (tmpDir / "warm_b.json").toString
+      let warmOutC := (tmpDir / "warm_c.json").toString
+      let (warmExecB, warmSuiteB) ← match ← runSuiteOnce runArgvB cwdB warmOutB none filter? envB baseTag " during warmup" timeoutMs with
+        | .ok x    => pure x
         | .error e => return .error e
-      if let .error reason := checkStdoutParity resB resC then
+      let warmBaseAct := warmSuiteB.cases.filter (·.isActive)
+      writeCalibrationFile calPath warmBaseAct
+      let (warmExecC, warmSuiteC) ← match ← runSuiteOnce runArgvC cwdC warmOutC (some calPath) filter? envC candTag " during warmup" timeoutMs with
+        | .ok x    => pure x
+        | .error e => return .error e
+      if let .error reason := checkStdoutParity warmExecB warmExecC then
         return .ok (← emitParityMismatch reason)
-      let (bAct, cAct, _) ← match checkSuitePairParity sB sC (some warmSuiteB) with
+      let (bAct0, _, sk0) ← match checkSuitePairParity warmSuiteB warmSuiteC none with
         | .ok aligned   => pure aligned
         | .error reason => return .ok (← emitParityMismatch reason)
-      for i in [0:m] do
-        baseCaseNs := baseCaseNs.modify i (·.push bAct[i]!.totalNs)
-        candCaseNs := candCaseNs.modify i (·.push cAct[i]!.totalNs)
-      baseWalls := baseWalls.push resB.wallNs
-      candWalls := candWalls.push resC.wallNs
-      baseMems := baseMems.push resB.peakMemBytes
-      candMems := candMems.push resC.peakMemBytes
-      if let some bp := resB.pCoreShareBps then basePCores := basePCores.push bp
-      if let some cp := resC.pCoreShareBps then candPCores := candPCores.push cp
+      baseAct0 := bAct0
+      skipped0 := sk0
+      let m0 := bAct0.size
+      baseCaseNs := Array.replicate m0 (Array.mkEmpty reps)
+      candCaseNs := Array.replicate m0 (Array.mkEmpty reps)
+      let mut baseWalls : Array Nat := Array.mkEmpty reps
+      let mut candWalls : Array Nat := Array.mkEmpty reps
+      let mut baseMems : Array Nat := Array.mkEmpty reps
+      let mut candMems : Array Nat := Array.mkEmpty reps
+      let mut basePCores : Array Nat := Array.mkEmpty reps
+      let mut candPCores : Array Nat := Array.mkEmpty reps
+      for rep in [0:reps] do
+        let outB := (tmpDir / s!"rep_{rep}_b.json").toString
+        let outC := (tmpDir / s!"rep_{rep}_c.json").toString
+        let (resB, sB, resC, sC) ← match ← runSuiteRandomizedPair runArgvB cwdB runArgvC cwdC outB outC (some calPath) filter? baseTag candTag "" envB envC timeoutMs with
+          | .ok quad => pure quad
+          | .error e => return .error e
+        if let .error reason := checkStdoutParity resB resC then
+          return .ok (← emitParityMismatch reason)
+        let (bAct, cAct, _) ← match checkSuitePairParity sB sC (some warmSuiteB) with
+          | .ok aligned   => pure aligned
+          | .error reason => return .ok (← emitParityMismatch reason)
+        for i in [0:m0] do
+          baseCaseNs := baseCaseNs.modify i (·.push bAct[i]!.totalNs)
+          candCaseNs := candCaseNs.modify i (·.push cAct[i]!.totalNs)
+        baseWalls := baseWalls.push resB.wallNs
+        candWalls := candWalls.push resC.wallNs
+        baseMems := baseMems.push resB.peakMemBytes
+        candMems := candMems.push resC.peakMemBytes
+        if let some bp := resB.pCoreShareBps then basePCores := basePCores.push bp
+        if let some cp := resC.pCoreShareBps then candPCores := candPCores.push cp
+      medBWall := medianNat baseWalls
+      medCWall := medianNat candWalls
+      medBMem := medianNat baseMems
+      medCMem := medianNat candMems
+      basePCore? := if basePCores.isEmpty then none else some (meanNat basePCores)
+      candPCore? := if candPCores.isEmpty then none else some (meanNat candPCores)
 
+    let m := baseAct0.size
     let mut caseReports : Array SuiteCaseReport := Array.mkEmpty m
     let mut gmPairs : Array (Nat × Nat) := Array.mkEmpty m
     let mut grpItems : Array (String × Nat × Nat) := Array.mkEmpty m
@@ -1491,14 +1697,8 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       overallGeoFactor := overallGeo?, minFactor := minFac?, maxFactor := maxFac?,
       groups, cases := caseReports
     }
-    let medBWall := medianNat baseWalls
-    let medCWall := medianNat candWalls
-    let medBMem := medianNat baseMems
-    let medCMem := medianNat candMems
     let memDeltaBps : Int :=
       if medBMem == 0 then 0 else (((mkRat medCMem medBMem) - 1) * 10000).floor
-    let basePCore? : Option Nat := if basePCores.isEmpty then none else some (meanNat basePCores)
-    let candPCore? : Option Nat := if candPCores.isEmpty then none else some (meanNat candPCores)
     let pCoreWarn? := pCoreSkewWarning? basePCore? candPCore?
 
     let mut profilerUsed : String := "none"
@@ -1511,11 +1711,11 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       let (pEnvC, pUnsetC) := buildSuiteRunEnv envC profOutC (some calPath) filter?
       let profReps := chooseProfileReps (max medBWall medCWall) (reps == 1) profilerOpt
         (isPythonCommand runArgvB || isPythonCommand runArgvC)
-      match ← captureLiveProfileMulti runArgvB isOwnedB profilerOpt profReps 300000 cwdB pEnvB none true pUnsetB with
+      match ← captureLiveProfileMulti runArgvB isOwnedB profilerOpt profReps timeoutMs cwdB pEnvB none true pUnsetB with
       | .unavailable reason => profileNote? := some reason
       | .failed err         => return .error s!"{baseTag} profile capture failed: {err}"
       | .captured pB irB nB pyLock? scopedB =>
-        match ← captureLiveProfileMulti runArgvC isOwnedC pB profReps 300000 cwdC pEnvC pyLock? true pUnsetC with
+        match ← captureLiveProfileMulti runArgvC isOwnedC pB profReps timeoutMs cwdC pEnvC pyLock? true pUnsetC with
         | .unavailable reason => profileNote? := some s!"{candTag} profile unavailable: {reason}"
         | .failed err =>
           if profilerOpt == .auto then
@@ -1589,9 +1789,11 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     if filter?.isSome && !isSuiteCmd then
       IO.eprintln "error: --filter requires --suite with --cmd-base/--cmd-cand"
       return 1
+    let isJitB ← detectRuntimeIsJit none none argvB[0]? "."
+    let isJitC ← detectRuntimeIsJit none none argvC[0]? "."
     let res ←
       if isSuiteCmd then
-        runPairedSuiteProbe cfg p reps profilerOpt argvB "" argvC "" none none #[] filter?
+        runPairedSuiteProbe cfg p reps profilerOpt argvB "" argvC "" none none #[] filter? 300000 (isJitB || isJitC)
       else
         runPairedProbe cfg p reps profilerOpt argvB "" argvC "" none
     match res with
@@ -1623,11 +1825,13 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     let argvB ← resolveWorktreeVenvArgv cell.argv pair.baseCwd anchorDir shareCaches
     let argvC ← resolveWorktreeVenvArgv cell.argv pair.candCwd anchorDir shareCaches
     if cell.isSuite then
+      let tMs := (cell.timeoutSeconds.getD 300) * 1000
       runPairedSuiteProbe cfg p reps profilerOpt argvB pair.baseCwd argvC pair.candCwd
-        (some (pair, cell.benchId?)) cell.runtime? cell.env filter?
+        (some (pair, cell.benchId?)) cell.runtime? cell.env filter? tMs cell.isJit
     else
+      let tMs := (cell.timeoutSeconds.getD 120) * 1000
       runPairedProbe cfg p reps profilerOpt argvB pair.baseCwd argvC pair.candCwd
-        (some (pair, cell.benchId?)) cell.runtime? cell.env
+        (some (pair, cell.benchId?)) cell.runtime? cell.env tMs
   with
   | .ok rc   => return rc
   | .error e => IO.eprintln s!"error: {e}"; return 1
@@ -1664,18 +1868,18 @@ private def runScale (p : Parsed) : IO UInt32 := do
     IO.eprintln "error: --cmd and --bench cannot be combined"
     return 1
   let scaleAnchor := cfgAnchorFor p
-  let (benchId?, cmd, defaultScales, defaultRts, scaleEnv) ← match cmdFlag? with
-    | some c => pure (none, c, ([] : List String), ([] : List String), cfg.env.toArray)
+  let (benchId?, cmd, defaultScales, defaultRts, scaleEnv, scaleTimeoutMs) ← match cmdFlag? with
+    | some c => pure (none, c, ([] : List String), ([] : List String), cfg.env.toArray, 120000)
     | none =>
       match benchFlag? with
       | some bid =>
         match findBenchmark cfg (cfgLabelFor p) bid with
-        | .ok b    => pure (some b.id, b.command, b.scales, b.runtimes, (cfg.env ++ b.env).toArray)
+        | .ok b    => pure (some b.id, b.command, b.scales, b.runtimes, (cfg.env ++ b.env).toArray, (b.timeoutSeconds.getD 120) * 1000)
         | .error e => IO.eprintln s!"error: {e}"; return 1
       | none =>
         match cfg.benchmarks.head? with
-        | some b => pure (some b.id, b.command, b.scales, b.runtimes, (cfg.env ++ b.env).toArray)
-        | none   => pure (none, "", ([] : List String), ([] : List String), cfg.env.toArray)
+        | some b => pure (some b.id, b.command, b.scales, b.runtimes, (cfg.env ++ b.env).toArray, (b.timeoutSeconds.getD 120) * 1000)
+        | none   => pure (none, "", ([] : List String), ([] : List String), cfg.env.toArray, 120000)
   let scales : List String := match p.flag? "scales" |>.map (·.as! String) with
     | some (s : String) => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | none              => defaultScales
@@ -1705,7 +1909,7 @@ private def runScale (p : Parsed) : IO UInt32 := do
   -- Discard one warmup run at the first scale so freshly built binaries start warm.
   let mut expectedSteady? : Option Bool := none
   if let some (n0, s0) := parsedScales[0]? then
-    let warmRes ← execTimed (rawToks.map (·.replace "{input}" s0)) "" 120000 scaleEnv #[] (timingPipe := true)
+    let warmRes ← execTimed (rawToks.map (·.replace "{input}" s0)) "" scaleTimeoutMs scaleEnv #[] (timingPipe := true)
     if !warmRes.succeeded then
       IO.eprintln s!"error: scale command failed during warmup at N={n0} {warmRes.errSummary}"
       return 1
@@ -1716,7 +1920,7 @@ private def runScale (p : Parsed) : IO UInt32 := do
     let argv := rawToks.map (·.replace "{input}" s)
     let mut reps : Array Nat := Array.mkEmpty 3
     for _ in [0:3] do
-      let res ← execTimed argv "" 120000 scaleEnv #[] (timingPipe := true)
+      let res ← execTimed argv "" scaleTimeoutMs scaleEnv #[] (timingPipe := true)
       if !res.succeeded then
         IO.eprintln s!"error: scale command failed at N={n} {res.errSummary}"
         return 1

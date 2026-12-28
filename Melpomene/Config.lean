@@ -5,13 +5,14 @@ namespace Melpomene.Config
 open Lean Lake.Toml
 
 structure BenchmarkSpec where
-  id       : String
-  command  : String
-  scales   : List String := []
-  runtimes : List String := []
-  jit      : Option Bool := none
-  suite    : Bool := false
-  env      : List (String × String) := []
+  id             : String
+  command        : String
+  scales         : List String := []
+  runtimes       : List String := []
+  jit            : Option Bool := none
+  suite          : Bool := false
+  timeoutSeconds : Option Nat := none
+  env            : List (String × String) := []
   deriving Repr, BEq
 
 structure VerifySpec where
@@ -250,7 +251,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
-            ["id", "command", "scales", "runtimes", "jit", "suite", "env"] then
+            ["id", "command", "scales", "runtimes", "jit", "suite", "timeout_seconds", "env"] then
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
@@ -295,13 +296,21 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           | none                => pure false
           | some (.boolean _ b) => pure b
           | some _              => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'suite' must be a boolean"
+        let timeoutSeconds ← match tblGet bt "timeout_seconds" with
+          | none => pure none
+          | some tv =>
+            match asNat? tv with
+            | some n =>
+              if n > 0 then pure (some n)
+              else return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'timeout_seconds' must be a positive integer"
+            | none => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'timeout_seconds' must be a positive integer"
         let bEnv ← match tblGet bt "env" with
           | none => pure ([] : List (String × String))
           | some ev =>
             match parseStringTable fileName s!"benchmarks.{id}.env" ev (allowEmptyVal := true) (isEnv := true) with
             | .ok xs   => pure xs
             | .error e => return .error e
-        benches := benches.push { id, command := cmd, scales, runtimes, jit, suite, env := bEnv }
+        benches := benches.push { id, command := cmd, scales, runtimes, jit, suite, timeoutSeconds, env := bEnv }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     let mut verifies : Array VerifySpec := #[]
     match tblGet t "verify" with

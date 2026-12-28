@@ -230,19 +230,20 @@ def checkTimingModeParity (expected? : Option Bool) (resB resC : ExecResult) :
 /-- Run baseline and candidate in randomized order, short-circuiting on failure. -/
 def runRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (baseTag candTag : String) (phase : String := "")
-    (envB : Array (String × String) := #[]) (envC : Array (String × String) := #[]) :
+    (envB : Array (String × String) := #[]) (envC : Array (String × String) := #[])
+    (timeoutMs : Nat := 120000) :
     IO (Except String (ExecResult × ExecResult)) := do
   let flip := (← IO.rand 0 1) == 1
   if flip then
-    let c ← execTimed argvC cwdC 120000 envC #[] (timingPipe := true)
+    let c ← execTimed argvC cwdC timeoutMs envC #[] (timingPipe := true)
     if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
-    let b ← execTimed argvB cwdB 120000 envB #[] (timingPipe := true)
+    let b ← execTimed argvB cwdB timeoutMs envB #[] (timingPipe := true)
     if !b.succeeded then return .error s!"{baseTag} command failed{phase} {b.errSummary}"
     return .ok (b, c)
   else
-    let b ← execTimed argvB cwdB 120000 envB #[] (timingPipe := true)
+    let b ← execTimed argvB cwdB timeoutMs envB #[] (timingPipe := true)
     if !b.succeeded then return .error s!"{baseTag} command failed{phase} {b.errSummary}"
-    let c ← execTimed argvC cwdC 120000 envC #[] (timingPipe := true)
+    let c ← execTimed argvC cwdC timeoutMs envC #[] (timingPipe := true)
     if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
     return .ok (b, c)
 
@@ -353,13 +354,14 @@ def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Ar
     return some bArgv
 
 structure CompareCell where
-  benchId?    : Option String
-  runtime?    : Option String
-  runtimeExe? : Option String
-  argv        : Array String
-  isJit       : Bool
-  isSuite     : Bool := false
-  env         : Array (String × String) := #[]
+  benchId?       : Option String
+  runtime?       : Option String
+  runtimeExe?    : Option String
+  argv           : Array String
+  isJit          : Bool
+  isSuite        : Bool := false
+  timeoutSeconds : Option Nat := none
+  env            : Array (String × String) := #[]
 
 structure ResolvedVerifyGate where
   name      : String
@@ -477,7 +479,8 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
       let isJit ← detectRuntimeIsJit b.jit resolvedRt? (resolvedExe?.orElse fun _ => argv[0]?) anchorDir
       cells := cells.push {
         benchId? := some b.id, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
-        argv, isJit, isSuite := b.suite, env := b.env.toArray
+        argv, isJit, isSuite := b.suite, timeoutSeconds := b.timeoutSeconds,
+        env := b.env.toArray
       }
     | .error e =>
       let label := match rt? with | some rt => s!"{b.id}@{rt}" | none => b.id

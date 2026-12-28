@@ -1010,3 +1010,50 @@ close_pipes:
     if (ctl_p[1] >= 0) close(ctl_p[1]);
     return mk_wire(ints, nats, &ob, &eb);
 }
+
+LEAN_EXPORT lean_obj_res lean_mel_getpid(void) {
+    return lean_io_result_mk_ok(lean_box_uint32((uint32_t)getpid()));
+}
+
+LEAN_EXPORT lean_obj_res lean_mel_stderr_isatty(void) {
+    return lean_io_result_mk_ok(lean_box(isatty(STDERR_FILENO) ? 1 : 0));
+}
+
+/* Query live child rusage telemetry `[peakMemBytes, cycles, pCoreCycles, hasPCore]` on macOS
+   for persistent worker processes (returns zeros on non-Apple or inaccessible PIDs). */
+LEAN_EXPORT lean_obj_res lean_mel_pid_rusage(uint32_t pid) {
+    uint64_t out[4] = {0, 0, 0, 0};
+#if defined(__APPLE__)
+    if (pid > 0 && pid <= (uint32_t)INT32_MAX) {
+        int got_v6 = 0;
+#ifdef RUSAGE_INFO_V6
+        struct rusage_info_v6 ri6;
+        memset(&ri6, 0, sizeof(ri6));
+        if (proc_pid_rusage((int)pid, RUSAGE_INFO_V6, (rusage_info_t *)&ri6) == 0) {
+            out[0] = ri6.ri_lifetime_max_phys_footprint;
+            out[1] = ri6.ri_cycles;
+            if (is_hetero_cores()) {
+                out[2] = ri6.ri_pcycles;
+                out[3] = 1;
+            }
+            got_v6 = 1;
+        }
+#endif
+        if (!got_v6) {
+            struct rusage_info_v4 ri4;
+            memset(&ri4, 0, sizeof(ri4));
+            if (proc_pid_rusage((int)pid, RUSAGE_INFO_V4, (rusage_info_t *)&ri4) == 0) {
+                out[0] = ri4.ri_lifetime_max_phys_footprint;
+                out[1] = ri4.ri_cycles;
+            }
+        }
+    }
+#else
+    (void)pid;
+#endif
+    lean_object *arr = lean_alloc_array(4, 4);
+    for (int i = 0; i < 4; i++) {
+        lean_array_set_core(arr, (size_t)i, lean_uint64_to_nat(out[i]));
+    }
+    return lean_io_result_mk_ok(arr);
+}

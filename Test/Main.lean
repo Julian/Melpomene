@@ -18,6 +18,15 @@ private def testExec : IO Unit := do
   let r ← execTimed #["/bin/echo", "hello"]
   check "exec basic echo" (r.exitCode == 0 && !r.timedOut && r.wallNs > 0 && r.stdout.trimAscii.toString == "hello")
 
+  -- Process telemetry helpers: getPid, stderrIsTty, pidRusage (live self + pid=0 safe zero)
+  let myPid ← getPid
+  let ruSelf ← pidRusage myPid
+  let ruZero ← pidRusage 0
+  let _ ← stderrIsTty
+  check "getPid and pidRusage return valid telemetry for self and safe zeros for pid=0"
+    (myPid > 0 && (!System.Platform.isOSX || ruSelf.peakMemBytes > 0) &&
+     ruZero.peakMemBytes == 0 && ruZero.cycles == 0 && !ruZero.hasPCore)
+
   -- Token-safe splitArgv & {input} expansion
   let rawToks := splitArgv "./bin --lit '{input}' --ok"
   check "splitArgv preserves literal {input} without stripping" (rawToks == #["./bin", "--lit", "{input}", "--ok"])
@@ -1965,9 +1974,9 @@ private def testSuite : IO Unit := do
     !hasEffectiveFilterTerms "!" && !hasEffectiveFilterTerms " , ! , " &&
     !defaultSymbolIsOwned "case" (some "/tmp/xyz/mel_py_suite.py") &&
     defaultSymbolIsOwned "validate" (some "/tmp/xyz/validator.py") &&
-    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad")] "/tmp/o.json" none none
+    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1")] "/tmp/o.json" none none
      e == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json")] &&
-     u == #["MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER"]))
+     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER"]))
   check "Suite.deriveCaseGroup extracts bracket or :: prefix and falls back to full id" (
     deriveCaseGroup "bench_is_valid[fhir]" == "bench_is_valid" &&
     deriveCaseGroup "mod::fn" == "mod" &&
@@ -1981,12 +1990,16 @@ private def testSuite : IO Unit := do
     fmtFactor 1.5 == "1.50x faster" && fmtFactor 0.5 == "0.50x (2.00x slower)" &&
     fmtFactor 0.0 == "n/a")
 
-  -- Config suite boolean parsing & validation
-  let cfgSuiteOk ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\n"
+  -- Config suite & timeout_seconds parsing & validation
+  let cfgSuiteOk ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\ntimeout_seconds = 600\n"
   let cfgSuiteBad ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\nsuite = \"yes\"\n"
-  check "Config parses [[benchmarks]].suite boolean and rejects non-booleans" (
-    (match cfgSuiteOk with | .ok c => c.benchmarks.head?.map (·.suite) == some true | .error _ => false) &&
-    !cfgSuiteBad.isOk)
+  let cfgTimeoutZero ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\ntimeout_seconds = 0\n"
+  let cfgTimeoutStr ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\ntimeout_seconds = \"60\"\n"
+  check "Config parses [[benchmarks]].suite & timeout_seconds and rejects invalid types/zero" (
+    (match cfgSuiteOk with
+     | .ok c => c.benchmarks.head?.map (·.suite) == some true && c.benchmarks.head?.bind (·.timeoutSeconds) == some 600
+     | .error _ => false) &&
+    !cfgSuiteBad.isOk && !cfgTimeoutZero.isOk && !cfgTimeoutStr.isOk)
 
   -- parseSuiteJson valid + canonical JSON parity typing + fail-closed error paths
   let goodJson :=
@@ -2212,6 +2225,98 @@ private def testSuite : IO Unit := do
          rcEmptyFilt == 1 && rcDegenFilt == 1 && rcDiagProfSuite == 1 && rcDiagProfFilt == 1 &&
          rcZeroCases == 1 && rcAllSuite == 1 && rcNonSuiteFilt == 1 &&
          wtCount == 1)
+
+      -- 7. Independent-wave {py_suite} worker edge cases: late-binding lambda closure snapshot,
+      --    reordered cases aligned by id, fd-1 stdout parity (init + per-case), all-skipped failure,
+      --    and SIGALRM worker timeout enforcement.
+      IO.FS.withTempDir fun wDir => do
+        let bLambda := (wDir / "bench_lambda.py").toString
+        IO.FS.writeFile ⟨bLambda⟩ (
+          "def _kw_target(name='def'):\n" ++
+          "    return name\n" ++
+          "def bench_closures(b):\n" ++
+          "    for k in (1, 2, 3):\n" ++
+          "        b.case(f'k{k}', lambda: k * 10, expect=k * 10, iters=5, warmup=1)\n" ++
+          "    b.case('kw', _kw_target, name='ok_kw', expect='ok_kw', iters=5, warmup=1)\n")
+        let rcLambda ← Melpomene.Cli.runCli [
+          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 \{py_suite} {bLambda}",
+          "--cmd-cand", s!"python3 \{py_suite} {bLambda}"
+        ]
+        -- Identical stdout-printing case with auto-calibration (iters=None) must NOT false-parity-fail during warmup
+        let bStdSame := (wDir / "bench_std_same.py").toString
+        IO.FS.writeFile ⟨bStdSame⟩ (
+          "def bench_same_out(b):\n" ++
+          "    def f():\n        print('same_out')\n        return 42\n" ++
+          "    b.case('p', f, expect=42)\n")
+        let rcStdSame ← Melpomene.Cli.runCli [
+          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 \{py_suite} {bStdSame}",
+          "--cmd-cand", s!"python3 \{py_suite} {bStdSame}"
+        ]
+        -- Reordered cases between baseline and candidate align by id cleanly
+        let bOrdA := (wDir / "bench_ord_a.py").toString
+        let bOrdB := (wDir / "bench_ord_b.py").toString
+        IO.FS.writeFile ⟨bOrdA⟩ (
+          "def bench_g(b):\n" ++
+          "    b.case('first', lambda: 1, expect=1, iters=5, warmup=1)\n" ++
+          "    b.case('second', lambda: 2, expect=2, iters=5, warmup=1)\n")
+        IO.FS.writeFile ⟨bOrdB⟩ (
+          "def bench_g(b):\n" ++
+          "    b.case('second', lambda: 2, expect=2, iters=5, warmup=1)\n" ++
+          "    b.case('first', lambda: 1, expect=1, iters=5, warmup=1)\n")
+        let rcReorder ← Melpomene.Cli.runCli [
+          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 \{py_suite} {bOrdA}",
+          "--cmd-cand", s!"python3 \{py_suite} {bOrdB}"
+        ]
+        -- fd-1 stdout mismatch inside case and during module init both fail closed with exit 5
+        let bStdA := (wDir / "bench_std_a.py").toString
+        let bStdB := (wDir / "bench_std_b.py").toString
+        IO.FS.writeFile ⟨bStdA⟩ (
+          "def bench_s(b):\n" ++
+          "    def f():\n        print('out_a')\n        return 1\n" ++
+          "    b.case('p', f, expect=1, iters=1, warmup=1)\n")
+        IO.FS.writeFile ⟨bStdB⟩ (
+          "def bench_s(b):\n" ++
+          "    def f():\n        print('out_b')\n        return 1\n" ++
+          "    b.case('p', f, expect=1, iters=1, warmup=1)\n")
+        let rcStdCase ← Melpomene.Cli.runCli [
+          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 \{py_suite} {bStdA}",
+          "--cmd-cand", s!"python3 \{py_suite} {bStdB}"
+        ]
+        let bInitA := (wDir / "bench_init_a.py").toString
+        let bInitB := (wDir / "bench_init_b.py").toString
+        IO.FS.writeFile ⟨bInitA⟩ "print('init_a')\ndef bench_i(b):\n    b.case('x', lambda: 1, expect=1, iters=1, warmup=1)\n"
+        IO.FS.writeFile ⟨bInitB⟩ "print('init_b')\ndef bench_i(b):\n    b.case('x', lambda: 1, expect=1, iters=1, warmup=1)\n"
+        let rcStdInit ← Melpomene.Cli.runCli [
+          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 \{py_suite} {bInitA}",
+          "--cmd-cand", s!"python3 \{py_suite} {bInitB}"
+        ]
+        -- All-skipped suite fails cleanly
+        let bSkip := (wDir / "bench_skip.py").toString
+        IO.FS.writeFile ⟨bSkip⟩ "def bench_sk(b):\n    b.skip('only', 'disabled')\n"
+        let rcAllSkip ← Melpomene.Cli.runCli [
+          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 \{py_suite} {bSkip}",
+          "--cmd-cand", s!"python3 \{py_suite} {bSkip}"
+        ]
+        -- Worker SIGALRM timeout enforcement (timeoutMs = 1000 kills a 4s sleeper promptly)
+        let bSlow := (wDir / "bench_slow.py").toString
+        IO.FS.writeFile ⟨bSlow⟩ (
+          "import time\n" ++
+          "def bench_sl(b):\n" ++
+          "    b.case('hang', time.sleep, 4.0, iters=1, warmup=0)\n")
+        let t0 ← IO.monoNanosNow
+        let slowRes ← withPySuiteArgv #["python3", "{py_suite}", bSlow] fun argv =>
+          runSingleSuiteWorker argv "" none #[] 1 1000
+        let slowElapsed := (← IO.monoNanosNow) - t0
+        let slowTimedOut := !slowRes.isOk && slowElapsed < 3500000000
+        check "Independent-wave {py_suite} worker snapshots lambda closures, avoids name/fn kwarg collision, passes identical stdout-printing cases, aligns reordered cases, detects init & per-case fd-1 stdout parity mismatch (exit 5), rejects all-skipped suites, and enforces SIGALRM timeouts"
+          (rcLambda == 0 && rcStdSame == 0 && rcReorder == 0 && rcStdCase == 5 && rcStdInit == 5 &&
+           rcAllSkip == 1 && slowTimedOut)
 
 def main : IO Unit := do
   testExec

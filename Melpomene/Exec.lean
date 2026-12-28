@@ -30,6 +30,31 @@ opaque supportsCowClone (srcDir : @& String) (dstParent : @& String) : IO Bool
 @[extern "lean_mel_lstat_mode"]
 private opaque lstatModeRaw (path : @& String) : IO UInt32
 
+@[extern "lean_mel_getpid"]
+opaque getPid : IO UInt32
+
+@[extern "lean_mel_stderr_isatty"]
+opaque stderrIsTty : IO Bool
+
+@[extern "lean_mel_pid_rusage"]
+private opaque pidRusageRaw (pid : UInt32) : IO (Array Nat)
+
+structure PidRusage where
+  peakMemBytes : Nat := 0
+  cycles       : Nat := 0
+  pCoreCycles  : Nat := 0
+  hasPCore     : Bool := false
+  deriving Repr, BEq
+
+def pidRusage (pid : UInt32) : IO PidRusage := do
+  let a ← pidRusageRaw pid
+  return {
+    peakMemBytes := a[0]?.getD 0
+    cycles       := a[1]?.getD 0
+    pCoreCycles  := a[2]?.getD 0
+    hasPCore     := a[3]?.getD 0 != 0
+  }
+
 /-- Return POSIX permission bits (`st_mode & 0o7777`) via `lstat`, or `none` if absent/inaccessible. -/
 def lstatMode? (path : String) : IO (Option UInt32) := do
   let m ← lstatModeRaw path
