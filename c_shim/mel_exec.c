@@ -1379,3 +1379,11 @@ LEAN_EXPORT lean_obj_res lean_mel_pid_rusage(uint32_t pid) {
     }
     return lean_io_result_mk_ok(arr);
 }
+
+#ifndef MEL_VERSION
+#define MEL_VERSION "0.0.0-dev"
+#endif
+
+LEAN_EXPORT lean_obj_res lean_mel_build_version(void) {
+    return lean_io_result_mk_ok(lean_mk_string(MEL_VERSION));
+}

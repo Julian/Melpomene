@@ -4024,14 +4024,16 @@ private def runRoot (p : Parsed) : IO UInt32 := do
   p.printHelp
   return 0
 
-private def shortVersionFlag : Extension := {
+private def versionExtension (ver : String) : Extension := {
   extend := fun cmd =>
-    cmd.update (flags := cmd.flags.map fun f =>
-      if f.longName == "version" then { f with shortName? := some "V" } else f)
+    cmd.update
+      (version? := some ver)
+      (flags := cmd.flags.map fun f =>
+        if f.longName == "version" then { f with shortName? := some "V" } else f)
 }
 
-def melCmd : Cmd := `[Cli|
-  mel VIA runRoot; ["0.1.0"]
+def mkMelCmd (version : String) : Cmd := `[Cli|
+  mel VIA runRoot; ["0.0.0-dev"]
   "Formally grounded performance advisor & verification CLI."
   SUBCOMMANDS:
     doctorCmd;
@@ -4043,7 +4045,7 @@ def melCmd : Cmd := `[Cli|
     diffProfilesCmd;
     scaleCmd
   EXTENSIONS:
-    shortVersionFlag;
+    versionExtension version;
     helpSubCommand
 ]
 
@@ -4150,11 +4152,12 @@ private def splitSuitePassthroughArgs (args : List String) : List String × Arra
   if supportsPass then go args false [] else (args, #[])
 
 def runCli (args : List String) : IO UInt32 := do
+  let version ← buildVersion
   let (melArgs0, extraArgs) := splitSuitePassthroughArgs args
   let melArgs := coalesceRepeatableExtraFlags melArgs0
   suitePassArgsRef.set extraArgs
   try
-    melCmd.validate melArgs
+    (mkMelCmd version).validate melArgs
   finally
     suitePassArgsRef.set #[]
     releaseUvUseLocks

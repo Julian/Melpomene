@@ -15,6 +15,9 @@ private structure ExecWire where
 @[extern "lean_mel_prepare_pcores"]
 private opaque preparePCores : IO Bool
 
+@[extern "lean_mel_build_version"]
+opaque buildVersion : IO String
+
 @[extern "lean_mel_exec"]
 private opaque execRaw (argv : @& Array String) (cwd : @& String) (outPath : @& String)
   (env : @& Array String) (timeoutMs : UInt64) (enableTiming : Bool) : IO ExecWire

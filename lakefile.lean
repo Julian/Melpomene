@@ -21,8 +21,10 @@ def sanitizeLinkFlags : Array String :=
     | some "all"   => #["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
     | _            => #[]
 
+def validVersionChar (c : Char) : Bool :=
+  c.isAlphanum || c == '.' || c == '-' || c == '+' || c == '_'
+
 package «Melpomene» where
-  version := v!"0.1.0"
   leanOptions := if strictWarnings then #[⟨`warningAsError, true⟩] else #[]
   moreLinkArgs := sanitizeLinkFlags
 
@@ -33,12 +35,21 @@ require Cli from git
   "https://github.com/leanprover/lean4-cli" @ "v4.38.0-rc2"
 
 extern_lib libmel_exec pkg := do
+  let envVersion? ← IO.getEnv "MEL_VERSION"
+  let version? := (get_config? version).orElse fun _ => envVersion?
+  let versionFlags ← match version? with
+    | none | some "" => pure #[]
+    | some v =>
+      if v.toList.all validVersionChar then
+        pure #[s!"-DMEL_VERSION=\"{v}\""]
+      else
+        error s!"invalid version '{v}': expected characters in [A-Za-z0-9._+-]"
   let src ← inputTextFile (pkg.dir / "c_shim" / "mel_exec.c")
   let lean ← getLeanInstall
   let cc := (← IO.getEnv "MEL_CC").getD ((← IO.getEnv "LEAN_CC").getD "cc")
   let obj ← buildO (pkg.buildDir / "c_shim" / "mel_exec.o") src
     #["-I", lean.includeDir.toString]
-    (#["-O2", "-Wall", "-Wextra", "-Werror", "-std=c99", "-fPIC"] ++ sanitizeCompileFlags) cc
+    (#["-O2", "-Wall", "-Wextra", "-Werror", "-std=c99", "-fPIC"] ++ versionFlags ++ sanitizeCompileFlags) cc
   buildStaticLib (pkg.staticLibDir / nameToStaticLib "mel_exec") #[obj]
 
 lean_lib «Melpomene» where
