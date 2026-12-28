@@ -149,12 +149,15 @@ def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Option Str
       return .error s!"--runtime was specified but {label} command does not contain '\{runtime}'"
     return .ok (rawTokens, none, none)
 
+def expandRepoRootTokens (toks : Array String) (repoRoot : String) : Array String :=
+  if repoRoot.isEmpty then toks else toks.map (·.replace "{repo_root}" repoRoot)
+
 def resolveTemplateArgvIO (cmdTemplate : String) (scales : List String)
     (inputFlag? : Option String) (allowLastScale : Bool)
     (runtimeName? : Option String) (explicitRuntime : Bool)
-    (aliases : List (String × String) := []) :
+    (aliases : List (String × String) := []) (repoRoot : String := "") :
     IO (Except String (Array String × Option String × Option String)) := do
-  let rawTokens := splitArgv cmdTemplate
+  let rawTokens := expandRepoRootTokens (splitArgv cmdTemplate) repoRoot
   let (rtTokens, resolvedRt?, resolvedExe?) ←
     match ← resolveRuntimeInTokens rawTokens runtimeName? explicitRuntime aliases with
     | .ok x    => pure x
@@ -311,19 +314,28 @@ def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
     return (userEnv, userEnv)
 
 /-- Per-worktree PEP 405 virtualenv fallback for relative paths like `.nox/.../bin/python` or
-    `.nox/.../bin/pytest`. Only runs when `shareCaches` is enabled and the worktree does not
-    already contain the executable (after `build_cmd` and `.venv` sharing). Leaves `.venv/...`
-    alone when a Python manifest exists so `linkPythonVenvIfCompatible` remains authoritative. -/
+    `.nox/.../bin/pytest`. Only runs when `shareCaches` is enabled, Python manifests/lockfiles match
+    between both `(wtCwd, anchorDir)` and `(wtRoot, liveRoot)` (preventing silently benchmarking an
+    older commit with upgraded dependencies even when invoked from a repo subdirectory), and the
+    worktree does not already contain the executable. Leaves `.venv/...` alone when a Python manifest
+    exists so `linkPythonVenvIfCompatible` remains authoritative. -/
 def resolveWorktreeVenvArgv (argv : Array String) (wtCwd anchorDir : String)
-    (shareCaches : Bool) : IO (Array String) := do
+    (shareCaches : Bool) (wtRoot : String := "") (liveRoot : String := "") : IO (Array String) := do
   if !shareCaches || !hasValidExe argv then return argv
   let exe := argv[0]!
   if !exe.contains '/' || exe.startsWith "/" then return argv
   let wtExe := (System.FilePath.mk wtCwd / exe).toString
   if ← isExecutable wtExe then return argv
   let stripped := if exe.startsWith "./" then (exe.drop 2).toString else exe
-  if stripped.startsWith ".venv/" && (← dirHasPythonManifest anchorDir) then
+  let hasRootPair := !wtRoot.isEmpty && !liveRoot.isEmpty
+  if stripped.startsWith ".venv/" || stripped.contains "/.venv/" then
+    if (← dirHasPythonManifest anchorDir) || (hasRootPair && (← dirHasPythonManifest liveRoot)) then
+      return argv
+  if wtCwd != anchorDir && !(← pythonManifestsMatch wtCwd anchorDir) then
     return argv
+  if hasRootPair && wtRoot != liveRoot && (wtRoot != wtCwd || liveRoot != anchorDir) then
+    if !(← pythonManifestsMatch wtRoot liveRoot) then
+      return argv
   match ← resolveLocalVenvPath? exe anchorDir with
   | some absExe => return argv.set! 0 absExe
   | none        => return argv
@@ -349,7 +361,7 @@ def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Ar
   match cfg.buildCmd with
   | none => return none
   | some bCmd =>
-    let bArgv := splitArgv bCmd
+    let bArgv := expandRepoRootTokens (splitArgv bCmd) cfg.repoRoot
     if !hasValidExe bArgv then throw s!"invalid empty build_cmd '{bCmd}'"
     return some bArgv
 
@@ -360,6 +372,7 @@ structure CompareCell where
   argv           : Array String
   isJit          : Bool
   isSuite        : Bool := false
+  filter?        : Option String := none
   timeoutSeconds : Option Nat := none
   env            : Array (String × String) := #[]
 
@@ -388,7 +401,8 @@ def verifyOutcomeToJson (v : VerifyOutcome) : Json :=
     (match v.runtime? with | some rt => [("runtime", Json.str rt)] | none => []) ++
     (match v.error? with | some e => [("error", Json.str e)] | none => []))
 
-private def checkVerifyExePreflight (gateName : String) (argv : Array String) : IO (Except String Unit) := do
+private def checkVerifyExePreflight (gateName : String) (argv : Array String)
+    (anchorDir : String := ".") (checkLocalRelative : Bool := false) : IO (Except String Unit) := do
   if !hasValidExe argv then
     return .error s!"verify gate '{gateName}': command must be non-empty"
   let exe := argv[0]!
@@ -398,11 +412,16 @@ private def checkVerifyExePreflight (gateName : String) (argv : Array String) : 
   else if exe.startsWith "/" then
     if !(← isExecutable exe) then
       return .error s!"verify gate '{gateName}': executable '{exe}' is not an executable file"
+  else if checkLocalRelative then
+    let relPath := (System.FilePath.mk anchorDir / exe).toString
+    if !(← isExecutable relPath) then
+      return .error s!"verify gate '{gateName}': relative executable '{exe}' not found under '{anchorDir}'"
   return .ok ()
 
 /-- Expand and pre-validate `[[verify]]` gates before creating git worktrees. Gates containing
     `{runtime}` expand once per distinct active runtime across `cells`. -/
-def expandVerifyGates (cfg : Config) (cells : Array CompareCell) :
+def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
+    (anchorDir : String := ".") (checkLocalRelative : Bool := false) :
     IO (Except String (Array ResolvedVerifyGate)) := do
   let mut activeRts : Array (String × String) := #[]
   for cell in cells do
@@ -414,23 +433,25 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell) :
     let vName := v.name.getD v.command
     let timeoutMs := (v.timeoutSeconds.getD 300) * 1000
     let vEnv := v.env.toArray
-    let rawToks := splitArgv v.command
+    let rawToks := expandRepoRootTokens (splitArgv v.command) cfg.repoRoot
     if rawToks.any (·.contains "{runtime}") then
       if activeRts.isEmpty then
         return .error s!"[[verify]] entry '{vName}' contains '\{runtime}' but no active runtime is configured for this comparison"
       for (rt, exe) in activeRts do
-        let expandedCmd := v.command.replace "{runtime}" rt
+        let expandedCmd := (v.command.replace "{runtime}" rt).replace "{repo_root}" cfg.repoRoot
         let gName := match v.name with | some n => s!"{n}@{rt}" | none => expandedCmd
         let argv := rawToks.map (·.replace "{runtime}" exe)
-        if let .error e := ← checkVerifyExePreflight gName argv then return .error e
+        if let .error e := ← checkVerifyExePreflight gName argv anchorDir checkLocalRelative then return .error e
         gates := gates.push {
           name := gName, runtime? := some rt,
           command := expandedCmd, argv, timeoutMs, env := vEnv
         }
     else
-      if let .error e := ← checkVerifyExePreflight vName rawToks then return .error e
+      if let .error e := ← checkVerifyExePreflight vName rawToks anchorDir checkLocalRelative then return .error e
       gates := gates.push {
-        name := vName, runtime? := none, command := v.command, argv := rawToks, timeoutMs, env := vEnv
+        name := vName, runtime? := none,
+        command := v.command.replace "{repo_root}" cfg.repoRoot,
+        argv := rawToks, timeoutMs, env := vEnv
       }
   return .ok gates
 
@@ -443,7 +464,7 @@ def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : Git
   let mut outcomes : Array VerifyOutcome := Array.mkEmpty gates.size
   let mut firstFailed? : Option String := none
   for g in gates do
-    let argv ← resolveWorktreeVenvArgv g.argv pair.candCwd anchorDir shareCaches
+    let argv ← resolveWorktreeVenvArgv g.argv pair.candCwd anchorDir shareCaches pair.candRoot pair.liveRoot
     let userEnv := stripSuiteEnv (cfg.env.toArray ++ g.env)
     let needPy ← needsPythonWorktreeEnv cfg argv pair.candRoot pair.candCwd
     let env ←
@@ -474,7 +495,7 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
     | none    => if b.runtimes.isEmpty then [none] else b.runtimes.map some
   let mut cells : Array CompareCell := Array.mkEmpty rtList.length
   for rt? in rtList do
-    match ← resolveTemplateArgvIO b.command b.scales inputFlag? true rt? runtimeFlag?.isSome cfg.runtimeAliases with
+    match ← resolveTemplateArgvIO b.command b.scales inputFlag? true rt? runtimeFlag?.isSome cfg.runtimeAliases cfg.repoRoot with
     | .ok (argv, resolvedRt?, resolvedExe?) =>
       let isJit ← detectRuntimeIsJit b.jit resolvedRt? (resolvedExe?.orElse fun _ => argv[0]?) anchorDir
       cells := cells.push {

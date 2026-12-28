@@ -23,6 +23,7 @@ structure GitRefPair where
   candRoot : String
   baseCwd  : String
   candCwd  : String
+  liveRoot : String := ""
   deriving Repr, BEq
 
 private def formatRefLabel (ref : String) (sha? : Option String) : String :=
@@ -215,9 +216,26 @@ private def linkLakePackagesIfCompatible (wtRoot liveProject wtProject relPrefix
   catch _ =>
     return none
 
-/-- Symlink `<wtProject>/.venv` to `<liveProject>/.venv` when at least one Python manifest exists
-    and all standard manifests/lockfiles match identically, returning its `wtRoot`-relative path
-    for safe `finally` unlinking. -/
+private def pythonManifestNames : List String := [
+  "pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg",
+  "poetry.lock", "pdm.lock", "Pipfile.lock", ".python-version"
+]
+
+/-- True when all standard Python manifests and lockfiles in `dirA` and `dirB` match identically
+    (and at least one manifest exists when `requireAny = true`). -/
+def pythonManifestsMatch (dirA dirB : String) (requireAny : Bool := false) : IO Bool := do
+  let mut hasAny := false
+  for mf in pythonManifestNames do
+    let a := System.FilePath.mk dirA / mf
+    let b := System.FilePath.mk dirB / mf
+    if ← a.pathExists then hasAny := true
+    if !(← optFilesEqual a b) then return false
+  return !requireAny || hasAny
+
+/-- Share `<liveProject>/.venv` into `<wtProject>/.venv` when Python manifests/lockfiles match
+    identically. Prefers an APFS/reflink Copy-on-Write clone for write isolation; falls back to
+    a symlink (returned as a `wtRoot`-relative path for safe `finally` unlinking) when CoW
+    cloning is unsupported. -/
 private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix : String) :
     IO (Option String) := do
   let repoVenv := System.FilePath.mk liveProject / ".venv"
@@ -230,23 +248,62 @@ private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix :
   if repoVenvReal.toString == "/" || isPathContained repoVenvReal wtReal then
     return none
   if (← lstatType? wtVenv).isSome then return none
-  let manifests := [
-    "pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg",
-    "poetry.lock", "pdm.lock", "Pipfile.lock", ".python-version"
-  ]
-  let mut hasAnyManifest := false
-  for mf in manifests do
-    let a := System.FilePath.mk liveProject / mf
-    let b := System.FilePath.mk wtProject / mf
-    if ← a.pathExists then hasAnyManifest := true
-    if !(← optFilesEqual a b) then return none
-  if !hasAnyManifest then return none
+  if !(← pythonManifestsMatch liveProject wtProject (requireAny := true)) then return none
   try
+    if ← tryCowCloneDir repoVenvReal wtVenv then
+      return none
+    if (← lstatType? wtVenv).isSome then
+      return none
     let r ← execTimed #["ln", "-s", "--", repoVenvReal.toString, wtVenv.toString] "" 5000
     if r.succeeded then
       return some (joinRel relPrefix ".venv")
     if (← lstatType? wtVenv) == some .symlink then
       let _ ← unlinkSymlinkSafeInDir wtRoot (joinRel relPrefix ".venv")
+    return none
+  catch _ =>
+    return none
+
+/-- Share an explicit relative path from `liveProject` into `wtProject` (from `share_paths` in
+    `melpomene.toml`). Validates every intermediate directory component to prevent tracked-symlink
+    escape, prefers Copy-on-Write clones for directories, and tracks any fallback symlinks for
+    kernel-enforced `O_DIRECTORY | O_NOFOLLOW` `finally` unlinking. -/
+private def shareExtraPathIfPresent (wtRoot liveProject wtProject relPrefix relPath : String) :
+    IO (Option String) := do
+  if relPath.contains '\x00' then return none
+  let norm := (relPath.dropEndWhile (· == '/')).toString
+  if norm.isEmpty || norm.startsWith "/" || norm.startsWith "\\" then return none
+  let segs := norm.splitOn "/"
+  if segs.any (fun s => s.isEmpty || s == "." || s == ".." || s == ".git" || s.contains '\\') then return none
+  let src := System.FilePath.mk liveProject / norm
+  if (← lstatType? src).isNone then return none
+  let srcReal ← try IO.FS.realPath src catch _ => return none
+  let wtRootReal ← try IO.FS.realPath ⟨wtRoot⟩ catch _ => return none
+  let wtReal ← try IO.FS.realPath ⟨wtProject⟩ catch _ => return none
+  if !isPathContained wtRootReal wtReal then return none
+  if srcReal.toString == "/" || isPathContained srcReal wtReal then return none
+  -- Walk intermediate parent segments without following symlinks and create missing directories.
+  let parentSegs := segs.dropLast
+  let mut cur : System.FilePath := ⟨wtProject⟩
+  for seg in parentSegs do
+    cur := cur / seg
+    match ← lstatType? cur with
+    | none =>
+      try IO.FS.createDir cur catch _ => return none
+    | some .dir => pure ()
+    | some _    => return none
+  let dst := System.FilePath.mk wtProject / norm
+  if (← lstatType? dst).isSome then return none
+  try
+    if ← srcReal.isDir then
+      if ← tryCowCloneDir srcReal dst then
+        return none
+      if (← lstatType? dst).isSome then
+        return none
+    let r ← execTimed #["ln", "-s", "--", srcReal.toString, dst.toString] "" 5000
+    if r.succeeded then
+      return some (joinRel relPrefix norm)
+    if (← lstatType? dst) == some .symlink then
+      let _ ← unlinkSymlinkSafeInDir wtRoot (joinRel relPrefix norm)
     return none
   catch _ =>
     return none
@@ -512,7 +569,8 @@ private def removeWorktreeForce (repoRoot wtPath : String) (allowChmod : Bool :=
     `"WORKTREE"` points directly at the live working tree; any other ref is checked out in a
     temporary detached git worktree and removed before returning. -/
 def withGitRefPair (baseRef candRef : String) (dir : String := ".")
-    (action : GitRefPair → IO (Except String α)) (shareCaches : Bool := true) : IO (Except String α) := do
+    (action : GitRefPair → IO (Except String α)) (shareCaches : Bool := true)
+    (sharePaths : List String := []) : IO (Except String α) := do
   let (repoRoot, relPrefix) ← match ← resolveRepo dir with
     | .ok x    => pure x
     | .error e => return .error e
@@ -574,12 +632,18 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                 createdLinksRef.modify (·.push (wtPath, relLink))
               if let some relVenv ← linkPythonVenvIfCompatible wtPath repoRoot wtPath "" then
                 createdLinksRef.modify (·.push (wtPath, relVenv))
+              for sp in sharePaths do
+                if let some spLink ← shareExtraPathIfPresent wtPath repoRoot wtPath "" sp then
+                  createdLinksRef.modify (·.push (wtPath, spLink))
               let wtSub := joinSubdir wtPath relPrefix
               if wtSub != wtPath && (← verifyContainedDir wtPath relPrefix) then
                 if let some subLink ← linkLakePackagesIfCompatible wtPath liveCwd wtSub relPrefix then
                   createdLinksRef.modify (·.push (wtPath, subLink))
                 if let some subVenv ← linkPythonVenvIfCompatible wtPath liveCwd wtSub relPrefix then
                   createdLinksRef.modify (·.push (wtPath, subVenv))
+                for sp in sharePaths do
+                  if let some spSubLink ← shareExtraPathIfPresent wtPath liveCwd wtSub relPrefix sp then
+                    createdLinksRef.modify (·.push (wtPath, spSubLink))
             return .ok wtPath
           let baseRoot ← match baseSha? with
             | none => pure repoRoot
@@ -605,7 +669,7 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
             else (System.FilePath.mk candCwd).isDir
           if !candOk then
             return .error s!"directory '{relPrefix}' does not exist (or escapes worktree via symlink) in candidate ref '{candRef}'"
-          let res ← action { baseRef, candRef, baseSha?, candSha?, baseRoot, candRoot, baseCwd, candCwd }
+          let res ← action { baseRef, candRef, baseSha?, candSha?, baseRoot, candRoot, baseCwd, candCwd, liveRoot := repoRoot }
           actionResRef.set (some res)
           return res
         finally

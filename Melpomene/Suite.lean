@@ -7,8 +7,11 @@ namespace Melpomene.Suite
 
 open Lean Melpomene.Exec
 
-/-- Parse `pattern` into lowercase `(includes, excludes)` clauses. -/
-def parseFilterClauses (pattern : String) : List String × List String :=
+/-- Parse `pattern` into lowercase `(includeAndClauses, excludeTerms)`.
+    Commas separate OR clauses, `+` within a positive clause requires ALL subterms (AND),
+    and a leading `!` excludes any target containing that substring.
+    Examples: `"fhir"`, `"is_valid,contains"`, `"is_valid+openapi,!zuora"`, `"!sourcemeta"`. -/
+def parseFilterClauses (pattern : String) : List (List String) × List String :=
   let parts := (pattern.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
   let neg := parts.filterMap fun p =>
     if p.startsWith "!" then
@@ -16,19 +19,21 @@ def parseFilterClauses (pattern : String) : List String × List String :=
       if rest.isEmpty then none else some rest
     else none
   let pos := parts.filterMap fun p =>
-    if p.startsWith "!" then none else some p.toLower
+    if p.startsWith "!" then none
+    else
+      let subs := (p.splitOn "+").map (·.trimAscii.toString.toLower) |>.filter (!·.isEmpty)
+      if subs.isEmpty then none else some subs
   (pos, neg)
 
 def hasEffectiveFilterTerms (pattern : String) : Bool :=
   let (pos, neg) := parseFilterClauses pattern
   !pos.isEmpty || !neg.isEmpty
 
-/-- Match `target` against a comma-separated include/`!exclude` case-insensitive substring filter.
-    Examples: `"fhir"`, `"is_valid,contains"`, `"!sourcemeta"`, `"is_valid,!fhir"`. -/
+/-- Match `target` against a comma-separated OR / `+`-AND / `!`-NOT case-insensitive substring filter. -/
 def matchesFilter (pattern target : String) : Bool :=
   let tLow := target.toLower
   let (pos, neg) := parseFilterClauses pattern
-  (pos.isEmpty || pos.any (fun p => tLow.contains p)) &&
+  (pos.isEmpty || pos.any (fun clause => clause.all (fun term => tLow.contains term))) &&
   neg.all (fun n => !tLow.contains n)
 
 /-- Derive a default group name from a case id (`foo[bar]` -> `foo`, `mod::fn` -> `mod`). -/
@@ -268,7 +273,9 @@ def melPySuiteScript : String :=
   "            if r:\n" ++
   "                neg.append(r)\n" ++
   "        else:\n" ++
-  "            pos.append(s.lower())\n" ++
+  "            subs = [t.strip().lower() for t in s.split('+') if t.strip()]\n" ++
+  "            if subs:\n" ++
+  "                pos.append(subs)\n" ++
   "    return pos, neg\n" ++
   "def _compact_parity(val):\n" ++
   "    if val is None:\n" ++
@@ -329,7 +336,7 @@ def melPySuiteScript : String :=
   "        self._specs = []\n" ++
   "        self._iters = {}\n" ++
   "        self._seen = set()\n" ++
-  "        self._ready_sent = False\n" ++
+  "        self._in_window = False\n" ++
   "        tfd = os.environ.get('MEL_TIMING_FD', '')\n" ++
   "        try:\n" ++
   "            parsed_fd = int(tfd) if tfd else -1\n" ++
@@ -353,20 +360,21 @@ def melPySuiteScript : String :=
   "    def selected(self, name, *, group=None):\n" ++
   "        full_id, _ = self._full_id(name, group)\n" ++
   "        low = full_id.lower()\n" ++
-  "        if self._pos and not any(p in low for p in self._pos):\n" ++
+  "        if self._pos and not any(all(t in low for t in clause) for clause in self._pos):\n" ++
   "            return False\n" ++
   "        if any(n in low for n in self._neg):\n" ++
   "            return False\n" ++
   "        return True\n" ++
   "    def _emit_ready(self):\n" ++
-  "        if not self._ready_sent and self._timing_fd >= 3:\n" ++
-  "            self._ready_sent = True\n" ++
+  "        if not self._in_window and self._timing_fd >= 3:\n" ++
+  "            self._in_window = True\n" ++
   "            try:\n" ++
   "                os.write(self._timing_fd, b'READY\\n')\n" ++
   "            except OSError:\n" ++
   "                pass\n" ++
   "    def _emit_done(self):\n" ++
-  "        if self._ready_sent and self._timing_fd >= 3:\n" ++
+  "        if self._in_window and self._timing_fd >= 3:\n" ++
+  "            self._in_window = False\n" ++
   "            try:\n" ++
   "                os.write(self._timing_fd, b'DONE\\n')\n" ++
   "            except OSError:\n" ++
@@ -548,9 +556,38 @@ def melPySuiteScript : String :=
   "        warm_rate = self._warmup_case(full_id, run, expect, warmup)\n" ++
   "        n, _ = self._calibrate_iters(full_id, run, iters, self._target_ns(1), warm_rate)\n" ++
   "        self._emit_ready()\n" ++
-  "        entry, res = self._time_case(full_id, grp, run, expect, parity, extra_info, n)\n" ++
+  "        try:\n" ++
+  "            entry, res = self._time_case(full_id, grp, run, expect, parity, extra_info, n)\n" ++
+  "        finally:\n" ++
+  "            self._emit_done()\n" ++
   "        self.results.append(entry)\n" ++
   "        return res\n" ++
+  "    def run_profile_contiguous(self):\n" ++
+  "        active_cnt = sum(1 for k, _ in self._specs if k == 'case')\n" ++
+  "        target_ns = self._target_ns(active_cnt)\n" ++
+  "        for idx, (kind, data) in enumerate(self._specs):\n" ++
+  "            if kind != 'case':\n" ++
+  "                continue\n" ++
+  "            full_id, _, run, expect, _, iters, warmup, _ = data\n" ++
+  "            locked = self._cal.get(full_id)\n" ++
+  "            warm_rate = self._warmup_case(full_id, run, expect, warmup, locked_iters=locked)\n" ++
+  "            if locked is not None:\n" ++
+  "                self._iters[idx] = max(1, int(locked))\n" ++
+  "            else:\n" ++
+  "                n, _ = self._calibrate_iters(full_id, run, iters, target_ns, warm_rate)\n" ++
+  "                self._iters[idx] = n\n" ++
+  "        gc.collect()\n" ++
+  "        self._emit_ready()\n" ++
+  "        try:\n" ++
+  "            for idx, (kind, data) in enumerate(self._specs):\n" ++
+  "                if kind == 'skip':\n" ++
+  "                    self.results.append(data)\n" ++
+  "                else:\n" ++
+  "                    full_id, grp, run, expect, parity, _, _, extra_info = data\n" ++
+  "                    entry, _ = self._time_case(full_id, grp, run, expect, parity, extra_info, self._iters[idx])\n" ++
+  "                    self.results.append(entry)\n" ++
+  "        finally:\n" ++
+  "            self._emit_done()\n" ++
   "    def worker_init_meta(self):\n" ++
   "        meta = []\n" ++
   "        for kind, data in self._specs:\n" ++
@@ -766,9 +803,17 @@ def melPySuiteScript : String :=
   "        if not isinstance(loaded, dict):\n" ++
   "            raise ValueError('MEL_SUITE_CALIBRATION must be a JSON object')\n" ++
   "        cal_map = loaded\n" ++
-  "    ctx = SuiteContext(filter_str, cal_map, explicit_target_ns, max_warm_ns, register_only=False)\n" ++
+  "    # When MEL_TIMING_FD is set (live profiling), load all fixtures and warm all cases\n" ++
+  "    # first so ONLY timed loops execute inside a single contiguous [READY, DONE] window.\n" ++
+  "    use_contiguous = bool(os.environ.get('MEL_TIMING_FD', ''))\n" ++
+  "    ctx = SuiteContext(filter_str, cal_map, explicit_target_ns, max_warm_ns, register_only=use_contiguous)\n" ++
   "    try:\n" ++
   "        _load_and_run_modules(files, ctx, insert_idx)\n" ++
+  "        if use_contiguous:\n" ++
+  "            gc.collect()\n" ++
+  "            if hasattr(gc, 'freeze'):\n" ++
+  "                gc.freeze()\n" ++
+  "            ctx.run_profile_contiguous()\n" ++
   "    finally:\n" ++
   "        ctx._emit_done()\n" ++
   "    out_path = os.environ.get('MEL_SUITE_OUT', '')\n" ++
@@ -967,11 +1012,13 @@ def SuiteWorker.close (w : SuiteWorker) : IO Unit := do
     try let _ ← w.child.wait catch _ => pure ()
   let _ ← collectStderrBounded w.stderrTask
 
-private def parseInitCases (doc : Json) : Except String (Array SuiteWorkerCaseMeta) := do
+private def parseInitCases (doc : Json) (allowEmpty : Bool := false) :
+    Except String (Array SuiteWorkerCaseMeta) := do
   let casesJson ← match doc.getObjVal? "cases" with
     | .ok (Json.arr xs) => .ok xs
     | _                 => .error "worker init JSON missing 'cases' array"
   if casesJson.isEmpty then
+    if allowEmpty then return #[]
     throw "suite produced 0 cases (check --filter pattern)"
   let mut out : Array SuiteWorkerCaseMeta := Array.mkEmpty casesJson.size
   let mut seen : Std.HashSet String := {}
@@ -1003,6 +1050,7 @@ private def parseInitCases (doc : Json) : Except String (Array SuiteWorkerCaseMe
     if skipped.isNone then activeCnt := activeCnt + 1
     out := out.push { id, group, skipped }
   if activeCnt == 0 then
+    if allowEmpty then return out
     let ex := out[0]!
     throw s!"all {out.size} matched suite cases were skipped (e.g. {ex.id}: {ex.skipped.getD "skipped"})"
   return out
@@ -1042,7 +1090,8 @@ private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : O
   let reaped ← IO.mkRef false
   return .ok { child, stderrTask, reaped, tag }
 
-private def finishPendingWorker (p : PendingSuiteWorker) : IO (Except String SuiteWorker) := do
+private def finishPendingWorker (p : PendingSuiteWorker) (allowEmpty : Bool := false) :
+    IO (Except String SuiteWorker) := do
   let rawLine ← try p.child.stdout.getLine catch _ => pure ""
   let trimmed := rawLine.trimAscii.toString
   if trimmed.isEmpty then
@@ -1057,7 +1106,7 @@ private def finishPendingWorker (p : PendingSuiteWorker) : IO (Except String Sui
     let errMsg := match jsonObjField? doc "error" with | some (Json.str s) => s | _ => trimmed
     p.abort
     return .error s!"{p.tag} worker failed during init: {errMsg}"
-  let initCases ← match parseInitCases doc with
+  let initCases ← match parseInitCases doc allowEmpty with
     | .ok cs   => pure cs
     | .error e =>
       p.abort
@@ -1074,11 +1123,11 @@ private def finishPendingWorker (p : PendingSuiteWorker) : IO (Except String Sui
 
 def SuiteWorker.spawn (argv : Array String) (cwd : String) (filter? : Option String)
     (baseEnv : Array (String × String)) (tag : String) (timeoutMs : Nat := 300000)
-    (isJit : Bool := false) :
+    (isJit : Bool := false) (allowEmpty : Bool := false) :
     IO (Except String SuiteWorker) := do
   match ← spawnPendingWorker argv cwd filter? baseEnv tag timeoutMs isJit with
   | .error e => return .error e
-  | .ok p    => finishPendingWorker p
+  | .ok p    => finishPendingWorker p allowEmpty
 
 private def SuiteWorker.writeCmd (w : SuiteWorker) (req : Json) (phase : String) :
     IO (Except String Unit) := do
@@ -1427,5 +1476,18 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
     return .ok (refActive, skipped, caseTotals, wallSum / nReps, userSum / nReps, sysSum / nReps, peakMem, cycPair?)
   finally
     if cleanExit then w.close else w.abort
+
+/-- List all matched active and skipped suite cases by running `{py_suite}` worker init only
+    (no warmup or timed execution). Allows zero active cases so `--list` can report skipped/empty
+    filter results and `--all -k` can distinguish zero matches from real worker/import errors. -/
+def listSuiteWorkerCases (argv : Array String) (cwd : String) (filter? : Option String)
+    (env : Array (String × String)) (timeoutMs : Nat := 300000) :
+    IO (Except String (Array SuiteWorkerCaseMeta)) := do
+  let w ← match ← SuiteWorker.spawn argv cwd filter? env "list" timeoutMs false (allowEmpty := true) with
+    | .ok x    => pure x
+    | .error e => return .error e
+  let cases := w.initCases
+  w.close
+  return .ok cases
 
 end Melpomene.Suite

@@ -94,28 +94,46 @@ private def normMacAliasPath (s : String) : String :=
   else if s.startsWith "/private/tmp/" then "/tmp/" ++ (s.drop 13).toString
   else s
 
-/-- Build a symbol/file ownership predicate. When `ownedPrefixes` is non-empty and `projectRoots`
-    is provided, relative file prefixes (e.g. `"referencing/"`) match files inside any project
-    root even when profiles emit absolute or `/private/var`-aliased source paths. -/
+/-- Build a symbol/file ownership predicate supporting optional `!` exclusion prefixes (e.g.
+    `["jsonschema/", "!jsonschema/benchmarks/"]`). When `ownedPrefixes` contains positive entries,
+    at least one positive entry must match and no `!` exclusion entry may match; when only `!`
+    exclusions are given, `defaultSymbolIsOwned` is refined by those exclusions. Relative file
+    prefixes match files inside any `projectRoots` even when profiles emit absolute or
+    `/private/var`-aliased source paths. -/
 def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String := []) :
     String → Option String → Bool :=
-  if ownedPrefixes.isEmpty then defaultSymbolIsOwned
+  let cleaned := ownedPrefixes.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+  let excludes := cleaned.filterMap fun p =>
+    if p.startsWith "!" then
+      let rest := (p.drop 1).trimAscii.toString
+      if rest.isEmpty then none else some rest
+    else none
+  let includes := cleaned.filter fun p => !p.startsWith "!"
+  if includes.isEmpty && excludes.isEmpty then defaultSymbolIsOwned
   else
     let rootPrefixes : List String := projectRoots.filterMap fun r =>
       let clean := ((normMacAliasPath r).dropEndWhile (· == '/')).toString
       if clean.isEmpty then none else some (clean ++ "/")
     fun sym fileOpt =>
+      let stripDotSlash (s : String) : String :=
+        if s.startsWith "./" then (s.drop 2).toString else s
       let normFile? := fileOpt.map normMacAliasPath
+      let normRelFile? := normFile?.map stripDotSlash
       let relFiles : List String := match normFile? with
         | some f => rootPrefixes.filterMap fun rp =>
             if f.startsWith rp then some (f.drop rp.length).toString else none
         | none => []
-      ownedPrefixes.any fun p =>
-        let pRel := if p.startsWith "./" then (p.drop 2).toString else p
+      let matchesPfx (p : String) : Bool :=
+        let pRel := stripDotSlash p
         sym.startsWith p ||
         (fileOpt.map (·.startsWith p) |>.getD false) ||
         (normFile?.map (·.startsWith (normMacAliasPath p)) |>.getD false) ||
-        relFiles.any (·.startsWith pRel)
+        (!pRel.isEmpty && (normRelFile?.map (·.startsWith pRel) |>.getD false)) ||
+        (!pRel.isEmpty && relFiles.any (·.startsWith pRel))
+      let incOk :=
+        if includes.isEmpty then defaultSymbolIsOwned sym fileOpt
+        else includes.any matchesPfx
+      incOk && !excludes.any matchesPfx
 
 /-- Walk up the CCT from `nodeIdx` to find the deepest owned ancestor symbol ID. -/
 def deepestOwnedAncestor (ir : ProfileIR) (nodeIdx : Nat) : Option Nat :=
@@ -265,31 +283,34 @@ structure McKenneyEntry where
 def mckenneyDelta (costA costB : Nat) : Int :=
   (costB : Int) - (costA : Int)
 
-private def normDiffFile (root? : Option String) (file? : Option String) : Option String :=
+private def normDiffFileRoots (roots : List String) (file? : Option String) : Option String :=
   file?.map fun f =>
     let nf := normMacAliasPath f
-    match root? with
-    | none => nf
-    | some r =>
+    match roots.findSome? fun r =>
       let clean := (r.dropEndWhile (· == '/')).toString
-      if clean.isEmpty then nf
+      if clean.isEmpty then none
       else
         let pfx := normMacAliasPath (clean ++ "/")
-        if nf.startsWith pfx then (nf.drop pfx.length).toString else nf
+        if nf.startsWith pfx then some (nf.drop pfx.length).toString else none
+    with
+    | some rel => rel
+    | none     => nf
 
 /-- Diff owned symbol attributions between two profiles keyed by `(isExternal, symbolName, normalizedFile)`
     so functions sharing a name (e.g. `__init__`, `<module>`, `<listcomp>`) across different files do
-    not collide. Optional `rootA?`/`rootB?` strip distinct worktree roots so identical repo files
-    still align across detached worktrees. -/
+    not collide. Optional `rootA?`/`rootB?` (and `extraRootsA`/`extraRootsB`, e.g. for `--harness-from`)
+    strip distinct worktree roots so identical repo files still align across detached worktrees. -/
 def diffOwnedProfiles (irA irB : ProfileIR)
-    (rootA? : Option String := none) (rootB? : Option String := none) : Array McKenneyEntry × Int := Id.run do
-  let toCostMap (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String) :
+    (rootA? : Option String := none) (rootB? : Option String := none)
+    (extraRootsA : List String := []) (extraRootsB : List String := []) :
+    Array McKenneyEntry × Int := Id.run do
+  let toCostMap (ir : ProfileIR) (a : OwnedAttribution) (roots : List String) :
       Std.HashMap (Bool × String × Option String) Nat := Id.run do
     let mut m : Std.HashMap (Bool × String × Option String) Nat := {}
     for (sid, c) in a.ownedCosts do
       let sym? := ir.symbols[sid]?
       let nm := (sym?.map Symbol.name).getD s!"sym_{sid}"
-      let f? := normDiffFile root? (sym?.bind Symbol.file)
+      let f? := normDiffFileRoots roots (sym?.bind Symbol.file)
       let key := (false, nm, f?)
       m := m.insert key (m.getD key 0 + c)
     if a.externalCost > 0 then
@@ -298,8 +319,8 @@ def diffOwnedProfiles (irA irB : ProfileIR)
     return m
   let aA := computeOwnedAttribution irA
   let aB := computeOwnedAttribution irB
-  let mapA := toCostMap irA aA rootA?
-  let mapB := toCostMap irB aB rootB?
+  let mapA := toCostMap irA aA (rootA?.toList ++ extraRootsA)
+  let mapB := toCostMap irB aB (rootB?.toList ++ extraRootsB)
   let mut out : Array McKenneyEntry := Array.mkEmpty (mapA.size + mapB.size)
   for (key, ca) in mapA do
     let cb := mapB.getD key 0
@@ -643,8 +664,17 @@ private def importFirefoxProfilerJsonValue (root : Json)
     (syms? : Option SymsSidecar := none) : Except String ProfileIR := do
   let rawInterval := (jField? root "meta" >>= (jField? · "interval") >>= jFloat?).getD 1.0
   let intervalMs := if rawInterval > 0.0 && rawInterval.isFinite then rawInterval else 1.0
-  let threads := jArr (jField? root "threads")
-  if threads.isEmpty then throw "Firefox Profiler JSON has no threads"
+  let some threadsVal := jField? root "threads"
+    | throw "Firefox Profiler JSON has no threads"
+  let .arr threads := threadsVal
+    | throw "Firefox Profiler JSON 'threads' must be an array"
+  if threads.isEmpty then
+    -- Zero-sample profiler exports (e.g. CPython 3.15 Tachyon `GeckoCollector` when a short
+    -- `[READY, DONE]` window finishes within one sampling interval) emit `"threads": []` with `"meta"`.
+    if (jField? root "meta").isSome then
+      return { symbols := #[{ name := "<root>", isOwned := false }]
+               cctNodes := #[{ parentId := none, symbolId := 0 }] }
+    throw "Firefox Profiler JSON has no threads"
   let matchedLibs : Array (Option LibSyms) := match syms? with
     | none      => #[]
     | some syms => (jArr (jField? root "libs")).map (matchProfileLib syms)
@@ -1144,8 +1174,8 @@ private def parsePythonInvocation (cmdArgv : Array String) : Option PyInvocation
     Firefox Profiler JSON calibrated to `time.process_time()` so sample weights reflect true
     CPU milliseconds on both macOS (~325 Hz kernel tick) and Linux (~1000 Hz) unprivileged.
     When `MEL_PY_PROF_TIMING=1` is set, exposes an inheritable in-process `MEL_TIMING_FD` pipe
-    and scopes emitted samples + CPU calibration strictly to the `[READY, DONE]` steady-state
-    window (polled lazily in `SIGPROF` ticks with re-entrancy protection and inode-checked close). -/
+    and supports repeatable `READY`/`DONE` pause/resume pairs so multi-case suites accumulate
+    samples and CPU calibration strictly inside active timed windows. -/
 private def melPyProfScript : String :=
   "import atexit, json, os, runpy, signal, sys, time, types\n" ++
   "_out = os.environ.pop('MEL_PY_PROF_OUT')\n" ++
@@ -1160,8 +1190,9 @@ private def melPyProfScript : String :=
   "_r_id = _w_id = None\n" ++
   "_ctl_buf = bytearray()\n" ++
   "_ctl_over = False\n" ++
-  "_saw_ready = _saw_done = False\n" ++
-  "_t_ready = _t_done = None\n" ++
+  "_saw_ready = _active = False\n" ++
+  "_seg_start = 0.0\n" ++
+  "_active_cpu = 0.0\n" ++
   "def _fd_id(fd):\n" ++
   "    try:\n" ++
   "        st = os.fstat(fd)\n" ++
@@ -1176,7 +1207,7 @@ private def melPyProfScript : String :=
   "    os.set_inheritable(_w_fd, True)\n" ++
   "    os.environ['MEL_TIMING_FD'] = str(_w_fd)\n" ++
   "def _drain_ctl():\n" ++
-  "    global _r_fd, _ctl_over, _saw_ready, _saw_done, _t_ready, _t_done\n" ++
+  "    global _r_fd, _ctl_over, _saw_ready, _active, _seg_start, _active_cpu\n" ++
   "    if _r_fd < 0:\n" ++
   "        return\n" ++
   "    rem = 65536\n" ++
@@ -1197,12 +1228,14 @@ private def melPyProfScript : String :=
   "            if b == 10:\n" ++
   "                if not _ctl_over:\n" ++
   "                    line = bytes(_ctl_buf).rstrip(b'\\r')\n" ++
-  "                    if not _saw_ready and line == b'READY':\n" ++
-  "                        _t_ready = now\n" ++
+  "                    if line == b'READY' and not _active:\n" ++
+  "                        _seg_start = now\n" ++
+  "                        _active = True\n" ++
   "                        _saw_ready = True\n" ++
-  "                    elif _saw_ready and not _saw_done and line == b'DONE':\n" ++
-  "                        _t_done = now\n" ++
-  "                        _saw_done = True\n" ++
+  "                    elif line == b'DONE' and _active:\n" ++
+  "                        if now > _seg_start:\n" ++
+  "                            _active_cpu += (now - _seg_start)\n" ++
+  "                        _active = False\n" ++
   "                _ctl_buf.clear()\n" ++
   "                _ctl_over = False\n" ++
   "            elif len(_ctl_buf) < 64:\n" ++
@@ -1217,8 +1250,7 @@ private def melPyProfScript : String :=
   "    try:\n" ++
   "        if _timing:\n" ++
   "            _drain_ctl()\n" ++
-  "            if _saw_done:\n" ++
-  "                signal.setitimer(signal.ITIMER_PROF, 0)\n" ++
+  "            if _saw_ready and not _active:\n" ++
   "                return\n" ++
   "        stk = []\n" ++
   "        f = frame\n" ++
@@ -1231,12 +1263,12 @@ private def melPyProfScript : String :=
   "            f = f.f_back\n" ++
   "        while stk and (stk[-1][1] == '<frozen runpy>' or stk[-1][1].endswith('/runpy.py') or stk[-1][1].endswith('\\\\runpy.py')):\n" ++
   "            stk.pop()\n" ++
-  "        if _timing and _saw_ready:\n" ++
+  "        if _timing and _active:\n" ++
   "            _stotal += 1\n" ++
   "            if stk:\n" ++
   "                k = tuple(reversed(stk))\n" ++
   "                _scounts[k] = _scounts.get(k, 0) + 1\n" ++
-  "        else:\n" ++
+  "        elif not (_timing and _saw_ready):\n" ++
   "            _total += 1\n" ++
   "            if stk:\n" ++
   "                k = tuple(reversed(stk))\n" ++
@@ -1244,7 +1276,7 @@ private def melPyProfScript : String :=
   "    finally:\n" ++
   "        _in_handler = False\n" ++
   "def _flush():\n" ++
-  "    global _flushed\n" ++
+  "    global _flushed, _active, _active_cpu\n" ++
   "    if _flushed:\n" ++
   "        return\n" ++
   "    _flushed = True\n" ++
@@ -1258,8 +1290,12 @@ private def melPyProfScript : String :=
   "                except OSError: pass\n" ++
   "    use_steady = _timing and _saw_ready\n" ++
   "    if use_steady:\n" ++
-  "        t_end = _t_done if _t_done is not None else time.process_time()\n" ++
-  "        cpu_ms = max(0.001, (t_end - _t_ready) * 1000.0)\n" ++
+  "        if _active:\n" ++
+  "            now = time.process_time()\n" ++
+  "            if now > _seg_start:\n" ++
+  "                _active_cpu += (now - _seg_start)\n" ++
+  "            _active = False\n" ++
+  "        cpu_ms = max(0.001, _active_cpu * 1000.0)\n" ++
   "        use_counts, use_total = _scounts, _stotal\n" ++
   "    else:\n" ++
   "        cpu_ms = max(0.001, (time.process_time() - _t0) * 1000.0)\n" ++
@@ -1341,13 +1377,134 @@ private def melPyProfScript : String :=
   "finally:\n" ++
   "    _flush()\n"
 
+/-- CPython 3.15 Tachyon steady-state attach wrapper: spawns the target Python command with an
+    inheritable `MEL_TIMING_FD` pipe, keeps draining repeatable `READY`/`DONE` messages until EOF,
+    toggles `collector.running` so `SampleProfiler.sample` halts within one 200 µs tick on `DONE`,
+    scales `collector.last_sample_time` to summed active window duration (excluding paused gaps),
+    and exports Firefox Profiler Gecko JSON. -/
+private def melTachyonAttachScript : String :=
+  "import os, subprocess, sys, threading, time\n" ++
+  "from profiling.sampling.sample import GeckoCollector, SampleProfiler\n" ++
+  "out_path = os.environ.pop('MEL_TACHYON_OUT')\n" ++
+  "scoped_path = os.environ.pop('MEL_TACHYON_SCOPED_OUT', '')\n" ++
+  "cmd = sys.argv[1:]\n" ++
+  "r_fd, w_fd = os.pipe()\n" ++
+  "os.set_inheritable(w_fd, True)\n" ++
+  "child_env = dict(os.environ)\n" ++
+  "child_env['MEL_TIMING_FD'] = str(w_fd)\n" ++
+  "proc = subprocess.Popen(cmd, env=child_env, pass_fds=(w_fd,))\n" ++
+  "os.close(w_fd)\n" ++
+  "r_file = os.fdopen(r_fd, 'rb', buffering=0)\n" ++
+  "collector = GeckoCollector(200)\n" ++
+  "collector.running = False\n" ++
+  "cond = threading.Condition()\n" ++
+  "state = {'active': False, 'eof': False, 'saw_ready': False, 'active_ms': 0.0, 'seg_start': 0.0}\n" ++
+  "def _watch():\n" ++
+  "    try:\n" ++
+  "        for raw in r_file:\n" ++
+  "            tok = raw.strip()\n" ++
+  "            now_ms = time.monotonic() * 1000.0\n" ++
+  "            with cond:\n" ++
+  "                if tok == b'READY':\n" ++
+  "                    if not state['active']:\n" ++
+  "                        state['active'] = True\n" ++
+  "                        state['saw_ready'] = True\n" ++
+  "                        state['seg_start'] = now_ms\n" ++
+  "                        collector.running = True\n" ++
+  "                        cond.notify_all()\n" ++
+  "                elif tok == b'DONE':\n" ++
+  "                    if state['active']:\n" ++
+  "                        state['active_ms'] += max(0.0, now_ms - state['seg_start'])\n" ++
+  "                        state['active'] = False\n" ++
+  "                        collector.running = False\n" ++
+  "                        cond.notify_all()\n" ++
+  "    except BaseException:\n" ++
+  "        pass\n" ++
+  "    finally:\n" ++
+  "        now_ms = time.monotonic() * 1000.0\n" ++
+  "        with cond:\n" ++
+  "            if state['active']:\n" ++
+  "                state['active_ms'] += max(0.0, now_ms - state['seg_start'])\n" ++
+  "                state['active'] = False\n" ++
+  "            state['eof'] = True\n" ++
+  "            collector.running = False\n" ++
+  "            cond.notify_all()\n" ++
+  "        try: r_file.close()\n" ++
+  "        except OSError: pass\n" ++
+  "t = threading.Thread(target=_watch, daemon=True)\n" ++
+  "t.start()\n" ++
+  "profiler = None\n" ++
+  "rc = 0\n" ++
+  "try:\n" ++
+  "    while True:\n" ++
+  "        with cond:\n" ++
+  "            while not state['active'] and not state['eof']:\n" ++
+  "                cond.wait(timeout=0.05)\n" ++
+  "                if proc.poll() is not None and not state['active']:\n" ++
+  "                    break\n" ++
+  "            if not state['active']:\n" ++
+  "                if state['eof'] or proc.poll() is not None:\n" ++
+  "                    break\n" ++
+  "                continue\n" ++
+  "        if profiler is None:\n" ++
+  "            try:\n" ++
+  "                profiler = SampleProfiler(proc.pid, 200, all_threads=True, native=True)\n" ++
+  "            except BaseException:\n" ++
+  "                if proc.poll() is not None or state['eof']:\n" ++
+  "                    break\n" ++
+  "                raise\n" ++
+  "        try:\n" ++
+  "            profiler.sample(collector, duration_sec=None)\n" ++
+  "        except (ProcessLookupError, RuntimeError, OSError, SystemExit):\n" ++
+  "            if proc.poll() is not None or state['eof']:\n" ++
+  "                break\n" ++
+  "            raise\n" ++
+  "except BaseException:\n" ++
+  "    if proc.poll() is None:\n" ++
+  "        try: proc.terminate()\n" ++
+  "        except OSError: pass\n" ++
+  "        try: proc.wait(timeout=2.0)\n" ++
+  "        except BaseException:\n" ++
+  "            try: proc.kill()\n" ++
+  "            except OSError: pass\n" ++
+  "            try: proc.wait()\n" ++
+  "            except BaseException: pass\n" ++
+  "    raise\n" ++
+  "finally:\n" ++
+  "    rc = proc.wait()\n" ++
+  "    t.join(timeout=1.0)\n" ++
+  "if rc != 0:\n" ++
+  "    raise SystemExit(rc)\n" ++
+  "if not state['saw_ready']:\n" ++
+  "    raise SystemExit(2)\n" ++
+  "if collector.sample_count > 0 and state['active_ms'] > 0.0:\n" ++
+  "    collector.last_sample_time = state['active_ms']\n" ++
+  "collector.export(out_path)\n" ++
+  "if scoped_path:\n" ++
+  "    with open(scoped_path, 'w', encoding='utf-8') as sf:\n" ++
+  "        sf.write('1')\n"
+
 private abbrev LiveCaptureFn :=
   String → Array String → (String → Option String → Bool) → Nat → String →
     Array (String × String) → Array String →
     IO (Except String (ProfileIR × Option String))
 
-/-- `pyLock?`: `none` tries Tachyon (unless `timingScope` is active, where in-process `ITIMER_PROF`
-    can scope samples to `[READY, DONE]`) then falls back to `ITIMER_PROF`; `some true` requires
+/-- Fast (~40 ms) probe checking whether CPython 3.15 Tachyon (`profiling.sampling`) is both
+    installed and permitted by OS memory-access policy (avoiding running a long suite twice on
+    unprivileged macOS where `task_for_pid` is denied). Runs in the target `cwd` so relative
+    interpreter paths resolve identically to the benchmark command. -/
+private def probeTachyonPermitted (pyExe : String) (tmpAbs : System.FilePath)
+    (cwd : String) (env : Array (String × String)) (unsetEnv : Array String) : IO Bool := do
+  let probeScript := (tmpAbs / "tach_probe.py").toString
+  let probeOut := (tmpAbs / "tach_probe.json").toString
+  IO.FS.writeFile ⟨probeScript⟩ "sum(range(50000))\n"
+  let r ← execTimed #[pyExe, "-m", "profiling.sampling", "run", "--gecko", "--native", "-a",
+                      "-r", "5khz", "-o", probeOut, probeScript] cwd 5000 env unsetEnv
+  return r.succeeded && (← System.FilePath.pathExists ⟨probeOut⟩)
+
+/-- `pyLock?`: `none` tries CPython 3.15 Tachyon (`--native --all-threads`, using steady-state
+    `[READY, DONE]` attach when `timingScope` is active and OS permissions allow) then falls back
+    to in-process `ITIMER_PROF` with repeatable `READY`/`DONE` toggling; `some true` requires
     Tachyon; `some false` runs `ITIMER_PROF` directly so multi-rep and base/cand never mix modes. -/
 private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → Option String → Bool)
     (timeoutMs : Nat) (cwd : String) (env : Array (String × String))
@@ -1362,30 +1519,54 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
       let tachPath := (tmpAbs / "tachyon_profile.json").toString
       let itimerPath := (tmpAbs / "itimer_profile.json").toString
       let scopedPath := (tmpAbs / "steady.scoped").toString
-      -- Tachyon `profiling.sampling run` spawns a child process without forwarding interpreter flags
-      -- or our in-process `MEL_TIMING_FD` pipe, so use in-process `ITIMER_PROF` when `timingScope`
-      -- is active unless explicitly locked to Tachyon.
       let canTachyon := inv.pyFlags.isEmpty && (inv.mode == "script" || inv.mode == "module")
-      let tryTachyon := (pyLock? == some true) || (pyLock? != some false && !timingScope && canTachyon)
+      let tryTachyon := (pyLock? == some true) || (pyLock? != some false && canTachyon)
       if tryTachyon && canTachyon then
-        let tachArgv :=
-          #[inv.pyExe, "-m", "profiling.sampling", "run", "--gecko", "--native", "-r", "5khz", "-o", tachPath] ++
-          (if inv.mode == "module" then #["-m", inv.target] else #[inv.target]) ++ inv.targetArgs
-        let rt ← execTimed tachArgv cwd timeoutMs env unsetEnv
-        if rt.succeeded && (← System.FilePath.pathExists ⟨tachPath⟩) then
-          match ← loadProfileFile tachPath isOwnedFn with
-          | .ok ir =>
-            if totalSelfNs ir.cctNodes > 0 || pyLock? == some true then
-              let note? :=
-                if totalSelfNs ir.cctNodes == 0 then
-                  some "python tachyon captured 0 samples (command may have exited faster than the sampling interval)"
-                else none
-              return .ok (ir, note?, true, false)
-          | .error e =>
-            if pyLock? == some true then
-              return .error s!"failed to load python tachyon profile: {e}"
+        let permitted ← if timingScope then probeTachyonPermitted inv.pyExe tmpAbs cwd env unsetEnv else pure true
+        if permitted then
+          if timingScope then
+            let attachScript := (tmpAbs / "mel_tachyon_attach.py").toString
+            IO.FS.writeFile ⟨attachScript⟩ melTachyonAttachScript
+            let tachArgv := #[inv.pyExe, attachScript] ++ cmdArgv
+            let cleanT := env.filter fun (k, _) => k != "MEL_TACHYON_OUT" && k != "MEL_TACHYON_SCOPED_OUT"
+            let tEnv := cleanT.push ("MEL_TACHYON_OUT", tachPath) |>.push ("MEL_TACHYON_SCOPED_OUT", scopedPath)
+            let rt ← execTimed tachArgv cwd timeoutMs tEnv unsetEnv
+            if rt.succeeded && (← System.FilePath.pathExists ⟨tachPath⟩) then
+              let wasScoped ← System.FilePath.pathExists ⟨scopedPath⟩
+              match ← loadProfileFile tachPath isOwnedFn with
+              | .ok ir =>
+                if totalSelfNs ir.cctNodes > 0 || pyLock? == some true then
+                  let note? :=
+                    if totalSelfNs ir.cctNodes == 0 then
+                      some "python tachyon captured 0 samples in [READY, DONE] window"
+                    else none
+                  return .ok (ir, note?, true, wasScoped)
+              | .error e =>
+                if pyLock? == some true then
+                  return .error s!"failed to load python tachyon profile: {e}"
+            else if pyLock? == some true then
+              return .error s!"python tachyon steady-state attach failed {rt.errSummary}"
+          else
+            let tachArgv :=
+              #[inv.pyExe, "-m", "profiling.sampling", "run", "--gecko", "--native", "-a", "-r", "5khz", "-o", tachPath] ++
+              (if inv.mode == "module" then #["-m", inv.target] else #[inv.target]) ++ inv.targetArgs
+            let rt ← execTimed tachArgv cwd timeoutMs env unsetEnv
+            if rt.succeeded && (← System.FilePath.pathExists ⟨tachPath⟩) then
+              match ← loadProfileFile tachPath isOwnedFn with
+              | .ok ir =>
+                if totalSelfNs ir.cctNodes > 0 || pyLock? == some true then
+                  let note? :=
+                    if totalSelfNs ir.cctNodes == 0 then
+                      some "python tachyon captured 0 samples (command may have exited faster than the sampling interval)"
+                    else none
+                  return .ok (ir, note?, true, false)
+              | .error e =>
+                if pyLock? == some true then
+                  return .error s!"failed to load python tachyon profile: {e}"
+            else if pyLock? == some true then
+              return .error s!"python tachyon capture failed {rt.errSummary}"
         else if pyLock? == some true then
-          return .error s!"python tachyon capture failed {rt.errSummary}"
+          return .error "python tachyon backend is unavailable or lacks OS permissions"
       else if pyLock? == some true then
         return .error "python tachyon backend is unavailable for commands with interpreter flags or -c"
       let scriptPath := (tmpAbs / "mel_py_prof.py").toString

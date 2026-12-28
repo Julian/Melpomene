@@ -1200,7 +1200,7 @@ private def testProfile : IO Unit := do
       | .captured other _ _ _ _ => throw <| IO.userError s!"expected .python backend, got {other.asStr}"
       | .unavailable r => throw <| IO.userError s!"python capture unavailable: {r}"
       | .failed e => throw <| IO.userError s!"python capture failed: {e}"
-      -- Steady-state [READY, DONE] scoping inside Python ITIMER_PROF sampler excludes startup & teardown
+      -- Steady-state [READY, DONE] scoping inside Python ITIMER_PROF sampler excludes startup, mid-gap, & teardown
       let steadyScript := (tmpAbs / "steady_burn.py").toString
       IO.FS.writeFile ⟨steadyScript⟩ (
         "import os, time\n" ++
@@ -1210,13 +1210,19 @@ private def testProfile : IO Unit := do
         "    while time.process_time() < end:\n" ++
         "        acc += sum(range(200))\n" ++
         "    return acc\n" ++
-        "def startup_noise(): return burn_ms(120)\n" ++
-        "def steady_work(): return burn_ms(140)\n" ++
-        "def teardown_noise(): return burn_ms(120)\n" ++
+        "def startup_noise(): return burn_ms(90)\n" ++
+        "def steady_work_a(): return burn_ms(90)\n" ++
+        "def middle_noise(): return burn_ms(90)\n" ++
+        "def steady_work_b(): return burn_ms(90)\n" ++
+        "def teardown_noise(): return burn_ms(90)\n" ++
         "startup_noise()\n" ++
         "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
         "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
-        "steady_work()\n" ++
+        "steady_work_a()\n" ++
+        "if fd >= 0: os.write(fd, b'DONE\\n')\n" ++
+        "middle_noise()\n" ++
+        "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
+        "steady_work_b()\n" ++
         "if fd >= 0: os.write(fd, b'DONE\\n')\n" ++
         "teardown_noise()\n"
       )
@@ -1224,14 +1230,40 @@ private def testProfile : IO Unit := do
           (makeOwnershipFn ["steady_burn.py"] [tmpAbs.toString]) .python 30000 "" #[] none true with
       | .captured .python stIr _ _ isScoped =>
         let stAttr := computeOwnedAttribution stIr
-        let hasSteady := stIr.symbols.any fun s => s.name == "steady_work" && s.isOwned
+        let hasA := stIr.symbols.any fun s => s.name == "steady_work_a" && s.isOwned
+        let hasB := stIr.symbols.any fun s => s.name == "steady_work_b" && s.isOwned
         let hasStartup := stIr.symbols.any (·.name == "startup_noise")
+        let hasMid := stIr.symbols.any (·.name == "middle_noise")
         let hasTeardown := stIr.symbols.any (·.name == "teardown_noise")
-        check "captureLiveProfile .python (timingScope := true) scopes ITIMER_PROF samples strictly to [READY, DONE]"
-          (isScoped && stAttr.totalCost > 0 && hasSteady && !hasStartup && !hasTeardown)
+        check "captureLiveProfile .python (timingScope := true) supports repeatable [READY, DONE] pause/resume excluding startup, middle gap, & teardown"
+          (isScoped && stAttr.totalCost > 0 && hasA && hasB && !hasStartup && !hasMid && !hasTeardown)
       | .captured other _ _ _ _ => throw <| IO.userError s!"expected .python steady capture, got {other.asStr}"
       | .unavailable r => throw <| IO.userError s!"python steady capture unavailable: {r}"
       | .failed e => throw <| IO.userError s!"python steady capture failed: {e}"
+      -- Ownership `!` exclusions (include + exclude, and exclude-only refining defaultSymbolIsOwned)
+      let ownEx := makeOwnershipFn ["jsonschema/", "!jsonschema/benchmarks/"] ["/repo"]
+      let ownExOnly := makeOwnershipFn ["!benchmarks/"] ["/repo"]
+      let ownDotEx := makeOwnershipFn ["!./benchmarks/"] ["/repo"]
+      -- 0-sample Gecko JSON (with meta) loads cleanly as empty ProfileIR; missing meta/threads still rejected
+      let zeroGecko := (tmpAbs / "zero_gecko.json").toString
+      let noThreads := (tmpAbs / "no_threads.json").toString
+      let noMeta := (tmpAbs / "no_meta.json").toString
+      IO.FS.writeFile ⟨zeroGecko⟩ "{\"meta\":{\"interval\":0.2,\"product\":\"Python\"},\"threads\":[]}"
+      IO.FS.writeFile ⟨noThreads⟩ "{\"meta\":{\"interval\":0.2}}"
+      IO.FS.writeFile ⟨noMeta⟩ "{\"threads\":[]}"
+      let zeroRes ← loadProfileFile zeroGecko defaultSymbolIsOwned
+      let noThRes ← loadProfileFile noThreads defaultSymbolIsOwned
+      let noMetaRes ← loadProfileFile noMeta defaultSymbolIsOwned
+      check "makeOwnershipFn honors ! exclusions (including ./ relative paths) and loadProfileFile accepts 0-sample Gecko JSON" (
+        ownEx "validate" (some "/repo/jsonschema/validators.py") &&
+        !ownEx "run_bench" (some "/repo/jsonschema/benchmarks/bench_is_valid.py") &&
+        !ownEx "parse" (some "/repo/other/mod.py") &&
+        ownExOnly "validate" (some "/repo/jsonschema/validators.py") &&
+        !ownExOnly "run_bench" (some "/repo/benchmarks/bench.py") &&
+        !ownExOnly "run_bench" (some "./benchmarks/bench.py") &&
+        !ownDotEx "run_bench" (some "benchmarks/bench.py") &&
+        (match zeroRes with | .ok ir => totalSelfNs ir.cctNodes == 0 | .error _ => false) &&
+        !noThRes.isOk && !noMetaRes.isOk)
       -- -c mode preserves sys.modules['__main__'] and honors -P
       match ← captureLiveProfile #[pyBin, "-P", "-c", "import sys, typing\nclass C:\n    x: int\nassert typing.get_type_hints(C)['x'] is int\nassert sum(i*i for i in range(40000)) > 0\n"] defaultSymbolIsOwned .python 30000 with
       | .captured .python _ _ _ _ => check "captureLiveProfile .python -P -c preserves __main__ module" true
@@ -1456,7 +1488,7 @@ private def testGit : IO Unit := do
         (stillIntact && (← countWorktrees) == 1)
     | .error e => throw <| IO.userError s!"read-only .lake cleanup failed: {e}"
 
-    -- 5b. Python .venv symlink sharing + safe unlinking + pythonWorktreeEnv (src layout vs src/__init__.py)
+    -- 5b. Python .venv sharing (APFS CoW-isolated on macOS) + share_paths + pythonWorktreeEnv
     IO.FS.writeFile ⟨s!"{repoDir}/pyproject.toml"⟩ "[project]\nname = \"demo\"\n"
     IO.FS.writeFile ⟨s!"{repoDir}/uv.lock"⟩ "version = 1\n"
     IO.FS.createDirAll ⟨s!"{repoDir}/src"⟩
@@ -1465,8 +1497,15 @@ private def testGit : IO Unit := do
     let _ ← runGit #["commit", "-m", "add pyproject"]
     IO.FS.createDirAll ⟨s!"{repoDir}/.venv/bin"⟩
     IO.FS.writeFile ⟨s!"{repoDir}/.venv/bin/marker"⟩ "venv_ok\n"
-    match ← withGitRefPair "HEAD" "WORKTREE" repoDir fun pair => do
-      let m ← IO.FS.readFile ⟨s!"{pair.baseRoot}/.venv/bin/marker"⟩
+    IO.FS.createDirAll ⟨s!"{repoDir}/.cache/data"⟩
+    IO.FS.writeFile ⟨s!"{repoDir}/.cache/data/fixture.txt"⟩ "cached_fix\n"
+    match ← withGitRefPair "HEAD" "WORKTREE" repoDir (sharePaths := [".cache/data"]) fun pair => do
+      let venvPath : System.FilePath := ⟨s!"{pair.baseRoot}/.venv"⟩
+      let m ← IO.FS.readFile (venvPath / "bin" / "marker")
+      let isClonedVenv := (← venvPath.symlinkMetadata).type == .dir
+      if isClonedVenv then
+        IO.FS.writeFile (venvPath / "bin" / "marker") "mutated_in_wt\n"
+      let fixTxt ← IO.FS.readFile ⟨s!"{pair.baseRoot}/.cache/data/fixture.txt"⟩
       let envSrc ← pythonWorktreeEnv pair.baseRoot pair.baseCwd
       let hasSrcFirst := envSrc.any fun (k, v) =>
         k == "PYTHONPATH" && v.startsWith s!"{pair.baseRoot}/src:{pair.baseRoot}"
@@ -1474,12 +1513,13 @@ private def testGit : IO Unit := do
       let envPkg ← pythonWorktreeEnv pair.baseRoot pair.baseCwd
       let skipsSrcPkg := envPkg.any fun (k, v) =>
         k == "PYTHONPATH" && v.startsWith pair.baseRoot && !v.startsWith s!"{pair.baseRoot}/src:"
-      return .ok (m == "venv_ok\n" && hasSrcFirst && skipsSrcPkg)
+      return .ok (m == "venv_ok\n" && fixTxt == "cached_fix\n" && (!System.Platform.isOSX || isClonedVenv) && hasSrcFirst && skipsSrcPkg)
     with
     | .ok ok =>
       let stillIntact := (← IO.FS.readFile ⟨s!"{repoDir}/.venv/bin/marker"⟩) == "venv_ok\n"
-      check "withGitRefPair symlinks matching .venv, respects PEP-517 src/ vs src/__init__.py, and preserves caller .venv"
-        (ok && stillIntact && (← countWorktrees) == 1)
+      let cacheIntact := (← IO.FS.readFile ⟨s!"{repoDir}/.cache/data/fixture.txt"⟩) == "cached_fix\n"
+      check "withGitRefPair shares matching .venv (CoW-isolated on macOS) and share_paths, respects PEP-517 src/ vs src/__init__.py, and preserves caller caches"
+        (ok && stillIntact && cacheIntact && (← countWorktrees) == 1)
     | .error e => throw <| IO.userError s!".venv cache test failed: {e}"
     IO.FS.writeFile ⟨s!"{repoDir}/uv.lock"⟩ "version = 2\n"
     match ← withGitRefPair "HEAD" "WORKTREE" repoDir fun pair => do
@@ -1531,31 +1571,33 @@ private def testGit : IO Unit := do
       let noExtLake := !(← (extTarget / "b" / ".lake").pathExists)
       check "withGitRefPair blocks intermediate & direct tracked-symlink escape from subdirs"
         (escRes.toOption.isNone && escDirectRes.toOption.isNone && noExtVenv && noExtLake && (← countWorktrees) == 1)
-      -- Parent-symlink swap inside action: commit real `swap_sub/pyproject.toml`, swap `swap_sub` -> read-only extDir
+      -- Parent-symlink swap inside action: commit real `swap_sub/pyproject.toml`, share a file symlink
+      -- via `sharePaths`, then swap `swap_sub` -> read-only extDir before cleanup runs.
       IO.FS.createDirAll ⟨s!"{repoDir}/swap_sub"⟩
       IO.FS.writeFile ⟨s!"{repoDir}/swap_sub/pyproject.toml"⟩ "[project]\nname = \"swap\"\n"
       let _ ← runGit #["add", "swap_sub/pyproject.toml"]
       let _ ← runGit #["commit", "-m", "real swap_sub"]
       IO.FS.createDirAll ⟨s!"{repoDir}/swap_sub/.venv"⟩
-      -- Read-only real parent `swap_sub` still unlinks `.venv` symlink safely via `unlinkSymlinkSafeInDir`
-      let roVenvRes ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" fun pair => do
-        let isSym := (← (System.FilePath.mk s!"{pair.baseRoot}/swap_sub/.venv").symlinkMetadata).type == .symlink
+      IO.FS.writeFile ⟨s!"{repoDir}/swap_sub/shared_file.txt"⟩ "keep\n"
+      -- Read-only real parent `swap_sub` still unlinks shared symlink safely via `unlinkSymlinkSafeInDir`
+      let roVenvRes ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" (sharePaths := ["shared_file.txt"]) fun pair => do
+        let isSym := (← (System.FilePath.mk s!"{pair.baseRoot}/swap_sub/shared_file.txt").symlinkMetadata).type == .symlink
         let _ ← execTimed #["/bin/chmod", "0555", s!"{pair.baseRoot}/swap_sub"] "" 5000
         return (.ok isSym : Except String Bool)
-      check "read-only nested parent unlinks .venv symlink safely without touching caller .venv"
-        (roVenvRes.toOption == some true && (← System.FilePath.pathExists ⟨s!"{repoDir}/swap_sub/.venv"⟩) && (← countWorktrees) == 1)
+      check "read-only nested parent unlinks shared symlink safely without touching caller files"
+        (roVenvRes.toOption == some true && (← System.FilePath.pathExists ⟨s!"{repoDir}/swap_sub/shared_file.txt"⟩) && (← countWorktrees) == 1)
       let extSwap := extAbs / "swap_victim"
       IO.FS.createDirAll extSwap
-      let _ ← execTimed #["ln", "-s", "--", extAbs.toString, (extSwap / ".venv").toString] "" 5000
+      let _ ← execTimed #["ln", "-s", "--", extAbs.toString, (extSwap / "shared_file.txt").toString] "" 5000
       let _ ← execTimed #["/bin/chmod", "0555", extSwap.toString] "" 5000
       try
-        let swapRes ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" fun pair => do
+        let swapRes ← withGitRefPair "HEAD" "WORKTREE" s!"{repoDir}/swap_sub" (sharePaths := ["shared_file.txt"]) fun pair => do
           -- Replace `<wt>/swap_sub` with a symlink pointing to `extSwap` before cleanup runs
-          IO.FS.removeFile ⟨s!"{pair.baseRoot}/swap_sub/.venv"⟩
+          IO.FS.removeFile ⟨s!"{pair.baseRoot}/swap_sub/shared_file.txt"⟩
           IO.FS.removeDirAll ⟨s!"{pair.baseRoot}/swap_sub"⟩
           let _ ← execTimed #["ln", "-s", "--", extSwap.toString, s!"{pair.baseRoot}/swap_sub"] "" 5000
           return (.ok true : Except String Bool)
-        let victimLinkIntact := (← (extSwap / ".venv").symlinkMetadata).type == .symlink
+        let victimLinkIntact := (← (extSwap / "shared_file.txt").symlinkMetadata).type == .symlink
         let victimModeStill := (← lstatMode? extSwap.toString) == some 0o555
         check "finally cleanup blocks parent-symlink swap without chmodding or unlinking external target"
           (swapRes.toOption == some true && victimLinkIntact && victimModeStill && (← countWorktrees) == 1)
@@ -1808,11 +1850,36 @@ private def testCli : IO Unit := do
     -- pythonWorktreeEnv preserves user PYTHONPATH after worktree dirs and honors explicit empty PYTHONPATH
     let pyEnvExtra ← pythonWorktreeEnv d.toString d.toString (some "/extra/lib")
     let pyEnvEmpty ← pythonWorktreeEnv d.toString d.toString (some "")
-    check "resolveRuntimeExe, detectRuntimeIsJit, and pythonWorktreeEnv handle aliases, symlink/pyvenv.cfg JIT rules, misleading home/label, and PYTHONPATH merge"
+    -- resolveWorktreeVenvArgv checks Python manifests/lockfiles before reusing `.nox/...` across commits
+    let anchorDir := d / "anchor_nox"
+    let wtMatch := d / "wt_match"
+    let wtDrift := d / "wt_drift"
+    IO.FS.createDirAll (anchorDir / ".nox" / "b" / "bin")
+    IO.FS.createDirAll wtMatch
+    IO.FS.createDirAll wtDrift
+    IO.FS.writeFile (anchorDir / ".nox" / "b" / "pyvenv.cfg") "implementation = CPython\n"
+    IO.FS.writeFile (anchorDir / ".nox" / "b" / "bin" / "python") "#!/bin/sh\nexit 0\n"
+    let _ ← execTimed #["/bin/chmod", "+x", (anchorDir / ".nox" / "b" / "bin" / "python").toString]
+    IO.FS.writeFile (anchorDir / "pyproject.toml") "[project]\nname = \"demo\"\ndependencies = [\"rpds==0.1\"]\n"
+    IO.FS.writeFile (wtMatch / "pyproject.toml") "[project]\nname = \"demo\"\ndependencies = [\"rpds==0.1\"]\n"
+    IO.FS.writeFile (wtDrift / "pyproject.toml") "[project]\nname = \"demo\"\ndependencies = [\"rpds==0.2\"]\n"
+    let noxMatched ← Melpomene.Runtime.resolveWorktreeVenvArgv #[".nox/b/bin/python", "-V"] wtMatch.toString anchorDir.toString true
+    let noxDrifted ← Melpomene.Runtime.resolveWorktreeVenvArgv #[".nox/b/bin/python", "-V"] wtDrift.toString anchorDir.toString true
+    -- Subdirectory invocation still checks repo-root manifests (`wtRoot` vs `liveRoot`)
+    let anchorSub := anchorDir / "benchmarks"
+    let wtDriftSub := wtDrift / "benchmarks"
+    IO.FS.createDirAll anchorSub
+    IO.FS.createDirAll wtDriftSub
+    let noxSubDrifted ← Melpomene.Runtime.resolveWorktreeVenvArgv #["../.nox/b/bin/python", "-V"]
+      wtDriftSub.toString anchorSub.toString true wtDrift.toString anchorDir.toString
+    check "resolveRuntimeExe, detectRuntimeIsJit, pythonWorktreeEnv, and resolveWorktreeVenvArgv lockfile gating (root & subdir) work"
       (venvResolved.toOption == some "nox_pypy/bin/python" && appResolved.toOption == some "target/app" &&
        symJit && copyJit && !cpyJit && !overrideFalse && overrideTrue && !barePyJit &&
        pyEnvExtra.any (fun (k, v) => k == "PYTHONPATH" && v.endsWith ":/extra/lib") &&
-       pyEnvEmpty.any (fun (k, v) => k == "PYTHONPATH" && v == d.toString))
+       pyEnvEmpty.any (fun (k, v) => k == "PYTHONPATH" && v == d.toString) &&
+       noxMatched[0]! == (anchorDir / ".nox" / "b" / "bin" / "python").toString &&
+       noxDrifted[0]! == ".nox/b/bin/python" &&
+       noxSubDrifted[0]! == "../.nox/b/bin/python")
   if (← findInPath "python3").isSome then
     let cpyRes ← Melpomene.Cli.resolveRuntimeExe "cpython"
     check "resolveRuntimeExe maps bare 'cpython' alias to python3/python" cpyRes.toOption.isSome
@@ -1959,8 +2026,8 @@ private def testCli : IO Unit := do
          rcDiagSteady == 0 && rcDiagFlip == 1 && rcScaleSteady == 0 && rcScaleFlip == 1 && wtCount == 1)
 
 private def testSuite : IO Unit := do
-  -- Filter matching, degenerate-pattern guard, env scrubbing, mel_py_suite ownership, & default group derivation
-  check "Suite.matchesFilter, hasEffectiveFilterTerms, buildSuiteRunEnv, and mel_py_suite ownership work cleanly" (
+  -- Filter matching (OR, +-AND, !NOT), degenerate-pattern guard, env scrubbing, mel_py_suite ownership, & default group derivation
+  check "Suite.matchesFilter (OR, +-AND, !NOT), hasEffectiveFilterTerms, buildSuiteRunEnv, and mel_py_suite ownership work cleanly" (
     matchesFilter "fhir" "bench_is_valid[fhir-patient]" &&
     matchesFilter "is_valid,contains" "bench_contains[end]" &&
     !matchesFilter "is_valid,contains" "bench_sourcemeta[deno]" &&
@@ -1968,10 +2035,15 @@ private def testSuite : IO Unit := do
     !matchesFilter "!sourcemeta" "bench_sourcemeta[deno]" &&
     matchesFilter "is_valid,!fhir" "bench_is_valid[openapi-zuora]" &&
     !matchesFilter "is_valid,!fhir" "bench_is_valid[fhir-patient]" &&
+    matchesFilter "is_valid+openapi,!zuora" "bench_is_valid[openapi31-petstore]" &&
+    !matchesFilter "is_valid+openapi,!zuora" "bench_is_valid[fast-valid]" &&
+    !matchesFilter "is_valid+openapi,!zuora" "bench_is_valid[openapi-zuora]" &&
+    matchesFilter "is_valid+valid,contains+empty" "bench_contains[empty]" &&
     matchesFilter "" "anything" &&
     hasEffectiveFilterTerms "fhir" && hasEffectiveFilterTerms "!sourcemeta" &&
+    hasEffectiveFilterTerms "a+b" &&
     !hasEffectiveFilterTerms "" && !hasEffectiveFilterTerms "," &&
-    !hasEffectiveFilterTerms "!" && !hasEffectiveFilterTerms " , ! , " &&
+    !hasEffectiveFilterTerms "!" && !hasEffectiveFilterTerms " , ! , + , " &&
     !defaultSymbolIsOwned "case" (some "/tmp/xyz/mel_py_suite.py") &&
     defaultSymbolIsOwned "validate" (some "/tmp/xyz/validator.py") &&
     (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1")] "/tmp/o.json" none none
@@ -1990,16 +2062,34 @@ private def testSuite : IO Unit := do
     fmtFactor 1.5 == "1.50x faster" && fmtFactor 0.5 == "0.50x (2.00x slower)" &&
     fmtFactor 0.0 == "n/a")
 
-  -- Config suite & timeout_seconds parsing & validation
-  let cfgSuiteOk ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\ntimeout_seconds = 600\n"
+  -- Config suite, timeout_seconds, share_paths & ${ENV:-default}/{repo_root} expansion
+  let cfgSuiteOk ← parseTomlString "share_paths = [\".cache/benchmarks/\"]\n[[benchmarks]]\nid = \"s\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\ntimeout_seconds = 600\n"
   let cfgSuiteBad ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\nsuite = \"yes\"\n"
   let cfgTimeoutZero ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\ntimeout_seconds = 0\n"
   let cfgTimeoutStr ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\ntimeout_seconds = \"60\"\n"
-  check "Config parses [[benchmarks]].suite & timeout_seconds and rejects invalid types/zero" (
+  let cfgShareAbs ← parseTomlString "share_paths = [\"/etc/passwd\"]\n"
+  let cfgShareDotDot ← parseTomlString "share_paths = [\"../escape\"]\n"
+  let cfgShareGit ← parseTomlString "share_paths = [\"sub/.git\"]\n"
+  let cfgShareNul ← parseTomlString "share_paths = [\"foo\\u0000bar\"]\n"
+  let expNested ← expandEnvAndRepoRoot "${MEL_UNSET_999:-{repo_root}/.cache/bench}" "/my/repo"
+  let expDeepNested ← expandEnvAndRepoRoot "${MEL_UNSET_A:-${MEL_UNSET_B:-{repo_root}/deep}}" "/my repo/path"
+  let expHome ← expandEnvAndRepoRoot "${HOME:-fallback}" "/my/repo"
+  let spArgv ← Melpomene.Runtime.resolveTemplateArgvIO "python3 {repo_root}/bench.py" [] none false none false [] "/my repo/with spaces"
+  check "Config parses suite, timeout_seconds, share_paths (rejecting abs/../.git/NUL), expands nested ${ENV:-default}, and preserves spaces in {repo_root} argv tokens" (
     (match cfgSuiteOk with
-     | .ok c => c.benchmarks.head?.map (·.suite) == some true && c.benchmarks.head?.bind (·.timeoutSeconds) == some 600
+     | .ok c =>
+       c.sharePaths == [".cache/benchmarks"] &&
+       c.benchmarks.head?.map (·.suite) == some true &&
+       c.benchmarks.head?.bind (·.timeoutSeconds) == some 600
      | .error _ => false) &&
-    !cfgSuiteBad.isOk && !cfgTimeoutZero.isOk && !cfgTimeoutStr.isOk)
+    !cfgSuiteBad.isOk && !cfgTimeoutZero.isOk && !cfgTimeoutStr.isOk &&
+    !cfgShareAbs.isOk && !cfgShareDotDot.isOk && !cfgShareGit.isOk && !cfgShareNul.isOk &&
+    expNested == "/my/repo/.cache/bench" &&
+    expDeepNested == "/my repo/path/deep" &&
+    !expHome.isEmpty && expHome != "fallback" &&
+    (match spArgv with
+     | .ok (a, _, _) => a == #["python3", "/my repo/with spaces/bench.py"]
+     | .error _ => false))
 
   -- parseSuiteJson valid + canonical JSON parity typing + fail-closed error paths
   let goodJson :=
@@ -2181,7 +2271,8 @@ private def testSuite : IO Unit := do
         "--cmd-base", s!"python3 {regScript} base",
         "--cmd-cand", s!"python3 {regScript} cand"
       ]
-      -- 6. --all --filter on non-suite config (filters by id) + mixed config rejection + error paths
+      -- 6. --all --filter on non-suite & mixed suite/non-suite configs, --list, --harness-from cand,
+      --    external --config anchor fallback, relative [[verify]] preflight, and error paths
       let nonSuiteCfg := s!"{repoDir}/nonsuite.toml"
       IO.FS.writeFile ⟨nonSuiteCfg⟩ (
         "build_cmd = false\n" ++
@@ -2191,6 +2282,7 @@ private def testSuite : IO Unit := do
       let mixedCfg := s!"{repoDir}/mixed.toml"
       IO.FS.writeFile ⟨mixedCfg⟩ (
         "build_cmd = false\n" ++
+        "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
         "[[benchmarks]]\nid = \"s\"\nsuite = true\ncommand = \"python3 {py_suite} benches\"\n" ++
         "[[benchmarks]]\nid = \"plain\"\ncommand = \"/bin/echo a\"\n")
       let rcAllNonSuite ← Melpomene.Cli.runCli [
@@ -2200,13 +2292,89 @@ private def testSuite : IO Unit := do
       let rcAllNonSuiteMiss ← Melpomene.Cli.runCli [
         "compare", "--config", nonSuiteCfg, "--all", "-k", "missing_999", "--base", "WORKTREE", "--cand", "WORKTREE"
       ]
-      let rcAllMixed ← Melpomene.Cli.runCli [
-        "compare", "--config", mixedCfg, "--all", "-k", "s", "--base", "WORKTREE", "--cand", "WORKTREE"
+      -- Mixed suite + non-suite `--all -k`: matches plain by id, or suite cases by case filter!
+      let rcAllMixedPlain ← Melpomene.Cli.runCli [
+        "compare", "--config", mixedCfg, "--all", "-k", "plain", "--base", "WORKTREE", "--cand", "WORKTREE",
+        "--blocks", "4", "--min-win-blocks", "4", "--json"
       ]
+      let rcAllMixedSuite ← Melpomene.Cli.runCli [
+        "compare", "--config", mixedCfg, "--all", "-k", "beta+work", "--base", "WORKTREE", "--cand", "WORKTREE",
+        "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      let rcAllMixedMiss ← Melpomene.Cli.runCli [
+        "compare", "--config", mixedCfg, "--all", "-k", "no_such_999", "--base", "WORKTREE", "--cand", "WORKTREE"
+      ]
+      -- `--list` on diagnose, compare, and probe (including invalid --base rejection and multi-suite JSON)
+      let rcListDiag ← Melpomene.Cli.runCli ["diagnose", "--config", cfgPath, "--list", "-k", "beta+work", "--json"]
+      let rcListCmp ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--list", "--json"]
+      let rcListProbe ← Melpomene.Cli.runCli ["probe", "--config", cfgPath, "--list"]
+      let rcListBadBase ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--base", "no_such_ref_999", "--list"]
+      let multiSuiteCfg := s!"{repoDir}/multi_suite.toml"
+      IO.FS.writeFile ⟨multiSuiteCfg⟩ (
+        "build_cmd = false\n" ++
+        "[[benchmarks]]\nid = \"s1\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\n" ++
+        "[[benchmarks]]\nid = \"s2\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\n")
+      let rcListMulti ← Melpomene.Cli.runCli ["compare", "--config", multiSuiteCfg, "--all", "--list", "--json"]
+      -- Mixed --all -k propagates syntax/import errors in {py_suite} instead of swallowing them
+      let brokenBench := s!"{repoDir}/broken_bench.py"
+      IO.FS.writeFile ⟨brokenBench⟩ "def broken(:\n"
+      let brokenCfg := s!"{repoDir}/broken_mixed.toml"
+      IO.FS.writeFile ⟨brokenCfg⟩ (
+        "build_cmd = false\n" ++
+        "[[benchmarks]]\nid = \"plain\"\ncommand = \"/bin/echo ok\"\n" ++
+        "[[benchmarks]]\nid = \"bad_suite\"\ncommand = \"python3 {py_suite} broken_bench.py\"\nsuite = true\n")
+      let rcBrokenMixed ← Melpomene.Cli.runCli [
+        "compare", "--config", brokenCfg, "--all", "-k", "plain", "--base", "WORKTREE", "--cand", "WORKTREE",
+        "--blocks", "4", "--min-win-blocks", "4"
+      ]
+      -- `--harness-from cand`: add a brand-new case in WORKTREE -> default compare hits exit 5 PARITY_MISMATCH,
+      -- while `--harness-from cand` runs WORKTREE's new harness on both refs (importing each ref's own `work.py`!) -> exit 0!
+      IO.FS.writeFile ⟨s!"{repoDir}/work.py"⟩ (
+        "def alpha(n):\n    return sum(range(n))\n" ++
+        "def beta(n):\n    return sum(range(n))\n")
+      IO.FS.writeFile ⟨s!"{repoDir}/benches/bench_demo.py"⟩ (
+        "import work\n" ++
+        "def bench_alpha(b):\n" ++
+        "    if b.selected('list[int]'):\n" ++
+        "        b.case('list[int]', work.alpha, 200, expect=19900, iters=10, warmup=1)\n" ++
+        "    if b.selected('added_in_wt'):\n" ++
+        "        b.case('added_in_wt', work.alpha, 100, expect=4950, iters=10, warmup=1)\n" ++
+        "def bench_beta(b):\n" ++
+        "    if b.selected('work'):\n" ++
+        "        b.case('work', work.beta, 400, expect=79800, iters=10, warmup=1)\n")
+      let rcAddedFail ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
+        "--blocks", "4", "--min-win-blocks", "4", "--no-verify", "--json"
+      ]
+      let rcHarnessCand ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
+        "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4", "--no-verify", "--json"
+      ]
+      let rcProbeHarness ← Melpomene.Cli.runCli [
+        "probe", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
+        "--harness-from", "cand", "--reps", "1", "--profiler", "none", "--json"
+      ]
+      -- Relative [[verify]] typo fails preflight BEFORE worktree creation
+      let badVerifyCfg := s!"{repoDir}/bad_verify.toml"
+      IO.FS.writeFile ⟨badVerifyCfg⟩ (
+        "build_cmd = false\n" ++
+        "[[benchmarks]]\nid = \"ok\"\ncommand = \"/bin/echo hi\"\n" ++
+        "[[verify]]\nname = \"typo\"\ncommand = \".nox/missing_env/bin/python -V\"\n")
+      let rcBadVerifyPre ← Melpomene.Cli.runCli [
+        "compare", "--config", badVerifyCfg, "--base", sha1, "--cand", "WORKTREE", "--blocks", "4", "--min-win-blocks", "4"
+      ]
+      -- External --config outside any git repo falls back to CWD for relative paths
+      let rcExtCfg ← IO.FS.withTempDir fun extDir => do
+        let extCfg := (extDir / "ext.toml").toString
+        IO.FS.writeFile ⟨extCfg⟩ (
+          "build_cmd = false\n" ++
+          "[[benchmarks]]\nid = \"b\"\ncommand = \"/bin/echo ext_ok\"\n")
+        Melpomene.Cli.runCli ["diagnose", "--config", extCfg, "--reps", "1", "--profiler", "none", "--json"]
       let rcEmptyFilt ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--filter", "   "]
-      let rcDegenFilt ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--filter", " , ! "]
+      let rcDegenFilt ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--filter", " , ! , + "]
       let rcDiagProfSuite ← Melpomene.Cli.runCli ["diagnose", "--profile", "/tmp/none.folded", "--suite"]
       let rcDiagProfFilt ← Melpomene.Cli.runCli ["diagnose", "--profile", "/tmp/none.folded", "-k", "foo"]
+      let rcDiagProfList ← Melpomene.Cli.runCli ["diagnose", "--profile", "/tmp/none.folded", "--list"]
       let rcZeroCases ← Melpomene.Cli.runCli [
         "compare", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
         "-k", "no_such_case_999", "--blocks", "4", "--min-win-blocks", "4"
@@ -2217,12 +2385,17 @@ private def testSuite : IO Unit := do
       ]
       let wtOut ← runGit #["worktree", "list", "--porcelain"]
       let wtCount := (wtOut.splitOn "\n").filter (·.startsWith "worktree ") |>.length
-      check "CLI suite mode ({py_suite}) runs diagnose/probe/compare, locks auto-calibration, reports measured reps, scrubs MEL_SUITE_FILTER/[[verify]], detects parity (exit 5) & Holm regression (exit 3), and validates --all/--filter error paths"
+      check "CLI suite mode ({py_suite}) runs diagnose/probe/compare, locks auto-calibration, reports measured reps, supports --list, mixed --all -k, --harness-from cand, relative verify preflight, external --config, detects parity (exit 5) & Holm regression (exit 3), and cleans all worktrees"
         (rcDiag == 0 && diagMeasuredOk && rcProbeJson == 0 && rcProbeText == 0 &&
          rcCmpAll == 0 && rcCmpAllFilt == 0 && rcCmpOne == 0 &&
          rcCmpParity == 5 && rcCmpReg == 3 &&
-         rcAllNonSuite == 0 && rcAllNonSuiteMiss == 1 && rcAllMixed == 1 &&
-         rcEmptyFilt == 1 && rcDegenFilt == 1 && rcDiagProfSuite == 1 && rcDiagProfFilt == 1 &&
+         rcAllNonSuite == 0 && rcAllNonSuiteMiss == 1 &&
+         rcAllMixedPlain == 0 && rcAllMixedSuite == 0 && rcAllMixedMiss == 1 &&
+         rcListDiag == 0 && rcListCmp == 0 && rcListProbe == 0 &&
+         rcListBadBase == 1 && rcListMulti == 0 && rcBrokenMixed == 1 &&
+         rcAddedFail == 5 && rcHarnessCand == 0 && rcProbeHarness == 0 &&
+         rcBadVerifyPre == 1 && rcExtCfg == 0 &&
+         rcEmptyFilt == 1 && rcDegenFilt == 1 && rcDiagProfSuite == 1 && rcDiagProfFilt == 1 && rcDiagProfList == 1 &&
          rcZeroCases == 1 && rcAllSuite == 1 && rcNonSuiteFilt == 1 &&
          wtCount == 1)
 
@@ -2298,6 +2471,9 @@ private def testSuite : IO Unit := do
         -- All-skipped suite fails cleanly
         let bSkip := (wDir / "bench_skip.py").toString
         IO.FS.writeFile ⟨bSkip⟩ "def bench_sk(b):\n    b.skip('only', 'disabled')\n"
+        let rcListAllSkip ← Melpomene.Cli.runCli [
+          "compare", "--list", "--cmd-base", s!"python3 \{py_suite} {bSkip}", "--cmd-cand", s!"python3 \{py_suite} {bSkip}"
+        ]
         let rcAllSkip ← Melpomene.Cli.runCli [
           "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
           "--cmd-base", s!"python3 \{py_suite} {bSkip}",
@@ -2314,9 +2490,9 @@ private def testSuite : IO Unit := do
           runSingleSuiteWorker argv "" none #[] 1 1000
         let slowElapsed := (← IO.monoNanosNow) - t0
         let slowTimedOut := !slowRes.isOk && slowElapsed < 3500000000
-        check "Independent-wave {py_suite} worker snapshots lambda closures, avoids name/fn kwarg collision, passes identical stdout-printing cases, aligns reordered cases, detects init & per-case fd-1 stdout parity mismatch (exit 5), rejects all-skipped suites, and enforces SIGALRM timeouts"
+        check "Independent-wave {py_suite} worker snapshots lambda closures, avoids name/fn kwarg collision, passes identical stdout-printing cases, aligns reordered cases, detects init & per-case fd-1 stdout parity mismatch (exit 5), lists all-skipped suites cleanly while rejecting them on compare, and enforces SIGALRM timeouts"
           (rcLambda == 0 && rcStdSame == 0 && rcReorder == 0 && rcStdCase == 5 && rcStdInit == 5 &&
-           rcAllSkip == 1 && slowTimedOut)
+           rcListAllSkip == 0 && rcAllSkip == 1 && slowTimedOut)
 
 def main : IO Unit := do
   testExec

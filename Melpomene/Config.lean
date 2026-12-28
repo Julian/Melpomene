@@ -51,8 +51,10 @@ def BenchmarkSpec.isJitFor (b : BenchmarkSpec) (rt? : Option String := none) : B
 
 structure Config where
   language       : String := "unknown"
+  repoRoot       : String := ""
   buildCmd       : Option String := none
   shareCaches    : Bool := true
+  sharePaths     : List String := []
   ownedPrefixes  : List String := []
   runtimeAliases : List (String × String) := []
   env            : List (String × String) := []
@@ -102,6 +104,8 @@ private def parseStrListStrict (fileName fieldName : String) (v : Value) : Excep
     let trimmed := s.trimAscii.toString
     if trimmed.isEmpty then
       throw s!"{fileName}: '{fieldName}' cannot contain empty strings"
+    if trimmed.contains '\x00' then
+      throw s!"{fileName}: '{fieldName}' cannot contain NUL"
     out := out.push trimmed
   return out.toList
 
@@ -179,6 +183,99 @@ def detectLanguage (dir : String := ".") : IO (String × Option String × Nat) :
   else if ← ex "Makefile" then return ("c", some "make", 300)
   else return ("unknown", none, 0)
 
+private def validateSharePaths (fileName : String) (paths : List String) :
+    Except String (List String) := do
+  let mut out : Array String := Array.mkEmpty paths.length
+  for raw in paths do
+    if raw.contains '\x00' then
+      throw s!"{fileName}: 'share_paths' entry cannot contain NUL"
+    let norm := (raw.dropEndWhile (· == '/')).toString
+    if norm.isEmpty || norm.startsWith "/" || norm.startsWith "\\" then
+      throw s!"{fileName}: 'share_paths' entry '{raw}' must be a relative path"
+    let segs := norm.splitOn "/"
+    if segs.any (fun s => s.isEmpty || s == "." || s == ".." || s == ".git" || s.contains '\\') then
+      throw s!"{fileName}: 'share_paths' entry '{raw}' contains invalid path segment"
+    if !out.any (· == norm) then
+      out := out.push norm
+  return out.toList
+
+private def isEnvVarName (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | c :: rest =>
+    (c.isAlpha || c == '_') && rest.all (fun x => x.isAlphanum || x == '_')
+
+/-- Expand brace-balanced `${VAR}` and `${VAR:-default}` references (including nested defaults like
+    `${A:-${B:-{repo_root}/x}}`) using the process environment without re-expanding live env values,
+    then substitute `{repo_root}` with `repoRoot`. -/
+def expandEnvAndRepoRoot (s : String) (repoRoot : String) (fuel : Nat := 16) : IO String := do
+  match fuel with
+  | 0 => return s.replace "{repo_root}" repoRoot
+  | fuel' + 1 =>
+    let chars := s.toList.toArray
+    let n := chars.size
+    let mut out : String := ""
+    let mut i : Nat := 0
+    while i < n do
+      if i + 1 < n && chars[i]! == '$' && chars[i + 1]! == '{' then
+        let mut j := i + 2
+        let mut depth : Nat := 1
+        while j < n && depth > 0 do
+          if chars[j]! == '{' then depth := depth + 1
+          else if chars[j]! == '}' then depth := depth - 1
+          if depth > 0 then j := j + 1
+        if depth == 0 && j < n then
+          let inner := String.ofList ((chars.extract (i + 2) j).toList)
+          let (varName, defVal?, hasColonDash) :=
+            match inner.splitOn ":-" with
+            | v :: rest :: more => (v, some (String.intercalate ":-" (rest :: more)), true)
+            | _                 => (inner, none, false)
+          if isEnvVarName varName then
+            let envVal? ← IO.getEnv varName
+            let replacement ←
+              if hasColonDash then
+                match envVal? with
+                | some v =>
+                  if v.isEmpty then expandEnvAndRepoRoot (defVal?.getD "") repoRoot fuel'
+                  else pure v
+                | none => expandEnvAndRepoRoot (defVal?.getD "") repoRoot fuel'
+              else
+                pure (envVal?.getD "")
+            out := out ++ replacement
+            i := j + 1
+          else
+            out := out.push chars[i]!
+            i := i + 1
+        else
+          out := out.push chars[i]!
+          i := i + 1
+      else
+        out := out.push chars[i]!
+        i := i + 1
+    return out.replace "{repo_root}" repoRoot
+
+/-- Expand `${ENV:-default}` + `{repo_root}` across `[runtimes]` and `[env]` values and record
+    `repoRoot` on `Config` so `{repo_root}` inside `command`/`build_cmd`/`[[verify]]` expands
+    per-token after `splitArgv` (preserving paths containing spaces and POSIX shell `${...}`). -/
+def Config.expandPlaceholders (cfg : Config) (repoRoot : String) : IO Config := do
+  let expVal (v : String) : IO String := expandEnvAndRepoRoot v repoRoot
+  let rts ← cfg.runtimeAliases.mapM fun (k, v) => do return (k, ← expVal v)
+  let gEnv ← cfg.env.mapM fun (k, v) => do return (k, ← expVal v)
+  let benches ← cfg.benchmarks.mapM fun b => do
+    let bEnv ← b.env.mapM fun (k, v) => do return (k, ← expVal v)
+    return { b with env := bEnv }
+  let verifies ← cfg.verify.mapM fun v => do
+    let vEnv ← v.env.mapM fun (k, val) => do return (k, ← expVal val)
+    return { v with env := vEnv }
+  return {
+    cfg with
+    repoRoot
+    runtimeAliases := rts
+    env := gEnv
+    benchmarks := benches
+    verify := verifies
+  }
+
 def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     (defaultFloorBps : Nat := 0) (defaultLang : String := "unknown")
     (defaultBuild : Option String := none) : IO (Except String Config) := do
@@ -189,7 +286,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     return .error (String.intercalate "; " msgs)
   | .ok t =>
     if let .error e := checkAllowedKeys fileName "top-level config" t
-        ["build_cmd", "share_caches", "owned_prefixes", "runtimes", "env", "objectives", "benchmarks", "verify"] then
+        ["build_cmd", "share_caches", "share_paths", "owned_prefixes", "runtimes", "env", "objectives", "benchmarks", "verify"] then
       return .error e
     let buildCmd ← match tblGet t "build_cmd" with
       | none                   => pure defaultBuild
@@ -200,6 +297,12 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       | none                => pure true
       | some (.boolean _ b) => pure b
       | some _              => return .error s!"{fileName}: 'share_caches' must be a boolean"
+    let sharePaths ← match tblGet t "share_paths" with
+      | none   => pure ([] : List String)
+      | some v =>
+        match parseStrListStrict fileName "share_paths" v >>= validateSharePaths fileName with
+        | .ok xs   => pure xs
+        | .error e => return .error e
     let owned ← match tblGet t "owned_prefixes" with
       | none   => pure ([] : List String)
       | some v =>
@@ -350,6 +453,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       language := defaultLang
       buildCmd
       shareCaches
+      sharePaths
       ownedPrefixes := owned
       runtimeAliases
       env := globalEnv
@@ -360,6 +464,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
 
 def loadConfig (pathOpt : Option String := none) (dir : String := ".") : IO (Except String Config) := do
   let base := normDir dir
+  let repoRoot ← try pure (← IO.FS.realPath base).toString catch _ => pure base.toString
   let (lang, buildCmd, floorBps) ← detectLanguage base.toString
   let path : System.FilePath := match pathOpt with
     | some p => ⟨p⟩
@@ -367,10 +472,12 @@ def loadConfig (pathOpt : Option String := none) (dir : String := ".") : IO (Exc
   if ← path.pathExists then
     let text ← try IO.FS.readFile path
       catch e => return .error s!"failed to read config '{path}': {e}"
-    parseTomlString text path.toString floorBps lang buildCmd
+    match ← parseTomlString text path.toString floorBps lang buildCmd with
+    | .ok cfg  => return .ok (← cfg.expandPlaceholders repoRoot)
+    | .error e => return .error e
   else if pathOpt.isSome then
     return .error s!"config file not found: {path}"
   else
-    return .ok { language := lang, buildCmd, layoutFloorBps := floorBps }
+    return .ok { language := lang, repoRoot, buildCmd, layoutFloorBps := floorBps }
 
 end Melpomene.Config
