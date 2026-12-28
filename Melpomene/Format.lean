@@ -16,6 +16,32 @@ def fmtFixed2 (hundredths : Nat) : String :=
 def fmtMs (ns : Nat) : String :=
   s!"{fmtFixed2 (ns / 10000)} ms"
 
+def fmtDurationNs (ns : Nat) : String :=
+  if ns >= 1000000000 then s!"{fmtFixed2 (ns / 10000000)} s"
+  else if ns >= 1000000 then s!"{fmtFixed2 (ns / 10000)} ms"
+  else if ns >= 1000 then s!"{fmtFixed2 (ns / 10)} us"
+  else s!"{ns} ns"
+
+def fmtFactorShort (f : Float) : String :=
+  if f <= 0.0 || f.isNaN || f.isInf then "n/a"
+  else
+    let h := (Float.floor (min 1.0e9 f * 100.0 + 0.5)).toUInt64.toNat
+    s!"{fmtFixed2 h}x"
+
+def fmtFactor (f : Float) : String :=
+  if f <= 0.0 || f.isNaN || f.isInf then "n/a"
+  else if f >= 1.0 then
+    s!"{fmtFactorShort f} faster"
+  else
+    let inv := min 1.0e9 (1.0 / f)
+    s!"{fmtFactorShort f} ({fmtFactorShort inv} slower)"
+
+def fmtGroupRollupLine (g : SuiteGroupSummary) : String :=
+  let bounds :=
+    if g.count <= 1 then ""
+    else s!" [min={fmtFactorShort g.minFactor}, max={fmtFactorShort g.maxFactor}]"
+  s!"    {g.group} (n={g.count}): {fmtFactor g.geoMeanFactor}{bounds}"
+
 def fmtSignedMs (ns : Int) : String :=
   let sign := if ns < 0 then "-" else "+"
   s!"{sign}{fmtMs ns.natAbs}"
@@ -166,5 +192,117 @@ def pCoreJsonFields (basePCore? candPCore? : Option Nat) (pCoreWarn? : Option St
   (match basePCore? with | some bp => [("base_p_core_share_bps", toJson bp)] | none => []) ++
   (match candPCore? with | some cp => [("cand_p_core_share_bps", toJson cp)] | none => []) ++
   (match pCoreWarn? with | some w => [("p_core_warning", Json.str w)] | none => [])
+
+structure SuiteCaseReport where
+  id            : String
+  group         : String
+  iters         : Nat
+  basePerIterNs : Nat
+  candPerIterNs : Nat
+  speedupBps    : Int
+  factor        : Float
+  ci95?         : Option (Int × Int) := none
+  winCert       : Bool := false
+  regCert       : Bool := false
+  driftBlocked  : Bool := false
+  deriving Repr, Inhabited
+
+structure SuiteSummaryDisplay where
+  activeCount      : Nat
+  skippedCases     : Array (String × String × String)
+  overallGeoFactor : Option Float
+  minFactor        : Option Float
+  maxFactor        : Option Float
+  groups           : Array SuiteGroupSummary
+  cases            : Array SuiteCaseReport
+  aggSpeedupBps?   : Option Int := none
+  earlyWinStop     : Bool := false
+  deriving Repr
+
+def suiteGroupToJson (g : SuiteGroupSummary) : Json :=
+  Json.mkObj [
+    ("group", Json.str g.group),
+    ("count", toJson g.count),
+    ("geo_mean_factor", jsonFloat g.geoMeanFactor),
+    ("speedup_bps", toJson (factorToSpeedupBps g.geoMeanFactor)),
+    ("min_factor", jsonFloat g.minFactor),
+    ("max_factor", jsonFloat g.maxFactor)
+  ]
+
+def suiteCaseReportToJson (c : SuiteCaseReport) (includeCerts : Bool := true) : Json :=
+  let base : List (String × Json) := [
+    ("id", Json.str c.id),
+    ("group", Json.str c.group),
+    ("iters", toJson c.iters),
+    ("base_ns_per_iter", toJson c.basePerIterNs),
+    ("cand_ns_per_iter", toJson c.candPerIterNs),
+    ("speedup_bps", toJson c.speedupBps),
+    ("factor", jsonFloat c.factor)
+  ]
+  let certs : List (String × Json) :=
+    if includeCerts then
+      [("win_cert", Json.bool c.winCert), ("reg_cert", Json.bool c.regCert),
+       ("drift_blocked", Json.bool c.driftBlocked)]
+    else []
+  let ci := match c.ci95? with
+    | some (lo, hi) => [("speedup_ci_low_bps", toJson lo), ("speedup_ci_high_bps", toJson hi)]
+    | none          => []
+  Json.mkObj (base ++ certs ++ ci)
+
+def suiteSkippedToJson (id group reason : String) : Json :=
+  Json.mkObj [("id", Json.str id), ("group", Json.str group), ("reason", Json.str reason)]
+
+def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) := none)
+    (showCerts : Bool := true) : IO Unit := do
+  if let some aggSpd := s.aggSpeedupBps? then
+    let ciPart := match aggCi? with
+      | some (lo, hi) => s!", 95% CI [{fmtBps lo}, {fmtBps hi}]"
+      | none          => ""
+    let lbl := if s.activeCount == 1 then "Measured" else "Aggregate (equal-weighted)"
+    IO.println s!"  {lbl} (n={s.activeCount}): {fmtBps aggSpd}{ciPart}"
+  if let some gm := s.overallGeoFactor then
+    let bounds := match s.minFactor, s.maxFactor with
+      | some lo, some hi =>
+        if s.activeCount > 1 then s!" [min={fmtFactorShort lo}, max={fmtFactorShort hi}]" else ""
+      | _, _ => ""
+    IO.println s!"  Overall geomean (n={s.activeCount}): {fmtFactor gm} ({fmtBps (factorToSpeedupBps gm)}){bounds}"
+  if s.groups.size > 1 then
+    IO.println "  By group:"
+    for g in s.groups do
+      IO.println (fmtGroupRollupLine g)
+  if showCerts then
+    let regs := (s.cases.filter (·.regCert)).qsort (fun a b => a.speedupBps < b.speedupBps)
+    if !regs.isEmpty then
+      IO.println s!"  Certified regressions ({regs.size}):"
+      for c in regs do
+        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
+    let wins := (s.cases.filter (·.winCert)).qsort (fun a b => a.speedupBps > b.speedupBps)
+    if !wins.isEmpty then
+      IO.println s!"  Certified speedups ({wins.size}):"
+      for c in wins.extract 0 10 do
+        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
+      if wins.size > 10 then
+        IO.println s!"    ... and {wins.size - 10} more"
+    let noisy := (s.cases.filter fun c =>
+      !c.regCert && !c.winCert && (c.speedupBps >= 500 || c.speedupBps <= -500)).qsort
+      (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
+    if !noisy.isEmpty then
+      let shown := String.intercalate ", " ((noisy.extract 0 5).toList.map fun c => s!"{c.id} ({fmtBps c.speedupBps})")
+      let more := if noisy.size > 5 then s!", ... (+{noisy.size - 5})" else ""
+      let shiftHdr :=
+        if s.earlyWinStop then s!"Top >5% shifts (stopped early on aggregate win, {noisy.size})"
+        else s!"Uncertified >5% shifts ({noisy.size})"
+      IO.println s!"  {shiftHdr}: {shown}{more}"
+  else
+    let shifts := (s.cases.filter fun c => c.speedupBps >= 300 || c.speedupBps <= -300).qsort
+      (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
+    if !shifts.isEmpty then
+      IO.println s!"  Largest shifts (top {min 10 shifts.size} of {shifts.size} >3%):"
+      for c in shifts.extract 0 10 do
+        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
+  if !s.skippedCases.isEmpty then
+    let shown := String.intercalate ", " ((s.skippedCases.extract 0 5).toList.map fun (sid, _, _) => sid)
+    let more := if s.skippedCases.size > 5 then s!", ... (+{s.skippedCases.size - 5})" else ""
+    IO.println s!"  Skipped ({s.skippedCases.size}): {shown}{more}"
 
 end Melpomene.Format

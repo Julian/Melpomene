@@ -25,6 +25,7 @@ lean_lib «Melpomene» where
     `Melpomene.Profile,
     `Melpomene.Scaling,
     `Melpomene.Git,
+    `Melpomene.Suite,
     `Melpomene.Format,
     `Melpomene.Runtime,
     `Melpomene.Cli

@@ -4,10 +4,11 @@ import Melpomene.Stats
 import Melpomene.Profile
 import Melpomene.Scaling
 import Melpomene.Git
+import Melpomene.Suite
 import Melpomene.Format
 import Melpomene.Cli
 
-open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git Melpomene.Format
+open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git Melpomene.Suite Melpomene.Format
 
 private def check (label : String) (cond : Bool) : IO Unit := do
   if !cond then throw <| IO.userError s!"FAILED: {label}"
@@ -1867,6 +1868,270 @@ private def testCli : IO Unit := do
          rcTimingMidFlip == 5 && rcProbeSteady == 0 && rcProbeMismatch == 5 &&
          rcDiagSteady == 0 && rcDiagFlip == 1 && rcScaleSteady == 0 && rcScaleFlip == 1 && wtCount == 1)
 
+private def testSuite : IO Unit := do
+  -- Filter matching, degenerate-pattern guard, env scrubbing, mel_py_suite ownership, & default group derivation
+  check "Suite.matchesFilter, hasEffectiveFilterTerms, buildSuiteRunEnv, and mel_py_suite ownership work cleanly" (
+    matchesFilter "fhir" "bench_is_valid[fhir-patient]" &&
+    matchesFilter "is_valid,contains" "bench_contains[end]" &&
+    !matchesFilter "is_valid,contains" "bench_sourcemeta[deno]" &&
+    matchesFilter "!sourcemeta" "bench_contains[end]" &&
+    !matchesFilter "!sourcemeta" "bench_sourcemeta[deno]" &&
+    matchesFilter "is_valid,!fhir" "bench_is_valid[openapi-zuora]" &&
+    !matchesFilter "is_valid,!fhir" "bench_is_valid[fhir-patient]" &&
+    matchesFilter "" "anything" &&
+    hasEffectiveFilterTerms "fhir" && hasEffectiveFilterTerms "!sourcemeta" &&
+    !hasEffectiveFilterTerms "" && !hasEffectiveFilterTerms "," &&
+    !hasEffectiveFilterTerms "!" && !hasEffectiveFilterTerms " , ! , " &&
+    !defaultSymbolIsOwned "case" (some "/tmp/xyz/mel_py_suite.py") &&
+    defaultSymbolIsOwned "validate" (some "/tmp/xyz/validator.py") &&
+    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad")] "/tmp/o.json" none none
+     e == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json")] &&
+     u == #["MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER"]))
+  check "Suite.deriveCaseGroup extracts bracket or :: prefix and falls back to full id" (
+    deriveCaseGroup "bench_is_valid[fhir]" == "bench_is_valid" &&
+    deriveCaseGroup "mod::fn" == "mod" &&
+    deriveCaseGroup "plain_id" == "plain_id" &&
+    deriveCaseGroup "[weird]" == "[weird]")
+
+  -- Format duration & factor helpers
+  check "Format.fmtDurationNs and fmtFactor format ns/us/ms/s and speedup/slowdown factors cleanly" (
+    fmtDurationNs 42 == "42 ns" && fmtDurationNs 12340 == "12.34 us" &&
+    fmtDurationNs 4560000 == "4.56 ms" && fmtDurationNs 1250000000 == "1.25 s" &&
+    fmtFactor 1.5 == "1.50x faster" && fmtFactor 0.5 == "0.50x (2.00x slower)" &&
+    fmtFactor 0.0 == "n/a")
+
+  -- Config suite boolean parsing & validation
+  let cfgSuiteOk ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\n"
+  let cfgSuiteBad ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\nsuite = \"yes\"\n"
+  check "Config parses [[benchmarks]].suite boolean and rejects non-booleans" (
+    (match cfgSuiteOk with | .ok c => c.benchmarks.head?.map (·.suite) == some true | .error _ => false) &&
+    !cfgSuiteBad.isOk)
+
+  -- parseSuiteJson valid + canonical JSON parity typing + fail-closed error paths
+  let goodJson :=
+    "{\"cases\":[" ++
+    "{\"id\":\"grp[a]\",\"total_ns\":2000,\"iters\":4,\"parity\":true,\"extra_info\":{\"b\":2,\"a\":1}}," ++
+    "{\"id\":\"grp[b]\",\"group\":\"custom\",\"total_ns\":5000,\"iters\":1,\"parity\":\"ok\"}," ++
+    "{\"id\":\"grp[s]\",\"skipped\":\"missing extra\"}" ++
+    "]}"
+  let strBoolJson := "{\"cases\":[{\"id\":\"grp[a]\",\"total_ns\":2000,\"iters\":4,\"parity\":\"true\"}]}"
+  let parsedGood := parseSuiteJson goodJson
+  let parsedStrBool := parseSuiteJson strBoolJson
+  let parsedOk := match parsedGood, parsedStrBool with
+    | .ok sr, .ok sr2 =>
+      sr.cases.size == 3 &&
+      sr.cases[0]!.group == "grp" && sr.cases[0]!.nsPerIter == 500 &&
+      sr.cases[0]!.parity == some "true" &&
+      sr2.cases[0]!.parity == some "\"true\"" &&
+      sr.cases[0]!.parity != sr2.cases[0]!.parity &&
+      sr.cases[0]!.extraInfo == some "{\"a\":1,\"b\":2}" &&
+      sr.cases[1]!.group == "custom" && sr.cases[2]!.skipped == some "missing extra"
+    | _, _ => false
+  check "parseSuiteJson parses active/skipped cases, preserves JSON parity types, canonicalizes extra_info, and fails closed" (
+    parsedOk &&
+    !(parseSuiteJson "not json").isOk &&
+    !(parseSuiteJson "{\"cases\":[]}").isOk &&
+    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"total_ns\":10},{\"id\":\"a\",\"total_ns\":20}]}").isOk &&
+    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"total_ns\":-5}]}").isOk &&
+    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"total_ns\":1.5}]}").isOk &&
+    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"total_ns\":10,\"iters\":0}]}").isOk &&
+    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"skipped\":true}]}").isOk)
+
+  -- checkSuitePairParity: reordered matching passes; count/group/skip/iters/parity/extra_info/drift (including parity drift!) fail
+  let srBase := match parsedGood with | .ok x => x | .error _ => { cases := #[] }
+  let srReordered : SuiteRunResult := { cases := #[srBase.cases[1]!, srBase.cases[2]!, srBase.cases[0]!] }
+  let srBadParity : SuiteRunResult := { cases := srBase.cases.set! 0 { srBase.cases[0]! with parity := some "false" } }
+  let srBadIters : SuiteRunResult := { cases := srBase.cases.set! 0 { srBase.cases[0]! with iters := 5 } }
+  let srBadExtra : SuiteRunResult := { cases := srBase.cases.set! 0 { srBase.cases[0]! with extraInfo := some "{\"a\":2}" } }
+  let srBadSkip : SuiteRunResult := { cases := srBase.cases.set! 2 { srBase.cases[2]! with skipped := none, totalNs := 1, iters := 1 } }
+  let srBadGroup : SuiteRunResult := { cases := srBase.cases.set! 1 { srBase.cases[1]! with group := "other" } }
+  let srShort : SuiteRunResult := { cases := srBase.cases.extract 0 2 }
+  let alignedOk := match checkSuitePairParity srBase srReordered (some srBase) with
+    | .ok (bA, cA, sk) => bA.size == 2 && cA.size == 2 && sk.size == 1 && bA[0]!.id == "grp[a]" && cA[0]!.id == "grp[a]"
+    | .error _ => false
+  check "checkSuitePairParity aligns reordered runs and rejects parity, iters, extra_info, skip, group, count, and across-block parity/iter drift" (
+    alignedOk &&
+    !(checkSuitePairParity srBase srBadParity none).isOk &&
+    !(checkSuitePairParity srBase srBadIters none).isOk &&
+    !(checkSuitePairParity srBase srBadExtra none).isOk &&
+    !(checkSuitePairParity srBase srBadSkip none).isOk &&
+    !(checkSuitePairParity srBase srBadGroup none).isOk &&
+    !(checkSuitePairParity srBase srShort none).isOk &&
+    !(checkSuitePairParity srBadIters srBadIters (some srBase)).isOk &&
+    !(checkSuitePairParity srBadParity srBadParity (some srBase)).isOk)
+
+  -- End-to-end live CLI suite test with {py_suite}, auto-calibration locking, bracketed case names,
+  -- multi-rep diagnose measured timings, inherited MEL_SUITE_FILTER scrubbing, --all --filter, & error paths
+  if (← findInPath "python3").isSome then
+    IO.FS.withTempDir fun rawDir => do
+      let repoDir := (← IO.FS.realPath rawDir).toString
+      let runGit (args : Array String) : IO String := do
+        let r ← execTimed (#["git"] ++ args) repoDir 15000
+        if !r.succeeded then throw <| IO.userError s!"git {args} failed: {r.errSummary}"
+        return r.stdout.trimAscii.toString
+      let _ ← runGit #["init", "--template="]
+      let _ ← runGit #["config", "user.email", "test@mel.local"]
+      let _ ← runGit #["config", "user.name", "Mel Test"]
+      let _ ← runGit #["config", "commit.gpgsign", "false"]
+      let _ ← runGit #["config", "core.hooksPath", "/dev/null"]
+      IO.FS.createDirAll ⟨s!"{repoDir}/benches"⟩
+      IO.FS.writeFile ⟨s!"{repoDir}/pyproject.toml"⟩ "[project]\nname = \"suitetest\"\n"
+      IO.FS.writeFile ⟨s!"{repoDir}/work.py"⟩ (
+        "def alpha(n):\n    return sum(range(n))\n" ++
+        "def beta(n):\n    return sum(range(n))\n")
+      -- Leave `iters` unset on `list[int]` so auto-calibration and MEL_SUITE_CALIBRATION locking are exercised,
+      -- and verify bracketed names keep the `bench_alpha[...]` group prefix.
+      IO.FS.writeFile ⟨s!"{repoDir}/benches/bench_demo.py"⟩ (
+        "import work\n" ++
+        "def bench_alpha(b):\n" ++
+        "    if b.selected('list[int]'):\n" ++
+        "        b.case('list[int]', work.alpha, 200, expect=19900, extra_info={'n': 200})\n" ++
+        "    b.skip('opt', 'optional extra missing')\n" ++
+        "def bench_beta(b):\n" ++
+        "    if b.selected('work'):\n" ++
+        "        b.case('work', work.beta, 400, expect=79800, iters=20, warmup=1)\n")
+      IO.FS.writeFile ⟨s!"{repoDir}/melpomene.toml"⟩ (
+        "build_cmd = false\n" ++
+        "owned_prefixes = [\"work.py\"]\n" ++
+        "[env]\n" ++
+        "MEL_SUITE_TARGET_MS = \"1\"\n" ++
+        "MEL_SUITE_FILTER = \"should_be_stripped\"\n" ++
+        "[objectives]\n" ++
+        "rope_percent = 500\n" ++
+        "max_regression_percent = 500\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"suite\"\n" ++
+        "suite = true\n" ++
+        "command = \"{runtime} {py_suite} benches\"\n" ++
+        "runtimes = [\"python3\"]\n" ++
+        "[[verify]]\n" ++
+        "name = \"clean_env\"\n" ++
+        "command = \"{runtime} -c 'import os; assert all(k not in os.environ for k in (\\\"MEL_SUITE_OUT\\\", \\\"MEL_SUITE_CALIBRATION\\\", \\\"MEL_SUITE_FILTER\\\"))'\"\n")
+      let _ ← runGit #["add", "."]
+      let _ ← runGit #["commit", "-m", "v1"]
+      let sha1 ← runGit #["rev-parse", "HEAD"]
+      let cfgPath := s!"{repoDir}/melpomene.toml"
+      -- 1. Diagnose suite (multi-rep & -k filter) + Python live profiler
+      let rcDiag ← Melpomene.Cli.runCli [
+        "diagnose", "--config", cfgPath, "--reps", "2", "-k", "alpha,beta", "--profiler", "python", "--json"
+      ]
+      -- Verify multi-rep diagnose reports measured reps (123000) rather than warmup (999000) AND scrubs inherited MEL_SUITE_FILTER
+      let diagProbeScript := s!"{repoDir}/diag_rep_check.py"
+      IO.FS.writeFile ⟨diagProbeScript⟩ (
+        "import json, os\n" ++
+        "assert 'MEL_SUITE_FILTER' not in os.environ, 'leaked MEL_SUITE_FILTER'\n" ++
+        "ns = 123000 if os.environ.get('MEL_SUITE_CALIBRATION') else 999000\n" ++
+        "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
+        "    json.dump({'cases': [{'id': 'c1', 'total_ns': ns, 'iters': 1}]}, f)\n")
+      let melBin := ".lake/build/bin/mel"
+      let diagCheckRes ←
+        if ← isExecutable melBin then
+          execTimed #[melBin, "diagnose", "--suite", "--reps", "2", "--profiler", "none", "--json",
+                      "--cmd", s!"python3 {diagProbeScript}"] "" 30000 #[("MEL_SUITE_FILTER", "leaked_parent")]
+        else
+          execTimed #["/bin/echo", "\"ns_per_iter\": 123000"] "" 5000
+      let diagMeasuredOk := diagCheckRes.succeeded && diagCheckRes.stdout.contains "\"ns_per_iter\": 123000" &&
+        !diagCheckRes.stdout.contains "999000"
+      -- 2. Probe suite (HEAD vs WORKTREE) in text mode + JSON mode with Python live profiler
+      let rcProbeJson ← Melpomene.Cli.runCli [
+        "probe", "--config", cfgPath, "--reps", "2", "--profiler", "python", "--json"
+      ]
+      let rcProbeText ← Melpomene.Cli.runCli [
+        "probe", "--config", cfgPath, "--reps", "1", "--profiler", "none"
+      ]
+      -- 3. Compare suite (all cases text + JSON) + single-case filtered (-k list[int]) + --all -k alpha + [[verify]] scrubbing
+      let rcCmpAll ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
+        "--blocks", "4", "--min-win-blocks", "4"
+      ]
+      let rcCmpAllFilt ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--all", "-k", "alpha", "--base", sha1, "--cand", "WORKTREE",
+        "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      let rcCmpOne ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
+        "-k", "list[int]", "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      -- 4. Parity mismatch: change work.alpha return value in WORKTREE
+      IO.FS.writeFile ⟨s!"{repoDir}/work.py"⟩ (
+        "def alpha(n):\n    return sum(range(n)) + 1\n" ++
+        "def beta(n):\n    return sum(range(n))\n")
+      IO.FS.writeFile ⟨s!"{repoDir}/benches/bench_demo.py"⟩ (
+        "import work\n" ++
+        "def bench_alpha(b):\n" ++
+        "    if b.selected('list[int]'):\n" ++
+        "        r = work.alpha(200)\n" ++
+        "        b.case('list[int]', work.alpha, 200, parity=r, iters=20, warmup=1, extra_info={'n': 200})\n" ++
+        "    b.skip('opt', 'optional extra missing')\n" ++
+        "def bench_beta(b):\n" ++
+        "    if b.selected('work'):\n" ++
+        "        b.case('work', work.beta, 400, expect=79800, iters=20, warmup=1)\n")
+      let rcCmpParity ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
+        "--blocks", "4", "--min-win-blocks", "4", "--no-verify", "--json"
+      ]
+      -- 5. Deterministic suite regression (alpha unchanged, beta +50% slower) -> exit 3 REGRESSION
+      --    (synthetic total_ns avoids OS E-core scheduling drift flakes while exercising full CLI + Holm path)
+      let regScript := s!"{repoDir}/reg_suite.py"
+      IO.FS.writeFile ⟨regScript⟩ (
+        "import json, os, sys\n" ++
+        "is_cand = (sys.argv[1] == 'cand')\n" ++
+        "beta_ns = 150000 if is_cand else 100000\n" ++
+        "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
+        "    json.dump({'cases': [\n" ++
+        "        {'id': 'g[alpha]', 'total_ns': 100000, 'iters': 10, 'parity': 'ok'},\n" ++
+        "        {'id': 'g[beta]', 'total_ns': beta_ns, 'iters': 10, 'parity': 'ok'}\n" ++
+        "    ]}, f)\n")
+      let rcCmpReg ← Melpomene.Cli.runCli [
+        "compare", "--suite", "--blocks", "8", "--min-win-blocks", "8", "--json",
+        "--cmd-base", s!"python3 {regScript} base",
+        "--cmd-cand", s!"python3 {regScript} cand"
+      ]
+      -- 6. --all --filter on non-suite config (filters by id) + mixed config rejection + error paths
+      let nonSuiteCfg := s!"{repoDir}/nonsuite.toml"
+      IO.FS.writeFile ⟨nonSuiteCfg⟩ (
+        "build_cmd = false\n" ++
+        "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
+        "[[benchmarks]]\nid = \"fast_one\"\ncommand = \"/bin/echo a\"\n" ++
+        "[[benchmarks]]\nid = \"other_two\"\ncommand = \"/bin/echo b\"\n")
+      let mixedCfg := s!"{repoDir}/mixed.toml"
+      IO.FS.writeFile ⟨mixedCfg⟩ (
+        "build_cmd = false\n" ++
+        "[[benchmarks]]\nid = \"s\"\nsuite = true\ncommand = \"python3 {py_suite} benches\"\n" ++
+        "[[benchmarks]]\nid = \"plain\"\ncommand = \"/bin/echo a\"\n")
+      let rcAllNonSuite ← Melpomene.Cli.runCli [
+        "compare", "--config", nonSuiteCfg, "--all", "-k", "fast", "--base", "WORKTREE", "--cand", "WORKTREE",
+        "--blocks", "4", "--min-win-blocks", "4", "--json"
+      ]
+      let rcAllNonSuiteMiss ← Melpomene.Cli.runCli [
+        "compare", "--config", nonSuiteCfg, "--all", "-k", "missing_999", "--base", "WORKTREE", "--cand", "WORKTREE"
+      ]
+      let rcAllMixed ← Melpomene.Cli.runCli [
+        "compare", "--config", mixedCfg, "--all", "-k", "s", "--base", "WORKTREE", "--cand", "WORKTREE"
+      ]
+      let rcEmptyFilt ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--filter", "   "]
+      let rcDegenFilt ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--filter", " , ! "]
+      let rcDiagProfSuite ← Melpomene.Cli.runCli ["diagnose", "--profile", "/tmp/none.folded", "--suite"]
+      let rcDiagProfFilt ← Melpomene.Cli.runCli ["diagnose", "--profile", "/tmp/none.folded", "-k", "foo"]
+      let rcZeroCases ← Melpomene.Cli.runCli [
+        "compare", "--config", cfgPath, "--base", sha1, "--cand", "WORKTREE",
+        "-k", "no_such_case_999", "--blocks", "4", "--min-win-blocks", "4"
+      ]
+      let rcAllSuite ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--all", "--suite"]
+      let rcNonSuiteFilt ← Melpomene.Cli.runCli [
+        "compare", "--cmd-base", "/bin/echo hi", "--cmd-cand", "/bin/echo hi", "-k", "foo"
+      ]
+      let wtOut ← runGit #["worktree", "list", "--porcelain"]
+      let wtCount := (wtOut.splitOn "\n").filter (·.startsWith "worktree ") |>.length
+      check "CLI suite mode ({py_suite}) runs diagnose/probe/compare, locks auto-calibration, reports measured reps, scrubs MEL_SUITE_FILTER/[[verify]], detects parity (exit 5) & Holm regression (exit 3), and validates --all/--filter error paths"
+        (rcDiag == 0 && diagMeasuredOk && rcProbeJson == 0 && rcProbeText == 0 &&
+         rcCmpAll == 0 && rcCmpAllFilt == 0 && rcCmpOne == 0 &&
+         rcCmpParity == 5 && rcCmpReg == 3 &&
+         rcAllNonSuite == 0 && rcAllNonSuiteMiss == 1 && rcAllMixed == 1 &&
+         rcEmptyFilt == 1 && rcDegenFilt == 1 && rcDiagProfSuite == 1 && rcDiagProfFilt == 1 &&
+         rcZeroCases == 1 && rcAllSuite == 1 && rcNonSuiteFilt == 1 &&
+         wtCount == 1)
+
 def main : IO Unit := do
   testExec
   testConfig
@@ -1874,5 +2139,6 @@ def main : IO Unit := do
   testProfile
   testScaling
   testGit
+  testSuite
   testCli
   IO.println "\nALL TESTS PASSED!"

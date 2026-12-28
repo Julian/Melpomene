@@ -3,11 +3,12 @@ import Melpomene.Exec
 import Melpomene.Config
 import Melpomene.Profile
 import Melpomene.Git
+import Melpomene.Suite
 import Melpomene.Format
 
 namespace Melpomene.Runtime
 
-open Lean Melpomene.Exec Melpomene.Config Melpomene.Profile Melpomene.Git Melpomene.Format
+open Lean Melpomene.Exec Melpomene.Config Melpomene.Profile Melpomene.Git Melpomene.Suite Melpomene.Format
 
 def hasValidExe (argv : Array String) : Bool :=
   !argv.isEmpty && !argv[0]!.isEmpty
@@ -330,13 +331,14 @@ def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (build
     (env : Array (String × String) := #[]) :
     IO (Except String Unit) := do
   if let some bArgv := buildArgv? then
+    let cleanEnv := stripSuiteEnv env
     let baseBuildCwd := if buildAtRoot then pair.baseRoot else pair.baseCwd
     let candBuildCwd := if buildAtRoot then pair.candRoot else pair.candCwd
-    let bRes ← execTimed bArgv baseBuildCwd 300000 env
+    let bRes ← execTimed bArgv baseBuildCwd 300000 cleanEnv scrubSuiteEnvKeys
     if !bRes.succeeded then
       return .error s!"baseline ({pair.baseLabel}) build failed {bRes.errSummary}"
     if candBuildCwd != baseBuildCwd then
-      let cRes ← execTimed bArgv candBuildCwd 300000 env
+      let cRes ← execTimed bArgv candBuildCwd 300000 cleanEnv scrubSuiteEnvKeys
       if !cRes.succeeded then
         return .error s!"candidate ({pair.candLabel}) build failed {cRes.errSummary}"
   return .ok ()
@@ -356,6 +358,7 @@ structure CompareCell where
   runtimeExe? : Option String
   argv        : Array String
   isJit       : Bool
+  isSuite     : Bool := false
   env         : Array (String × String) := #[]
 
 structure ResolvedVerifyGate where
@@ -439,12 +442,12 @@ def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : Git
   let mut firstFailed? : Option String := none
   for g in gates do
     let argv ← resolveWorktreeVenvArgv g.argv pair.candCwd anchorDir shareCaches
-    let userEnv := cfg.env.toArray ++ g.env
+    let userEnv := stripSuiteEnv (cfg.env.toArray ++ g.env)
     let needPy ← needsPythonWorktreeEnv cfg argv pair.candRoot pair.candCwd
     let env ←
       if needPy then mergeWorktreePyEnv userEnv pair.candRoot pair.candCwd
       else pure userEnv
-    let res ← execTimed argv pair.candCwd g.timeoutMs env
+    let res ← execTimed argv pair.candCwd g.timeoutMs env scrubSuiteEnvKeys
     let err? := if res.succeeded then none else some res.errSummary
     outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, command := g.command,
                                 passed := res.succeeded, wallNs := res.wallNs, error? := err? }
@@ -474,7 +477,7 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
       let isJit ← detectRuntimeIsJit b.jit resolvedRt? (resolvedExe?.orElse fun _ => argv[0]?) anchorDir
       cells := cells.push {
         benchId? := some b.id, runtime? := resolvedRt?, runtimeExe? := resolvedExe?,
-        argv, isJit, env := b.env.toArray
+        argv, isJit, isSuite := b.suite, env := b.env.toArray
       }
     | .error e =>
       let label := match rt? with | some rt => s!"{b.id}@{rt}" | none => b.id

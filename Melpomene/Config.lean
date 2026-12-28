@@ -10,6 +10,7 @@ structure BenchmarkSpec where
   scales   : List String := []
   runtimes : List String := []
   jit      : Option Bool := none
+  suite    : Bool := false
   env      : List (String × String) := []
   deriving Repr, BEq
 
@@ -249,7 +250,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
-            ["id", "command", "scales", "runtimes", "jit", "env"] then
+            ["id", "command", "scales", "runtimes", "jit", "suite", "env"] then
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
@@ -290,13 +291,17 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           | none                => pure none
           | some (.boolean _ b) => pure (some b)
           | some _              => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'jit' must be a boolean"
+        let suite ← match tblGet bt "suite" with
+          | none                => pure false
+          | some (.boolean _ b) => pure b
+          | some _              => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'suite' must be a boolean"
         let bEnv ← match tblGet bt "env" with
           | none => pure ([] : List (String × String))
           | some ev =>
             match parseStringTable fileName s!"benchmarks.{id}.env" ev (allowEmptyVal := true) (isEnv := true) with
             | .ok xs   => pure xs
             | .error e => return .error e
-        benches := benches.push { id, command := cmd, scales, runtimes, jit, env := bEnv }
+        benches := benches.push { id, command := cmd, scales, runtimes, jit, suite, env := bEnv }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     let mut verifies : Array VerifySpec := #[]
     match tblGet t "verify" with
