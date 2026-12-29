@@ -108,10 +108,6 @@ private def optFilesEqual (a b : System.FilePath) : IO Bool := do
   try return (← IO.FS.readBinFile a) == (← IO.FS.readBinFile b)
   catch _ => return false
 
-private def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
-  try return some (← p.symlinkMetadata).type
-  catch _ => return none
-
 private def isPathContained (rootReal candReal : System.FilePath) : Bool :=
   let r := rootReal.toString
   let c := candReal.toString

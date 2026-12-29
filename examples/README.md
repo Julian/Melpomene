@@ -9,7 +9,7 @@ Melpomene also works zero-config (`mel diagnose --cmd ...`, `mel probe`, `mel co
 - [referencing.toml](referencing.toml) — pure Python library with `{py_suite}`, `[uv]` defaults, `uv`-provisioned CPython/PyPy runtimes, and `pytest` verification.
 - [rpylean.toml](rpylean.toml) — RPython-to-C binary with embedded JIT (`jit = true`), `{repo_root}` / `{input}` scaling corpus paths, and post-compare test verification.
 - [rust-criterion.toml](rust-criterion.toml) — Rust release binary with `{input}` scaling sizes (`mel diagnose --scale` / `mel compare`) and `cargo test --release`.
-- [melpomene-self.toml](melpomene-self.toml) — self-hosted Lean 4 binary + `c_shim/` verifying both `lake build MelpomeneProofs` and `lake test`.
+- [melpomene-self.toml](melpomene-self.toml) — self-hosted Lean 4 binary verifying both `lake build MelpomeneProofs` and `lake test`.
 
 ## Schema Reference
 

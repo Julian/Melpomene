@@ -329,10 +329,6 @@ def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
     cases, skippedCases
   }
 
-/-- Inspect file type via `lstat` (never following symlinks, so dangling symlinks are detected). -/
-private def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
-  try return some (← p.symlinkMetadata).type catch _ => return none
-
 /-- Verify `<anchor>/.melpomene` and `<anchor>/.melpomene/baselines` are real directories (never
     symlinks or regular files), creating them step-by-step when `createIfMissing = true` and
     handling concurrent `mkdir` `EEXIST` races safely. -/

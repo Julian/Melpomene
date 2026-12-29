@@ -51,8 +51,9 @@ jobs:
               exit 1
             fi
             VERSION="${REF_NAME#v}"
+            printf '%s\n' "$VERSION" > VERSION
           else
-            VERSION="0.0.0-dev"
+            VERSION="$(tr -d '[:space:]' < VERSION)"
           fi
           printf 'MEL_VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
           if [ "${RUNNER_OS:-}" = "macOS" ]; then
@@ -69,9 +70,8 @@ jobs:
         with:
           use-github-cache: ${{ github.ref_type != 'tag' }}
           build: true
-          build-args: "-R -Kwfail=true mel MelpomeneProofs mel-bench mel-test"
+          build-args: "mel MelpomeneProofs mel-bench mel-test"
           test: true
-          test-args: "-Kwfail=true"
 
       - name: Verify proofs with independent kernels
         run: |
@@ -126,38 +126,6 @@ jobs:
           path: dist/mel-*.tar.xz
           if-no-files-found: error
           retention-days: 1
-
-      - name: Run C shim UBSan tests (Linux)
-        if: runner.os == 'Linux'
-        env:
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: |
-          UBSAN_LIB="$(cc -print-file-name=libubsan.so)"
-          if [ ! -f "$UBSAN_LIB" ]; then
-            UBSAN_LIB="$(cc -print-file-name=libubsan.so.1)"
-          fi
-          if [ ! -f "$UBSAN_LIB" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libubsan1
-            UBSAN_LIB="$(cc -print-file-name=libubsan.so)"
-            if [ ! -f "$UBSAN_LIB" ]; then
-              UBSAN_LIB="$(cc -print-file-name=libubsan.so.1)"
-            fi
-          fi
-          test -f "$UBSAN_LIB"
-          lake -R -Ksanitize=ubsan -KsanitizeLink="$UBSAN_LIB" build mel
-          lake -Ksanitize=ubsan -KsanitizeLink="$UBSAN_LIB" test
-
-      - name: Run C shim UBSan tests (macOS)
-        if: runner.os == 'macOS'
-        env:
-          LEAN_CC: /usr/bin/cc
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: |
-          LIBRARY_PATH="$(lake env lean --print-prefix)/lib"
-          export LIBRARY_PATH
-          lake -R -Ksanitize=ubsan build mel
-          lake -Ksanitize=ubsan test
 
   prek:
     name: pre-commit

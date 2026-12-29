@@ -1,0 +1,63 @@
+name = "Melpomene"
+defaultTargets = ["mel"]
+testDriver = "«mel-test»"
+
+[leanOptions]
+warningAsError = true
+
+[[require]]
+name = "process"
+git = "https://github.com/Julian/lean-process"
+rev = "v2026.12.2"
+
+[[require]]
+name = "zip"
+git = "https://github.com/kim-em/lean-zip"
+rev = "master"
+
+[[require]]
+name = "Cli"
+git = "https://github.com/leanprover/lean4-cli"
+rev = "v4.38.0-rc2"
+
+[[input_file]]
+name = "versionFile"
+path = "VERSION"
+text = true
+
+[[lean_lib]]
+name = "MelpomeneVersion"
+roots = ["Melpomene.Version"]
+needs = ["versionFile"]
+
+[[lean_lib]]
+name = "Melpomene"
+roots = [
+  "Melpomene.Exec",
+  "Melpomene.Config",
+  "Melpomene.Stats",
+  "Melpomene.Profile",
+  "Melpomene.Scaling",
+  "Melpomene.Git",
+  "Melpomene.Suite",
+  "Melpomene.Format",
+  "Melpomene.Store",
+  "Melpomene.Runtime",
+  "Melpomene.Cli",
+]
+
+[[lean_lib]]
+name = "MelpomeneProofs"
+roots = ["Melpomene.Proofs"]
+
+[[lean_exe]]
+name = "mel"
+root = "Melpomene.Main"
+
+[[lean_exe]]
+name = "mel-test"
+root = "Test.Main"
+
+[[lean_exe]]
+name = "mel-bench"
+root = "Bench.Main"

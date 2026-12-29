@@ -25,8 +25,8 @@ structure WallTimeBreakdown where
   deriving Repr, BEq
 
 def WallTimeBreakdown.fromExec (r : ExecResult) : WallTimeBreakdown :=
-  let cpu := r.userNs + r.sysNs
-  { wallNs := r.wallNs, userNs := r.userNs, sysNs := r.sysNs,
+  let cpu := r.usage.userNs + r.usage.sysNs
+  { wallNs := r.wallNs, userNs := r.usage.userNs, sysNs := r.usage.sysNs,
     offCpuWaitNs := if r.wallNs > cpu then r.wallNs - cpu else 0 }
 
 structure Symbol where

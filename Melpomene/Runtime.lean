@@ -34,9 +34,6 @@ def resolveLocalVenvPath? (relExe anchorDir : String) : IO (Option String) := do
   if !(← (venvRoot / "pyvenv.cfg").pathExists) then return none
   return some (binReal / leaf).toString
 
-private def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
-  try return some (← p.symlinkMetadata).type catch _ => return none
-
 private def ensureDirRaceSafe (d : System.FilePath) : IO (Except String Unit) := do
   match ← lstatType? d with
   | none =>
@@ -591,25 +588,25 @@ private def warnIfFreeThreadedUnexpected (rtLabel : String) (spec : UvRuntimeSpe
       let ver := (out.drop 3).toString
       IO.eprintln s!"[mel] Note: runtime '{rtLabel}' (python='{spec.python}') resolved to free-threaded Python {ver}t (GIL disabled); use python = \"{spec.python}+gil\" (or python_preference = \"system\") for standard GIL CPython."
 
-/-- Process-scoped shared `flock(LOCK_SH)` handles on `<anchor>/.melpomene/.venvs.use.lock`,
+/-- Process-scoped shared `flock(LOCK_SH)` guards on `<anchor>/.melpomene/.venvs.use.lock`,
     held from first `uv` venv provisioning until `runCli` exits so `mel store cache --clean` (which takes
     non-blocking `LOCK_EX | LOCK_NB` on both `.venvs.lock` and `.venvs.use.lock`) never blocks or
     deletes a cached venv out from under a running benchmark. -/
-initialize activeUvUseLocksRef : IO.Ref (Array (String × IO.FS.Handle)) ← IO.mkRef #[]
+initialize activeUvUseLocksRef : IO.Ref (Array (String × FileLockGuard)) ← IO.mkRef #[]
 
 private def ensureUvUseLockHeld (useLockPath : String) : IO (Except String Unit) := do
   let cur ← activeUvUseLocksRef.get
   if cur.any (·.1 == useLockPath) then return .ok ()
   match ← acquireSharedFileLock useLockPath with
   | .error e => return .error e
-  | .ok h =>
-    activeUvUseLocksRef.modify (·.push (useLockPath, h))
+  | .ok g =>
+    activeUvUseLocksRef.modify (·.push (useLockPath, g))
     return .ok ()
 
 def releaseUvUseLocks : IO Unit := do
   let cur ← activeUvUseLocksRef.modifyGet fun arr => (arr, #[])
-  for (_, h) in cur do
-    try h.unlock catch _ => pure ()
+  for (_, g) in cur do
+    g.release
 
 private def touchUvUsedStamp (vDir : System.FilePath) : IO Unit := do
   let _ ← writeFileAtomicLocked vDir.toString ".mel_uv_used" "1\n".toUTF8 (overwrite := true)
@@ -1202,8 +1199,8 @@ def checkStdoutParity (resB resC : ExecResult) : Except String Unit :=
 
 def checkTimingModeParity (expected? : Option Bool) (resB resC : ExecResult) :
     Except String Bool :=
-  let bSteady := resB.steadyWallNs.isSome
-  let cSteady := resC.steadyWallNs.isSome
+  let bSteady := resB.phaseTiming.isSome
+  let cSteady := resC.phaseTiming.isSome
   if bSteady != cSteady then
     .error "timing protocol mismatch: baseline and candidate must both emit READY or neither"
   else match expected? with

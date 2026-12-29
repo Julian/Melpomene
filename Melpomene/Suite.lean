@@ -1742,20 +1742,26 @@ def runPairedSuiteWave
       candPeakMem := max candPeakMem ruC1.peakMemBytes
       let mut caseDeltaB? : Option (Nat × Nat) := none
       let mut caseDeltaC? : Option (Nat × Nat) := none
-      if ruB1.hasPCore && ruB1.cycles > ruB0.cycles && ruB1.pCoreCycles >= ruB0.pCoreCycles then
-        let cDCycB := ruB1.cycles - ruB0.cycles
-        let cDPCycB := ruB1.pCoreCycles - ruB0.pCoreCycles
-        hasPCoreB := true
-        dCycB := dCycB + cDCycB
-        dPCycB := dPCycB + cDPCycB
-        caseDeltaB? := some (cDCycB, cDPCycB)
-      if ruC1.hasPCore && ruC1.cycles > ruC0.cycles && ruC1.pCoreCycles >= ruC0.pCoreCycles then
-        let cDCycC := ruC1.cycles - ruC0.cycles
-        let cDPCycC := ruC1.pCoreCycles - ruC0.pCoreCycles
-        hasPCoreC := true
-        dCycC := dCycC + cDCycC
-        dPCycC := dPCycC + cDPCycC
-        caseDeltaC? := some (cDCycC, cDPCycC)
+      if let (some c1, some p1) := (ruB1.cycles, ruB1.pCoreCycles) then
+        let c0 := ruB0.cycles.getD 0
+        let p0 := ruB0.pCoreCycles.getD 0
+        if c1 > c0 && p1 >= p0 then
+          let cDCycB := c1 - c0
+          let cDPCycB := p1 - p0
+          hasPCoreB := true
+          dCycB := dCycB + cDCycB
+          dPCycB := dPCycB + cDPCycB
+          caseDeltaB? := some (cDCycB, cDPCycB)
+      if let (some c1, some p1) := (ruC1.cycles, ruC1.pCoreCycles) then
+        let c0 := ruC0.cycles.getD 0
+        let p0 := ruC0.pCoreCycles.getD 0
+        if c1 > c0 && p1 >= p0 then
+          let cDCycC := c1 - c0
+          let cDPCycC := p1 - p0
+          hasPCoreC := true
+          dCycC := dCycC + cDCycC
+          dPCycC := dPCycC + cDPCycC
+          caseDeltaC? := some (cDCycC, cDPCycC)
       baseCasePCoreDeltas := baseCasePCoreDeltas.push caseDeltaB?
       candCasePCoreDeltas := candCasePCoreDeltas.push caseDeltaC?
 
@@ -1844,19 +1850,25 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
         peakMem := max peakMem rep.peakMemBytes
       let ru1 ← if w.pid > 0 then pidRusage w.pid else pure {}
       peakMem := max peakMem ru1.peakMemBytes
-      if ru1.instructions > ru0.instructions then
-        dInst := dInst + (ru1.instructions - ru0.instructions)
-      if ru1.cycles > ru0.cycles then
-        dCyc := dCyc + (ru1.cycles - ru0.cycles)
+      if let some i1 := ru1.instructions then
+        let i0 := ru0.instructions.getD 0
+        if i1 > i0 then dInst := dInst + (i1 - i0)
+      if let some c1 := ru1.cycles then
+        let c0 := ru0.cycles.getD 0
+        if c1 > c0 then dCyc := dCyc + (c1 - c0)
       let mut caseDelta? : Option (Nat × Nat) := none
-      if ru1.hasPCore && ru1.cycles > ru0.cycles && ru1.pCoreCycles >= ru0.pCoreCycles then
-        hasPCore := true
-        let cDCyc := ru1.cycles - ru0.cycles
-        let cDPCyc := ru1.pCoreCycles - ru0.pCoreCycles
-        dPCyc := dPCyc + cDPCyc
-        caseDelta? := some (cDCyc, cDPCyc)
-        if ru1.pCoreInstructions >= ru0.pCoreInstructions then
-          dPInst := dPInst + (ru1.pCoreInstructions - ru0.pCoreInstructions)
+      if let (some c1, some p1) := (ru1.cycles, ru1.pCoreCycles) then
+        let c0 := ru0.cycles.getD 0
+        let p0 := ru0.pCoreCycles.getD 0
+        if c1 > c0 && p1 >= p0 then
+          hasPCore := true
+          let cDCyc := c1 - c0
+          let cDPCyc := p1 - p0
+          dPCyc := dPCyc + cDPCyc
+          caseDelta? := some (cDCyc, cDPCyc)
+          if let some pi1 := ru1.pCoreInstructions then
+            let pi0 := ru0.pCoreInstructions.getD 0
+            if pi1 >= pi0 then dPInst := dPInst + (pi1 - pi0)
       refActive := refActive.push (first?.getD { id := cm.id, group := cm.group, totalNs := 0, iters := warm.iters })
       caseTotals := caseTotals.push totals
       casePCoreDeltas := casePCoreDeltas.push caseDelta?

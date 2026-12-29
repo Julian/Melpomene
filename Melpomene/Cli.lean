@@ -1,5 +1,6 @@
 import Cli
 import Lean.Data.Json
+import Melpomene.Version
 import Melpomene.Exec
 import Melpomene.Config
 import Melpomene.Stats
@@ -894,7 +895,7 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
     if let some sNs := steadyWallNs? then
       fields := fields ++ [("timing_mode", Json.str "steady_state"), ("steady_wall_ns", toJson sNs)]
     if let some stNs := startupWallNs? then fields := fields ++ [("startup_wall_ns", toJson stNs)]
-    let aggPCore? := medExec?.bind ExecResult.pCoreShareBps
+    let aggPCore? := medExec?.bind (·.pCoreShareBps)
     let diagPCoreWarn? : Option String :=
       match aggPCore? with
       | some pBps =>
@@ -910,8 +911,8 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
           some s!"case '{cid}' P-core share {fmtFixed2 cp}% (macOS may have scheduled case on E-cores)"
         | none => none
     if let some med := medExec? then
-      if let some inst := med.instructions then fields := fields ++ [("instructions", toJson inst)]
-      if let some cyc := med.cycles then fields := fields ++ [("cycles", toJson cyc)]
+      if let some inst := med.usage.instructions then fields := fields ++ [("instructions", toJson inst)]
+      if let some cyc := med.usage.cycles then fields := fields ++ [("cycles", toJson cyc)]
       if let some ipc := med.ipcX100 then fields := fields ++ [("ipc", Json.num ⟨(ipc : Int), 2⟩)]
       if let some pBps := med.pCoreShareBps then
         fields := fields ++ [("p_core_share_bps", toJson pBps)]
@@ -939,7 +940,7 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
       let rStr := if peakMem > 0 then fmtBytes peakMem else "n/a"
       IO.println s!"  {padRight "Peak RSS:" lblW} {rStr}"
     if let some med := medExec? then
-      match med.instructions, med.cycles, med.ipcX100 with
+      match med.usage.instructions, med.usage.cycles, med.ipcX100 with
       | some inst, some cyc, some ipc =>
         let pPart := match med.pCoreShareBps with
           | some pBps =>
@@ -1065,7 +1066,7 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
       if !warmRes.succeeded then
         IO.eprintln s!"error: scale command failed during warmup at N={n0} {warmRes.errSummary}"
         return 1
-      expectedSteady? := some warmRes.steadyWallNs.isSome
+      expectedSteady? := some warmRes.phaseTiming.isSome
   let mut pts : Array (Nat × Rat) := Array.mkEmpty parsedScales.size
   let mut obsJson : Array Json := Array.mkEmpty parsedScales.size
   for (n, s) in parsedScales do
@@ -1076,7 +1077,7 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
       if !res.succeeded then
         IO.eprintln s!"error: scale command failed at N={n} {res.errSummary}"
         return 1
-      let curSteady := res.steadyWallNs.isSome
+      let curSteady := res.phaseTiming.isSome
       match expectedSteady? with
       | some exp =>
         if curSteady != exp then
@@ -1299,12 +1300,14 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           diagRepWalls := sr.repWallNs
           writeCalibrationFile calPath refActive
           medExec? := some {
-            exitCode := 0, timedOut := false, spawnErrno := 0, wallNs := sr.wallNs,
-            userNs := sr.userNs, sysNs := sr.sysNs, peakMemBytes := sr.peakMemBytes,
-            instructions := sr.instructions?, cycles := sr.cycles?,
-            pCoreInstructions := sr.pCoreInstructions?, pCoreCycles := sr.pCoreCycles?,
+            status := .exited 0, timedOut := false, wallNs := sr.wallNs,
+            usage := {
+              userNs := sr.userNs, sysNs := sr.sysNs, peakMemBytes := sr.peakMemBytes,
+              instructions := sr.instructions?, cycles := sr.cycles?,
+              pCoreInstructions := sr.pCoreInstructions?, pCoreCycles := sr.pCoreCycles?
+            },
             stdoutTruncated := false, stderrTruncated := false,
-            stdoutBytes := ByteArray.empty, stdout := "", stderr := ""
+            stdoutBytes := ByteArray.empty, stderrBytes := ByteArray.empty
           }
       else match repsFlag? with
       | some 1 =>
@@ -1343,11 +1346,11 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           if repsFlag?.isNone && i == 0 && res.wallNs > 2000000000 then break
         let sorted := runs.qsort (fun a b => a.wallNs < b.wallNs)
         medExec? := sorted[sorted.size / 2]?
-        diagRepWalls := runs.map ExecResult.wallNs
+        diagRepWalls := runs.map (·.wallNs)
       let bd := match medExec? with
         | some med => WallTimeBreakdown.fromExec med
         | none     => { wallNs := 0, userNs := 0, sysNs := 0, offCpuWaitNs := 0 }
-      let peakMem := (medExec?.map ExecResult.peakMemBytes).getD 0
+      let peakMem := (medExec?.map (·.peakMemBytes)).getD 0
       let mut prof? : Option ProfileIR := none
       let mut profilerUsed : String := "none"
       let mut profileNote? : Option String := none
@@ -1389,7 +1392,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       let saveOut? : Option SaveOutcome ← match saveName? with
         | none => pure none
         | some sn =>
-          let diagPCore? := medExec?.bind ExecResult.pCoreShareBps
+          let diagPCore? := medExec?.bind (·.pCoreShareBps)
           let refuseWhy? : Option String :=
             if diagPCore?.any (· < 9000) then
               some s!"P-core share was {fmtFixed2 (diagPCore?.getD 0)}% (< 90%; E-core contaminated)"
@@ -1417,7 +1420,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
               iqrWallNs? := if diagRepWalls.isEmpty then none else some (iqrNat diagRepWalls),
               peakMemBytes := peakMem,
               pCoreShareBps? := diagPCore?,
-              ipcX100? := medExec?.bind ExecResult.ipcX100,
+              ipcX100? := medExec?.bind (·.ipcX100),
               cases := savedCases,
               skippedCases := skippedCases.map fun s => (s.id, s.group, s.skipped.getD "skipped")
             }
@@ -1457,15 +1460,15 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           IO.eprintln s!"error: command failed on rep {i + 1}/{n} {res.errSummary}"
           return 1
         match expectedSteady? with
-        | none => expectedSteady? := some res.steadyWallNs.isSome
+        | none => expectedSteady? := some res.phaseTiming.isSome
         | some exp =>
-          if res.steadyWallNs.isSome != exp then
+          if res.phaseTiming.isSome != exp then
             IO.eprintln "error: inconsistent READY timing protocol across diagnose reps"
             return 1
         runs := runs.push res
       let sorted := runs.qsort (fun a b => a.effectiveWallNs < b.effectiveWallNs)
       medExec? := sorted[sorted.size / 2]?
-      diagWallSamples := runs.map ExecResult.effectiveWallNs
+      diagWallSamples := runs.map (·.effectiveWallNs)
     | none =>
       -- Warm up once to absorb cold-cache and macOS Gatekeeper stalls, then decide extra reps
       -- from the first post-warmup measurement (`r0`) rather than the cold warmup duration.
@@ -1473,12 +1476,12 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       if !warm.succeeded then
         IO.eprintln s!"error: command failed during warmup {warm.errSummary}"
         return 1
-      let expectedSteady := warm.steadyWallNs.isSome
+      let expectedSteady := warm.phaseTiming.isSome
       let r0 ← execTimed cmdArgv diagCwd diagTimeoutMs diagEnv #[] (timingPipe := true)
       if !r0.succeeded then
         IO.eprintln s!"error: command failed on rep 1 {r0.errSummary}"
         return 1
-      if r0.steadyWallNs.isSome != expectedSteady then
+      if r0.phaseTiming.isSome != expectedSteady then
         IO.eprintln "error: inconsistent READY timing protocol across diagnose reps"
         return 1
       let mut runs : Array ExecResult := #[r0]
@@ -1488,18 +1491,18 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           if !res.succeeded then
             IO.eprintln s!"error: command failed on rep {i + 1}/3 {res.errSummary}"
             return 1
-          if res.steadyWallNs.isSome != expectedSteady then
+          if res.phaseTiming.isSome != expectedSteady then
             IO.eprintln "error: inconsistent READY timing protocol across diagnose reps"
             return 1
           runs := runs.push res
       let sorted := runs.qsort (fun a b => a.effectiveWallNs < b.effectiveWallNs)
       medExec? := some ((sorted[sorted.size / 2]?).getD r0)
-      diagWallSamples := runs.map ExecResult.effectiveWallNs
+      diagWallSamples := runs.map (·.effectiveWallNs)
   if let some med := medExec? then
     bd := WallTimeBreakdown.fromExec med
     peakMem := med.peakMemBytes
-    steadyWallNs? := med.steadyWallNs
-    startupWallNs? := med.startupWallNs
+    steadyWallNs? := med.phaseTiming.map (·.steadyNs)
+    startupWallNs? := med.phaseTiming.map (·.startupNs)
   let mut prof? : Option ProfileIR := none
   let mut profilerUsed : String := "none"
   let mut profileNote? : Option String := none
@@ -1529,7 +1532,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let saveOut? : Option SaveOutcome ← match saveName? with
     | none => pure none
     | some sn =>
-      let diagPCore? := medExec?.bind ExecResult.pCoreShareBps
+      let diagPCore? := medExec?.bind (·.pCoreShareBps)
       if diagPCore?.any (· < 9000) then
         let why := s!"P-core share was {fmtFixed2 (diagPCore?.getD 0)}% (< 90%; E-core contaminated)"
         IO.eprintln s!"warning: baseline '{sn}' not saved because {why}"
@@ -1552,7 +1555,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           iqrWallNs? := if diagWallSamples.isEmpty then none else some (iqrNat diagWallSamples),
           peakMemBytes := peakMem,
           pCoreShareBps? := diagPCore?,
-          ipcX100? := medExec?.bind ExecResult.ipcX100
+          ipcX100? := medExec?.bind (·.ipcX100)
         }
         match ← saveBaseline diagAnchor snap saveOverwrite with
         | .ok dst  => pure (some (.saved sn dst.toString))
@@ -1879,8 +1882,8 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     baseMems := baseMems.push resB.peakMemBytes
     candMems := candMems.push resC.peakMemBytes
     if useSteady then
-      baseStartups := baseStartups.push (resB.startupWallNs.getD 0)
-      candStartups := candStartups.push (resC.startupWallNs.getD 0)
+      baseStartups := baseStartups.push ((resB.phaseTiming.map (·.startupNs)).getD 0)
+      candStartups := candStartups.push ((resC.phaseTiming.map (·.startupNs)).getD 0)
     if let some bp := resB.pCoreShareBps then basePCores := basePCores.push bp
     if let some cp := resC.pCoreShareBps then candPCores := candPCores.push cp
     progress.block (blk + 1) uMax
@@ -3152,8 +3155,8 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     baseFullWalls := baseFullWalls.push resB.wallNs
     candFullWalls := candFullWalls.push resC.wallNs
     if useSteady then
-      baseStartups := baseStartups.push (resB.startupWallNs.getD 0)
-      candStartups := candStartups.push (resC.startupWallNs.getD 0)
+      baseStartups := baseStartups.push ((resB.phaseTiming.map (·.startupNs)).getD 0)
+      candStartups := candStartups.push ((resC.phaseTiming.map (·.startupNs)).getD 0)
     if let some bp := resB.pCoreShareBps then basePCores := basePCores.push bp
     if let some cp := resC.pCoreShareBps then candPCores := candPCores.push cp
     baseMems := baseMems.push resB.peakMemBytes
@@ -4181,7 +4184,7 @@ private def splitSuitePassthroughArgs (args : List String) : List String × Arra
   if supportsPass then go args false [] else (args, #[])
 
 def runCli (args : List String) : IO UInt32 := do
-  let version ← buildVersion
+  let version := Melpomene.buildVersion
   let (melArgs0, extraArgs) := splitSuitePassthroughArgs args
   let melArgs := coalesceRepeatableExtraFlags melArgs0
   suitePassArgsRef.set extraArgs

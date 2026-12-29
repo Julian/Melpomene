@@ -43,7 +43,14 @@ private def testExec : IO Unit := do
   let _ ← (← IO.getStderr).isTty
   check "getPID and pidRusage return valid telemetry for self and safe zeros for pid=0"
     (myPid > 0 && (!System.Platform.isOSX || ruSelf.peakMemBytes > 0) &&
-     ruZero.peakMemBytes == 0 && ruZero.cycles == 0 && !ruZero.hasPCore)
+     ruZero.peakMemBytes == 0 && ruZero.cycles.isNone && ruZero.pCoreCycles.isNone)
+
+  -- Pure buildMelEnvPolicy unit check
+  let polOff := buildMelEnvPolicy #[("OK", "1"), ("BAD=KEY", "x"), ("MEL_UV_NATIVE", "1"), ("MEL_TIMING_FD", "9")] #["DROP", "BAD=UNSET"] false
+  let polOn := buildMelEnvPolicy #[("MEL_UV_NATIVE", "1"), ("PYTHONPATH", "/x"), ("MEL_TIMING_FD", "9")] #[] true
+  check "buildMelEnvPolicy filters invalid entries, unsets PYTHONPATH for MEL_UV_NATIVE=1, and handles MEL_TIMING_FD"
+    (polOff == .inherit #[("DROP", none), ("PYTHONPATH", none), ("OK", some "1"), ("MEL_UV_NATIVE", some "1"), ("MEL_TIMING_FD", none)] &&
+     polOn == .inherit #[("MEL_UV_NATIVE", some "1"), ("PYTHONPATH", some "/x"), ("MEL_TIMING_FD", some "9")])
 
   -- Token-safe splitArgv & {input} expansion
   let rawToks := splitArgv "./bin --lit '{input}' --ok"
@@ -123,7 +130,7 @@ private def testExec : IO Unit := do
   let rEmptyOut ← execTimedToFile #["/bin/echo", "x"] "" "" 5000
   check "execTimedToFile returns spawnErrno on unwritable or empty output path with empty telemetry"
     (rBadOut.spawnErrno != 0 && rEmptyOut.spawnErrno == 22 &&
-     rBadOut.instructions.isNone && rEmptyOut.instructions.isNone &&
+     rBadOut.usage.instructions.isNone && rEmptyOut.usage.instructions.isNone &&
      rBadOut.pCoreShareBps.isNone && rEmptyOut.pCoreShareBps.isNone)
 
   -- Early stdout/stderr close before process exit must still wait cleanly for child exit
@@ -135,63 +142,63 @@ private def testExec : IO Unit := do
   let rNoPipe ← execTimed #["/bin/sh", "-c", "printf '%s' \"${MEL_TIMING_FD-UNSET}\""] "" 5000
     #[("MEL_TIMING_FD", "1")]
   check "execTimed strips spoofed MEL_TIMING_FD when timingPipe=false"
-    (rNoPipe.succeeded && rNoPipe.stdout == "UNSET" && rNoPipe.steadyWallNs.isNone)
+    (rNoPipe.succeeded && rNoPipe.stdout == "UNSET" && rNoPipe.phaseTiming.isNone)
 
   let rPipeIgnored ← execTimed #["/bin/sh", "-c", "printf '%s' \"$MEL_TIMING_FD\""] "" 5000
     #[("MEL_TIMING_FD", "99")] #[] (timingPipe := true)
-  check "execTimed sets MEL_TIMING_FD=3 (overriding user env) and returns steadyWallNs=none if unused"
-    (rPipeIgnored.succeeded && rPipeIgnored.stdout == "3" && rPipeIgnored.steadyWallNs.isNone &&
+  check "execTimed sets MEL_TIMING_FD=3 (overriding user env) and returns phaseTiming=none if unused"
+    (rPipeIgnored.succeeded && rPipeIgnored.stdout == "3" && rPipeIgnored.phaseTiming.isNone &&
      rPipeIgnored.effectiveWallNs == rPipeIgnored.wallNs)
 
   let rDoneOnly ← execTimed #["/bin/sh", "-c", "printf 'DONE\\n' >&3; echo ok"] "" 5000 #[] #[] (timingPipe := true)
   check "execTimed ignores DONE without preceding READY"
-    (rDoneOnly.succeeded && rDoneOnly.steadyWallNs.isNone)
+    (rDoneOnly.succeeded && rDoneOnly.phaseTiming.isNone)
 
   let rNoNewline ← execTimed #["/bin/sh", "-c", "printf 'READY' >&3; echo ok"] "" 5000 #[] #[] (timingPipe := true)
   check "execTimed ignores READY without trailing newline before EOF"
-    (rNoNewline.succeeded && rNoNewline.steadyWallNs.isNone)
+    (rNoNewline.succeeded && rNoNewline.phaseTiming.isNone)
 
   let rSameWrite ← execTimed #["/bin/sh", "-c", "printf 'READY\\nDONE\\n' >&3; echo ok"] "" 5000 #[] #[] (timingPipe := true)
   check "execTimed handles READY+DONE in a single write without underflow"
-    (rSameWrite.succeeded && rSameWrite.steadyWallNs == some 0)
+    (rSameWrite.succeeded && rSameWrite.phaseTiming.map (·.steadyNs) == some 0)
 
   let rGrandchildCtl ← execTimed #["/bin/sh", "-c", "(/bin/sleep 5) >/dev/null 2>&1 & printf 'READY\\nDONE\\n' >&3; echo ok"] "" 3000 #[] #[] (timingPipe := true)
   check "execTimed does not hang when detached grandchild holds timing fd 3 open"
     (rGrandchildCtl.succeeded && !rGrandchildCtl.timedOut && rGrandchildCtl.wallNs < 1500000000 &&
-     rGrandchildCtl.steadyWallNs.isSome)
+     rGrandchildCtl.phaseTiming.isSome)
 
   if let some pyBin ← findInPath "python3" then
     let rNulReady ← execTimed #[pyBin, "-c",
       "import os\nfd = int(os.environ['MEL_TIMING_FD'])\nos.write(fd, b'READY\\x00\\n')\nprint('nul_ok')\n"
     ] "" 5000 #[] #[] (timingPipe := true)
     check "execTimed rejects READY with embedded NUL byte"
-      (rNulReady.succeeded && rNulReady.steadyWallNs.isNone)
+      (rNulReady.succeeded && rNulReady.phaseTiming.isNone)
 
     let rReadyDone ← execTimed #[pyBin, "-c",
       "import os, time\nfd = int(os.environ['MEL_TIMING_FD'])\ntime.sleep(0.12)\nos.write(fd, b'READY\\n')\ntime.sleep(0.06)\nos.write(fd, b'DONE\\n')\ntime.sleep(0.12)\nprint('rd_ok')\n"
     ] "" 10000 #[] #[] (timingPipe := true)
-    let rdOk := match rReadyDone.steadyWallNs, rReadyDone.startupWallNs with
-      | some s, some st =>
-        s >= 40000000 && s <= 200000000 && st >= 90000000 &&
-        st + s < rReadyDone.wallNs && rReadyDone.wallNs >= 250000000
-      | _, _ => false
+    let rdOk := match rReadyDone.phaseTiming with
+      | some pt =>
+        pt.steadyNs >= 40000000 && pt.steadyNs <= 200000000 && pt.startupNs >= 90000000 &&
+        pt.startupNs + pt.steadyNs < rReadyDone.wallNs && rReadyDone.wallNs >= 250000000 && pt.sawDone
+      | none => false
     check "execTimed READY+DONE excludes both startup and teardown on parent monotonic clock"
       (rReadyDone.succeeded && rReadyDone.stdout.trimAscii.toString == "rd_ok" && rdOk)
 
     let rPartial ← execTimed #[pyBin, "-c",
       "import os, time\nfd = int(os.environ['MEL_TIMING_FD'])\nos.write(fd, b'X'*200 + b'\\n')\nos.write(fd, b'RE')\ntime.sleep(0.05)\nos.write(fd, b'ADY\\r\\n')\ntime.sleep(0.06)\nos.write(fd, b'READY\\n')\nprint('p_ok')\n"
     ] "" 10000 #[] #[] (timingPipe := true)
-    let partOk := match rPartial.steadyWallNs, rPartial.startupWallNs with
-      | some s, some st => s >= 40000000 && st >= 40000000 && st + s == rPartial.wallNs
-      | _, _ => false
+    let partOk := match rPartial.phaseTiming with
+      | some pt => pt.steadyNs >= 40000000 && pt.startupNs >= 40000000 && pt.startupNs + pt.steadyNs == rPartial.wallNs && !pt.sawDone
+      | none => false
     check "execTimed handles oversized junk lines, partial CRLF READY writes, duplicate READY, and exit-as-DONE"
       (rPartial.succeeded && rPartial.stdout.trimAscii.toString == "p_ok" && partOk)
 
   -- Hardware counter helpers (IPC + Apple Silicon P-core share clamping + live check on macOS arm64)
   let mkDummyExec (inst? cyc? pCyc? : Option Nat) : ExecResult := {
-    exitCode := 0, timedOut := false, spawnErrno := 0, wallNs := 1, userNs := 1, sysNs := 0,
-    peakMemBytes := 0, instructions := inst?, cycles := cyc?, pCoreCycles := pCyc?,
-    stdoutTruncated := false, stderrTruncated := false, stdoutBytes := ByteArray.empty, stdout := "", stderr := ""
+    status := .exited 0, timedOut := false, wallNs := 1,
+    usage := { userNs := 1, sysNs := 0, peakMemBytes := 0, instructions := inst?, cycles := cyc?, pCoreCycles := pCyc? },
+    stdoutTruncated := false, stderrTruncated := false, stdoutBytes := ByteArray.empty, stderrBytes := ByteArray.empty
   }
   check "ExecResult.ipcX100 and pCoreShareBps handle zero/missing/E-core counters and clamp to 10000 bps" (
     (mkDummyExec (some 2500) (some 1000) (some 950)).ipcX100 == some 250 &&
@@ -205,7 +212,7 @@ private def testExec : IO Unit := do
     (mkDummyExec (some 2500) (some 1000) none).pCoreShareBps == none)
   let rSpawnFail ← execTimed #["/nonexistent_mel_exec_999"] "" 5000
   check "pre-exec spawn failure omits hardware counters"
-    (rSpawnFail.spawnErrno != 0 && rSpawnFail.instructions.isNone && rSpawnFail.cycles.isNone && rSpawnFail.pCoreShareBps.isNone)
+    (rSpawnFail.spawnErrno != 0 && rSpawnFail.usage.instructions.isNone && rSpawnFail.usage.cycles.isNone && rSpawnFail.pCoreShareBps.isNone)
   let rUname ← execTimed #["/usr/bin/uname", "-sm"] "" 5000
   if rUname.succeeded && rUname.stdout.trimAscii.toString == "Darwin arm64" then
     let rVmm ← execTimed #["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"] "" 5000
@@ -216,12 +223,12 @@ private def testExec : IO Unit := do
       let rCpu ← execTimed #["/bin/sh", "-c", "i=0; while [ $i -lt 200 ]; do i=$((i+1)); done"] "" 5000
       let pOk :=
         if nLevels > 1 then
-          rCpu.pCoreInstructions.isSome &&
+          rCpu.usage.pCoreInstructions.isSome &&
           (match rCpu.pCoreShareBps with | some p => p <= 10000 | none => false)
         else
           rCpu.pCoreShareBps.isNone
       check "bare-metal macOS Apple Silicon RUSAGE_INFO_V6 populates instructions, cycles, IPC, and P-core share"
-        (rCpu.succeeded && rCpu.instructions.isSome && rCpu.cycles.isSome && rCpu.ipcX100.isSome && pOk)
+        (rCpu.succeeded && rCpu.usage.instructions.isSome && rCpu.usage.cycles.isSome && rCpu.ipcX100.isSome && pOk)
 
   -- Formatting & P-core skew helper boundary checks (Melpomene.Format)
   check "Format.fmtCountShort and pCoreSkewWarning? handle boundary values cleanly" (
@@ -508,12 +515,8 @@ private def testExec : IO Unit := do
         pure (ln == .line "custom_path_ok" && rc == 0)
       | .error _ => pure false
     let wUnsetFail := (← workerSpawn #["mel_path_probe"] pDir.toString #[] #["PATH"]).toOption.isNone
-    let wEmptyPathOk ← match ← workerSpawn #["mel_path_probe"] binDir.toString #[("PATH", "")] #[] with
-      | .ok w =>
-        let ln ← workerReadLine w 5000
-        let (rc, _) ← workerClose w 2000
-        pure (ln == .line "custom_path_ok" && rc == 0)
-      | .error _ => pure false
+    let wEmptyPathFail := (← workerSpawn #["mel_path_probe"] binDir.toString #[("PATH", "")] #[]).toOption.isNone
+    let rEmptyPathFail := (← execTimed #["mel_path_probe"] binDir.toString 5000 #[("PATH", "")]).spawnErrno != 0
     let wRelExeOk ← match ← workerSpawn #["./custom_bin/mel_path_probe"] pDir.toString #[] #[] with
       | .ok w =>
         let ln ← workerReadLine w 5000
@@ -521,9 +524,9 @@ private def testExec : IO Unit := do
         pure (ln == .line "custom_path_ok" && rc == 0)
       | .error _ => pure false
     let wBadCwdFail := (← workerSpawn #["/bin/sh", "-c", "echo no"] (pDir / "no_such_cwd").toString #[] #[]).toOption.isNone
-    check "execTimed and workerSpawn honor child PATH override/unset, empty PATH, relative exe, and cwd validation"
+    check "execTimed and workerSpawn honor child PATH override/unset, refuse empty PATH cwd exec, and validate relative exe/cwd"
       (rFound.succeeded && rFound.stdout.trimAscii.toString == "custom_path_ok" && rUnset.spawnErrno != 0 &&
-       wFoundOk && wUnsetFail && wEmptyPathOk && wRelExeOk && wBadCwdFail)
+       rEmptyPathFail && wFoundOk && wUnsetFail && wEmptyPathFail && wRelExeOk && wBadCwdFail)
 
   -- execTimedToFile timeout kills process group promptly, captures stderr, strips MEL_TIMING_FD
   IO.FS.withTempFile fun _h outPath => do
@@ -587,12 +590,12 @@ private def testExec : IO Unit := do
         let innerOk ← try
           let sh2Ok ← match ← acquireSharedFileLock lockPath with
             | .ok sh2 =>
-              try pure true finally try sh2.unlock catch _ => pure ()
+              try pure true finally sh2.release
             | .error _ => pure false
           let exBlocked := (← tryWithFileLock lockPath (pure true)).toOption == some none
           pure (sh2Ok && exBlocked)
         finally
-          try sh1.unlock catch _ => pure ()
+          sh1.release
         let exAfterUnlock := (← tryWithFileLock lockPath (pure true)).toOption == some (some true)
         pure (innerOk && exAfterUnlock)
     check "writeFileAtomicLocked enforces atomic no-clobber (EEXIST) & 0600 mode, rejects non-regular/symlinked-dir/bad targets with zero leftover .tmp, and file locks enforce cross-process flock, shared/tryLock contention & exception release"
@@ -5110,8 +5113,8 @@ private def testCliUvLive : IO Unit := do
       let provLock := (uvRepo / ".melpomene" / ".venvs.lock").toString
       let useBusyOk ← match ← acquireSharedFileLock useLock with
         | .error _ => pure false
-        | .ok h =>
-          let rBusy ← try cleanUvVenvCache uvRepo.toString finally (try h.unlock catch _ => pure ())
+        | .ok g =>
+          let rBusy ← try cleanUvVenvCache uvRepo.toString finally g.release
           let stillThere ← listUvVenvCache uvRepo.toString
           let errOk := match rBusy with | .error msg => msg.contains "running benchmarks" | .ok _ => false
           pure (errOk && beforeN >= 1 && stillThere.toOption.map Array.size == some beforeN)
@@ -5743,7 +5746,7 @@ private def testCliSimplification : IO Unit := do
     if rc != 1 then
       IO.eprintln s!"  cliSimp fail: removed subcommand {args} returned rc={rc} (expected 1)"
       allRemovedFail := false
-  let (helpOk, storeHelpOk) ←
+  let (helpOk, storeHelpOk, versionOk) ←
     if ← isExecutable melBin then
       let rHelp ← execTimed #[melBin, "--help"] "" 10000
       let subs := parseHelpSubcommands rHelp.stdout
@@ -5764,11 +5767,21 @@ private def testCliSimplification : IO Unit := do
         rStoreHelp.stdout.contains "(--clean)"
       if !shOk then
         IO.eprintln s!"  cliSimp fail: mel store --help rc={rStoreHelp.exitCode} subs={repr storeSubs}\n{rStoreHelp.stdout}"
-      pure (hOk, shOk)
+      let rVer ← execTimed #[melBin, "--version"] "" 10000
+      let validVerChar (c : Char) : Bool :=
+        c.isAlphanum || c == '.' || c == '-' || c == '+' || c == '_'
+      let vOk :=
+        rVer.succeeded &&
+        !Melpomene.buildVersion.isEmpty &&
+        Melpomene.buildVersion.toList.all validVerChar &&
+        rVer.stdout.trimAscii.toString == Melpomene.buildVersion
+      if !vOk then
+        IO.eprintln s!"  cliSimp fail: mel --version rc={rVer.exitCode} out={repr rVer.stdout} expected={repr Melpomene.buildVersion}"
+      pure (hOk, shOk, vOk)
     else
       throw <| IO.userError s!"expected executable '{melBin}' (build 'mel' before running 'lake test')"
-  check "CLI 4-verb surface: removed subcommands rejected (exit 1), mel --help lists strictly diagnose/probe/compare/store, and mel store --help documents (default: list) & (--clean)"
-    (allRemovedFail && helpOk && storeHelpOk)
+  check "CLI 4-verb surface: removed subcommands rejected (exit 1), mel --help lists strictly diagnose/probe/compare/store, mel store --help documents (default: list) & (--clean), and mel --version matches Melpomene.buildVersion"
+    (allRemovedFail && helpOk && storeHelpOk && versionOk)
 
   let some pyBin ← findInPath "python3" | return
   IO.FS.withTempDir fun rawDir => do
