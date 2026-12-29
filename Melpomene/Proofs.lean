@@ -1098,6 +1098,19 @@ theorem applyVerifyGate_fail_blocks_win (v : Verdict) (gate : String) :
     (applyVerifyGate v (some gate)).exitCode ≠ 0 := by
   cases v <;> simp [applyVerifyGate, Verdict.exitCode]
 
+theorem applyMemoryGate_preserves_higher_priority (v : Verdict) (b c cap : Nat)
+    (hHigh : v = .parityMismatch ∨ (∃ g, v = .verifyFailed g) ∨ v = .regression ∨ (∃ d, v = .memRegression d)) :
+    applyMemoryGate v b c cap = v := by
+  rcases hHigh with rfl | ⟨g, rfl⟩ | rfl | ⟨d, rfl⟩ <;> rfl
+
+theorem applyMemoryGate_promotes_on_exceed (v : Verdict) (b c cap : Nat)
+    (hLow : v = .dominantWin ∨ v = .provisionalWin ∨ v = .equivalent ∨ (∃ r, v = .inconclusive r))
+    (hEx : relDeltaCeilBps b c > (cap : Int)) :
+    applyMemoryGate v b c cap = .memRegression (relDeltaBps b c) ∧
+    (applyMemoryGate v b c cap).exitCode = 4 := by
+  rcases hLow with rfl | rfl | rfl | ⟨r, rfl⟩ <;>
+    simp [applyMemoryGate, hEx, Verdict.exitCode]
+
 theorem hasPersistentECoreSkew_iff (bp cp : Nat) :
     hasPersistentECoreSkew (some bp) (some cp) = true ↔
       (if bp ≥ cp then bp - cp else cp - bp) ≥ eCoreSkewThresholdBps := by
@@ -2970,6 +2983,8 @@ run_cmd do
     ``aggregateSuiteVerdict_dominantWin_sound,
     ``applyVerifyGate_pass_preserves,
     ``applyVerifyGate_fail_blocks_win,
+    ``applyMemoryGate_preserves_higher_priority,
+    ``applyMemoryGate_promotes_on_exceed,
     ``hasPersistentECoreSkew_iff,
     ``hasCandDisadvantagedECoreSkew_iff,
     ``applyECoreGate_skew_blocks_perf_verdicts,

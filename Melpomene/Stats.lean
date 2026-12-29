@@ -576,6 +576,19 @@ def applyVerifyGate (perfVerdict : Verdict) (failedGate? : Option String) : Verd
     | .parityMismatch => .parityMismatch
     | _               => .verifyFailed gate
 
+/-- Apply peak-RSS memory-regression gate (`maxMemRegBps`).
+    Preserves higher-priority failures (`.parityMismatch`, `.verifyFailed`, `.regression`), while
+    promoting wins, equivalence, and `.inconclusive _` (e.g. noisy/drifted wall time) to
+    `.memRegression` whenever `relDeltaCeilBps medBMem medCMem > maxMemRegBps`
+    (matching `REGRESSION > MEMORY_REGRESSION > INCONCLUSIVE`). -/
+def applyMemoryGate (v : Verdict) (medBMem medCMem maxMemRegBps : Nat) : Verdict :=
+  match v with
+  | .parityMismatch | .verifyFailed _ | .regression | .memRegression _ => v
+  | .dominantWin | .provisionalWin | .equivalent | .inconclusive _ =>
+    if relDeltaCeilBps medBMem medCMem > (maxMemRegBps : Int) then
+      .memRegression (relDeltaBps medBMem medCMem)
+    else v
+
 /-- Asymmetric Apple Silicon P-core cycle share skew threshold in basis points (`300` = 3%,
     corresponding to ~3.2% wall-time bias on heterogeneous Apple Silicon). -/
 def eCoreSkewThresholdBps : Nat := 300

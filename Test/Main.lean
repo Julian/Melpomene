@@ -179,8 +179,9 @@ private def testExec : IO Unit := do
     ] "" 10000 #[] #[] (timingPipe := true)
     let rdOk := match rReadyDone.phaseTiming with
       | some pt =>
-        pt.steadyNs >= 40000000 && pt.steadyNs <= 200000000 && pt.startupNs >= 90000000 &&
-        pt.startupNs + pt.steadyNs < rReadyDone.wallNs && rReadyDone.wallNs >= 250000000 && pt.sawDone
+        pt.startupNs >= 90000000 && pt.steadyNs >= 40000000 && pt.teardownNs >= 90000000 &&
+        pt.startupNs + pt.steadyNs + pt.teardownNs == rReadyDone.wallNs &&
+        rReadyDone.wallNs >= 250000000 && pt.sawDone
       | none => false
     check "execTimed READY+DONE excludes both startup and teardown on parent monotonic clock"
       (rReadyDone.succeeded && rReadyDone.stdout.trimAscii.toString == "rd_ok" && rdOk)
@@ -1162,6 +1163,12 @@ private def testStats : IO Unit := do
     applyVerifyGate (.inconclusive "drift") (some "pytest") == .verifyFailed "pytest" &&
     applyVerifyGate .regression (some "pytest") == .verifyFailed "pytest" &&
     applyVerifyGate (.memRegression 3000) (some "pytest") == .verifyFailed "pytest" &&
+    applyMemoryGate (.inconclusive "differential_drift") 100 150 2500 == .memRegression 5000 &&
+    applyMemoryGate (.inconclusive "e_core_skew") 100 150 2500 == .memRegression 5000 &&
+    applyMemoryGate .dominantWin 100 150 2500 == .memRegression 5000 &&
+    applyMemoryGate .regression 100 150 2500 == .regression &&
+    applyMemoryGate .parityMismatch 100 150 2500 == .parityMismatch &&
+    applyMemoryGate (.inconclusive "differential_drift") 100 120 2500 == .inconclusive "differential_drift" &&
     applyVerifyGate .parityMismatch (some "pytest") == .parityMismatch)
   check "effectiveBlockParams enforces uMax >= max 4 minWin and raises JIT floor to 32" (
     effectiveBlockParams 16 8 false == (16, 8) &&

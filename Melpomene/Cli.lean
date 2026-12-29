@@ -1924,11 +1924,8 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   let candPCore? : Option Nat := if candPCores.isEmpty then none else some (meanNat candPCores)
   let pCoreWarn? := pCoreSkewWarning? basePCore? candPCore?
   let memDeltaBps : Int := relDeltaBps medBMem medCMem
-  let memChecked :=
-    if (dec0.verdict == .dominantWin || dec0.verdict == .provisionalWin || dec0.verdict == .equivalent) &&
-       relDeltaCeilBps medBMem medCMem > (cfg.maxMemRegBps : Int) then .memRegression memDeltaBps
-    else dec0.verdict
-  let verdict := applyECoreGate memChecked basePCore? candPCore?
+  let eCoreChecked := applyECoreGate dec0.verdict basePCore? candPCore?
+  let verdict := applyMemoryGate eCoreChecked medBMem medCMem cfg.maxMemRegBps
   let reasonOpt : Option String := verdictReason? verdict
   let steadyJsonFields : List (String × Json) :=
     if useSteady then
@@ -2319,10 +2316,6 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
           | none   => some caseNote
         | none => pCoreWarn0?
     let memDeltaBps : Int := relDeltaBps medBMem medCMem
-    let memChecked :=
-      if (dec0.verdict == .dominantWin || dec0.verdict == .provisionalWin || dec0.verdict == .equivalent) &&
-         relDeltaCeilBps medBMem medCMem > (cfg.maxMemRegBps : Int) then .memRegression memDeltaBps
-      else dec0.verdict
     -- Do not let an unrelated skewed case silence a clean per-case Holm-certified REGRESSION.
     let hasCleanCaseReg : Bool :=
       m >= 2 && (List.range m).any fun i =>
@@ -2338,11 +2331,12 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
             else !hasCandDisadvantagedECoreSkew basePCore? candPCore?
         | none => false
     let verdict0 :=
-      if memChecked == .regression && hasCleanCaseReg then .regression
-      else applyECoreGate memChecked basePCore? candPCore?
-    let verdict :=
+      if dec0.verdict == .regression && hasCleanCaseReg then .regression
+      else applyECoreGate dec0.verdict basePCore? candPCore?
+    let eCoreVerdict :=
       if verdict0 == .regression && hasCleanCaseReg then .regression
       else skewedCases.foldl (fun acc (_, scB, scC) => applyECoreGate acc (some scB) (some scC)) verdict0
+    let verdict := applyMemoryGate eCoreVerdict medBMem medCMem cfg.maxMemRegBps
     let suiteUntest? := if m == 1 then none else suiteUntestableReason? lastAggEv lastCaseEvals
     let suiteDriftFlag := dec0.driftBlocked || suiteUntest? == some "differential_drift"
     let suiteInsuffDf := (if m == 1 then dec0.dfEff.isNone else suiteUntest? == some "insufficient_df_eff")
