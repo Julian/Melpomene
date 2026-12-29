@@ -934,7 +934,7 @@ private def uvDeferredExe (rt : String) (effExtras? : Option MatrixExtrasOpt) : 
     falling back to `scales.getLast?` when `allowLastScale = true` and `cmdTemplate` uses `{input}`). -/
 def resolvedBenchInput? (cmdTemplate : String) (scales : List String)
     (inputOverride? : Option String) (allowLastScale : Bool := true) : Option String :=
-  if cmdTemplate.contains "{input}" then
+  if containsPlaceholder cmdTemplate "input" then
     inputOverride?.orElse fun _ => if allowLastScale then scales.getLast? else none
   else
     inputOverride?
@@ -1088,7 +1088,7 @@ def resolveRuntimeInTokensWithUv (rawTokens : Array String) (runtimeName? : Opti
     (repoRootDir : String := "") (uvDefaults : UvDefaults := {})
     (extrasOverride? : Option MatrixExtrasOpt := none) :
     IO (Except String (Array String × Option String × Option String × Option UvRuntimeSpec)) := do
-  let hasRuntime := rawTokens.any (·.contains "{runtime}")
+  let hasRuntime := rawTokens.any (containsPlaceholder · "runtime")
   if hasRuntime then
     match runtimeName? with
     | none =>
@@ -1098,7 +1098,7 @@ def resolveRuntimeInTokensWithUv (rawTokens : Array String) (runtimeName? : Opti
       match ← resolveRuntimeExeWithUv trimmed aliases uvRuntimes projectDir anchorDir quiet deferUvProvision repoRootDir uvDefaults extrasOverride? with
       | .error e => return .error e
       | .ok (exe, uvSpec?) =>
-        return .ok (rawTokens.map (·.replace "{runtime}" exe), some trimmed, some exe, uvSpec?)
+        return .ok (rawTokens.map (expandBracedPlaceholders · [("runtime", exe)]), some trimmed, some exe, uvSpec?)
   else
     if explicitRuntime then
       return .error s!"a runtime flag (--runtime/--base-runtime/--cand-runtime) was specified but {label} command does not contain '\{runtime}'"
@@ -1106,17 +1106,27 @@ def resolveRuntimeInTokensWithUv (rawTokens : Array String) (runtimeName? : Opti
       return .error s!"an extras flag (--extra/--all-extras/--no-extras) was specified but {label} command does not contain '\{runtime}'"
     return .ok (rawTokens, none, none, none)
 
+/-- Expand `{repo_root}` and `[vars]` placeholders across already-tokenized argv in a single
+    simultaneous pass (never re-scanning substituted values and leaving shell `${...}` and
+    unknown `{...}` untouched). -/
+def expandCommandTokens (toks : Array String) (repoRoot : String)
+    (vars : List (String × String) := []) : Array String :=
+  let bindings := (if repoRoot.isEmpty then [] else [("repo_root", repoRoot)]) ++ vars
+  if bindings.isEmpty then toks else toks.map (expandBracedPlaceholders · bindings)
+
 def expandRepoRootTokens (toks : Array String) (repoRoot : String) : Array String :=
-  if repoRoot.isEmpty then toks else toks.map (·.replace "{repo_root}" repoRoot)
+  expandCommandTokens toks repoRoot []
 
 def applyMatrixPointArgs (argv : Array String) (varSubsts : List (String × String))
     (extraArgs : String) : Array String :=
-  let withVars := varSubsts.foldl (fun acc (k, v) => acc.map (·.replace s!"\{{k}}" v)) argv
+  let withVars :=
+    if varSubsts.isEmpty then argv
+    else argv.map (expandBracedPlaceholders · varSubsts)
   let trimmed := extraArgs.trimAscii.toString
   if trimmed.isEmpty then withVars
   else
     let extraToks := splitArgv trimmed
-    if withVars.any (·.contains "{py_suite}") then appendSuiteArgs withVars extraToks
+    if argv.any (·.contains "{py_suite}") then appendSuiteArgs withVars extraToks
     else withVars ++ extraToks
 
 def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
@@ -1126,19 +1136,38 @@ def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
     (repoRoot : String := "") (projectDir : String := ".") (anchorDir : String := ".")
     (quiet : Bool := false) (deferUvProvision : Bool := false)
     (uvDefaults : UvDefaults := {}) (varSubsts : List (String × String) := [])
-    (extraArgs : String := "") (extrasOverride? : Option MatrixExtrasOpt := none) :
+    (extraArgs : String := "") (extrasOverride? : Option MatrixExtrasOpt := none)
+    (vars : List (String × String) := []) :
     IO (Except String (Array String × Option String × Option String × Option UvRuntimeSpec)) := do
-  let rawTokens := expandRepoRootTokens (splitArgv cmdTemplate) repoRoot
-  let (rtTokens, resolvedRt?, resolvedExe?, uvSpec?) ←
-    match ← resolveRuntimeInTokensWithUv rawTokens runtimeName? explicitRuntime aliases uvRuntimes projectDir anchorDir quiet "benchmark" deferUvProvision repoRoot uvDefaults extrasOverride? with
-    | .ok x    => pure x
-    | .error e => return .error e
-  let hasPlaceholder := rtTokens.any (·.contains "{input}")
-  let argv0 ←
-    if hasPlaceholder then
+  let rawTokens := splitArgv cmdTemplate
+  if !hasValidExe rawTokens then
+    return .error "benchmark command must be non-empty"
+  -- Check `{runtime}`, `{input}`, and `{py_suite}` on unexpanded `rawTokens` and perform a single
+  -- simultaneous placeholder pass so `[vars]`, `{repo_root}`, runtime paths, and matrix `{var}`
+  -- values can never inject or re-expand one another.
+  let hasRuntime := rawTokens.any (containsPlaceholder · "runtime")
+  let (resolvedRt?, resolvedExe?, uvSpec?) ←
+    if hasRuntime then
+      match runtimeName? with
+      | none =>
+        return .error "benchmark command contains '{runtime}' but neither --runtime nor runtimes is set"
+      | some rt =>
+        let trimmed := rt.trimAscii.toString
+        match ← resolveRuntimeExeWithUv trimmed aliases uvRuntimes projectDir anchorDir quiet deferUvProvision repoRoot uvDefaults extrasOverride? with
+        | .error e => return .error e
+        | .ok (exe, uvSpec?) => pure (some trimmed, some exe, uvSpec?)
+    else
+      if explicitRuntime then
+        return .error "a runtime flag (--runtime/--base-runtime/--cand-runtime) was specified but benchmark command does not contain '{runtime}'"
+      if extrasOverride?.isSome then
+        return .error "an extras flag (--extra/--all-extras/--no-extras) was specified but benchmark command does not contain '{runtime}'"
+      pure (none, none, none)
+  let hasInput := rawTokens.any (containsPlaceholder · "input")
+  let resolvedInputVal? ←
+    if hasInput then
       let val? := inputFlag?.orElse fun _ => if allowLastScale then scales.getLast? else none
       match val? with
-      | some v => pure (rtTokens.map (·.replace "{input}" v))
+      | some v => pure (some v)
       | none =>
         if allowLastScale then
           return .error "benchmark command contains '{input}' but neither --input nor scales is set"
@@ -1147,8 +1176,21 @@ def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
     else
       if inputFlag?.isSome then
         return .error "--input was specified but benchmark command does not contain '{input}'"
-      pure rtTokens
-  let argv := applyMatrixPointArgs argv0 varSubsts extraArgs
+      pure none
+  let bindings : List (String × String) :=
+    (if repoRoot.isEmpty then [] else [("repo_root", repoRoot)]) ++
+    vars ++
+    varSubsts ++
+    (match resolvedExe? with | some exe => [("runtime", exe)] | none => []) ++
+    (match resolvedInputVal? with | some v => [("input", v)] | none => [])
+  let argv0 := rawTokens.map (expandBracedPlaceholders · bindings)
+  let trimmedExtra := extraArgs.trimAscii.toString
+  let argv :=
+    if trimmedExtra.isEmpty then argv0
+    else
+      let extraToks := splitArgv trimmedExtra
+      if rawTokens.any (·.contains "{py_suite}") then appendSuiteArgs argv0 extraToks
+      else argv0 ++ extraToks
   if !hasValidExe argv then
     return .error "benchmark command must be non-empty"
   return .ok (argv, resolvedRt?, resolvedExe?, uvSpec?)
@@ -1156,9 +1198,10 @@ def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
 def resolveTemplateArgvIO (cmdTemplate : String) (scales : List String)
     (inputFlag? : Option String) (allowLastScale : Bool)
     (runtimeName? : Option String) (explicitRuntime : Bool)
-    (aliases : List (String × String) := []) (repoRoot : String := "") :
+    (aliases : List (String × String) := []) (repoRoot : String := "")
+    (vars : List (String × String) := []) :
     IO (Except String (Array String × Option String × Option String)) := do
-  match ← resolveTemplateArgvWithUvIO cmdTemplate scales inputFlag? allowLastScale runtimeName? explicitRuntime aliases [] repoRoot with
+  match ← resolveTemplateArgvWithUvIO cmdTemplate scales inputFlag? allowLastScale runtimeName? explicitRuntime aliases [] repoRoot "." "." false false {} [] "" none vars with
   | .ok (a, rt?, exe?, _) => return .ok (a, rt?, exe?)
   | .error e              => return .error e
 
@@ -1353,17 +1396,17 @@ def resolveWorktreeVenvArgv (argv : Array String) (wtCwd anchorDir : String)
   | none        => return argv
 
 def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool)
-    (env : Array (String × String) := #[]) (minStackBytes : Nat := 0) :
+    (env : Array (String × String) := #[]) (minStackBytes : Nat := 0) (timeoutMs : Nat := 300000) :
     IO (Except String Unit) := do
   if let some bArgv := buildArgv? then
     let cleanEnv := stripSuiteEnv env
     let baseBuildCwd := if buildAtRoot then pair.baseRoot else pair.baseCwd
     let candBuildCwd := if buildAtRoot then pair.candRoot else pair.candCwd
-    let bRes ← execTimed bArgv baseBuildCwd 300000 cleanEnv scrubSuiteEnvKeys (minStackBytes := minStackBytes)
+    let bRes ← execTimed bArgv baseBuildCwd timeoutMs cleanEnv scrubSuiteEnvKeys (minStackBytes := minStackBytes)
     if !bRes.succeeded then
       return .error s!"baseline ({pair.baseLabel}) build failed {bRes.errSummary}"
     if candBuildCwd != baseBuildCwd then
-      let cRes ← execTimed bArgv candBuildCwd 300000 cleanEnv scrubSuiteEnvKeys (minStackBytes := minStackBytes)
+      let cRes ← execTimed bArgv candBuildCwd timeoutMs cleanEnv scrubSuiteEnvKeys (minStackBytes := minStackBytes)
       if !cRes.succeeded then
         return .error s!"candidate ({pair.candLabel}) build failed {cRes.errSummary}"
   return .ok ()
@@ -1373,7 +1416,7 @@ def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Ar
   match cfg.buildCmd with
   | none => return none
   | some bCmd =>
-    let bArgv := expandRepoRootTokens (splitArgv bCmd) cfg.repoRoot
+    let bArgv := expandCommandTokens (splitArgv bCmd) cfg.repoRoot cfg.vars
     if !hasValidExe bArgv then throw s!"invalid empty build_cmd '{bCmd}'"
     return some bArgv
 
@@ -1458,23 +1501,25 @@ def verifyOutcomeToJson (v : VerifyOutcome) : Json :=
     extrasJsonFields "" v.extras? ++
     (match v.error? with | some e => [("error", Json.str e)] | none => []))
 
-private def checkVerifyExePreflight (gateName : String) (argv : Array String)
+/-- Preflight-validate that `argv[0]` is resolvable (`PATH` lookup for bare names, executable
+    file check for absolute paths, and optional `anchorDir`-relative check for local runs). -/
+def checkExePreflight (label : String) (argv : Array String)
     (anchorDir : String := ".") (checkLocalRelative : Bool := false) : IO (Except String Unit) := do
   if !hasValidExe argv then
-    return .error s!"verify gate '{gateName}': command must be non-empty"
+    return .error s!"{label}: command must be non-empty"
   let exe := argv[0]!
   if isDeferredUvExe exe then
     return .ok ()
   if !exe.contains '/' then
     if (← findInPath exe).isNone then
-      return .error s!"verify gate '{gateName}': executable '{exe}' not found in PATH"
+      return .error s!"{label}: executable '{exe}' not found in PATH"
   else if exe.startsWith "/" then
     if !(← isExecutable exe) then
-      return .error s!"verify gate '{gateName}': executable '{exe}' is not an executable file"
+      return .error s!"{label}: executable '{exe}' is not an executable file"
   else if checkLocalRelative then
     let relPath := (System.FilePath.mk anchorDir / exe).toString
     if !(← isExecutable relPath) then
-      return .error s!"verify gate '{gateName}': relative executable '{exe}' not found under '{anchorDir}'"
+      return .error s!"{label}: relative executable '{exe}' not found under '{anchorDir}'"
   return .ok ()
 
 /-- Expand and pre-validate `[[verify]]` gates before creating git worktrees. Gates containing
@@ -1492,18 +1537,20 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
       let effEx? := uvEffectiveExtras? cell.uvSpec?
       if !activeRts.any (fun (r, e?, _) => r == rt && e? == effEx?) then
         activeRts := activeRts.push (rt, effEx?, exe)
+  let baseBindings : List (String × String) :=
+    (if cfg.repoRoot.isEmpty then [] else [("repo_root", cfg.repoRoot)]) ++ cfg.vars
   let mut gates : Array ResolvedVerifyGate := Array.mkEmpty cfg.verify.length
   for v in cfg.verify do
     let vName := v.name.getD v.command
     let timeoutMs := (v.timeoutSeconds.getD 300) * 1000
     let vStackBytes := cfg.effectiveVerifyMinStackBytes v cliMinStackMb?
     let vEnv := v.env.toArray
-    let rawToks := expandRepoRootTokens (splitArgv v.command) cfg.repoRoot
-    if rawToks.any (·.contains "{runtime}") then
+    let rawToks := splitArgv v.command
+    if rawToks.any (containsPlaceholder · "runtime") then
       if activeRts.isEmpty then
         return .error s!"[[verify]] entry '{vName}' contains '\{runtime}' but no active runtime is configured for this comparison"
       for (rt, effEx?, exe) in activeRts do
-        let expandedCmd := (v.command.replace "{runtime}" rt).replace "{repo_root}" cfg.repoRoot
+        let expandedCmd := expandBracedPlaceholders v.command (baseBindings ++ [("runtime", rt)])
         let multiEx := (activeRts.filter (·.1 == rt)).size > 1
         let showEx? : Option MatrixExtrasOpt := match effEx? with
           | some ex => if ex.allExtras || !ex.extras.isEmpty || multiEx then some ex else none
@@ -1514,18 +1561,19 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
         let gName := match v.name with
           | some n => s!"{n}{exSuffix}@{rt}"
           | none   => if exSuffix.isEmpty then expandedCmd else s!"{expandedCmd} {exSuffix}"
-        let argv := rawToks.map (·.replace "{runtime}" exe)
-        if let .error e := ← checkVerifyExePreflight gName argv anchorDir checkLocalRelative then return .error e
+        let argv := rawToks.map (expandBracedPlaceholders · (baseBindings ++ [("runtime", exe)]))
+        if let .error e := ← checkExePreflight s!"verify gate '{gName}'" argv anchorDir checkLocalRelative then return .error e
         gates := gates.push {
           name := gName, runtime? := some rt, extras? := showEx?, effExtras? := effEx?,
           command := expandedCmd, argv, timeoutMs, minStackBytes := vStackBytes, env := vEnv
         }
     else
-      if let .error e := ← checkVerifyExePreflight vName rawToks anchorDir checkLocalRelative then return .error e
+      let argv := rawToks.map (expandBracedPlaceholders · baseBindings)
+      let expandedCmd := expandBracedPlaceholders v.command baseBindings
+      if let .error e := ← checkExePreflight s!"verify gate '{vName}'" argv anchorDir checkLocalRelative then return .error e
       gates := gates.push {
         name := vName, runtime? := none, extras? := none, effExtras? := none,
-        command := v.command.replace "{repo_root}" cfg.repoRoot,
-        argv := rawToks, timeoutMs, minStackBytes := vStackBytes, env := vEnv
+        command := expandedCmd, argv, timeoutMs, minStackBytes := vStackBytes, env := vEnv
       }
   return .ok gates
 
@@ -1622,16 +1670,20 @@ def printVerifyOutcomes (outcomes : Array VerifyOutcome) : IO Unit := do
 def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
     (inputFlag? runtimeFlag? : Option String) (anchorDir : String := ".") (quiet : Bool := false)
     (deferUvProvision : Bool := false) (extrasFlag? : Option MatrixExtrasOpt := none)
-    (cliMinStackMb? : Option Nat := none) (cliMetric? : Option CompareMetric := none) :
+    (cliMinStackMb? : Option Nat := none) (cliMetric? : Option CompareMetric := none)
+    (pointFilter? : Option (ExpandedBenchPoint → Bool) := none) :
     IO (Except String (Array CompareCell)) := do
   let pts ← match expandBenchmarkMatrix cfg b inputFlag? runtimeFlag? extrasFlag? with
     | .ok xs   => pure xs
     | .error e => return .error e
-  let mut cells : Array CompareCell := Array.mkEmpty pts.size
-  for pt in pts do
+  let keptPts := match pointFilter? with
+    | some pred => pts.filter pred
+    | none      => pts
+  let mut cells : Array CompareCell := Array.mkEmpty keptPts.size
+  for pt in keptPts do
     match ← resolveTemplateArgvWithUvIO b.command b.scales pt.inputOverride? true pt.runtime?
         runtimeFlag?.isSome cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir
-        quiet deferUvProvision cfg.uvDefaults pt.varSubsts pt.extraArgs pt.extras? with
+        quiet deferUvProvision cfg.uvDefaults pt.varSubsts pt.extraArgs pt.extras? cfg.vars with
     | .ok (argv, resolvedRt?, resolvedExe?, uvSpec?) =>
       let jitOv := b.jit.orElse fun _ =>
         uvSpec?.bind fun s => s.jit.orElse fun _ =>

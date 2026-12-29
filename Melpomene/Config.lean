@@ -156,6 +156,7 @@ structure ExpandedBenchPoint where
   varSubsts      : List (String × String) := []
   extraArgs      : String := ""
   env            : List (String × String) := []
+  matrixEnv      : List (String × String) := []
   deriving Repr, BEq, Inhabited
 
 structure BenchmarkSpec where
@@ -210,11 +211,13 @@ def BenchmarkSpec.isJitFor (b : BenchmarkSpec) (rt? : Option String := none) : B
 structure Config where
   language       : String := "unknown"
   repoRoot       : String := ""
-  buildCmd       : Option String := none
-  shareCaches    : Bool := true
+  buildCmd            : Option String := none
+  buildTimeoutSeconds : Option Nat := none
+  shareCaches         : Bool := true
   sharePaths     : List String := []
   ownedPrefixes  : List String := []
   uvDefaults     : UvDefaults := {}
+  vars           : List (String × String) := []
   matrix?        : Option MatrixSpec := none
   runtimeAliases : List (String × String) := []
   uvRuntimes     : List (String × UvRuntimeSpec) := []
@@ -229,6 +232,9 @@ structure Config where
   maxMemRegBps   : Nat := 2500
   blocks         : Nat := 32
   deriving Repr, BEq
+
+def Config.effectiveBuildTimeoutMs (cfg : Config) : Nat :=
+  (cfg.buildTimeoutSeconds.getD 300) * 1000
 
 def Config.effectiveMinStackBytes (cfg : Config) (bench? : Option BenchmarkSpec := none)
     (cliMb? : Option Nat := none) : Nat :=
@@ -274,6 +280,68 @@ def Config.effectiveMatrixFor (cfg : Config) (b : BenchmarkSpec) : Option Matrix
         let varsOk := m.varAxes.all fun (k, _) => b.command.contains s!"\{{k}}"
         if rtOk && varsOk then some m else none
 
+/-- True when `s` contains `{name}` not immediately preceded by `$` (leaving POSIX shell `${name}`
+    references untouched). -/
+def containsPlaceholder (s name : String) : Bool := Id.run do
+  if name.isEmpty || !s.contains '{' then return false
+  let chars := s.toList.toArray
+  let n := chars.size
+  let mut i : Nat := 0
+  while i < n do
+    if chars[i]! == '{' && (i == 0 || chars[i - 1]! != '$') then
+      let mut j := i + 1
+      while j < n && chars[j]! != '}' && chars[j]! != '{' do
+        j := j + 1
+      if j < n && chars[j]! == '}' && j > i + 1 then
+        if String.ofList ((chars.extract (i + 1) j).toList) == name then
+          return true
+        i := j + 1
+      else
+        i := i + 1
+    else
+      i := i + 1
+  return false
+
+/-- Single-pass simultaneous substitution of `{name}` placeholders using `bindings` (last-wins).
+    Never re-scans substituted values (preventing placeholder injection between `repo_root`,
+    `[vars]`, `{runtime}`, `{input}`, and matrix `{var}` axes), skips `${name}` (shell syntax),
+    and leaves unknown or malformed `{...}` substrings literal. -/
+def expandBracedPlaceholders (s : String) (bindings : List (String × String)) : String := Id.run do
+  if bindings.isEmpty || !s.contains '{' then return s
+  let rev := bindings.reverse
+  let lookup (k : String) : Option String :=
+    rev.find? (·.1 == k) |>.map Prod.snd
+  let chars := s.toList.toArray
+  let n := chars.size
+  let mut out : String := ""
+  let mut i : Nat := 0
+  while i < n do
+    if chars[i]! == '{' && (i == 0 || chars[i - 1]! != '$') then
+      let mut j := i + 1
+      while j < n && chars[j]! != '}' && chars[j]! != '{' do
+        j := j + 1
+      if j < n && chars[j]! == '}' && j > i + 1 then
+        let key := String.ofList ((chars.extract (i + 1) j).toList)
+        match lookup key with
+        | some v =>
+          out := out ++ v
+          i := j + 1
+        | none =>
+          out := out.push '{'
+          i := i + 1
+      else
+        out := out.push '{'
+        i := i + 1
+    else
+      out := out.push chars[i]!
+      i := i + 1
+  return out
+
+private def rtHasDefaultExtras (cfg : Config) (rt : String) : Bool :=
+  match cfg.lookupUvRuntime rt with
+  | some spec => spec.allExtras || !spec.extras.isEmpty
+  | none      => rt.startsWith "uv:" && (cfg.uvDefaults.allExtras || !cfg.uvDefaults.extras.isEmpty)
+
 def matrixRuleMatches (rule : MatrixExcludeRule) (rt? : Option String)
     (ex? : Option MatrixExtrasOpt) (args? : Option String)
     (envKvs varsKvs : List (String × String)) : Bool :=
@@ -285,6 +353,19 @@ def matrixRuleMatches (rule : MatrixExcludeRule) (rt? : Option String)
   let envOk := rule.env.all fun (k, v) => envKvs.any fun (ek, ev) => ek == k && ev == v
   let varOk := rule.vars.all fun (k, v) => varsKvs.any fun (vk, vv) => vk == k && vv == v
   rtOk && exOk && argsOk && envOk && varOk
+
+private def matrixRuleExcluded (rules : List MatrixExcludeRule)
+    (explicitRt explicitEx explicitInp : Bool)
+    (rt? : Option String) (ex? : Option MatrixExtrasOpt) (arg? : Option String)
+    (envRow vars : List (String × String)) : Bool :=
+  rules.any fun rule =>
+    let varsForcedByCli := rule.vars.all fun (k, _) => k == "input" && explicitInp
+    let ruleForcedByCli :=
+      rule.args?.isNone && rule.env.isEmpty && varsForcedByCli &&
+      (rule.runtime?.isNone || explicitRt) &&
+      (rule.extras?.isNone || explicitEx)
+    if ruleForcedByCli then false
+    else matrixRuleMatches rule rt? ex? arg? envRow vars
 
 private def boundedProdAxes (axes : List (String × List String)) (cap : Nat) :
     Except String (List (List (String × String))) := do
@@ -355,26 +436,16 @@ def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
         for arg? in argsAxis do
           for vars in varCombos do
             for envRow in envCombos do
-              let excluded := mat.exclude.any fun rule =>
-                let varsForcedByCli := rule.vars.all fun (k, _) => k == "input" && explicitInp
-                let ruleForcedByCli :=
-                  rule.args?.isNone && rule.env.isEmpty && varsForcedByCli &&
-                  (rule.runtime?.isNone || explicitRt) &&
-                  (rule.extras?.isNone || explicitEx)
-                if ruleForcedByCli then false
-                else matrixRuleMatches rule rt? ex? arg? envRow vars
-              if excluded then continue
+              if matrixRuleExcluded mat.exclude explicitRt explicitEx explicitInp rt? ex? arg? envRow vars then
+                continue
               if out.size >= 256 then
                 throw s!"benchmark '{b.id}': matrix expansion exceeds maximum of 256 cells"
               let mut tags : Array String := #[]
               if let some ex := ex? then
                 if !mat.extras.isEmpty then
                   let baseHasDefaultExtras := match rt? with
-                    | some baseRt =>
-                      match cfg.lookupUvRuntime baseRt with
-                      | some spec => spec.allExtras || !spec.extras.isEmpty
-                      | none => baseRt.startsWith "uv:" && (cfg.uvDefaults.allExtras || !cfg.uvDefaults.extras.isEmpty)
-                    | none => false
+                    | some baseRt => rtHasDefaultExtras cfg baseRt
+                    | none        => false
                   if ex.allExtras || !ex.extras.isEmpty || baseHasDefaultExtras then
                     tags := tags.push s!"extras={ex.tag}"
               for (k, v) in vars do tags := tags.push s!"{k}={v}"
@@ -398,8 +469,101 @@ def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
                 varSubsts := substs.toList
                 extraArgs := arg?.getD ""
                 env := b.env ++ envRow
+                matrixEnv := envRow
               }
     if out.isEmpty then
+      throw s!"benchmark '{b.id}': matrix produced 0 cells after exclusions"
+    return out
+
+/-- Expand `b` symmetrically for a local runtime/extras A/B comparison (`baseRt` vs `candRt`).
+    Applies `matrix.exclude` identically to both sides (bypassing a rule only when every axis
+    constrained by that rule was explicitly forced on the CLI), expands `matrix.extras`
+    symmetrically when `ignoreExtrasAxis = false` (e.g. two `uv` runtimes with no CLI extras
+    overrides), and fails closed on empty results unless `allowEmpty = true` (used by `--all`
+    to skip fully-excluded benchmarks symmetrically). -/
+def expandBenchmarkMatrixPair (cfg : Config) (b : BenchmarkSpec)
+    (baseRt candRt : String) (inputFlag? : Option String)
+    (baseExtrasFlag? candExtrasFlag? : Option MatrixExtrasOpt := none)
+    (ignoreExtrasAxis : Bool := false) (allowEmpty : Bool := false) :
+    Except String (Array ExpandedBenchPoint) := do
+  match cfg.effectiveMatrixFor b with
+  | none =>
+    return #[{
+      displayId := b.id, runtime? := none, extras? := none,
+      inputOverride? := inputFlag?, env := b.env, matrixEnv := []
+    }]
+  | some mat =>
+    let explicitInp := inputFlag?.isSome
+    let exAxis : List (Option MatrixExtrasOpt) :=
+      if ignoreExtrasAxis then [none]
+      else if mat.extras.isEmpty then [none]
+      else mat.extras.map (some ·.canonical)
+    let argsAxis : List (Option String) :=
+      if mat.args.isEmpty then [none] else mat.args.map some
+    let effVarAxes : List (String × List String) :=
+      mat.varAxes.map fun (k, vs) =>
+        if k == "input" then
+          match inputFlag? with
+          | some inp => (k, [inp])
+          | none     => (k, vs)
+        else (k, vs)
+    let rawPreCap := if mat.exclude.isEmpty then 256 else 4096
+    let varCombos ← match boundedProdAxes effVarAxes rawPreCap with
+      | .ok xs   => pure xs
+      | .error e => throw s!"benchmark '{b.id}': {e}"
+    let envCombos ← match boundedProdAxes mat.envAxes rawPreCap with
+      | .ok xs   => pure xs
+      | .error e => throw s!"benchmark '{b.id}': {e}"
+    let rawTotal := exAxis.length * argsAxis.length * varCombos.length * envCombos.length
+    if mat.exclude.isEmpty && rawTotal > 256 then
+      throw s!"benchmark '{b.id}': matrix expansion exceeds maximum of 256 cells"
+    let mut out : Array ExpandedBenchPoint := #[]
+    for ex? in exAxis do
+      for arg? in argsAxis do
+        for vars in varCombos do
+          for envRow in envCombos do
+            let (effBaseEx?, effCandEx?, expBaseEx, expCandEx) :=
+              if ignoreExtrasAxis then
+                (baseExtrasFlag?.map MatrixExtrasOpt.canonical,
+                 candExtrasFlag?.map MatrixExtrasOpt.canonical,
+                 baseExtrasFlag?.isSome, candExtrasFlag?.isSome)
+              else
+                (ex?, ex?, false, false)
+            let baseExcl := matrixRuleExcluded mat.exclude true expBaseEx explicitInp (some baseRt) effBaseEx? arg? envRow vars
+            let candExcl := matrixRuleExcluded mat.exclude true expCandEx explicitInp (some candRt) effCandEx? arg? envRow vars
+            if baseExcl || candExcl then continue
+            if out.size >= 256 then
+              throw s!"benchmark '{b.id}': matrix expansion exceeds maximum of 256 cells"
+            let mut tags : Array String := #[]
+            if let some ex := ex? then
+              if !mat.extras.isEmpty then
+                let baseHasDefaultExtras := rtHasDefaultExtras cfg baseRt || rtHasDefaultExtras cfg candRt
+                if ex.allExtras || !ex.extras.isEmpty || baseHasDefaultExtras then
+                  tags := tags.push s!"extras={ex.tag}"
+            for (k, v) in vars do tags := tags.push s!"{k}={v}"
+            for (k, v) in envRow do tags := tags.push s!"{k}={v}"
+            if let some a := arg? then
+              let trimmed := a.trimAscii.toString
+              if !trimmed.isEmpty then tags := tags.push s!"args={trimmed}"
+            let displayId :=
+              if tags.isEmpty then b.id
+              else s!"{b.id}[{String.intercalate "," tags.toList}]"
+            let mut inputOv? := inputFlag?
+            let mut substs : Array (String × String) := #[]
+            for (k, v) in vars do
+              if k == "input" then inputOv? := some v
+              else substs := substs.push (k, v)
+            out := out.push {
+              displayId
+              runtime? := none
+              extras? := ex?
+              inputOverride? := inputOv?
+              varSubsts := substs.toList
+              extraArgs := arg?.getD ""
+              env := b.env ++ envRow
+              matrixEnv := envRow
+            }
+    if out.isEmpty && !allowEmpty then
       throw s!"benchmark '{b.id}': matrix produced 0 cells after exclusions"
     return out
 
@@ -502,6 +666,25 @@ private def parseStringTable (fileName sectionName : String) (v : Value)
     out := out.push (k, storedVal)
   return out.toList
 
+private def isEnvVarName (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | c :: rest =>
+    (c.isAlpha || c == '_') && rest.all (fun x => x.isAlphanum || x == '_')
+
+private def reservedVarNames : List String := [
+  "runtime", "runtimes", "input", "repo_root", "py_suite", "extras", "args", "env", "exclude"
+]
+
+private def parseVarsTable (fileName : String) (v : Value) : Except String (List (String × String)) := do
+  let kvs ← parseStringTable fileName "vars" v (allowEmptyVal := true) (isEnv := false)
+  for (k, _) in kvs do
+    if !isEnvVarName k then
+      throw s!"{fileName}: 'vars.{k}' must be a valid identifier ([A-Za-z_][A-Za-z0-9_]*)"
+    if reservedVarNames.contains k then
+      throw s!"{fileName}: 'vars' cannot define reserved placeholder name '{k}'"
+  return kvs
+
 private def parseUvArgListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
   let xs ← parseStrListStrict fileName fieldName v
   let mut out : Array String := Array.mkEmpty xs.length
@@ -555,7 +738,7 @@ private def parseUvDefaultsTable (fileName : String) (v : Value) : Except String
       let some rawPref := asStr? pv
         | throw s!"{fileName}: '{ctx}.python_preference' must be a string"
       let pref := rawPref.trimAscii.toString
-      if pref.contains "${" then pure (some pref)
+      if pref.contains "${" || pref.contains "{" then pure (some pref)
       else pure (some (← validateUvPythonPreference fileName ctx pref))
   let extras ← match tblGet tbl "extras" with
     | none    => pure ([] : List String)
@@ -612,7 +795,7 @@ private def parseUvRuntimeTable (fileName name : String) (tbl : Table) (d : UvDe
       let some rawPref := asStr? v
         | throw s!"{fileName}: '{ctx}.python_preference' must be a string"
       let pref := rawPref.trimAscii.toString
-      if pref.contains "${" then pure (some pref)
+      if pref.contains "${" || pref.contains "{" then pure (some pref)
       else pure (some (← validateUvPythonPreference fileName ctx pref))
   let hasEx := (tblGet tbl "extras").isSome
   let hasAllEx := (tblGet tbl "all_extras").isSome
@@ -695,7 +878,7 @@ private def parseRuntimesSection (fileName : String) (v : Value) (uvDefaults : U
       if str.contains '\x00' then throw s!"{fileName}: 'runtimes.{k}' cannot contain NUL"
       let trimmed := str.trimAscii.toString
       if trimmed.isEmpty then throw s!"{fileName}: 'runtimes.{k}' must be a non-empty string"
-      if trimmed.startsWith "uv:" && !trimmed.contains "${" then
+      if trimmed.startsWith "uv:" && !trimmed.contains "${" && !trimmed.contains "{" then
         if let some rawSpec ← parseInlineUvRuntimeSpec trimmed then
           let spec ← rawSpec.applyDefaults uvDefaults
           uvRts := uvRts.push (k, spec)
@@ -879,12 +1062,13 @@ private def parseMatrixTable (fileName ctx : String) (v : Value)
       throw s!"{fileName}: {ctx}.runtime entry '{rt}': bracketed '[extras]' syntax is not supported; use '{ctx}.extras = [...]' instead"
   let effRuntimes := if !runtimes.isEmpty then runtimes else externalRuntimes
   let hasRtAxis := !effRuntimes.isEmpty
-  let hasTemplated (xs : List String) : Bool := xs.any (·.contains "${")
+  let hasTemplated (xs : List String) : Bool := xs.any fun s => s.contains "${" || s.contains "{"
+  let isTemplated (s : String) : Bool := s.contains "${" || s.contains "{"
   for rule in exclude do
     if let some r := rule.runtime? then
       if !hasRtAxis then
         throw s!"{fileName}: {ctx}.exclude references 'runtime', which is not an axis of {ctx}"
-      if !r.contains "${" && !hasTemplated effRuntimes && !effRuntimes.contains r then
+      if !isTemplated r && !hasTemplated effRuntimes && !effRuntimes.contains r then
         throw s!"{fileName}: {ctx}.exclude references runtime '{r}', which is not in the runtime axis (available: {String.intercalate ", " effRuntimes})"
     if let some ex := rule.extras? then
       if extras.isEmpty then
@@ -894,21 +1078,21 @@ private def parseMatrixTable (fileName ctx : String) (v : Value)
     if let some a := rule.args? then
       if args.isEmpty then
         throw s!"{fileName}: {ctx}.exclude references 'args', which is not an axis of {ctx}"
-      if !a.contains "${" && !hasTemplated args && !args.contains a then
+      if !isTemplated a && !hasTemplated args && !args.contains a then
         throw s!"{fileName}: {ctx}.exclude references args '{a}', which is not in {ctx}.args"
     for (ek, ev) in rule.env do
       match envAxes.find? (·.1 == ek) with
       | none =>
         throw s!"{fileName}: {ctx}.exclude.env references '{ek}', which is not an axis in {ctx}.env"
       | some (_, vals) =>
-        if !ev.contains "${" && !hasTemplated vals && !vals.contains ev then
+        if !isTemplated ev && !hasTemplated vals && !vals.contains ev then
           throw s!"{fileName}: {ctx}.exclude.env.{ek} references '{ev}', which is not in {ctx}.env.{ek}"
     for (vk, vv) in rule.vars do
       match varAxes.find? (·.1 == vk) with
       | none =>
         throw s!"{fileName}: {ctx}.exclude references '{vk}', which is not an axis of {ctx}"
       | some (_, vals) =>
-        if !vv.contains "${" && !hasTemplated vals && !vals.contains vv then
+        if !isTemplated vv && !hasTemplated vals && !vals.contains vv then
           throw s!"{fileName}: {ctx}.exclude.{vk} references '{vv}', which is not in {ctx}.{vk}"
   return { runtimes, extras, args, envAxes := envAxes.toList, varAxes := varAxes.toList, exclude := exclude.toList }
 
@@ -942,26 +1126,22 @@ private def validateSharePaths (fileName : String) (paths : List String) :
       out := out.push norm
   return out.toList
 
-private def isEnvVarName (s : String) : Bool :=
-  match s.toList with
-  | [] => false
-  | c :: rest =>
-    (c.isAlpha || c == '_') && rest.all (fun x => x.isAlphanum || x == '_')
-
 /-- Expand brace-balanced `${VAR}` and `${VAR:-default}` references (including nested defaults like
-    `${A:-${B:-{repo_root}/x}}`) and literal `{repo_root}` placeholders using the process
-    environment, without ever re-expanding `${...}` or `{repo_root}` inside live env var values. -/
-def expandEnvAndRepoRoot (s : String) (repoRoot : String) (fuel : Nat := 16)
-    (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO String := do
+    `${A:-${B:-{repo_root}/x}}`) alongside `{repo_root}` and manifest `[vars]` `{var}` placeholders
+    on literal/default segments, without ever re-expanding `${...}`, `{repo_root}`, or `{var}`
+    inside live environment variable values. -/
+def expandEnvAndVars (s : String) (repoRoot : String) (vars : List (String × String) := [])
+    (fuel : Nat := 16) (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO String := do
+  let bindings : List (String × String) := ("repo_root", repoRoot) :: vars
   match fuel with
-  | 0 => return s.replace "{repo_root}" repoRoot
+  | 0 => return expandBracedPlaceholders s bindings
   | fuel' + 1 =>
     let chars := s.toList.toArray
     let n := chars.size
     let mut out : String := ""
     let mut lit : String := ""
     let flushLit (o l : String) : String :=
-      if l.isEmpty then o else o ++ l.replace "{repo_root}" repoRoot
+      if l.isEmpty then o else o ++ expandBracedPlaceholders l bindings
     let mut i : Nat := 0
     while i < n do
       if i + 1 < n && chars[i]! == '$' && chars[i + 1]! == '{' then
@@ -985,9 +1165,9 @@ def expandEnvAndRepoRoot (s : String) (repoRoot : String) (fuel : Nat := 16)
               if hasColonDash then
                 match envVal? with
                 | some v =>
-                  if v.isEmpty then expandEnvAndRepoRoot (defVal?.getD "") repoRoot fuel' lookupEnv
+                  if v.isEmpty then expandEnvAndVars (defVal?.getD "") repoRoot vars fuel' lookupEnv
                   else pure v
-                | none => expandEnvAndRepoRoot (defVal?.getD "") repoRoot fuel' lookupEnv
+                | none => expandEnvAndVars (defVal?.getD "") repoRoot vars fuel' lookupEnv
               else
                 pure (envVal?.getD "")
             out := out ++ replacement
@@ -1002,6 +1182,12 @@ def expandEnvAndRepoRoot (s : String) (repoRoot : String) (fuel : Nat := 16)
         lit := lit.push chars[i]!
         i := i + 1
     return flushLit out lit
+
+/-- Expand brace-balanced `${VAR}` / `${VAR:-default}` and `{repo_root}` using the process
+    environment (equivalent to `expandEnvAndVars` with empty `[vars]`). -/
+def expandEnvAndRepoRoot (s : String) (repoRoot : String) (fuel : Nat := 16)
+    (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO String :=
+  expandEnvAndVars s repoRoot [] fuel lookupEnv
 
 private def expandMatrixPlaceholders (m : MatrixSpec) (fileName ctx : String)
     (expVal : String → IO String) : IO (Except String MatrixSpec) := do
@@ -1021,6 +1207,8 @@ private def expandMatrixPlaceholders (m : MatrixSpec) (fileName ctx : String)
       let ev ← expVal v
       if ev.contains '\x00' then
         return .error s!"{fileName}: '{ctx}.{k}' expanded value cannot contain NUL"
+      if ev.contains "{py_suite}" then
+        return .error s!"{fileName}: '{ctx}.{k}' expanded value cannot contain '\{py_suite}'"
       vsOut := vsOut.push ev
     varOut := varOut.push (k, vsOut.toList)
   let mut argsOut : Array String := Array.mkEmpty m.args.length
@@ -1028,6 +1216,8 @@ private def expandMatrixPlaceholders (m : MatrixSpec) (fileName ctx : String)
     let ea ← expVal a
     if ea.contains '\x00' then
       return .error s!"{fileName}: '{ctx}.args' expanded value cannot contain NUL"
+    if ea.contains "{py_suite}" then
+      return .error s!"{fileName}: '{ctx}.args' expanded value cannot contain '\{py_suite}'"
     argsOut := argsOut.push ea
   let mut exclOut : Array MatrixExcludeRule := Array.mkEmpty m.exclude.length
   for r in m.exclude do
@@ -1039,14 +1229,25 @@ private def expandMatrixPlaceholders (m : MatrixSpec) (fileName ctx : String)
     exclOut := exclOut.push { r with env := eEnv.toList, vars := eVars.toList, args? := eArgs? }
   return .ok { m with args := argsOut.toList, envAxes := envOut.toList, varAxes := varOut.toList, exclude := exclOut.toList }
 
-/-- Expand `${ENV:-default}` + `{repo_root}` across `[uv]`, `[runtimes]`, `[matrix]`, and `[env]`
-    values, re-validating expanded runtime specs (preventing empty or `-`-prefixed CLI flag
-    injection from env vars) and recording `repoRoot` on `Config` so `{repo_root}` inside
-    `command`/`build_cmd`/`[[verify]]` expands per-token after `splitArgv`. -/
+/-- Expand `[vars]` sequentially first (`${ENV:-default}`, `{repo_root}`, and earlier `[vars]`),
+    then expand `${ENV:-default}` + `{repo_root}` + `[vars]` across `[uv]`, `[runtimes]`,
+    `[matrix]`, and `[env]` values, re-validating expanded runtime specs (preventing empty or
+    `-`-prefixed CLI flag injection from env vars) and recording `repoRoot` + expanded `vars` on
+    `Config` so `{repo_root}` and `{var}` inside `command`/`build_cmd`/`[[verify]]` expand
+    per-token in a single pass after `splitArgv`. -/
 def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
     (fileName : String := "melpomene.toml")
     (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO (Except String Config) := do
-  let expVal (v : String) : IO String := expandEnvAndRepoRoot v repoRoot 16 lookupEnv
+  let mut expandedVars : Array (String × String) := Array.mkEmpty cfg.vars.length
+  for (k, v) in cfg.vars do
+    let ev ← expandEnvAndVars v repoRoot expandedVars.toList 16 lookupEnv
+    if ev.contains '\x00' then
+      return .error s!"{fileName}: 'vars.{k}' expanded value cannot contain NUL"
+    if ev.contains "{py_suite}" then
+      return .error s!"{fileName}: 'vars.{k}' expanded value cannot contain '\{py_suite}'"
+    expandedVars := expandedVars.push (k, ev)
+  let varsList := expandedVars.toList
+  let expVal (v : String) : IO String := expandEnvAndVars v repoRoot varsList 16 lookupEnv
   let defPref? ← match cfg.uvDefaults.pythonPreference with
     | none   => pure none
     | some p =>
@@ -1168,6 +1369,7 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
   return .ok {
     cfg with
     repoRoot
+    vars := varsList
     uvDefaults := uvDefaults'
     matrix? := cfgMatrix'?
     runtimeAliases := rts.toList
@@ -1202,13 +1404,19 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     return .error (String.intercalate "; " msgs)
   | .ok t =>
     if let .error e := checkAllowedKeys fileName "top-level config" t
-        ["build_cmd", "share_caches", "share_paths", "owned_prefixes", "min_stack_mb", "uv", "matrix", "runtimes", "env", "objectives", "benchmarks", "verify"] then
+        ["build_cmd", "build_timeout_seconds", "share_caches", "share_paths", "owned_prefixes", "min_stack_mb", "vars", "uv", "matrix", "runtimes", "env", "objectives", "benchmarks", "verify"] then
       return .error e
     let buildCmd ← match tblGet t "build_cmd" with
       | none                   => pure defaultBuild
       | some (.string _ s)     => pure (if s.trimAscii.toString.isEmpty then none else some s)
       | some (.boolean _ false) => pure none
       | some _                 => return .error s!"{fileName}: 'build_cmd' must be a string or false"
+    let buildTimeoutSeconds ← match tblGet t "build_timeout_seconds" with
+      | none   => pure none
+      | some v =>
+        match parsePosNatField fileName "build_timeout_seconds" v with
+        | .ok n    => pure (some n)
+        | .error e => return .error e
     let shareCaches ← match tblGet t "share_caches" with
       | none                => pure true
       | some (.boolean _ b) => pure b
@@ -1230,6 +1438,12 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       | some v =>
         match parsePosNatField fileName "min_stack_mb" v with
         | .ok n    => pure (some n)
+        | .error e => return .error e
+    let topVars ← match tblGet t "vars" with
+      | none    => pure ([] : List (String × String))
+      | some vv =>
+        match parseVarsTable fileName vv with
+        | .ok xs   => pure xs
         | .error e => return .error e
     let uvDefaults ← match tblGet t "uv" with
       | none    => pure ({} : UvDefaults)
@@ -1439,9 +1653,11 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     return .ok {
       language := defaultLang
       buildCmd
+      buildTimeoutSeconds
       shareCaches
       sharePaths
       ownedPrefixes := owned
+      vars := topVars
       uvDefaults
       matrix? := topMatrix?
       runtimeAliases

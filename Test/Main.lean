@@ -889,11 +889,18 @@ private def testConfig : IO Unit := do
       | .ok cfg =>
         if cfg.benchmarks.isEmpty then allExamplesOk := false
         if ef == "examples/rpylean.toml" then
+          let mut totalCells : Nat := 0
           for b in cfg.benchmarks do
-            match ← resolveTemplateArgvIO b.command b.scales none true none false cfg.runtimeAliases cfg.repoRoot with
-            | .ok (argv, _, _) =>
-              if argv.any (·.contains "${") then allExamplesOk := false
+            match ← Melpomene.Runtime.expandBenchmarkCells cfg b none none "." true (deferUvProvision := true) with
+            | .ok cs =>
+              totalCells := totalCells + cs.size
+              for c in cs do
+                if c.argv.any (fun t => t.contains "${" || t.contains "{lka" || t.contains "{input}" || t.contains "{runtime}" || t.contains "{repo_root}") then
+                  allExamplesOk := false
             | .error _ => allExamplesOk := false
+          if cfg.buildTimeoutSeconds != some 900 || cfg.minStackMb != some 64 || totalCells != 16 ||
+             !cfg.vars.any (·.1 == "lka_tests") || cfg.env.any (·.1 == "LKA_TESTS") then
+            allExamplesOk := false
         if ef == "examples/jsonschema.toml" then
           let matCellsOk := match cfg.benchmarks.head? with
             | some b =>
@@ -1162,6 +1169,181 @@ private def testConfig : IO Unit := do
     if (← parseTomlString t).isOk then badStackMetricRejected := false
   check "Config parses min_stack_mb and CompareMetric with CLI > bench > top-level precedence and rejects invalid values or suite+non-wall metric"
     (stackMetricOk && badStackMetricRejected)
+
+  -- build_timeout_seconds, [vars] sequential expansion, single-pass expandBracedPlaceholders,
+  -- injection safety, and symmetric expandBenchmarkMatrixPair
+  let buildToOk ← match ← parseTomlString "build_timeout_seconds = 900\n" with
+    | .ok cfg => pure (cfg.buildTimeoutSeconds == some 900 && cfg.effectiveBuildTimeoutMs == 900000)
+    | .error _ => pure false
+  let buildToDefOk ← match ← parseTomlString "build_cmd = false\n" with
+    | .ok cfg => pure (cfg.buildTimeoutSeconds.isNone && cfg.effectiveBuildTimeoutMs == 300000)
+    | .error _ => pure false
+  let badBuildTo := ["build_timeout_seconds = 0\n", "build_timeout_seconds = \"900\"\n", "build_timeout_seconds = false\n"]
+  let mut badBuildToRejected := true
+  for t in badBuildTo do
+    if (← parseTomlString t).isOk then badBuildToRejected := false
+  let mockLookup (k : String) : BaseIO (Option String) := pure <| match k with
+    | "SP_DIR"    => some "/opt/my data"
+    | "LIVE_INJ"  => some "{input}/{runtime}/{repo_root}/{z_base}/${OTHER}"
+    | "SUITE_INJ" => some "{py_suite}"
+    | "NUL_VAR"   => some "bad\x00val"
+    | _           => none
+  -- Sequential `[vars]` declaration order (`z_base` before `a_sub`), propagation into `[env]`,
+  -- `[runtimes]`, `[uv]`, `[matrix]`, `build_cmd`, `[[benchmarks]]`, `[[verify]]`, shell `${x}`
+  -- preservation, and zero placeholder re-expansion from live env values!
+  let varsToml :=
+    "build_cmd = \"/bin/echo {a_sub}\"\n" ++
+    "[vars]\n" ++
+    "z_base = \"${UNSET_Z:-{repo_root}/my data}\"\n" ++
+    "a_sub = \"${UNSET_A:-{z_base}/sub}\"\n" ++
+    "inj = \"${LIVE_INJ}\"\n" ++
+    "x = \"SHOULD_NOT_CLOBBER_SHELL\"\n" ++
+    "py_pref = \"only-system\"\n" ++
+    "[uv]\n" ++
+    "python_preference = \"{py_pref}\"\n" ++
+    "[runtimes]\n" ++
+    "mybin = \"{z_base}/bin/tool\"\n" ++
+    "[env]\n" ++
+    "EXPORTED = \"{a_sub}/env\"\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"b1\"\n" ++
+    "command = \"/bin/echo {a_sub}/{input} {inj}\"\n" ++
+    "scales = [\"s1\"]\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"sh_dbl\"\n" ++
+    "command = '/bin/sh -c \"x=1; echo ${x} {z_base}\"'\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"no_inp_inj\"\n" ++
+    "command = \"/bin/echo {inj}\"\n" ++
+    "[[verify]]\n" ++
+    "name = \"v1\"\n" ++
+    "command = \"/bin/echo {a_sub}\"\n"
+  let varsOk ← match ← parseTomlString varsToml with
+    | .error _ => pure false
+    | .ok rawCfg =>
+      match ← rawCfg.expandPlaceholders "/my repo" "test.toml" mockLookup with
+      | .error _ => pure false
+      | .ok cfg =>
+        match cfg.benchmarks with
+        | [b1, bSh, bNoInp] =>
+          let bBuild := Melpomene.Runtime.resolveBuildArgv cfg false
+          let rB1 ← Melpomene.Runtime.resolveTemplateArgvIO b1.command b1.scales none true none false cfg.runtimeAliases cfg.repoRoot cfg.vars
+          let rSh ← Melpomene.Runtime.resolveTemplateArgvIO bSh.command [] none true none false cfg.runtimeAliases cfg.repoRoot cfg.vars
+          let rNoInp ← Melpomene.Runtime.resolveTemplateArgvIO bNoInp.command [] none true none false cfg.runtimeAliases cfg.repoRoot cfg.vars
+          let rVer ← Melpomene.Runtime.expandVerifyGates cfg #[] "." false none
+          let vCmdOk := match rVer with
+            | .ok #[g0] => g0.argv == #["/bin/echo", "/my repo/my data/sub"] &&
+                           g0.command == "/bin/echo /my repo/my data/sub"
+            | _ => false
+          pure (cfg.uvDefaults.pythonPreference == some "only-system" &&
+                cfg.lookupRuntimeAlias "mybin" == some "/my repo/my data/bin/tool" &&
+                cfg.env == [("EXPORTED", "/my repo/my data/sub/env")] &&
+                bBuild.toOption == some (some #["/bin/echo", "/my repo/my data/sub"]) &&
+                rB1.toOption.map (·.1) == some #["/bin/echo", "/my repo/my data/sub/s1", "{input}/{runtime}/{repo_root}/{z_base}/${OTHER}"] &&
+                rSh.toOption.map (·.1) == some #["/bin/sh", "-c", "x=1; echo ${x} /my repo/my data"] &&
+                rNoInp.toOption.map (·.1) == some #["/bin/echo", "{input}/{runtime}/{repo_root}/{z_base}/${OTHER}"] &&
+                vCmdOk)
+        | _ => pure false
+  let badVarsTomls := [
+    "[vars]\nruntime = \"x\"\n",
+    "[vars]\ninput = \"x\"\n",
+    "[vars]\nrepo_root = \"x\"\n",
+    "[vars]\npy_suite = \"x\"\n",
+    "[vars]\nextras = \"x\"\n",
+    "[vars]\n1bad = \"x\"\n",
+    "[vars]\na-b = \"x\"\n"
+  ]
+  let mut badVarsRejected := true
+  for t in badVarsTomls do
+    if (← parseTomlString t).isOk then badVarsRejected := false
+  let badVarsExpOk ← do
+    let rNul ← match ← parseTomlString "[vars]\nbad = \"${NUL_VAR}\"\n" with
+      | .ok c => c.expandPlaceholders "/r" "t.toml" mockLookup
+      | .error e => pure (.error e)
+    let rSuite ← match ← parseTomlString "[vars]\nbad = \"${SUITE_INJ}\"\n" with
+      | .ok c => c.expandPlaceholders "/r" "t.toml" mockLookup
+      | .error e => pure (.error e)
+    let rMatSuite ← match ← parseTomlString "[[benchmarks]]\nid = \"m\"\ncommand = \"/bin/echo {x}\"\n[benchmarks.matrix]\nx = [\"${SUITE_INJ}\"]\n" with
+      | .ok c => c.expandPlaceholders "/r" "t.toml" mockLookup
+      | .error e => pure (.error e)
+    pure (!rNul.isOk && !rSuite.isOk && !rMatSuite.isOk)
+  -- Symmetric `expandBenchmarkMatrixPair` checks: extras axis preserved for uv×uv, symmetric
+  -- exclusions in both directions, fail-closed on `--bench` (`allowEmpty=false`), symmetric
+  -- empty skip on `--all` (`allowEmpty=true`), compound CLI `--input` rules, empty `args = ""`,
+  -- and no stale `b.env` contamination!
+  let matPairToml :=
+    "[runtimes]\n" ++
+    "cpython = \"uv:3.15\"\n" ++
+    "pypy = \"uv:pypy3.12\"\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"ex_uv\"\n" ++
+    "command = \"{runtime} -c 'print(1)'\"\n" ++
+    "[benchmarks.matrix]\n" ++
+    "runtime = [\"cpython\", \"pypy\"]\n" ++
+    "extras = [[], [\"format\"]]\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"ex_excl\"\n" ++
+    "command = \"{runtime} -c 'print(1)'\"\n" ++
+    "[benchmarks.matrix]\n" ++
+    "runtime = [\"cpython\", \"pypy\"]\n" ++
+    "extras = [[], [\"format\"]]\n" ++
+    "exclude = [{ runtime = \"pypy\", extras = [\"format\"] }]\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"only_x\"\n" ++
+    "command = \"{runtime} {input}\"\n" ++
+    "[benchmarks.matrix]\n" ++
+    "runtime = [\"cpython\", \"pypy\"]\n" ++
+    "input = [\"x\"]\n" ++
+    "exclude = [{ runtime = \"pypy\", input = \"x\" }]\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"cmp_arg\"\n" ++
+    "command = \"{runtime} {input}\"\n" ++
+    "[benchmarks.matrix]\n" ++
+    "runtime = [\"cpython\", \"pypy\"]\n" ++
+    "input = [\"big\"]\n" ++
+    "args = [\"\", \"--foo\"]\n" ++
+    "exclude = [{ runtime = \"pypy\", input = \"big\", args = \"--foo\" }, { runtime = \"pypy\", args = \"\" }]\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"env_ov\"\n" ++
+    "command = \"{runtime} -c 'print(1)'\"\n" ++
+    "env = { MODE = \"a\" }\n" ++
+    "[benchmarks.matrix]\n" ++
+    "runtime = [\"cpython\", \"pypy\"]\n" ++
+    "env = { MODE = [\"a\", \"b\"] }\n" ++
+    "exclude = [{ runtime = \"pypy\", env = { MODE = \"a\" } }]\n"
+  let matPairOk ← match ← parseTomlString matPairToml with
+    | .error _ => pure false
+    | .ok cfg =>
+      match cfg.benchmarks with
+      | [bUv, bExcl, bOnlyX, bCmpArg, bEnvOv] =>
+        let pUv := expandBenchmarkMatrixPair cfg bUv "cpython" "pypy" none none none false false
+        let pEx1 := expandBenchmarkMatrixPair cfg bExcl "cpython" "pypy" none none none false false
+        let pEx2 := expandBenchmarkMatrixPair cfg bExcl "pypy" "cpython" none none none false false
+        let pOxBench1 := expandBenchmarkMatrixPair cfg bOnlyX "cpython" "pypy" none none none true false
+        let pOxBench2 := expandBenchmarkMatrixPair cfg bOnlyX "pypy" "cpython" none none none true false
+        let pOxAll1 := expandBenchmarkMatrixPair cfg bOnlyX "cpython" "pypy" none none none true true
+        let pOxAll2 := expandBenchmarkMatrixPair cfg bOnlyX "pypy" "cpython" none none none true true
+        let pOxForced := expandBenchmarkMatrixPair cfg bOnlyX "cpython" "pypy" (some "x") none none true false
+        -- Even with `--input big`, `{ runtime = "pypy", input = "big", args = "--foo" }` AND
+        -- `{ runtime = "pypy", args = "" }` BOTH still apply because `args` was NOT forced -> 0 cells!
+        let pCmp1 := expandBenchmarkMatrixPair cfg bCmpArg "cpython" "pypy" (some "big") none none true false
+        let pCmp2 := expandBenchmarkMatrixPair cfg bCmpArg "pypy" "cpython" (some "big") none none true false
+        -- Stale `b.env = { MODE = "a" }` must NOT exclude `envRow = [("MODE", "b")]`!
+        let pEnv1 := expandBenchmarkMatrixPair cfg bEnvOv "cpython" "pypy" none none none true false
+        let pEnv2 := expandBenchmarkMatrixPair cfg bEnvOv "pypy" "cpython" none none none true false
+        pure (
+          pUv.toOption.map (·.map (·.displayId)) == some #["ex_uv", "ex_uv[extras=format]"] &&
+          pEx1.toOption.map (·.map (·.displayId)) == some #["ex_excl"] &&
+          pEx2.toOption.map (·.map (·.displayId)) == some #["ex_excl"] &&
+          !pOxBench1.isOk && !pOxBench2.isOk &&
+          pOxAll1.toOption == some #[] && pOxAll2.toOption == some #[] &&
+          pOxForced.toOption.map Array.size == some 1 &&
+          !pCmp1.isOk && !pCmp2.isOk &&
+          pEnv1.toOption.map (·.map (·.displayId)) == some #["env_ov[MODE=b]"] &&
+          pEnv2.toOption.map (·.map (·.displayId)) == some #["env_ov[MODE=b]"])
+      | _ => pure false
+  check "Config parses build_timeout_seconds & [vars] (sequential, injection-safe, shell ${...} untouched, VerifyOutcome aligned) and expandBenchmarkMatrixPair is symmetric & fail-closed"
+    (buildToOk && buildToDefOk && badBuildToRejected && varsOk && badVarsRejected && badVarsExpOk && matPairOk)
 
 /-- Exact closed-form upper-tail CDF for Student-t with `df = 3`:
     `P(T_3 >= t) = 0.5 - ((t/√3)/(1 + t²/3) + atan(t/√3)) / π`. -/
@@ -4952,6 +5134,44 @@ private def testCliUvLive : IO Unit := do
             (j.getObjValAs? Bool "scale").toOption == some true &&
             (j.getObjValAs? Bool "all_extras").toOption == some true
           | .error _ => false
+        -- `--all --base-runtime py --cand-runtime py` preserves `[benchmarks.matrix] extras = [[], ["fmt"]]` (2 cells!)
+        -- and `--all --runtime py --cand-extra fmt` runs side-extra A/B across `--all`!
+        let lockAllExCfg := (lockRepo / "lock_all_ex.toml").toString
+        IO.FS.writeFile ⟨lockAllExCfg⟩ (
+          "build_cmd = false\n" ++
+          "[uv]\npython_preference = \"only-system\"\noffline = true\n" ++
+          "[runtimes]\n" ++
+          s!"py = \"uv:{pyBin}\"\n" ++
+          "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
+          "[[benchmarks]]\n" ++
+          "id = \"lk_mat\"\n" ++
+          "command = \"{runtime} -c \\\"import apppkg; print('ok')\\\"\"\n" ++
+          "[benchmarks.matrix]\n" ++
+          "runtime = [\"py\"]\n" ++
+          "extras = [[], [\"fmt\"]]\n")
+        let rAllUvEx ← execTimed #[melBin, "compare", "--config", lockAllExCfg, "--all",
+          "--base-runtime", "py", "--cand-runtime", "py",
+          "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 60000
+        let allUvExOk := rAllUvEx.succeeded && match Lean.Json.parse rAllUvEx.stdout with
+          | .ok j =>
+            (j.getObjValAs? Nat "batch_k").toOption == some 2 &&
+            match j.getObjVal? "benchmarks" with
+            | .ok (Lean.Json.arr arr) =>
+              arr.filterMap (fun x => (x.getObjValAs? String "benchmark_id").toOption) ==
+                #["lk_mat", "lk_mat[extras=fmt]"]
+            | _ => false
+          | .error _ => false
+        let rAllCandEx ← execTimed #[melBin, "compare", "--config", lockAllExCfg, "--all",
+          "--runtime", "py", "--cand-extra", "fmt",
+          "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 60000
+        let allCandExOk := rAllCandEx.succeeded &&
+          rAllCandEx.stdout.contains "\"cand_extras\": [\"fmt\"]" &&
+          match Lean.Json.parse rAllCandEx.stdout with
+          | .ok j =>
+            match j.getObjVal? "benchmarks" with
+            | .ok (Lean.Json.arr arr) => arr.size == 1
+            | _ => false
+          | .error _ => false
         if !r.succeeded then IO.eprintln s!"  uvLive lockSync fail: {r.errSummary}"
         if !binAudit.succeeded then IO.eprintln s!"  uvLive binAudit fail: {binAudit.errSummary}"
         if !abJsonOk then IO.eprintln s!"  uvLive abJson fail: {rAb.errSummary} stdout={rAb.stdout.take 240}"
@@ -4959,7 +5179,9 @@ private def testCliUvLive : IO Unit := do
         if !diagRepOk then IO.eprintln s!"  uvLive diagRep fail: {rDiagRep.errSummary}"
         if !diagScaleExOk then IO.eprintln s!"  uvLive diagScaleEx fail: {rDiagScaleEx.errSummary}"
         if !diagScaleAllExOk then IO.eprintln s!"  uvLive diagScaleAllEx fail: {rDiagScaleAllEx.errSummary}"
-        pure (r.succeeded && binAudit.succeeded && abJsonOk && probeAbOk && diagRepOk && diagScaleExOk && diagScaleAllExOk)
+        if !allUvExOk then IO.eprintln s!"  uvLive allUvEx fail: {rAllUvEx.errSummary} stdout={rAllUvEx.stdout.take 300}"
+        if !allCandExOk then IO.eprintln s!"  uvLive allCandEx fail: {rAllCandEx.errSummary} stdout={rAllCandEx.stdout.take 300}"
+        pure (r.succeeded && binAudit.succeeded && abJsonOk && probeAbOk && diagRepOk && diagScaleExOk && diagScaleAllExOk && allUvExOk && allCandExOk)
       else
         if !uvLockGen.succeeded then IO.eprintln s!"  uvLive uv lock fail: {uvLockGen.errSummary}"
         pure false
@@ -5298,7 +5520,7 @@ private def testCliUvLive : IO Unit := do
       s!"plain = \"{pyBin}\"\n" ++
       "[[benchmarks]]\n" ++
       "id = \"inpm\"\n" ++
-      "command = \"{runtime} -c \\\"import sys; assert sys.argv[1] == '123'; print('inp_ok')\\\" {input}\"\n" ++
+      "command = \"{runtime} -c \\\"import sys; assert sys.argv[1] in ('123', '456'); print('inp_ok')\\\" {input}\"\n" ++
       "[benchmarks.matrix]\n" ++
       "runtime = [\"py\", \"plain\"]\n" ++
       "input = [\"123\", \"456\"]\n" ++
@@ -6129,6 +6351,258 @@ private def testOutputConventions : IO Unit := do
     check "CLI end-to-end telemetry: wait4 rusage, --min-stack-mb (incl. {py_suite}, verify, scale), --metric (minor-faults/instructions/user/steady-state/mixed --all), and saved baseline telemetry"
       (diagTelOk && probeTelOk && cmpMfOk && cmpInstOk && rSuiteMetricBad.exitCode == 1 && storeTelOk &&
        userAndScopeOk && mixSuiteStackOk)
+
+    -- 9. Phase 1 rpylean workflow features: build_timeout_seconds, [vars] in command/verify/scale,
+    --    --all / --all -k / --all -- <suite-args> / multi-point matrix --bench / multi-cell --smoke
+    --    with --base-runtime/--cand-runtime, symmetric matrix.exclude, upfront relative preflight,
+    --    and lazy git-ref --all -k filtering on displayId@runtime!
+    let p1Repo := dir / "p1_rpylean_like"
+    IO.FS.createDirAll (p1Repo / "my data")
+    IO.FS.writeFile (p1Repo / "my data" / "small.txt") "small_ok\n"
+    IO.FS.writeFile (p1Repo / "my data" / "big.txt") "big_ok\n"
+    let _ ← execTimed #["git", "init", "-q"] p1Repo.toString 10000
+    let _ ← execTimed #["git", "config", "user.email", "t@example.com"] p1Repo.toString 5000
+    let _ ← execTimed #["git", "config", "user.name", "Test"] p1Repo.toString 5000
+    let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] p1Repo.toString 5000
+    let rtA := (p1Repo / "rt_a.sh").toString
+    let rtB := (p1Repo / "rt_b.sh").toString
+    IO.FS.writeFile ⟨rtA⟩ s!"#!/bin/sh\nexport MEL_TEST_SIDE=A\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨rtB⟩ s!"#!/bin/sh\nexport MEL_TEST_SIDE=B\nexec '{pyBin}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", rtA, rtB] "" 5000
+    let p1Suite := (p1Repo / "p1_suite.py").toString
+    IO.FS.writeFile ⟨p1Suite⟩ (
+      "import os\n" ++
+      "def bench_p1(b):\n" ++
+      "    extra = 1 if '--bump' in b.args else 0\n" ++
+      "    b.case('suite_only', lambda: sum(range(100)) + extra, expect=sum(range(100)) + extra, iters=2, warmup=1)\n" ++
+      "    if os.environ.get('MEL_TEST_SIDE') == 'B':\n" ++
+      "        b.skip('a_only_case', 'not supported on B')\n" ++
+      "    else:\n" ++
+      "        b.case('a_only_case', lambda: 7, expect=7, iters=2, warmup=1)\n")
+    let p1VerifyFlag := (p1Repo / "p1_verify_ran.txt").toString
+    let p1Cfg := (p1Repo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨p1Cfg⟩ (
+      "build_cmd = false\n" ++
+      "min_stack_mb = 32\n" ++
+      "[vars]\n" ++
+      "data_root = \"${MEL_UNSET_P1_ROOT:-{repo_root}}\"\n" ++
+      "data_dir = \"${MEL_UNSET_P1_DATA:-{data_root}/my data}\"\n" ++
+      "scale_lit = \"${MEL_P1_SCALE_INJ:-{input}_lit}\"\n" ++
+      "[runtimes]\n" ++
+      "def_rt = \"./rt_a.sh\"\n" ++
+      "alt_rt = \"./rt_b.sh\"\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"alpha\"\n" ++
+      "command = \"{runtime} -c \\\"import os, sys; assert 'data_dir' not in os.environ; print(open(sys.argv[1]).read().strip())\\\" {data_dir}/{input}.txt\"\n" ++
+      "runtimes = [\"def_rt\"]\n" ++
+      "[benchmarks.matrix]\n" ++
+      "input = [\"small\", \"big\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"beta\"\n" ++
+      "command = \"{runtime} -c \\\"import sys; print(open(sys.argv[1]).read().strip())\\\" {data_dir}/{input}.txt\"\n" ++
+      "runtimes = [\"def_rt\"]\n" ++
+      "[benchmarks.matrix]\n" ++
+      "input = [\"big\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"s\"\n" ++
+      s!"command = \"\{runtime} \{py_suite} {p1Suite}\"\n" ++
+      "runtimes = [\"def_rt\"]\n" ++
+      "[[verify]]\n" ++
+      "name = \"v_env\"\n" ++
+      s!"command = \"\{runtime} -c \\\"import sys; assert open(sys.argv[1]).read().strip() == 'small_ok'; open('{p1VerifyFlag}', 'w').write('ok')\\\" \{data_dir}/small.txt\"\n")
+    let _ ← execTimed #["git", "add", "."] p1Repo.toString 5000
+    let _ ← execTimed #["git", "commit", "-q", "-m", "init"] p1Repo.toString 5000
+    -- build_timeout_seconds = 1 times out a sleeping build_cmd promptly
+    let p1SlowBuildCfg := (p1Repo / "slow_build.toml").toString
+    IO.FS.writeFile ⟨p1SlowBuildCfg⟩ (
+      "build_cmd = \"/bin/sleep 10\"\n" ++
+      "build_timeout_seconds = 1\n" ++
+      "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo ok\"\n")
+    let rBuildTo ← execTimed #[melBin, "compare", "--config", p1SlowBuildCfg, "--blocks", "4", "--min-win-blocks", "4"] "" 15000
+    -- --all --base-runtime ./rt_a.sh --cand-runtime ./rt_b.sh (JSON; skips verify by default;
+    -- also verifies `-- --bump` passes suite args ONLY to `{py_suite}` in mixed config!)
+    let rRtAllJson ← execTimed #[melBin, "compare", "--config", p1Cfg, "--all",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh",
+      "--blocks", "4", "--min-win-blocks", "4", "--json", "--", "--bump"] "" 30000
+    let verifySkippedAll := !(← System.FilePath.pathExists ⟨p1VerifyFlag⟩)
+    -- --all --verify runs [[verify]] with `{data_dir}` expanded (even with space in "my data")
+    -- and JSON VerifyOutcome.command matches expanded path (no raw `{data_dir}`)
+    let rRtAllVerify ← execTimed #[melBin, "compare", "--config", p1Cfg, "--all", "--verify",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh",
+      "--blocks", "4", "--min-win-blocks", "4"] "" 30000
+    let verifyRanAll ← System.FilePath.pathExists ⟨p1VerifyFlag⟩
+    let rRtAllVerifyJson ← execTimed #[melBin, "compare", "--config", p1Cfg, "--all", "--verify",
+      "-k", "beta", "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 30000
+    let verifyCmdExpandedOk := rRtAllVerifyJson.succeeded &&
+      !rRtAllVerifyJson.stdout.contains "{data_dir}" &&
+      rRtAllVerifyJson.stdout.contains "my data/small.txt"
+    -- --all -k big filters matrix displayIds & narrows out unmatched {py_suite} `s`
+    let rRtAllFiltJson ← execTimed #[melBin, "compare", "--config", p1Cfg, "--all", "-k", "big",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 30000
+    -- --all -k a_only_case: active on rt_a.sh, skipped on rt_b.sh -> active-case intersection is empty -> exit 1!
+    let rRtAllSkipBoth ← execTimed #[melBin, "compare", "--config", p1Cfg, "--all", "-k", "a_only_case",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh",
+      "--blocks", "4", "--min-win-blocks", "4"] "" 15000
+    -- --bench alpha expands both matrix points (batch_k = 2); --bench alpha --input small emits single-cell JSON
+    let rRtBenchMatJson ← execTimed #[melBin, "compare", "--config", p1Cfg, "--bench", "alpha",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 20000
+    let rRtBenchOne ← execTimed #[melBin, "compare", "--config", p1Cfg, "--bench", "alpha", "--input", "small",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 20000
+    let rRtBenchOneShapeOk := rRtBenchOne.succeeded && match Lean.Json.parse rRtBenchOne.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "benchmark_id").toOption == some "alpha[input=small]" &&
+        (j.getObjValAs? String "base_runtime").toOption == some "./rt_a.sh" &&
+        !(j.getObjVal? "benchmarks").isOk
+      | .error _ => false
+    -- --all --list --base-runtime/--cand-runtime lists {py_suite} cases
+    let rRtAllList ← execTimed #[melBin, "compare", "--config", p1Cfg, "--all", "--list",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh", "--json"] "" 15000
+    -- Upfront relative-executable preflight fails immediately on typo in `--cand-runtime`
+    let rRtPreflightBad ← execTimed #[melBin, "compare", "--config", p1Cfg, "--bench", "beta",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_missing_typo.sh",
+      "--blocks", "4", "--min-win-blocks", "4"] "" 10000
+    let preflightOk := rRtPreflightBad.exitCode == 1 && rRtPreflightBad.stderr.contains "relative executable"
+    -- Git-ref --all -k big filters matrix displayIds cleanly!
+    let rGitAllFiltJson ← execTimed #[melBin, "compare", "--config", p1Cfg, "--all", "-k", "big",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 30000
+    -- Git-ref `--all -k` lazy filtering (skips unavailable runtime in excluded benchmark) + `@runtime` matching!
+    let p1LazyCfg := (p1Repo / "lazy_and_sym.toml").toString
+    IO.FS.writeFile ⟨p1LazyCfg⟩ (
+      "build_cmd = false\n" ++
+      "[runtimes]\n" ++
+      "def_rt = \"./rt_a.sh\"\n" ++
+      "alt_rt = \"./rt_b.sh\"\n" ++
+      "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"good_b\"\n" ++
+      "command = \"{runtime} -c 'print(1)'\"\n" ++
+      "runtimes = [\"def_rt\", \"alt_rt\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"bad_rt_b\"\n" ++
+      "command = \"{runtime} -c 'print(2)'\"\n" ++
+      "runtimes = [\"no_such_runtime_xyz_999\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"excl_alt\"\n" ++
+      "command = \"{runtime} -c 'print(3)' {input}\"\n" ++
+      "[benchmarks.matrix]\n" ++
+      "runtime = [\"def_rt\", \"alt_rt\"]\n" ++
+      "input = [\"only\"]\n" ++
+      "exclude = [{ runtime = \"alt_rt\", input = \"only\" }]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"non_rt_suite\"\n" ++
+      s!"command = \"'{pyBin}' \{py_suite} {p1Suite}\"\n" ++
+      "suite = true\n")
+    -- Git-ref `--all -k alt_rt` skips `bad_rt_b` (never resolves missing runtime!) AND matches `good_b@alt_rt`!
+    let rGitLazyAtRt ← execTimed #[melBin, "compare", "--config", p1LazyCfg, "--all", "-k", "good_b+alt_rt",
+      "--base", "WORKTREE", "--cand", "WORKTREE",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 30000
+    let gitLazyAtRtOk := rGitLazyAtRt.succeeded && match Lean.Json.parse rGitLazyAtRt.stdout with
+      | .ok j =>
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 1 &&
+          (arr[0]!.getObjValAs? String "benchmark_id").toOption == some "good_b" &&
+          (arr[0]!.getObjValAs? String "runtime").toOption == some "alt_rt"
+        | _ => false
+      | .error _ => false
+    -- Runtime-pair symmetry on `excl_alt`: `--all -k good_b,excl_alt` skips `excl_alt` (and skips `non_rt_suite`)
+    -- identically in BOTH `def_rt vs alt_rt` and `alt_rt vs def_rt`, while `--bench excl_alt` fails closed in BOTH!
+    let rSymAll1 ← execTimed #[melBin, "compare", "--config", p1LazyCfg, "--all", "-k", "good_b,excl_alt",
+      "--base-runtime", "def_rt", "--cand-runtime", "alt_rt",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 25000
+    let rSymAll2 ← execTimed #[melBin, "compare", "--config", p1LazyCfg, "--all", "-k", "good_b,excl_alt",
+      "--base-runtime", "alt_rt", "--cand-runtime", "def_rt",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 25000
+    let rSymBench1 ← execTimed #[melBin, "compare", "--config", p1LazyCfg, "--bench", "excl_alt",
+      "--base-runtime", "def_rt", "--cand-runtime", "alt_rt",
+      "--blocks", "4", "--min-win-blocks", "4"] "" 10000
+    let rSymBench2 ← execTimed #[melBin, "compare", "--config", p1LazyCfg, "--bench", "excl_alt",
+      "--base-runtime", "alt_rt", "--cand-runtime", "def_rt",
+      "--blocks", "4", "--min-win-blocks", "4"] "" 10000
+    -- Runtime-pair multi-cell `--smoke` on a 2-cell `{py_suite}` matrix
+    let p1SmokeCfg := (p1Repo / "smoke_mat.toml").toString
+    IO.FS.writeFile ⟨p1SmokeCfg⟩ (
+      "build_cmd = false\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"sm\"\n" ++
+      s!"command = \"\{runtime} \{py_suite} {p1Suite}\"\n" ++
+      "[benchmarks.matrix]\n" ++
+      "args = [\"\", \"--bump\"]\n")
+    let rRtSmokeMulti ← execTimed #[melBin, "compare", "--config", p1SmokeCfg, "--bench", "sm", "--smoke",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh", "--json"] "" 20000
+    let smokeMultiOk := rRtSmokeMulti.succeeded && match Lean.Json.parse rRtSmokeMulti.stdout with
+      | .ok j =>
+        (j.getObjValAs? Bool "smoke").toOption == some true &&
+        (j.getObjValAs? String "verdict").toOption == some "PARITY_OK" &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) => arr.size == 2
+        | _ => false
+      | .error _ => false
+    -- `diagnose --scale` with `[vars]` (including live-env `{input}` injection resistance!)
+    let p1ScaleCfg := (p1Repo / "scale_vars.toml").toString
+    IO.FS.writeFile ⟨p1ScaleCfg⟩ (
+      "build_cmd = false\n" ++
+      "[vars]\n" ++
+      "data_dir = \"{repo_root}/my data\"\n" ++
+      "inj = \"${MEL_SCALE_INJ:-literal}\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"scv\"\n" ++
+      "command = \"{runtime} -c \\\"import sys; assert sys.argv[2] == '{' + 'input}_tag'; assert open(sys.argv[1]).read().strip() == 'small_ok'; sum(range(int(sys.argv[3])))\\\" {data_dir}/small.txt {inj} {input}\"\n" ++
+      "scales = [\"100\", \"200\", \"400\"]\n" ++
+      "runtimes = [\"./rt_a.sh\"]\n")
+    let rDiagScaleVars ← execTimed #[melBin, "diagnose", "--config", p1ScaleCfg, "--bench", "scv",
+      "--scale", "--reps", "1", "--json"] "" 20000 #[("MEL_SCALE_INJ", "{input}_tag")]
+    -- Conflicts: --all + --bench, --all + --save, multi-cell --bench + --save fail closed
+    let rRtAllBenchBad ← execTimed #[melBin, "compare", "--config", p1Cfg, "--all", "--bench", "alpha",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh"] "" 10000
+    let rRtAllSaveBad ← execTimed #[melBin, "compare", "--config", p1Cfg, "--all", "--save", "bad_all",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh"] "" 10000
+    let rRtMatSaveBad ← execTimed #[melBin, "compare", "--config", p1Cfg, "--bench", "alpha", "--save", "bad_mat",
+      "--base-runtime", "./rt_a.sh", "--cand-runtime", "./rt_b.sh"] "" 10000
+    let benchIdsFromJson (raw : String) : Option (Array String × Option Nat × Option String) :=
+      match Lean.Json.parse raw with
+      | .ok j =>
+        let bk := (j.getObjValAs? Nat "batch_k").toOption
+        let br := (j.getObjValAs? String "base_runtime").toOption
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          some (arr.filterMap fun x => (x.getObjValAs? String "benchmark_id").toOption, bk, br)
+        | _ => none
+      | .error _ => none
+    let symOk :=
+      rSymAll1.succeeded && benchIdsFromJson rSymAll1.stdout == some (#["good_b"], none, some "def_rt") &&
+      rSymAll2.succeeded && benchIdsFromJson rSymAll2.stdout == some (#["good_b"], none, some "alt_rt") &&
+      rSymBench1.exitCode == 1 && rSymBench2.exitCode == 1
+    let p1Ok :=
+      rBuildTo.exitCode == 1 && rBuildTo.stderr.contains "timedOut=true" && rBuildTo.wallNs < 9000000000 &&
+      rRtAllJson.succeeded && verifySkippedAll &&
+      benchIdsFromJson rRtAllJson.stdout == some (#["alpha[input=small]", "alpha[input=big]", "beta[input=big]", "s"], some 4, some "./rt_a.sh") &&
+      rRtAllVerify.succeeded && verifyRanAll && rRtAllVerify.stdout.contains "Verify [v_env@./rt_b.sh]: PASS" &&
+      rRtAllVerify.stdout.contains "Summary (4 cells):" && verifyCmdExpandedOk &&
+      rRtAllFiltJson.succeeded &&
+      benchIdsFromJson rRtAllFiltJson.stdout == some (#["alpha[input=big]", "beta[input=big]"], some 2, some "./rt_a.sh") &&
+      rRtAllSkipBoth.exitCode == 1 &&
+      rRtBenchMatJson.succeeded &&
+      benchIdsFromJson rRtBenchMatJson.stdout == some (#["alpha[input=small]", "alpha[input=big]"], some 2, some "./rt_a.sh") &&
+      rRtBenchOneShapeOk &&
+      rRtAllList.succeeded && rRtAllList.stdout.contains "suite_only" &&
+      preflightOk &&
+      rGitAllFiltJson.succeeded &&
+      (match benchIdsFromJson rGitAllFiltJson.stdout with
+       | some (ids, bk, _) => ids == #["alpha[input=big]", "beta[input=big]"] && bk == some 2
+       | none => false) &&
+      gitLazyAtRtOk && symOk && smokeMultiOk && rDiagScaleVars.succeeded &&
+      rRtAllBenchBad.exitCode == 1 && rRtAllSaveBad.exitCode == 1 && rRtMatSaveBad.exitCode == 1
+    if !p1Ok then
+      IO.eprintln s!"  p1 fail: buildTo={rBuildTo.exitCode}({rBuildTo.stderr}) all={rRtAllJson.exitCode} ver={rRtAllVerify.exitCode} vcmd={verifyCmdExpandedOk} filt={rRtAllFiltJson.exitCode} skipBoth={rRtAllSkipBoth.exitCode} bmat={rRtBenchMatJson.exitCode} bone={rRtBenchOneShapeOk} list={rRtAllList.exitCode} pre={preflightOk} gfilt={rGitAllFiltJson.exitCode} glazy={gitLazyAtRtOk} sym={symOk} smk={smokeMultiOk} scv={rDiagScaleVars.exitCode}({rDiagScaleVars.stderr})\nALL:\n{rRtAllJson.stdout}\n{rRtAllJson.stderr}\nGLAZY:\n{rGitLazyAtRt.stdout}\n{rGitLazyAtRt.stderr}\nSYM1:\n{rSymAll1.stdout}\n{rSymAll1.stderr}\nSMK:\n{rRtSmokeMulti.stdout}\n{rRtSmokeMulti.stderr}"
+    check "Phase 1 rpylean workflow: build_timeout_seconds, [vars] in command/verify/scale, --all/--all -k/--all -- <suite-args>/matrix --bench/multi-smoke with --base-runtime/--cand-runtime, symmetric exclude, preflight, and lazy @runtime -k" p1Ok
 
 /-- Comprehensive tests for the simplified 4-verb CLI (`diagnose`, `probe`, `compare`, `store`):
     removed-subcommand rejections, `mel --help` subcommand list, `diagnose --scale`/`--scales`

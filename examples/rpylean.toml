@@ -1,7 +1,32 @@
-# rpylean — RPython->C binary with embedded JIT, scaling inputs, and post-compare verification
+# rpylean — RPython->C Lean 4 type checker with embedded JIT, large stack floor,
+# arena corpus matrices, and binary-vs-binary or git-ref A/B gating.
+#
+# Typical workflows:
+#   # Binary-vs-binary A/B across all corpora (no git worktree rebuild):
+#   mel compare --all --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
+#   # Fast inner-loop check on specific corpora (e.g. cslib + navier-stokes-euler):
+#   mel compare --all -k "cslib,navier-stokes-euler" --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
+#   # Instruction-count gate (E-core invariant) with translated-test verification
+#   # (note: `just test-translated` verifies `./rpylean-c`):
+#   mel compare --all --metric instructions --verify --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
+#   # Git-ref comparison (rebuilds via build_cmd in detached worktrees):
+#   mel compare --all --base main --cand WORKTREE
 
 build_cmd = "just translate --batch"
+build_timeout_seconds = 900
+min_stack_mb = 64
 owned_prefixes = ["rpylean/"]
+
+[vars]
+lka = "${LEAN_KERNEL_ARENA:-{repo_root}/../lean-kernel-arena}"
+lka_tests = "${LEAN_KERNEL_ARENA_TESTS:-{lka}/_build/tests}"
+
+[runtimes]
+rpylean = "./rpylean-c"
+
+[env]
+# Melpomene already raises RLIMIT_STACK via min_stack_mb = 64, so skip rpylean-c's self-re-exec.
+RPYLEAN_STACK_GROWN = "1"
 
 [objectives]
 rope_percent = 0.5
@@ -12,19 +37,46 @@ blocks = 32
 
 [[benchmarks]]
 id = "check_st"
-command = "./rpylean-c check -j 1 {repo_root}/../lean-kernel-arena/_build/tests/good/{input}.ndjson"
-scales = ["init", "std", "cedar", "cslib", "navier-stokes-euler"]
+command = "{runtime} check -j 1 {lka_tests}/good/{input}.ndjson"
+runtimes = ["rpylean"]
 jit = true
 timeout_seconds = 300
+
+[benchmarks.matrix]
+input = ["init", "std", "cedar", "cslib", "navier-stokes-euler"]
 
 [[benchmarks]]
 id = "check_parallel"
-command = "./rpylean-c check -j auto {repo_root}/../lean-kernel-arena/_build/tests/good/{input}.ndjson"
-scales = ["cslib", "navier-stokes-euler"]
+command = "{runtime} check -j auto {lka_tests}/good/{input}.ndjson"
+runtimes = ["rpylean"]
 jit = true
 timeout_seconds = 300
 
+[benchmarks.matrix]
+input = ["cslib", "navier-stokes-euler"]
+
+[[benchmarks]]
+id = "jit_perf"
+command = "{runtime} check -j 1 {lka_tests}/perf/{input}.ndjson"
+runtimes = ["rpylean"]
+jit = true
+timeout_seconds = 300
+
+[benchmarks.matrix]
+input = [
+  "gf3-matrix-product",
+  "grind-field-kernel-cancel",
+  "grind-ring-5",
+  "magma-list-deep-n21",
+  "magma-list-deep-n36",
+  "magma-string-n4",
+  "magma-string-pair-n9",
+  "unfold-before-literal-fallback",
+  "unit-like-eta-nested",
+]
+
 [[verify]]
+# Note: `just test-translated` runs against `./rpylean-c`.
 name = "test_translated"
 command = "just test-translated"
 timeout_seconds = 300
