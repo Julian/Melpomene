@@ -11,56 +11,167 @@ open Lean Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Git
 private def pad2 (n : Nat) : String :=
   if n < 10 then s!"0{n}" else toString n
 
+def divRound (n d : Nat) : Nat :=
+  if d == 0 then 0 else (n + d / 2) / d
+
+def plural (n : Nat) (sing plur : String) : String :=
+  if n == 1 then sing else plur
+
 def fmtFixed2 (hundredths : Nat) : String :=
   s!"{hundredths / 100}.{pad2 (hundredths % 100)}"
 
-def fmtMs (ns : Nat) : String :=
-  s!"{fmtFixed2 (ns / 10000)} ms"
-
-def fmtDurationNs (ns : Nat) : String :=
-  if ns >= 1000000000 then s!"{fmtFixed2 (ns / 10000000)} s"
-  else if ns >= 1000000 then s!"{fmtFixed2 (ns / 10000)} ms"
-  else if ns >= 1000 then s!"{fmtFixed2 (ns / 10)} us"
-  else s!"{ns} ns"
-
-def fmtFactorShort (f : Float) : String :=
-  if f <= 0.0 || f.isNaN || f.isInf then "n/a"
+private def fmtMetric1000 (n : Nat) (u0 u1 u2 u3 : String) : String :=
+  if n < 1000 then s!"{n}{u0}"
   else
-    let h := (Float.floor (min 1.0e9 f * 100.0 + 0.5)).toUInt64.toNat
-    s!"{fmtFixed2 h}x"
+    let v1 := divRound n 10
+    if v1 < 100000 then s!"{fmtFixed2 v1}{u1}"
+    else
+      let v2 := divRound n 10000
+      if v2 < 100000 then s!"{fmtFixed2 v2}{u2}"
+      else s!"{fmtFixed2 (divRound n 10000000)}{u3}"
 
+/-- Adaptive human-readable duration (`ns`, `us`, `ms`, `s`) rounded to nearest 0.01 unit
+    with unit carry so values never display as `1000.00 us` or `1000.00 ms`. -/
+def fmtDurationNs (ns : Nat) : String :=
+  fmtMetric1000 ns " ns" " us" " ms" " s"
+
+/-- Signed adaptive duration (`0 ns`, `-18.22 ms`, `+5.40 us`, `+1.50 s`). -/
+def fmtSignedDurationNs (ns : Int) : String :=
+  if ns == 0 then "0 ns"
+  else
+    let sign := if ns < 0 then "-" else "+"
+    s!"{sign}{fmtDurationNs ns.natAbs}"
+
+/-- Human-readable binary byte size (`B`, `KiB`, `MiB`, `GiB`) rounded to nearest 0.01 unit
+    with unit carry so values never display as `1024.00 KiB` or `1024.00 MiB`. -/
+def fmtBytes (b : Nat) : String :=
+  if b < 1024 then s!"{b} B"
+  else
+    let kib100 := divRound (b * 100) 1024
+    if kib100 < 102400 then s!"{fmtFixed2 kib100} KiB"
+    else
+      let mib100 := divRound (b * 100) (1024 * 1024)
+      if mib100 < 102400 then s!"{fmtFixed2 mib100} MiB"
+      else s!"{fmtFixed2 (divRound (b * 100) (1024 * 1024 * 1024))} GiB"
+
+/-- Short count formatter (`999`, `1.25K`, `12.34M`, `2.50B`) with rounded unit carry. -/
+def fmtCountShort (n : Nat) : String :=
+  fmtMetric1000 n "" "K" "M" "B"
+
+/-- Signed relative delta in basis points (`0.00%`, `-18.22%`, `+25.00%`), following the standard
+    `benchstat`/`criterion` convention where negative = reduction (faster / less memory) and
+    positive = increase (slower / more memory). -/
+def fmtDeltaBps (bps : Int) : String :=
+  if bps == 0 then "0.00%"
+  else
+    let sign := if bps < 0 then "-" else "+"
+    s!"{sign}{fmtFixed2 bps.natAbs}%"
+
+/-- Relative peak RSS delta, returning `"n/a"` when baseline peak RSS is zero/unavailable. -/
+def fmtPeakRssDelta (baseBytes : Nat) (deltaBps : Int) : String :=
+  if baseBytes == 0 then "n/a" else fmtDeltaBps deltaBps
+
+/-- Return a directional multiplier (`"1.22x faster"`, `"1.25x slower"`) when `f` is finite,
+    positive, and rounds away from `1.00x`; otherwise `none`. -/
+private def meaningfulFactor? (f : Float) : Option String :=
+  if f <= 0.0 || f.isNaN || f.isInf then none
+  else
+    let isFast := f >= 1.0
+    let mag := min 1.0e9 (if isFast then f else 1.0 / f)
+    let h := (Float.floor (mag * 100.0 + 0.5)).toUInt64.toNat
+    if h == 100 then none
+    else some s!"{fmtFixed2 h}x {if isFast then "faster" else "slower"}"
+
+/-- Speedup/slowdown multiplier from ratio `base / cand` (`> 1.0` = faster, `< 1.0` = slower).
+    Always prints a human-oriented multiplier (`1.22x faster`, `1.25x slower`, or `1.00x` when
+    within rounding of unity; never nested `0.80x (1.25x slower)`). -/
 def fmtFactor (f : Float) : String :=
   if f <= 0.0 || f.isNaN || f.isInf then "n/a"
-  else if f >= 1.0 then
-    s!"{fmtFactorShort f} faster"
+  else (meaningfulFactor? f).getD "1.00x"
+
+/-- Pair a signed time delta with its multiplier (`-18.22%, 1.22x faster` or `-0.20%` when `1.00x`). -/
+def fmtDeltaWithFactor (deltaBps : Int) (factor : Float) : String :=
+  match meaningfulFactor? factor with
+  | some fStr => s!"{fmtDeltaBps deltaBps}, {fStr}"
+  | none      => fmtDeltaBps deltaBps
+
+/-- Pair a signed time delta with a parenthesized multiplier (`-18.22% (1.22x faster)` or `-0.20%`). -/
+def fmtDeltaParenFactor (deltaBps : Int) (factor : Float) : String :=
+  match meaningfulFactor? factor with
+  | some fStr => s!"{fmtDeltaBps deltaBps} ({fStr})"
+  | none      => fmtDeltaBps deltaBps
+
+/-- Relative timing delta, displaying `"n/a"` when timing ratio is undefined (`base == 0` with no
+    positive `factor` from sub-ns per-iter totals). -/
+def fmtTimeDeltaBps (base : Nat) (deltaBps : Int) (factor : Float) : String :=
+  if base == 0 && (factor <= 0.0 || factor.isNaN || factor.isInf) then "n/a"
+  else fmtDeltaBps deltaBps
+
+/-- Pair a timing delta with its multiplier, displaying `"n/a"` when timing ratio is undefined. -/
+def fmtTimeDeltaWithFactor (base : Nat) (deltaBps : Int) (factor : Float) : String :=
+  if base == 0 && (factor <= 0.0 || factor.isNaN || factor.isInf) then "n/a"
+  else fmtDeltaWithFactor deltaBps factor
+
+/-- Numerically ascending delta range `[range: -52.38% .. +2.04%]` from `(minFactor, maxFactor)`. -/
+def fmtDeltaRange (minFactor maxFactor : Float) : String :=
+  if minFactor <= 0.0 || minFactor.isNaN || minFactor.isInf ||
+     maxFactor <= 0.0 || maxFactor.isNaN || maxFactor.isInf then
+    "[range: n/a]"
   else
-    let inv := min 1.0e9 (1.0 / f)
-    s!"{fmtFactorShort f} ({fmtFactorShort inv} slower)"
-
-def fmtGroupRollupLine (g : SuiteGroupSummary) : String :=
-  let bounds :=
-    if g.count <= 1 then ""
-    else s!" [min={fmtFactorShort g.minFactor}, max={fmtFactorShort g.maxFactor}]"
-  s!"    {g.group} (n={g.count}): {fmtFactor g.geoMeanFactor}{bounds}"
-
-def fmtSignedMs (ns : Int) : String :=
-  let sign := if ns < 0 then "-" else "+"
-  s!"{sign}{fmtMs ns.natAbs}"
-
-def fmtCountShort (n : Nat) : String :=
-  if n >= 1000000000 then s!"{fmtFixed2 (n / 10000000)}B"
-  else if n >= 1000000 then s!"{fmtFixed2 (n / 10000)}M"
-  else if n >= 1000 then s!"{fmtFixed2 (n / 10)}K"
-  else toString n
-
-def fmtBps (bps : Int) : String :=
-  let sign := if bps < 0 then "-" else "+"
-  s!"{sign}{fmtFixed2 bps.natAbs}%"
+    let a := factorToDeltaBps maxFactor
+    let b := factorToDeltaBps minFactor
+    s!"[range: {fmtDeltaBps (min a b)} .. {fmtDeltaBps (max a b)}]"
 
 def fmtCeil : AmdahlCeiling → String
-  | .bound r => s!"<= {fmtFixed2 (r * 100).ceil.toNat}x"
-  | .unbounded => "unbounded (100%)"
-  | .unavailable reason => s!"n/a ({reason})"
+  | .bound r            => s!"<= {fmtFixed2 (r * 100).ceil.toNat}x"
+  | .unbounded          => "unbounded"
+  | .unavailable reason => s!"n/a: {reason}"
+
+/-- Concise human-readable Amdahl ceiling summary without duplicate `wall`/`on-CPU` values
+    or repeated boilerplate when wall ceilings are omitted run-wide. -/
+def fmtAmdahlSummary (wallC onCpu : AmdahlCeiling) (omitWall : Bool := false) : String :=
+  let cStr := fmtCeil onCpu
+  if omitWall then
+    s!"max on-CPU speedup {cStr}"
+  else
+    let wStr := fmtCeil wallC
+    if wStr == cStr then
+      s!"max speedup {cStr}"
+    else
+      match wallC with
+      | .unavailable reason => s!"max on-CPU speedup {cStr}; wall n/a: {reason}"
+      | _                   => s!"max speedup: wall {wStr}, on-CPU {cStr}"
+
+/-- Canonical machine/display reason associated with a `Verdict` across single-cell and multi-cell
+    `compare` runs. -/
+def verdictReason? (v : Verdict) (multiCell : Bool := false) : Option String :=
+  match v with
+  | .provisionalWin  => some "below_layout_floor"
+  | .inconclusive r  => some r
+  | .memRegression d =>
+    let pfx := if multiCell then "max peak RSS" else "peak RSS"
+    some s!"{pfx} increased by {fmtFixed2 d.natAbs}%"
+  | .parityMismatch  =>
+    some (if multiCell then "one or more benchmarks failed parity"
+          else "stdout differs between baseline and candidate")
+  | .verifyFailed g  => some s!"verification gate '{g}' failed"
+  | _                => none
+
+/-- Translate internal machine-readable verdict reason codes into readable prose for text output. -/
+def fmtVerdictReason (reason : String) (layoutFloorBps : Nat := 0) : String :=
+  match reason with
+  | "underpowered"              => "underpowered; try increasing --blocks"
+  | "differential_drift"        => "differential drift detected, rho > 0.45"
+  | "insufficient_df_eff"       => "insufficient effective df < 3"
+  | "e_core_skew"               => "asymmetric Apple Silicon E-core scheduling"
+  | "suspected_case_regression" => "suspected per-case regression"
+  | "mixed_shifts"              => "mixed shifts: case win offset by aggregate slowdown"
+  | "insufficient_samples"      => "insufficient samples"
+  | "empty_suite"               => "empty suite"
+  | "below_layout_floor"        =>
+    if layoutFloorBps > 0 then s!"below {fmtFixed2 layoutFloorBps}% layout floor"
+    else "below layout floor"
+  | other                       => other
 
 def jsonFloat (f : Float) : Json :=
   match JsonNumber.fromFloat? f with
@@ -137,7 +248,7 @@ def groupTopHotPaths (ir : ProfileIR) (maxPerOwner : Nat := 3) :
 
 def hotPathToJson (ir : ProfileIR) (totCost : Nat) (hp : HotCallPath) : Json :=
   let frameNames := hp.frames.map fun fid => Json.str ((ir.symbols[fid]?.map Symbol.name).getD s!"sym_{fid}")
-  let shareBps := if totCost == 0 then 0 else (hp.costNs * 10000) / totCost
+  let shareBps := if totCost == 0 then 0 else divRound (hp.costNs * 10000) totCost
   Json.mkObj [("cost_ns", toJson hp.costNs), ("share_bps", toJson shareBps), ("frames", Json.arr frameNames)]
 
 def fmtMcKenneySym (e : McKenneyEntry) : String :=
@@ -145,9 +256,21 @@ def fmtMcKenneySym (e : McKenneyEntry) : String :=
 
 def mcKenneyEntryToJson (e : McKenneyEntry) : Json :=
   let base : List (String × Json) := [
-    ("symbol", e.symbol), ("cost_a", e.costA), ("cost_b", e.costB), ("delta", e.delta)
+    ("symbol", e.symbol), ("cost_a_ns", e.costA), ("cost_b_ns", e.costB), ("delta_ns", e.delta)
   ]
   Json.mkObj (match e.file with | some f => base ++ [("file", Json.str f)] | none => base)
+
+/-- Render a McKenney owned-code profile diff with empty and overflow handling. -/
+def printMcKenneyDiff (heading : String) (diffs : Array McKenneyEntry) (totDelta : Int)
+    (indent : String := "  ") : IO Unit := do
+  IO.println s!"{indent}{heading} (total delta = {fmtSignedDurationNs totDelta}):"
+  if diffs.isEmpty then
+    IO.println s!"{indent}  (none)"
+    return
+  for e in diffs.extract 0 15 do
+    IO.println s!"{indent}  {fmtMcKenneySym e}: {fmtSignedDurationNs e.delta} ({fmtDurationNs e.costA} -> {fmtDurationNs e.costB})"
+  if diffs.size > 15 then
+    IO.println s!"{indent}  ... and {diffs.size - 15} more"
 
 /-- Metadata for a local non-git runtime/extras A/B comparison (`--base-runtime`/`--cand-runtime`
     and/or `--base-extra`/`--cand-extra`). -/
@@ -173,19 +296,21 @@ def formatRuntimeLabel (rt : String) (ex? : Option MatrixExtrasOpt) : String :=
   | some ex => s!"{rt}[{ex.display}]"
 
 /-- Canonical benchmark × runtime × extras cell label used uniformly across all commands:
-    `bench[extras=tag]@rt` (or `rt[extras=tag]` when no benchmark id is present), omitting
-    `[extras=...]` when `benchId` already carries `extras=`. -/
+    `bench[extras=tag]@rt` (or `bench[k=v,extras=tag]@rt` when `bench` already has bracketed axes,
+    or `rt[extras=tag]` when no benchmark id is present), omitting `extras=` when already present. -/
 def formatCellLabel (benchId? runtime? : Option String)
     (extras? : Option MatrixExtrasOpt := none) : Option String :=
-  let exSuffix := match extras? with
+  let attachExtras (s : String) : String :=
+    match extras? with
+    | none => s
     | some ex =>
-      if (benchId?.map fun (b : String) => b.contains "extras=").getD false then ""
-      else s!"[{ex.display}]"
-    | none => ""
+      if s.contains "extras=" then s
+      else if s.endsWith "]" then s!"{(s.take (s.length - 1)).toString},{ex.display}]"
+      else s!"{s}[{ex.display}]"
   match benchId?, runtime? with
-  | some b, some rt => some s!"{b}{exSuffix}@{rt}"
-  | some b, none    => some s!"{b}{exSuffix}"
-  | none, some rt   => some (if exSuffix.isEmpty then rt else s!"{rt}{exSuffix}")
+  | some b, some rt => some s!"{attachExtras b}@{rt}"
+  | some b, none    => some (attachExtras b)
+  | none, some rt   => some (attachExtras rt)
   | none, none      => none
 
 def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := false)
@@ -269,34 +394,36 @@ structure SuiteCaseReport where
   singleRoundIters?    : Option Nat := none
   parity?              : Option String := none
   extraInfo?           : Option String := none
-  basePerIterNs       : Nat
-  candPerIterNs       : Nat
+  basePerIterNs        : Nat
+  candPerIterNs        : Nat
   baseMedianPerIterNs? : Option Nat := none
   candMedianPerIterNs? : Option Nat := none
-  baseIqrPerIterNs?   : Option Nat := none
-  candIqrPerIterNs?   : Option Nat := none
-  baseMinPerIterNs?   : Option Nat := none
-  candMinPerIterNs?   : Option Nat := none
-  speedupBps          : Int
-  factor              : Float
-  ci95?               : Option (Int × Int) := none
-  rhoCorr?            : Option Float := none
-  dfEff?              : Option Nat := none
-  winCert             : Bool := false
-  regCert             : Bool := false
-  regWarn             : Bool := false
-  driftBlocked        : Bool := false
+  baseIqrPerIterNs?    : Option Nat := none
+  candIqrPerIterNs?    : Option Nat := none
+  baseMinPerIterNs?    : Option Nat := none
+  candMinPerIterNs?    : Option Nat := none
+  deltaBps             : Int
+  factor               : Float
+  ci95?                : Option (Int × Int) := none
+  rhoCorr?             : Option Float := none
+  dfEff?               : Option Nat := none
+  winCert              : Bool := false
+  regCert              : Bool := false
+  regWarn              : Bool := false
+  driftBlocked         : Bool := false
   deriving Repr, Inhabited
 
 structure SuiteSummaryDisplay where
   activeCount      : Nat
+  geoCount         : Nat := 0
   skippedCases     : Array (String × String × String)
   overallGeoFactor : Option Float
   minFactor        : Option Float
   maxFactor        : Option Float
   groups           : Array SuiteGroupSummary
   cases            : Array SuiteCaseReport
-  aggSpeedupBps?   : Option Int := none
+  aggDeltaBps?     : Option Int := none
+  aggFactor?       : Option Float := none
   earlyWinStop     : Bool := false
   deriving Repr
 
@@ -305,7 +432,7 @@ def suiteGroupToJson (g : SuiteGroupSummary) : Json :=
     ("group", Json.str g.group),
     ("count", toJson g.count),
     ("geo_mean_factor", jsonFloat g.geoMeanFactor),
-    ("speedup_bps", toJson (factorToSpeedupBps g.geoMeanFactor)),
+    ("delta_bps", toJson (factorToDeltaBps g.geoMeanFactor)),
     ("min_factor", jsonFloat g.minFactor),
     ("max_factor", jsonFloat g.maxFactor)
   ]
@@ -317,7 +444,7 @@ def suiteCaseReportToJson (c : SuiteCaseReport) (includeCerts : Bool := true) : 
     ("iters", toJson c.iters),
     ("base_ns_per_iter", toJson c.basePerIterNs),
     ("cand_ns_per_iter", toJson c.candPerIterNs),
-    ("speedup_bps", toJson c.speedupBps),
+    ("delta_bps", toJson c.deltaBps),
     ("factor", jsonFloat c.factor)
   ]
   let dist : List (String × Json) :=
@@ -335,14 +462,14 @@ def suiteCaseReportToJson (c : SuiteCaseReport) (includeCerts : Bool := true) : 
       [("df_eff", match c.dfEff? with | some d => toJson d | none => Json.null)]
     else []
   let ci := match c.ci95? with
-    | some (lo, hi) => [("speedup_ci_low_bps", toJson lo), ("speedup_ci_high_bps", toJson hi)]
+    | some (lo, hi) => [("delta_ci_low_bps", toJson lo), ("delta_ci_high_bps", toJson hi)]
     | none          => []
   Json.mkObj (base ++ dist ++ certs ++ ci)
 
 def suiteSkippedToJson (id group reason : String) : Json :=
   Json.mkObj [("id", Json.str id), ("group", Json.str group), ("reason", Json.str reason)]
 
-private def fmtRho (r : Float) : String :=
+def fmtRho (r : Float) : String :=
   if r.isNaN || r.isInf then "n/a"
   else
     let clamped := max 0.0 (min 1.0 r)
@@ -355,109 +482,179 @@ def padRight (s : String) (w : Nat) : String :=
 def padLeft (s : String) (w : Nat) : String :=
   if s.length >= w then s else String.ofList (List.replicate (w - s.length) ' ') ++ s
 
+/-- Left-align `s` in width `w`, truncating with `"..."` when longer than `w` so table columns
+    never shift out of alignment. -/
+def truncRight (s : String) (w : Nat) : String :=
+  if s.length <= w then padRight s w
+  else if w <= 3 then (s.take w).toString
+  else (s.take (w - 3)).toString ++ "..."
+
+def colWidth (minW : Nat) (vals : Array String) : Nat :=
+  vals.foldl (fun m s => max m s.length) minW
+
+def fmtTruncatedList (items : Array String) (cap : Nat := 5) : String :=
+  let shown := String.intercalate ", " (items.extract 0 cap).toList
+  if items.size > cap then s!"{shown}, ... (+{items.size - cap})" else shown
+
+def printSkippedCases (skipped : Array (String × String × String)) (verbose : Bool) : IO Unit := do
+  if skipped.isEmpty then return
+  if verbose then
+    IO.println s!"  Skipped ({skipped.size}):"
+    for (sid, _, rsn) in skipped do
+      IO.println s!"    {sid}: {rsn}"
+  else
+    IO.println s!"  Skipped ({skipped.size}): {fmtTruncatedList (skipped.map Prod.fst) 5}"
+
+def printHighlightBucket (title : String) (items : Array α) (render : α → String)
+    (cap : Nat := 10) : IO Unit := do
+  if items.isEmpty then return
+  IO.println s!"  {title}"
+  for x in items.extract 0 cap do
+    IO.println (render x)
+  if items.size > cap then
+    IO.println s!"    ... and {items.size - cap} more"
+
+/-- Aligned per-group geometric-mean rollups (printed when a suite has > 1 group). Truncates only
+    the group name so `(n=...)` and `:` are always preserved. -/
+def printGroupRollups (groups : Array SuiteGroupSummary) : IO Unit := do
+  if groups.size <= 1 then return
+  IO.println "  By group:"
+  let lbls := groups.map fun g =>
+    let gName := if g.group.length <= 28 then g.group else (g.group.take 25).toString ++ "..."
+    s!"{gName} (n={g.count}):"
+  let vals := groups.map fun g => fmtDeltaParenFactor (factorToDeltaBps g.geoMeanFactor) g.geoMeanFactor
+  let lblW := colWidth 0 lbls
+  let valW := colWidth 0 vals
+  for i in [0:groups.size] do
+    let g := groups[i]!
+    let bounds := if g.count <= 1 then "" else s!"  {fmtDeltaRange g.minFactor g.maxFactor}"
+    let valStr := if bounds.isEmpty then vals[i]! else padRight vals[i]! valW
+    IO.println s!"    {padRight lbls[i]! lblW} {valStr}{bounds}"
+
+structure CaseTableRow where
+  id       : String
+  baseStr  : String
+  candStr  : String
+  deltaStr : String
+  facStr   : String
+  medStr   : String := "-"
+  rhoStr   : String := "-"
+  dfStr    : String := "-"
+  status   : String := ""
+
+/-- Shared dynamically aligned per-case table renderer used by `compare -v`, `probe -v`,
+    and `store diff -v`. Truncates overly long IDs cleanly and auto-sizes every numeric
+    column so rows never overflow out of alignment. -/
+def printCaseTable (title : String) (rows : Array CaseTableRow)
+    (showMedians showCerts : Bool) : IO Unit := do
+  if rows.isEmpty then return
+  let idW := min 40 (colWidth 12 (rows.map (·.id)))
+  let baseW := colWidth 4 (rows.map (·.baseStr))
+  let candW := colWidth 4 (rows.map (·.candStr))
+  let deltaW := colWidth 5 (rows.map (·.deltaStr))
+  let facW := colWidth 6 (rows.map (·.facStr))
+  let medW := if showMedians then colWidth 8 (rows.map (·.medStr)) else 0
+  let rhoW := if showCerts then colWidth 3 (rows.map (·.rhoStr)) else 0
+  let dfW := if showCerts then colWidth 2 (rows.map (·.dfStr)) else 0
+  IO.println s!"  {title}"
+  let hdr :=
+    s!"    {padRight "Case" idW}  {padLeft "Base" baseW}  {padLeft "Cand" candW}  {padLeft "Delta" deltaW}  {padLeft "Factor" facW}" ++
+    (if showMedians then s!"  {padLeft "Med(B/C)" medW}" else "") ++
+    (if showCerts then s!"  {padLeft "Rho" rhoW}  {padLeft "Df" dfW}  Status" else "")
+  IO.println hdr
+  for r in rows do
+    let line :=
+      s!"    {truncRight r.id idW}  {padLeft r.baseStr baseW}  {padLeft r.candStr candW}  {padLeft r.deltaStr deltaW}  {padLeft r.facStr facW}" ++
+      (if showMedians then s!"  {padLeft r.medStr medW}" else "") ++
+      (if showCerts then
+        let stPart := if r.status.isEmpty then "" else s!"  {r.status}"
+        s!"  {padLeft r.rhoStr rhoW}  {padLeft r.dfStr dfW}{stPart}"
+      else "")
+    IO.println line
+  if showCerts then
+    IO.println "    (Rho: lag-1 autocorr, >0.45 = drift; Df: effective df, <3 = low-df)"
+
+private def fmtCaseHighlightLine (c : SuiteCaseReport) : String :=
+  s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs}/iter ({fmtTimeDeltaWithFactor c.basePerIterNs c.deltaBps c.factor})"
+
 def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) := none)
     (showCerts : Bool := true) (verbose : Bool := false) : IO Unit := do
-  if let some aggSpd := s.aggSpeedupBps? then
+  if s.activeCount == 1 && s.cases.size == 1 then
+    let c := s.cases[0]!
+    let statLbl := if showCerts then "mean" else "median"
     let ciPart := match aggCi? with
-      | some (lo, hi) => s!", 95% CI [{fmtBps lo}, {fmtBps hi}]"
+      | some (lo, hi) => s!"; 95% CI [{fmtDeltaBps lo}, {fmtDeltaBps hi}]"
       | none          => ""
-    let lbl := if s.activeCount == 1 then "Measured" else "Aggregate (equal-weighted)"
-    IO.println s!"  {lbl} (n={s.activeCount}): {fmtBps aggSpd}{ciPart}"
-  if let some gm := s.overallGeoFactor then
-    let bounds := match s.minFactor, s.maxFactor with
-      | some lo, some hi =>
-        if s.activeCount > 1 then s!" [min={fmtFactorShort lo}, max={fmtFactorShort hi}]" else ""
-      | _, _ => ""
-    IO.println s!"  Overall geomean (n={s.activeCount}): {fmtFactor gm} ({fmtBps (factorToSpeedupBps gm)}){bounds}"
-  if s.groups.size > 1 then
-    IO.println "  By group:"
-    for g in s.groups do
-      IO.println (fmtGroupRollupLine g)
-  -- Always print summary highlights (certified regressions/warnings/drifted/speedups); `-v` appends
-  -- the full aligned per-case table underneath rather than hiding highlights.
-  if showCerts then
-    let regs := (s.cases.filter (·.regCert)).qsort (fun a b => a.speedupBps < b.speedupBps)
-    if !regs.isEmpty then
-      IO.println s!"  Certified regressions ({regs.size}):"
-      for c in regs do
-        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
-    let warns := (s.cases.filter (·.regWarn)).qsort (fun a b => a.speedupBps < b.speedupBps)
-    if !warns.isEmpty then
-      IO.println s!"  Suspected regressions ({warns.size}):"
-      for c in warns.extract 0 10 do
-        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
-      if warns.size > 10 then
-        IO.println s!"    ... and {warns.size - 10} more"
-    let drifted := (s.cases.filter fun c => c.driftBlocked || c.dfEff?.isNone).qsort
-      (fun a b => a.rhoCorr?.getD 0.0 > b.rhoCorr?.getD 0.0)
-    if !drifted.isEmpty then
-      let shown := String.intercalate ", " ((drifted.extract 0 5).toList.map fun c =>
+    IO.println s!"  Case ({statLbl}): {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs}/iter ({fmtTimeDeltaWithFactor c.basePerIterNs c.deltaBps c.factor}{ciPart})"
+    if showCerts && (c.driftBlocked || c.dfEff?.isNone) then
+      let rhoStr := match c.rhoCorr? with | some r => fmtRho r | none => "n/a"
+      let dfStr := match c.dfEff? with | some d => toString d | none => "none"
+      IO.println s!"  Diagnostics: rho={rhoStr}, df={dfStr}"
+  else
+    if let some aggDelta := s.aggDeltaBps? then
+      let facPart := (s.aggFactor?.bind meaningfulFactor?).getD ""
+      let ciPart := match aggCi? with
+        | some (lo, hi) => s!"95% CI [{fmtDeltaBps lo}, {fmtDeltaBps hi}]"
+        | none          => ""
+      let parenParts := [facPart, ciPart].filter (!·.isEmpty)
+      let paren := if parenParts.isEmpty then "" else s!" ({String.intercalate "; " parenParts})"
+      IO.println s!"  Suite aggregate (n={s.activeCount}, tested): {fmtDeltaBps aggDelta}{paren}"
+    if let some gm := s.overallGeoFactor then
+      let gCount := if s.geoCount > 0 then s.geoCount else s.activeCount
+      let bounds := match s.minFactor, s.maxFactor with
+        | some lo, some hi => if gCount > 1 then s!" {fmtDeltaRange lo hi}" else ""
+        | _, _             => ""
+      IO.println s!"  Suite geomean (n={gCount}): {fmtDeltaParenFactor (factorToDeltaBps gm) gm}{bounds}"
+    printGroupRollups s.groups
+    if showCerts then
+      if s.earlyWinStop then
+        IO.println "  Note: stopped early on aggregate win (per-case win tests skipped)"
+      let regs := (s.cases.filter (·.regCert)).qsort (fun a b => a.deltaBps > b.deltaBps)
+      printHighlightBucket s!"Certified regressions ({regs.size}):" regs fmtCaseHighlightLine regs.size
+      let warns := (s.cases.filter (·.regWarn)).qsort (fun a b => a.deltaBps > b.deltaBps)
+      printHighlightBucket s!"Suspected regressions ({warns.size}):" warns fmtCaseHighlightLine
+      let drifted := (s.cases.filter fun c => c.driftBlocked || c.dfEff?.isNone).qsort
+        (fun a b => a.rhoCorr?.getD 0.0 > b.rhoCorr?.getD 0.0)
+      printHighlightBucket s!"Drifted / low-df cases ({drifted.size}):" drifted fun c =>
         let rhoStr := match c.rhoCorr? with | some r => s!"rho={fmtRho r}" | none => "rho=n/a"
         let dfStr := if c.dfEff?.isNone then ", df=none" else ""
-        s!"{c.id} ({fmtBps c.speedupBps}, {rhoStr}{dfStr})")
-      let more := if drifted.size > 5 then s!", ... (+{drifted.size - 5})" else ""
-      IO.println s!"  Drifted / low-df cases ({drifted.size}): {shown}{more}"
-    let wins := (s.cases.filter (·.winCert)).qsort (fun a b => a.speedupBps > b.speedupBps)
-    if !wins.isEmpty then
-      IO.println s!"  Certified speedups ({wins.size}):"
-      for c in wins.extract 0 10 do
-        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
-      if wins.size > 10 then
-        IO.println s!"    ... and {wins.size - 10} more"
-    let noisy := (s.cases.filter fun c =>
-      !c.regCert && !c.regWarn && !c.winCert && (c.speedupBps >= 500 || c.speedupBps <= -500)).qsort
-      (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
-    if !noisy.isEmpty then
-      let shown := String.intercalate ", " ((noisy.extract 0 5).toList.map fun c => s!"{c.id} ({fmtBps c.speedupBps})")
-      let more := if noisy.size > 5 then s!", ... (+{noisy.size - 5})" else ""
+        s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs}/iter ({fmtTimeDeltaBps c.basePerIterNs c.deltaBps c.factor}; {rhoStr}{dfStr})"
+      let wins := (s.cases.filter (·.winCert)).qsort (fun a b => a.deltaBps < b.deltaBps)
+      printHighlightBucket s!"Certified speedups ({wins.size}):" wins fmtCaseHighlightLine
+      let noisy := (s.cases.filter fun c =>
+        !c.regCert && !c.regWarn && !c.winCert && !c.driftBlocked && c.dfEff?.isSome && c.deltaBps.natAbs >= 500).qsort
+        (fun a b => a.deltaBps.natAbs > b.deltaBps.natAbs)
       let shiftHdr :=
-        if s.earlyWinStop then s!"Top >5% shifts (stopped early on aggregate win, {noisy.size})"
-        else s!"Uncertified >5% shifts ({noisy.size})"
-      IO.println s!"  {shiftHdr}: {shown}{more}"
-  else
-    let shifts := (s.cases.filter fun c => c.speedupBps >= 300 || c.speedupBps <= -300).qsort
-      (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
-    if !shifts.isEmpty then
-      IO.println s!"  Largest shifts (top {min 10 shifts.size} of {shifts.size} >3%):"
-      for c in shifts.extract 0 10 do
-        IO.println s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
-  if verbose && !s.cases.isEmpty then
-    if showCerts && s.earlyWinStop then
-      IO.println "  Note: stopped early on aggregate win (per-case win tests run only at final look)"
-    let idW := min 44 (max 12 (s.cases.foldl (fun m c => max m c.id.length) 0))
-    IO.println s!"  All active cases ({s.cases.size}):"
-    let hdr := s!"    {padRight "Case" idW}  {padLeft "Base" 10}  {padLeft "Cand" 10}  {padLeft "Delta" 8}  {padLeft "Med(B/C)" 19}" ++
-      (if showCerts then "   Rho   Df Status" else "")
-    IO.println hdr
-    for c in s.cases do
-      let baseS := fmtDurationNs c.basePerIterNs
-      let candS := fmtDurationNs c.candPerIterNs
-      let dltS := fmtBps c.speedupBps
+        if s.earlyWinStop then s!"Top >=5% shifts ({noisy.size}):"
+        else s!"Uncertified >=5% shifts ({noisy.size}):"
+      printHighlightBucket shiftHdr noisy fmtCaseHighlightLine
+    else
+      let shifts := (s.cases.filter fun c =>
+        (c.basePerIterNs > 0 || c.factor > 0.0) && c.deltaBps.natAbs >= 300).qsort
+        (fun a b => a.deltaBps.natAbs > b.deltaBps.natAbs)
+      printHighlightBucket s!"Largest shifts (top {min 10 shifts.size} of {shifts.size} >=3%):" shifts fmtCaseHighlightLine
+  if verbose && !s.cases.isEmpty && (showCerts || s.cases.size > 1) then
+    let rows : Array CaseTableRow := s.cases.map fun c =>
       let medS := match c.baseMedianPerIterNs?, c.candMedianPerIterNs? with
         | some bm, some cm => s!"{fmtDurationNs bm}/{fmtDurationNs cm}"
         | _, _             => "-"
-      let diagS :=
-        if showCerts then
-          let rhoS := match c.rhoCorr? with | some r => fmtRho r | none => "-"
-          let dfS := match c.dfEff? with | some d => toString d | none => "-"
-          let tag :=
-            if c.regCert then "[REG]"
-            else if c.regWarn then "[WARN]"
-            else if c.driftBlocked then "[DRIFT]"
-            else if c.dfEff?.isNone then "[LOW-DF]"
-            else if c.winCert then "[WIN]"
-            else ""
-          s!"  {padLeft rhoS 5} {padLeft dfS 4} {tag}"
+      let rhoS := match c.rhoCorr? with | some r => fmtRho r | none => "-"
+      let dfS := match c.dfEff? with | some d => toString d | none => "-"
+      let tag :=
+        if c.regCert then "[REG]"
+        else if c.regWarn then "[WARN]"
+        else if c.driftBlocked then "[DRIFT]"
+        else if c.dfEff?.isNone then "[LOW-DF]"
+        else if c.winCert then "[WIN]"
         else ""
-      IO.println s!"    {padRight c.id idW}  {padLeft baseS 10}  {padLeft candS 10}  {padLeft dltS 8}  {padLeft medS 19}{diagS}"
-  if !s.skippedCases.isEmpty then
-    if verbose then
-      IO.println s!"  Skipped ({s.skippedCases.size}):"
-      for (sid, _, rsn) in s.skippedCases do
-        IO.println s!"    {sid}: {rsn}"
-    else
-      let shown := String.intercalate ", " ((s.skippedCases.extract 0 5).toList.map fun (sid, _, _) => sid)
-      let more := if s.skippedCases.size > 5 then s!", ... (+{s.skippedCases.size - 5})" else ""
-      IO.println s!"  Skipped ({s.skippedCases.size}): {shown}{more}"
+      { id := c.id
+        baseStr := fmtDurationNs c.basePerIterNs
+        candStr := fmtDurationNs c.candPerIterNs
+        deltaStr := fmtTimeDeltaBps c.basePerIterNs c.deltaBps c.factor
+        facStr := fmtFactor c.factor
+        medStr := medS, rhoStr := rhoS, dfStr := dfS, status := tag }
+    let statKind := if showCerts then "per-iter means" else "per-iter medians"
+    printCaseTable s!"All active cases ({s.cases.size}, {statKind}):" rows (showMedians := showCerts) (showCerts := showCerts)
+  printSkippedCases s.skippedCases verbose
 
 end Melpomene.Format

@@ -340,11 +340,35 @@ def guardedRejectUpperWithRho (xs : List Rat) (rho alpha : Rat) : Bool :=
 def guardedRejectUpper (xs : List Rat) (alpha : Rat) : Bool :=
   guardedRejectLower (xs.map (- ·)) alpha
 
+/-- Round an exact `Rat` to the nearest integer (half away from zero). -/
+def roundRat (r : Rat) : Int :=
+  if r >= 0 then (r + mkRat 1 2).floor
+  else -((-r + mkRat 1 2).floor)
+
+/-- Relative change `(cand - base) / base` in basis points (`1 bps = 0.01%`), rounded to nearest:
+    negative means reduction (faster / less memory), positive means increase (slower / more memory). -/
+def relDeltaBps (base cand : Nat) : Int :=
+  if base == 0 then 0
+  else roundRat ((mkRat cand base - 1) * 10000)
+
+/-- Exact ceiling of `(cand - base) / base` in basis points (`0` when `base == 0`).
+    Preserves exact rational threshold comparisons without 0.5 bps rounding slack:
+    `relDeltaCeilBps b c ≤ k ↔ (c/b - 1) * 10000 ≤ k` and
+    `relDeltaCeilBps b c > k ↔ (c/b - 1) * 10000 > k` for all `b > 0`. -/
+def relDeltaCeilBps (base cand : Nat) : Int :=
+  if base == 0 then 0
+  else ((mkRat cand base - 1) * 10000).ceil
+
+/-- Speedup ratio `base / cand` (`> 1.0` = faster, `< 1.0` = slower), returning `0.0` when either
+    measurement is zero so formatters display `"n/a"` rather than fabricating `1.00x`. -/
+def speedupRatio (base cand : Nat) : Float :=
+  if base > 0 && cand > 0 then Float.ofNat base / Float.ofNat cand else 0.0
+
 structure CompareDecision where
   verdict        : Verdict
   blocksUsed     : Nat
   looksEvaluated : Nat
-  speedupBps     : Int
+  deltaBps       : Int
   rhoCorr        : Rat
   dfEff          : Option Nat
   driftBlocked   : Bool
@@ -385,12 +409,13 @@ def buildLookPlan (uMax minWin : Nat) (alpha : Rat := mkRat 1 20)
     { u, alphaReg := aReg, alphaWin? := aWin? }
 
 /-- Nominal fixed-sample AR(1)-adjusted two-sided 95% Student-t confidence interval
-    `(lowBps, highBps)` for percentage speedup `1 - sum(cand) / sum(base)` using paired linear
-    residuals at `r̂` (not sequentially, Bonferroni, or skewness-adjusted, so boundary verdicts
-    at one-sided `α = 0.05 / batchK` may differ slightly from the nominal 95% endpoints).
+    `(lowBps, highBps)` for relative time delta `sum(cand) / sum(base) - 1` (negative = faster,
+    positive = slower) using paired linear residuals at `r̂` (not sequentially, Bonferroni, or
+    skewness-adjusted, so boundary verdicts at one-sided `α = 0.05 / batchK` may differ slightly
+    from the nominal 95% endpoints).
     Endpoints are rounded strictly outward (`lo ≤ exact - half`, `hi ≥ exact + half`).
     Returns `none` when `base` sums to 0, drift is detected, or `dfEffOpt` is unavailable. -/
-def speedupCi95Bps (base cand : List Nat) : Option (Int × Int) :=
+def deltaCi95Bps (base cand : List Nat) : Option (Int × Int) :=
   let n := min base.length cand.length
   if n < 4 then none
   else
@@ -400,8 +425,8 @@ def speedupCi95Bps (base cand : List Nat) : Option (Int × Int) :=
     if sb == 0 then none
     else
       let ratio : Rat := mkRat sc sb
-      let spdRat : Rat := (1 - ratio) * 10000
-      let spdFloor : Int := spdRat.floor
+      let deltaRat : Rat := (ratio - 1) * 10000
+      let deltaFloor : Int := deltaRat.floor
       let resid := pairedResiduals b c
       let rho := marriottPopeRho resid
       if isDriftRho rho then none
@@ -411,8 +436,8 @@ def speedupCi95Bps (base cand : List Nat) : Option (Int × Int) :=
         let sbRat : Rat := (sb : Rat)
         let seSq := seEffSqWithRho resid rho / (sbRat * sbRat)
         if seSq <= 0 then
-          let hi : Int := if spdRat > (spdFloor : Rat) then spdFloor + 1 else spdFloor
-          some (spdFloor, hi)
+          let hi : Int := if deltaRat > (deltaFloor : Rat) then deltaFloor + 1 else deltaFloor
+          some (deltaFloor, hi)
         else
           let meanB := ratToFloat (mkRat sb n)
           let seVal := Float.sqrt (ratToFloat seSq)
@@ -421,17 +446,18 @@ def speedupCi95Bps (base cand : List Nat) : Option (Int × Int) :=
             let seRatio := seVal / meanB
             let tc := tCritFloat 0.025 df
             let half := tc * seRatio * 10000.0
-            let frac := ratToFloat (spdRat - (spdFloor : Rat))
+            let frac := ratToFloat (deltaRat - (deltaFloor : Rat))
             if half.isNaN || half.isInf || half < 0.0 || half > 1.0e12 || frac.isNaN || frac.isInf then none
             else
               let lo : Int :=
-                spdFloor - (if half <= frac then 0 else ((Float.ceil (half - frac)).toUInt64.toNat : Int))
-              let hi : Int := spdFloor + ((Float.ceil (frac + half)).toUInt64.toNat : Int)
+                deltaFloor - (if half <= frac then 0 else ((Float.ceil (half - frac)).toUInt64.toNat : Int))
+              let hi : Int := deltaFloor + ((Float.ceil (frac + half)).toUInt64.toNat : Int)
               some (lo, hi)
 
 structure LookEval where
   blocksUsed   : Nat
-  speedupBps   : Int
+  deltaBps     : Int
+  deltaCeilBps : Int := 0
   rhoCorr      : Rat
   dfEff        : Option Nat
   driftBlocked : Bool
@@ -445,8 +471,8 @@ def evalLook (base cand : List Nat) (plan : LookPlan) (ropeBps regBps : Nat) : L
   let b := base.take n; let c := cand.take n
   let sb : Nat := b.foldl (· + ·) 0
   let sc : Nat := c.foldl (· + ·) 0
-  let ratio : Rat := if sb == 0 then 1 else mkRat sc sb
-  let spdBps : Int := ((1 - ratio) * 10000).floor
+  let deltaBps : Int := relDeltaBps sb sc
+  let deltaCeilBps : Int := relDeltaCeilBps sb sc
   let resid := pairedResiduals b c
   let rho := marriottPopeRho resid
   let dfEff := dfEffFromRho n rho
@@ -462,24 +488,28 @@ def evalLook (base cand : List Nat) (plan : LookPlan) (ropeBps regBps : Nat) : L
   let eqOk    := match plan.alphaWin? with
     | some aEq => guardedRejectUpperWithRhoDf zSpeed rho aEq dfCap && guardedRejectLowerWithRhoDf zEqHi rho aEq dfCap
     | none     => false
-  { blocksUsed := n, speedupBps := spdBps, rhoCorr := rho,
+  { blocksUsed := n, deltaBps, deltaCeilBps, rhoCorr := rho,
     dfEff, driftBlocked, speedCert := speedOk, regCert := regOk, equivCert := eqOk }
 
 def earlyStopVerdict (ev : LookEval) (minWin layoutFloorBps : Nat) : Option Verdict :=
   if ev.regCert then some .regression
-  else if ev.blocksUsed >= minWin && ev.speedCert && ev.speedupBps >= (layoutFloorBps : Int) then
+  else if ev.blocksUsed >= minWin && ev.speedCert && ev.deltaCeilBps <= -(layoutFloorBps : Int) then
     some .dominantWin
-  else if ev.blocksUsed >= minWin && ev.equivCert then some .equivalent
+  else if ev.blocksUsed >= minWin && !ev.speedCert && ev.equivCert then some .equivalent
   else none
 
-def finalizeDecision (ev : LookEval) (looksEvaluated minWin : Nat) : CompareDecision :=
+def finalizeDecision (ev : LookEval) (looksEvaluated minWin : Nat)
+    (layoutFloorBps : Nat := 0) : CompareDecision :=
   let v :=
-    if ev.blocksUsed >= minWin && ev.speedCert then .provisionalWin
+    if ev.regCert then .regression
+    else if ev.blocksUsed >= minWin && ev.speedCert then
+      if ev.deltaCeilBps <= -(layoutFloorBps : Int) then .dominantWin else .provisionalWin
+    else if ev.blocksUsed >= minWin && ev.equivCert then .equivalent
     else if ev.driftBlocked then .inconclusive "differential_drift"
     else if ev.dfEff.isNone then .inconclusive "insufficient_df_eff"
     else .inconclusive "underpowered"
   { verdict := v, blocksUsed := ev.blocksUsed, looksEvaluated,
-    speedupBps := ev.speedupBps, rhoCorr := ev.rhoCorr,
+    deltaBps := ev.deltaBps, rhoCorr := ev.rhoCorr,
     dfEff := ev.dfEff, driftBlocked := ev.driftBlocked }
 
 /-- Evaluate paired `(base, cand)` timings using exact-`Rat` sequential linear differences. -/
@@ -493,7 +523,7 @@ def compareSamples
   let nTotal := min base.length cand.length
   if nTotal < 4 then
     return { verdict := .inconclusive "insufficient_samples", blocksUsed := nTotal,
-             looksEvaluated := 0, speedupBps := 0, rhoCorr := 0, dfEff := none, driftBlocked := false }
+             looksEvaluated := 0, deltaBps := 0, rhoCorr := 0, dfEff := none, driftBlocked := false }
   let plans := buildLookPlan nTotal minWinBlocks alpha
   let mut evaluated : Nat := 0
   let mut lastEv : LookEval := default
@@ -503,9 +533,9 @@ def compareSamples
     lastEv := ev
     if let some v := earlyStopVerdict ev minWinBlocks layoutFloorBps then
       return { verdict := v, blocksUsed := ev.blocksUsed, looksEvaluated := evaluated,
-               speedupBps := ev.speedupBps, rhoCorr := ev.rhoCorr,
+               deltaBps := ev.deltaBps, rhoCorr := ev.rhoCorr,
                dfEff := ev.dfEff, driftBlocked := ev.driftBlocked }
-  return finalizeDecision lastEv evaluated minWinBlocks
+  return finalizeDecision lastEv evaluated minWinBlocks layoutFloorBps
 
 def maxMemRegression? (vs : List Verdict) (acc : Option Int := none) : Option Int :=
   vs.foldl (fun a v =>
@@ -658,7 +688,8 @@ def buildSuiteLookPlan (uMax minWin : Nat) (alpha : Rat := mkRat 1 20)
   (aggPlans, casePlans)
 
 structure SuiteCaseEval where
-  speedupBps     : Int
+  deltaBps       : Int
+  deltaCeilBps   : Int := 0
   rhoCorr        : Rat
   dfEff          : Option Nat
   driftBlocked   : Bool
@@ -700,7 +731,7 @@ private def rejectLowerCached (c : CaseTailCache) (alpha : Rat) : Bool :=
         eff < 0 && (eff * eff >= tCritSq * c.seSq)
 
 /-- Flag an untestable (drifted or low-`dfEff`) case as `slowUntestable` when `zRegNeg` shows a
-    slowdown beyond `-regBps` exceeding 2 uninflated standard errors (`mu < 0` and
+    slowdown beyond `+regBps` exceeding 2 uninflated standard errors (`mu < 0` and
     `mu² ≥ 4 · rawSeSq`, or `rawSeSq == 0`). Using uninflated `rawSeSq = s² / n` prevents
     step/cliff/ramp regressions (which inflate `rho` to the `3/4` clamp) from masking themselves
     behind a 7× inflated `seEffSq`, while keeping white-noise false positives negligible. -/
@@ -722,7 +753,7 @@ def isSlowUntestable (zRegNeg : List Rat) (untestable : Bool) : Bool :=
     scale-invariant residuals `Eᵢ = sum(base) · candᵢ - sum(cand) · baseᵢ`. Also computes:
     - `slowUntestable`: `isSlowUntestable zRegNeg (drift || dfEff.isNone)`;
     - `regWarn`: skewness-guarded Bonferroni Tier-2 per-case regression screen (observed slowdown
-      beyond `-regBps` AND `H₀: ratio ≤ 1 + min(ropeBps, regBps)/10000` rejected via
+      strictly beyond `+regBps` AND `H₀: ratio ≤ 1 + min(ropeBps, regBps)/10000` rejected via
       `rejectLowerCached` at `0.05 / m`), controlling familywise false-`INCONCLUSIVE` rate `≤ 5%`
       across all suite sizes `m`, sample sizes `n`, noise levels, skewed nulls, and harmless
       in-ROPE shifts while catching genuine single-case regressions below the full Holm `REGRESSION`
@@ -733,13 +764,14 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
   let regRatio := 1 + mkRat regBps 10000
   let winRatio := 1 - mkRat ropeBps 10000
   let warnRatio := 1 + mkRat (min ropeBps regBps) 10000
-  let slowThr : Int := -(regBps : Int)
+  let slowThr : Int := (regBps : Int)
   let warnAlpha := mkRat 1 20 / (max 1 m : Rat)
   let mut regCaches : Array CaseTailCache := Array.mkEmpty m
   let mut winCaches : Array CaseTailCache := Array.mkEmpty m
   let mut warnFlags : Array Bool := Array.mkEmpty m
   let mut slowUntestFlags : Array Bool := Array.mkEmpty m
-  let mut spds : Array Int := Array.mkEmpty m
+  let mut deltas : Array Int := Array.mkEmpty m
+  let mut deltaCeils : Array Int := Array.mkEmpty m
   let mut rhos : Array Rat := Array.mkEmpty m
   let mut dfs : Array (Option Nat) := Array.mkEmpty m
   let mut drifts : Array Bool := Array.mkEmpty m
@@ -749,9 +781,10 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
     let bt := b.take n; let ct := c.take n
     let sb : Nat := bt.foldl (· + ·) 0
     let sc : Nat := ct.foldl (· + ·) 0
-    let ratio : Rat := if sb == 0 then 1 else mkRat sc sb
-    let spd := ((1 - ratio) * 10000).floor
-    spds := spds.push spd
+    let dBps := relDeltaBps sb sc
+    let dCeil := relDeltaCeilBps sb sc
+    deltas := deltas.push dBps
+    deltaCeils := deltaCeils.push dCeil
     let resid := pairedResiduals bt ct
     let rho := marriottPopeRho resid
     let dfEff := dfEffFromRho n rho
@@ -768,7 +801,7 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
     winCaches := winCaches.push (mkCaseTailCacheWithRho zSpeed rho dfUse drift)
     regCaches := regCaches.push rc
     let wc := mkCaseTailCacheWithRho zWarnNeg rho dfUse drift
-    let warnHit := spd < slowThr && rejectLowerCached wc warnAlpha
+    let warnHit := dCeil > slowThr && rejectLowerCached wc warnAlpha
     warnFlags := warnFlags.push warnHit
   let regRej := holmStepDown m plan.alphaReg fun i a => rejectLowerCached regCaches[i]! a
   let winRej := match plan.alphaWin? with
@@ -780,7 +813,8 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
   for i in [0:m] do
     let regC := regArr.getD i false
     out := out.push {
-      speedupBps := spds[i]!
+      deltaBps := deltas[i]!
+      deltaCeilBps := deltaCeils[i]!
       rhoCorr := rhos[i]!
       dfEff := dfs[i]!
       driftBlocked := drifts[i]!
@@ -834,8 +868,8 @@ def suiteEarlyStopVerdict (agg : LookEval) (caseEvals : Array SuiteCaseEval)
   else if (suiteUntestableReason? agg caseEvals).isSome then none
   else if caseEvals.any (·.regWarn) then none
   else if agg.blocksUsed >= minWin && agg.speedCert &&
-      agg.speedupBps >= (layoutFloorBps : Int) &&
-      caseEvals.all (fun c => c.speedupBps >= -(regBps : Int)) then
+      agg.deltaCeilBps <= -(layoutFloorBps : Int) &&
+      caseEvals.all (fun c => c.deltaCeilBps <= (regBps : Int)) then
     some .dominantWin
   else none
 
@@ -849,11 +883,11 @@ def finalizeSuiteDecision (agg : LookEval) (caseEvals : Array SuiteCaseEval)
   let anyReg := agg.regCert || caseEvals.any (·.regCert)
   let untest? := suiteUntestableReason? agg caseEvals
   let anyRegWarn := caseEvals.any (·.regWarn)
-  let maxCaseWinSpd? : Option Int := caseEvals.foldl (fun acc c =>
+  let bestCaseWinDeltaCeil? : Option Int := caseEvals.foldl (fun acc c =>
     if c.winCert then
       match acc with
-      | none     => some c.speedupBps
-      | some cur => some (max cur c.speedupBps)
+      | none     => some c.deltaCeilBps
+      | some cur => some (min cur c.deltaCeilBps)
     else acc) none
   let v :=
     if anyReg then .regression
@@ -862,18 +896,18 @@ def finalizeSuiteDecision (agg : LookEval) (caseEvals : Array SuiteCaseEval)
       | none =>
         if anyRegWarn then .inconclusive "suspected_case_regression"
         else if agg.blocksUsed >= minWin && agg.speedCert then
-          if agg.speedupBps >= (layoutFloorBps : Int) then .dominantWin else .provisionalWin
-        else match maxCaseWinSpd? with
-          | some maxSpd =>
+          if agg.deltaCeilBps <= -(layoutFloorBps : Int) then .dominantWin else .provisionalWin
+        else match bestCaseWinDeltaCeil? with
+          | some bestDeltaCeil =>
             if agg.blocksUsed >= minWin then
-              if agg.speedupBps < -(ropeBps : Int) then .inconclusive "mixed_shifts"
-              else if maxSpd >= (layoutFloorBps : Int) then .dominantWin else .provisionalWin
+              if agg.deltaCeilBps > (ropeBps : Int) then .inconclusive "mixed_shifts"
+              else if bestDeltaCeil <= -(layoutFloorBps : Int) then .dominantWin else .provisionalWin
             else .inconclusive "underpowered"
           | none =>
             if agg.blocksUsed >= minWin && agg.equivCert then .equivalent
             else .inconclusive "underpowered"
   { verdict := v, blocksUsed := agg.blocksUsed, looksEvaluated,
-    speedupBps := agg.speedupBps, rhoCorr := agg.rhoCorr,
+    deltaBps := agg.deltaBps, rhoCorr := agg.rhoCorr,
     dfEff := agg.dfEff, driftBlocked := untest? == some "differential_drift" }
 
 structure SuiteGroupSummary where
@@ -901,15 +935,15 @@ def geoMeanFactor (pairs : List (Nat × Nat)) : Option Float := Id.run do
   if cnt == 1 then return some firstF
   return some (Float.exp (logSum / Float.ofNat cnt))
 
-/-- Convert a speedup factor `base / cand` (`> 1.0` = faster) to signed basis points `(1 - 1/f) * 10000`,
-    clamping extreme subnormal/overflow factors safely before integer conversion. -/
-def factorToSpeedupBps (f : Float) : Int :=
+/-- Convert a speedup factor `base / cand` (`> 1.0` = faster, `< 1.0` = slower) to signed
+    relative time delta `(cand / base - 1) * 10000 = (1 / f - 1) * 10000` in basis points
+    (negative = faster, positive = slower), clamping extreme values safely before integer conversion. -/
+def factorToDeltaBps (f : Float) : Int :=
   if f <= 0.0 || f.isNaN || f.isInf then 0
   else
-    let bps := (1.0 - 1.0 / f) * 10000.0
+    let bps := (1.0 / f - 1.0) * 10000.0
     if bps.isNaN then 0
     else if bps >= 1.0e12 then 1000000000000
-    else if bps <= -1.0e12 then -1000000000000
     else if bps >= 0.0 then (Float.floor (bps + 0.5)).toUInt64.toNat
     else -((Float.floor (-bps + 0.5)).toUInt64.toNat : Int)
 

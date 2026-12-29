@@ -226,7 +226,8 @@ private def testExec : IO Unit := do
   -- Formatting & P-core skew helper boundary checks (Melpomene.Format)
   check "Format.fmtCountShort and pCoreSkewWarning? handle boundary values cleanly" (
     fmtCountShort 0 == "0" && fmtCountShort 999 == "999" &&
-    fmtCountShort 1000 == "1.00K" && fmtCountShort 999999 == "999.99K" &&
+    fmtCountShort 1000 == "1.00K" && fmtCountShort 999994 == "999.99K" &&
+    fmtCountShort 999995 == "1.00M" &&
     fmtCountShort 1000000 == "1.00M" && fmtCountShort 1000000000 == "1.00B" &&
     (pCoreSkewWarning? (some 9500) (some 9799)).isNone &&
     (pCoreSkewWarning? (some 9500) (some 9800)).isSome &&
@@ -1181,33 +1182,33 @@ private def testStats : IO Unit := do
       | some a1, some a2 => a2 * 2 == a1
       | _, _ => false
     | _, _ => false)
-  let ciZero := speedupCi95Bps b32 b32
+  let ciZero := deltaCi95Bps b32 b32
   let bNoisy := [1000, 1020, 990, 1010, 1005, 995, 1015, 985]
   let cNoisy := [900, 910, 895, 905, 902, 898, 908, 892]
-  let ciNoisy := speedupCi95Bps bNoisy cNoisy
+  let ciNoisy := deltaCi95Bps bNoisy cNoisy
   -- Positive AR(1) autocorrelation (0 < rho <= 0.45): compare against shuffled i.i.d. version with same marginal variance
   let bAr := List.replicate 16 10000
   let cAr := [9020, 9010, 8985, 8990, 9015, 9005, 8980, 8992, 9018, 9008, 8982, 8995, 9012, 9002, 8988, 8998]
   let cIid := [9020, 8980, 9018, 8982, 9015, 8985, 9012, 8988, 9010, 8990, 9008, 8992, 9005, 8995, 9002, 8998]
-  let arWider := match speedupCi95Bps bAr cAr, speedupCi95Bps bAr cIid with
+  let arWider := match deltaCi95Bps bAr cAr, deltaCi95Bps bAr cIid with
     | some (loA, hiA), some (loI, hiI) =>
       let rAr := linearPairedDiffs bAr cAr (mkRat (cAr.foldl (· + ·) 0 : Nat) (bAr.foldl (· + ·) 0))
       marriottPopeRho rAr > 0 && !hasDifferentialDrift rAr && (hiA - loA) > (hiI - loI)
     | _, _ => false
-  -- Negative speedup (regression) CI, non-drifting dfEff=none (n=4, 0 < rho <= 0.45), and mismatched lengths
-  let ciRegOk := match speedupCi95Bps cNoisy bNoisy with
-    | some (lo, hi) => lo < -1100 && hi < -1000 && lo <= hi
+  -- Positive delta (regression) CI, non-drifting dfEff=none (n=4, 0 < rho <= 0.45), and mismatched lengths
+  let ciRegOk := match deltaCi95Bps cNoisy bNoisy with
+    | some (lo, hi) => lo > 1000 && hi > 1100 && lo <= hi
     | none => false
   let rN4 := linearPairedDiffs [1000, 1000, 1000, 1000] [1010, 995, 998, 997] 1
   let ciN4SmallRho := !hasDifferentialDrift rN4 && dfEffOpt rN4 == none &&
-    (speedupCi95Bps [1000, 1000, 1000, 1000] [1010, 995, 998, 997]).isNone
-  let ciDrift := speedupCi95Bps (List.replicate 8 1000) [1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070]
-  let ciMismatch := speedupCi95Bps bNoisy (cNoisy ++ [900, 900])
-  check "speedupCi95Bps covers outward rounding, AR(1) widening, negative speedup, drift/dfEff=none, and length mismatch" (
-    ciZero == some (0, 0) && ciNoisy == some (970, 1050) && arWider && ciRegOk &&
+    (deltaCi95Bps [1000, 1000, 1000, 1000] [1010, 995, 998, 997]).isNone
+  let ciDrift := deltaCi95Bps (List.replicate 8 1000) [1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070]
+  let ciMismatch := deltaCi95Bps bNoisy (cNoisy ++ [900, 900])
+  check "deltaCi95Bps covers outward rounding, AR(1) widening, positive regression delta, drift/dfEff=none, and length mismatch" (
+    ciZero == some (0, 0) && ciNoisy == some (-1050, -970) && arWider && ciRegOk &&
     ciMismatch == ciNoisy && ciN4SmallRho && ciDrift.isNone &&
-    (speedupCi95Bps [100, 100, 100] [90, 90, 90]).isNone &&
-    (speedupCi95Bps [0, 0, 0, 0] [0, 0, 0, 0]).isNone)
+    (deltaCi95Bps [100, 100, 100] [90, 90, 90]).isNone &&
+    (deltaCi95Bps [0, 0, 0, 0] [0, 0, 0, 0]).isNone)
 
   -- ratToFloat handles coprime >2^1200 numerators and denominators without DBL_MAX overflow or NaN
   let bigNum : Nat := (1 <<< 1200) + 1
@@ -1269,8 +1270,8 @@ private def testStats : IO Unit := do
     let (bAgg, cAgg) := normalizeSuiteBlock bRow cRow wideW
     wideBaseAgg := wideBaseAgg ++ [bAgg]
     wideCandAgg := wideCandAgg ++ [cAgg]
-  let wideCiOk := match speedupCi95Bps wideBaseAgg wideCandAgg with
-    | some (lo, hi) => lo > 800 && hi < 1200 && lo <= hi
+  let wideCiOk := match deltaCi95Bps wideBaseAgg wideCandAgg with
+    | some (lo, hi) => lo > -1200 && hi < -800 && lo <= hi
     | none => false
   check "suiteCaseWeights + normalizeSuiteBlock equalize wide dynamic ranges with finite Nat sums and valid CI" (
     normEq.1 == normEq.2 && normEq.1 > 0 &&
@@ -1304,7 +1305,7 @@ private def testStats : IO Unit := do
   let esBlockedDrift := suiteEarlyStopVerdict aggWin evalsDrift 16 200 0 == none
   let esBlockedDf := suiteEarlyStopVerdict aggNoDf evalsWin 16 200 0 == none
   let esBlockedRawReg :=
-    suiteEarlyStopVerdict aggWin #[evalsWin[0]!, { evalsEq[1]! with speedupBps := -250 }] 16 200 0 == none
+    suiteEarlyStopVerdict aggWin #[evalsWin[0]!, { evalsEq[1]! with deltaBps := 250, deltaCeilBps := 250 }] 16 200 0 == none
   let esNoEarlyEq := suiteEarlyStopVerdict aggEq evalsEq 16 200 0 == none
   let esNoEarlyTargeted := suiteEarlyStopVerdict aggEq evalsWin 16 200 0 == none
   check "suiteEarlyStopVerdict stops on reg/clean agg win and refuses drift, missing df, floor, minWin, raw reg, equiv, and targeted win" (
@@ -1340,17 +1341,17 @@ private def testStats : IO Unit := do
   -- immediately blocks positive certifications even when isolated.
   let m12Clean : Array SuiteCaseEval :=
     #[evalsWin[0]!] ++ Array.replicate 11 evalsEq[1]!
-  let m12OneNonSlowDrift := m12Clean.set! 11 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }
-  let m12OneSlowDrift := m12Clean.set! 11 { evalsEq[1]! with driftBlocked := true, slowUntestable := true, speedupBps := -250 }
+  let m12OneNonSlowDrift := m12Clean.set! 11 { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 }
+  let m12OneSlowDrift := m12Clean.set! 11 { evalsEq[1]! with driftBlocked := true, slowUntestable := true, deltaBps := 250, deltaCeilBps := 250 }
   let m12Disjoint5 :=
-    ((((m12Clean.set! 7 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 })
-      |>.set! 8 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 })
-      |>.set! 9 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 })
-      |>.set! 10 { evalsEq[1]! with dfEff := none, speedupBps := 10 })
-      |>.set! 11 { evalsEq[1]! with dfEff := none, speedupBps := 10 }
+    ((((m12Clean.set! 7 { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 })
+      |>.set! 8 { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 })
+      |>.set! 9 { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 })
+      |>.set! 10 { evalsEq[1]! with dfEff := none, deltaBps := -10, deltaCeilBps := -10 })
+      |>.set! 11 { evalsEq[1]! with dfEff := none, deltaBps := -10, deltaCeilBps := -10 }
   let smallSuiteSingleDriftBlocked :=
-    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, slowUntestable := true, speedupBps := -380 }] 1 16 100 0).verdict == .inconclusive "differential_drift" &&
-    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }] 1 16 100 0).verdict == .inconclusive "differential_drift"
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, slowUntestable := true, deltaBps := 380, deltaCeilBps := 380 }] 1 16 100 0).verdict == .inconclusive "differential_drift" &&
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 }] 1 16 100 0).verdict == .inconclusive "differential_drift"
   -- Direct end-to-end evalSuiteCasesHolm test: half-step regression (-10%) on case 3 of a 4-case suite
   -- must trigger slowUntestable = true (not mask behind 7x inflated seEffSq) and block DOMINANT_WIN.
   let b32 : List Nat := List.replicate 32 1000
@@ -1388,18 +1389,18 @@ private def testStats : IO Unit := do
   let cInRope32 : List Nat := (List.range 32).map fun i => if i % 2 == 0 then 990 else 1026
   let evals40InRope := evalSuiteCasesHolm b40 (Array.replicate 40 cInRope32) plan32 100 200
   let calibratedTier2Ok :=
-    evals40Noisy[0]!.speedupBps < -200 && !(evals40Noisy.any (·.regWarn)) &&
+    evals40Noisy[0]!.deltaBps > 200 && !(evals40Noisy.any (·.regWarn)) &&
     !(evals40Reg0.any (·.regWarn)) && !(evals40Reg1.any (·.regWarn)) &&
     !(evals40InRope.any (·.regWarn)) &&
     (finalizeSuiteDecision aggEq evals40Noisy 1 16 100 0).verdict == .equivalent &&
     evals40Real6[0]!.regWarn &&
     (finalizeSuiteDecision aggWin evals40Real6 1 16 100 0).verdict == .inconclusive "suspected_case_regression"
-  let m3OneDrift := #[evalsWin[0]!, evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }]
-  let m3TwoDrift := #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }, { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }]
+  let m3OneDrift := #[evalsWin[0]!, evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 }]
+  let m3TwoDrift := #[evalsWin[0]!, { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 }, { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 }]
   let m12TwoDrift := (Array.replicate 12 evalsWin[0]!)
-    |>.set! 10 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }
-    |>.set! 11 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }
-  let m12ThreeDrift := m12TwoDrift.set! 9 { evalsEq[1]! with driftBlocked := true, speedupBps := 10 }
+    |>.set! 10 { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 }
+    |>.set! 11 { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 }
+  let m12ThreeDrift := m12TwoDrift.set! 9 { evalsEq[1]! with driftBlocked := true, deltaBps := -10, deltaCeilBps := -10 }
   let threshBoundaryOk :=
     suiteDriftThreshold 2 == 0 && suiteDriftThreshold 3 == 1 &&
     suiteDriftThreshold 9 == 1 && suiteDriftThreshold 10 == 2 &&
@@ -1416,9 +1417,9 @@ private def testStats : IO Unit := do
   let largeSuiteDisjointUntestableBlocked :=
     (finalizeSuiteDecision aggWin m12Disjoint5 1 16 100 0).verdict == .inconclusive "differential_drift"
   let regWarnBlocksWin :=
-    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with regWarn := true, speedupBps := -400 }] 1 16 100 0).verdict == .inconclusive "suspected_case_regression"
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with regWarn := true, deltaBps := 400, deltaCeilBps := 400 }] 1 16 100 0).verdict == .inconclusive "suspected_case_regression"
   let regWarnBlocksEquiv :=
-    (finalizeSuiteDecision aggEq #[evalsEq[0]!, { evalsEq[1]! with regWarn := true, speedupBps := -400 }] 1 16 100 0).verdict == .inconclusive "suspected_case_regression"
+    (finalizeSuiteDecision aggEq #[evalsEq[0]!, { evalsEq[1]! with regWarn := true, deltaBps := 400, deltaCeilBps := 400 }] 1 16 100 0).verdict == .inconclusive "suspected_case_regression"
   -- ropeBps = 0 must use regBps (not 0) for regWarn so untouched cases do not false-warn
   let evalsRope0 := evalSuiteCasesHolm #[bNoisy16, bNoisy16] #[cFast16, cEq16] sPlan 0 200
   check "evalSuiteCasesHolm and finalizeSuiteDecision cover noisy Holm, step-regression slowUntestable, calibrated Tier-2 regWarn (40-case H0 vs -6% shift), smooth m/3 threshold, disjoint untestable, rope=0 regWarn, dfEff=none, provisional, mixed, equiv, and underpowered" (
@@ -1436,8 +1437,8 @@ private def testStats : IO Unit := do
     (finalizeSuiteDecision aggDrift evalsWin 1 16 100 0).verdict == .inconclusive "differential_drift" &&
     (finalizeSuiteDecision aggWin evalsDrift 1 16 100 0).verdict == .inconclusive "differential_drift" &&
     (finalizeSuiteDecision aggNoDf evalsWin 1 16 100 0).verdict == .inconclusive "insufficient_df_eff" &&
-    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with dfEff := none, slowUntestable := true, speedupBps := -250 }] 1 16 100 0).verdict == .inconclusive "insufficient_df_eff" &&
-    (finalizeSuiteDecision { aggEq with speedupBps := -250 } evalsWin 1 16 100 0).verdict == .inconclusive "mixed_shifts" &&
+    (finalizeSuiteDecision aggWin #[evalsWin[0]!, { evalsEq[1]! with dfEff := none, slowUntestable := true, deltaBps := 250, deltaCeilBps := 250 }] 1 16 100 0).verdict == .inconclusive "insufficient_df_eff" &&
+    (finalizeSuiteDecision { aggEq with deltaBps := 250, deltaCeilBps := 250 } evalsWin 1 16 100 0).verdict == .inconclusive "mixed_shifts" &&
     (finalizeSuiteDecision aggEq evalsEq 1 16 100 0).verdict == .equivalent &&
     (finalizeSuiteDecision aggShort evalsWin 1 16 100 0).verdict == .inconclusive "underpowered")
 
@@ -1518,17 +1519,56 @@ private def testStats : IO Unit := do
     decStallWin.verdict == .dominantWin && decStallReg.verdict == .regression &&
     jEffSkew > meanRat rightSkewNull && jEffSkew > 0)
 
+  -- Exact-rational ceiling gates (zero 0.5 bps rounding slack), finalizeDecision layoutFloorBps &
+  -- P-core-advantaged regression preservation, and earlyStopVerdict !speedCert guard on equivalent
+  let b10k := List.replicate 16 100000
+  -- 299.6 bps faster (-299.6 bps): relDeltaBps rounds to -300, but relDeltaCeilBps is -299 (> -300)
+  -- so a 300 bps layout floor MUST NOT certify DOMINANT_WIN (must yield PROVISIONAL_WIN!).
+  let cJustUnderFloor := List.replicate 16 97004
+  let decUnderFloor := compareSamples b10k cJustUnderFloor 100 200 300 16
+  -- Exact 300 bps faster (-300.0 bps): relDeltaCeilBps = -300 <= -300 -> DOMINANT_WIN.
+  let cExactFloor := List.replicate 16 97000
+  let decExactFloor := compareSamples b10k cExactFloor 100 200 300 16
+  -- 200.4 bps slower (+200.4 bps) with noise so regCert=false: relDeltaBps rounds to 200,
+  -- but relDeltaCeilBps = 201 > 200, so raw-case veto still blocks early DOMINANT_WIN!
+  let cJustOverReg := (List.range 16).map fun i => if i % 2 == 0 then 97004 else 107004
+  let evJustOverReg := evalLook b10k cJustOverReg (buildLookPlan 16 16).getLast! 100 200
+  let evalsJustOverReg := evalSuiteCasesHolm #[b10k, b10k] #[cFast16.map (· * 100), cJustOverReg] sPlan 100 200
+  let regAndWinEv : LookEval := { aggEq with regCert := true, speedCert := true, equivCert := true }
+  let winAndEquivEv : LookEval := { aggEq with speedCert := true, equivCert := true, blocksUsed := 16 }
+  check "exact deltaCeilBps eliminates 0.5 bps threshold slack; finalizeDecision honors layoutFloorBps and preserves REGRESSION; earlyStopVerdict guards equivalent with !speedCert" (
+    relDeltaBps 100000 97004 == -300 && relDeltaCeilBps 100000 97004 == -299 &&
+    decUnderFloor.verdict == .provisionalWin && decExactFloor.verdict == .dominantWin &&
+    relDeltaBps 100000 102004 == 200 && relDeltaCeilBps 100000 102004 == 201 &&
+    evJustOverReg.deltaBps == 200 && evJustOverReg.deltaCeilBps == 201 &&
+    !evalsJustOverReg[1]!.regCert &&
+    -- Exact ceiling catches +200.4 bps in suiteEarlyStopVerdict raw case veto AND mixed_shifts
+    suiteEarlyStopVerdict aggWin #[evalsWin[0]!, evalsJustOverReg[1]!] 16 200 0 == none &&
+    (finalizeSuiteDecision { aggEq with deltaBps := 100, deltaCeilBps := 101 } evalsWin 1 16 100 0).verdict == .inconclusive "mixed_shifts" &&
+    -- finalizeDecision preserves REGRESSION over speedCert/equivCert and honors layoutFloorBps
+    (finalizeDecision regAndWinEv 1 16 0).verdict == .regression &&
+    (finalizeDecision { aggWin with deltaBps := -300, deltaCeilBps := -299 } 1 16 300).verdict == .provisionalWin &&
+    (finalizeDecision { aggWin with deltaBps := -300, deltaCeilBps := -300 } 1 16 300).verdict == .dominantWin &&
+    -- earlyStopVerdict never returns .equivalent when speedCert is also true
+    earlyStopVerdict winAndEquivEv 16 5000 == none &&
+    -- speedupRatio returns 0.0 (never fabricated 1.0) on zero timings
+    speedupRatio 0 100 == 0.0 && speedupRatio 100 0 == 0.0 && speedupRatio 0 0 == 0.0)
+
   let gmOpt := geoMeanFactor [(200, 100), (100, 200)]
   let gmFast := geoMeanFactor [(200, 100), (400, 200)]
   let gmSingle := geoMeanFactor [(300, 200)]
   let rollups := computeGroupRollups #[("b", 100, 200), ("a", 100, 100), ("a", 400, 100)]
-  check "geoMeanFactor, factorToSpeedupBps, and computeGroupRollups handle edge cases and min/max bounds" (
+  check "geoMeanFactor, factorToDeltaBps, relDeltaBps, and computeGroupRollups handle edge cases and min/max bounds" (
     (match gmOpt with | some f => Float.abs (f - 1.0) < 1.0e-9 | none => false) &&
-    (match gmFast with | some f => Float.abs (f - 2.0) < 1.0e-9 && factorToSpeedupBps f == 5000 | none => false) &&
+    (match gmFast with | some f => Float.abs (f - 2.0) < 1.0e-9 && factorToDeltaBps f == -5000 | none => false) &&
     (match gmSingle with | some f => f == 1.5 | none => false) &&
-    factorToSpeedupBps 0.5 == -10000 && factorToSpeedupBps 0.0 == 0 &&
-    factorToSpeedupBps (-2.0) == 0 && factorToSpeedupBps (0.0 / 0.0) == 0 &&
-    factorToSpeedupBps (1.0 / 0.0) == 0 && factorToSpeedupBps 1.0e-310 == -1000000000000 &&
+    factorToDeltaBps 0.5 == 10000 && factorToDeltaBps 0.0 == 0 &&
+    factorToDeltaBps (-2.0) == 0 && factorToDeltaBps (0.0 / 0.0) == 0 &&
+    factorToDeltaBps (1.0 / 0.0) == 0 && factorToDeltaBps 1.0e-310 == 1000000000000 &&
+    relDeltaBps 300 100 == -6667 && factorToDeltaBps 3.0 == -6667 &&
+    relDeltaBps 100 300 == 20000 && factorToDeltaBps (1.0 / 3.0) == 20000 &&
+    relDeltaBps 100000 99999 == 0 && relDeltaBps 100000 100001 == 0 &&
+    relDeltaBps 0 100 == 0 &&
     (geoMeanFactor [(0, 100)]).isNone &&
     (computeGroupRollups #[]).isEmpty && (computeGroupRollups #[("x", 0, 100)]).isEmpty &&
     rollups.size == 2 && rollups[0]!.group == "a" && rollups[0]!.count == 2 &&
@@ -2940,7 +2980,7 @@ private def testCli : IO Unit := do
       ]
       let wtOut ← runGit #["worktree", "list", "--porcelain"]
       let wtCount := (wtOut.splitOn "\n").filter (fun s : String => s.startsWith "worktree ") |>.length
-      -- Timing-mode parity & consistency across compare, probe, diagnose, and scale
+      -- Timing-mode parity & consistency across compare, probe, diagnose, and diagnose --scale
       let rcTimingMismatch ← Melpomene.Cli.runCli [
         "compare", "--config", cfgPath, "--blocks", "4", "--min-win-blocks", "4", "--json",
         "--cmd-base", "/bin/sh -c 'printf \"READY\\n\" >&3; echo same'",
@@ -2979,14 +3019,14 @@ private def testCli : IO Unit := do
       ]
       let scaleFlip := s!"{repoDir}/scale_flip"
       let rcScaleSteady ← Melpomene.Cli.runCli [
-        "scale", "--scales", "10,20,40", "--json",
+        "diagnose", "--scales", "10,20,40", "--json",
         "--cmd", "/bin/sh -c 'printf \"READY\\n\" >&3; printf \"DONE\\n\" >&3; echo {input}'"
       ]
       let rcScaleFlip ← Melpomene.Cli.runCli [
-        "scale", "--scales", "10,20,40", "--json",
+        "diagnose", "--scales", "10,20,40", "--json",
         "--cmd", s!"/bin/sh -c 'if [ ! -f \"{scaleFlip}\" ]; then touch \"{scaleFlip}\"; printf \"READY\\n\" >&3; fi; echo \{input}'"
       ]
-      check "CLI compare isolates detached mixed-repo [[verify]] PYTHONPATH, expands {runtime}, forwards [env] to build_cmd, strips MEL_TIMING_FD from build_cmd/[[verify]], resolves .nox venvs when shareCaches=true (and blocks on --no-share-caches), enforces READY parity/consistency across compare/probe/diagnose/scale, and exits 6 on VERIFY_FAILED"
+      check "CLI compare isolates detached mixed-repo [[verify]] PYTHONPATH, expands {runtime}, forwards [env] to build_cmd, strips MEL_TIMING_FD from build_cmd/[[verify]], resolves .nox venvs when shareCaches=true (and blocks on --no-share-caches), enforces READY parity/consistency across compare/probe/diagnose/diagnose --scale, and exits 6 on VERIFY_FAILED"
         (rcDetached == 0 && rcFailVerify == 6 && rcNoVerify == 0 && rcBadPlaceholder == 1 &&
          rcNoxBuild == 0 && rcNoxNoShare == 1 && rcTimingMismatch == 5 && rcTimingBoth == 0 &&
          rcTimingMidFlip == 5 && rcProbeSteady == 0 && rcProbeMismatch == 5 &&
@@ -3025,12 +3065,35 @@ private def testSuite : IO Unit := do
     deriveCaseGroup "plain_id" == "plain_id" &&
     deriveCaseGroup "[weird]" == "[weird]")
 
-  -- Format duration, factor, and canonical cell/extras label helpers
-  check "Format.fmtDurationNs, fmtFactor, and canonical formatCellLabel/formatRuntimeLabel/formatTargetTag work cleanly" (
+  -- Format duration, bytes, delta, factor, Amdahl, truncation, and canonical cell/extras label helpers
+  check "Format.fmtDurationNs, fmtSignedDurationNs, fmtBytes, fmtDeltaBps, fmtFactor, fmtDeltaRange, fmtAmdahlSummary, truncRight, and cell labels work cleanly" (
     fmtDurationNs 42 == "42 ns" && fmtDurationNs 12340 == "12.34 us" &&
-    fmtDurationNs 4560000 == "4.56 ms" && fmtDurationNs 1250000000 == "1.25 s" &&
-    fmtFactor 1.5 == "1.50x faster" && fmtFactor 0.5 == "0.50x (2.00x slower)" &&
-    fmtFactor 0.0 == "n/a" &&
+    fmtDurationNs 999994 == "999.99 us" && fmtDurationNs 999995 == "1.00 ms" &&
+    fmtDurationNs 4560000 == "4.56 ms" && fmtDurationNs 999994999 == "999.99 ms" &&
+    fmtDurationNs 999995000 == "1.00 s" && fmtDurationNs 1250000000 == "1.25 s" &&
+    fmtSignedDurationNs 0 == "0 ns" && fmtSignedDurationNs (-18220000) == "-18.22 ms" &&
+    fmtSignedDurationNs 5400 == "+5.40 us" &&
+    fmtBytes 0 == "0 B" && fmtBytes 1023 == "1023 B" &&
+    fmtBytes 1024 == "1.00 KiB" && fmtBytes 1536 == "1.50 KiB" &&
+    fmtBytes 1048575 == "1.00 MiB" && fmtBytes (50 * 1024 * 1024) == "50.00 MiB" &&
+    fmtBytes 1073741823 == "1.00 GiB" && fmtBytes (2684354560) == "2.50 GiB" &&
+    fmtDeltaBps 0 == "0.00%" && fmtDeltaBps (-1822) == "-18.22%" && fmtDeltaBps 2500 == "+25.00%" &&
+    fmtFactor 1.5 == "1.50x faster" && fmtFactor 0.5 == "2.00x slower" &&
+    fmtFactor 1.0001 == "1.00x" && fmtFactor 0.9999 == "1.00x" && fmtFactor 0.0 == "n/a" &&
+    fmtDeltaWithFactor (-1822) 1.2228 == "-18.22%, 1.22x faster" &&
+    fmtDeltaWithFactor 2500 0.80 == "+25.00%, 1.25x slower" &&
+    fmtDeltaWithFactor (-20) 1.002 == "-0.20%" &&
+    fmtDeltaParenFactor (-1822) 1.2228 == "-18.22% (1.22x faster)" &&
+    fmtDeltaRange 0.80 2.00 == "[range: -50.00% .. +25.00%]" &&
+    fmtAmdahlSummary (.bound (mkRat 3 2)) (.bound (mkRat 3 2)) false == "max speedup <= 1.50x" &&
+    fmtAmdahlSummary (.unavailable "parallel workload") (.bound (mkRat 3 2)) false == "max on-CPU speedup <= 1.50x; wall n/a: parallel workload" &&
+    fmtAmdahlSummary (.unavailable "steady") (.bound (mkRat 3 2)) true == "max on-CPU speedup <= 1.50x" &&
+    fmtVerdictReason "underpowered" == "underpowered; try increasing --blocks" &&
+    fmtVerdictReason "below_layout_floor" 300 == "below 3.00% layout floor" &&
+    truncRight "abcdefghij" 6 == "abc..." && truncRight "abc" 6 == "abc   " && truncRight "abcdef" 3 == "abc" &&
+    ScalingClass.jsonName (.mixedQuadratic 6250) == "quadratic_mixed" &&
+    ScalingClass.toString (.mixedQuadratic 6250) == "mixed linear + quadratic (62.50% quadratic at N_max)" &&
+    ScalingClass.jsonName .logLinear == "n_log_n" && ScalingClass.toString .logLinear == "O(N log N)" &&
     formatCellLabel (some "val") (some "cpython") (some { extras := [] }) == some "val[extras=none]@cpython" &&
     formatCellLabel (some "val[extras=none]") (some "cpython") (some { extras := [] }) == some "val[extras=none]@cpython" &&
     formatRuntimeLabel "cpython" (some { extras := [] }) == "cpython[extras=none]" &&
@@ -3865,7 +3928,7 @@ private def testStoreAndWorkflow : IO Unit := do
         r.warnings.any (·.contains "E-core") &&
         r.warnings.any (·.contains "P-core share") &&
         r.warnings.any (·.contains "parity differs") &&
-        r.warnings.any (·.contains "extra_info differs") &&
+        r.warnings.any (·.contains "case metadata differs") &&
         r.warnings.any (·.contains "iters") &&
         r.warnings.any (·.contains "IQR >= 15%")
       | .error _ => false
@@ -3931,7 +3994,7 @@ private def testStoreAndWorkflow : IO Unit := do
 
     -- 2. CLI integration: --base-runtime/--cand-runtime (wrapped {runtime} + verify, compare + probe +
     --    --smoke with PYTHONHASHSEED-sensitive set ordering + --save single-round iters),
-    --    -- <script_args> forwarding (b.args & sys.argv), and `mel history`!
+    --    -- <script_args> forwarding (b.args & sys.argv), and `mel store`!
     if let some pyBin ← findInPath "python3" then
       let projDir := (← IO.FS.realPath tmpDir) / "s3_proj"
       IO.FS.createDirAll projDir
@@ -4269,34 +4332,70 @@ private def testStoreAndWorkflow : IO Unit := do
           let b := (j.getObjValAs? Nat "b").toOption.getD 0
           return a >= 1650 && b >= 1055
         | .error _ => return false
-      -- `mel history` list / show / diff / delete end-to-end + skipped_corrupt JSON + missing explicit --config error
-      let rcHistList ← Melpomene.Cli.runCli ["history", "--config", cfgPath, "--json"]
-      let histCorruptJsonOk ←
+      -- `mel store` list / show / diff / delete end-to-end + skipped_corrupt JSON + missing explicit --config error
+      let rcStoreList ← Melpomene.Cli.runCli ["store", "--config", cfgPath, "--json"]
+      let storeCorruptJsonOk ←
         if ← isExecutable melBin then
+          let rBare ← execTimed #[melBin, "store", "--config", cfgPath, "--json"] "" 15000
+          let bareOk := rBare.succeeded && match Lean.Json.parse rBare.stdout with
+            | .ok j =>
+              (j.getObjValAs? String "command").toOption == some "store" &&
+              (j.getObjValAs? String "action").toOption == some "list"
+            | .error _ => false
           let badJson := projDir / ".melpomene" / "baselines" / "zz_bad.json"
           IO.FS.writeFile badJson "{corrupt\n"
-          let r ← try execTimed #[melBin, "history", "list", "--config", cfgPath, "--json"] "" 15000
+          let r ← try execTimed #[melBin, "store", "list", "--config", cfgPath, "--json"] "" 15000
                   finally (try IO.FS.removeFile badJson catch _ => pure ())
           let ok := match Lean.Json.parse r.stdout with
             | .ok j =>
+              (j.getObjValAs? String "command").toOption == some "store" &&
+              (j.getObjValAs? String "action").toOption == some "list" &&
               match j.getObjValAs? (Array String) "skipped_corrupt" with
               | .ok arr => arr == #["zz_bad.json"]
               | .error _ => false
             | .error _ => false
-          pure (r.succeeded && ok)
+          pure (bareOk && r.succeeded && ok)
         else pure true
-      let rcHistBadCfg ← Melpomene.Cli.runCli ["history", "--config", s!"{projDir}/no_such.toml"]
-      let rcHistShow ← Melpomene.Cli.runCli ["history", "show", "--config", cfgPath, "0001_diag", "--json"]
-      let rcHistDiff ← Melpomene.Cli.runCli ["history", "diff", "--config", cfgPath, "0001_diag", "0002_cmp", "-v", "--json"]
-      let rcHistDel ← Melpomene.Cli.runCli ["history", "delete", "--config", cfgPath, "0001_diag", "--json"]
+      let rcStoreBadCfg ← Melpomene.Cli.runCli ["store", "--config", s!"{projDir}/no_such.toml"]
+      let rcStoreShow ← Melpomene.Cli.runCli ["store", "show", "--config", cfgPath, "0001_diag", "--json"]
+      let rcStoreDiff ← Melpomene.Cli.runCli ["store", "diff", "--config", cfgPath, "0001_diag", "0002_cmp", "-v", "--json"]
+      let (rcStoreDel, storeCrudJsonOk) ←
+        if ← isExecutable melBin then
+          let rShow ← execTimed #[melBin, "store", "show", "--config", cfgPath, "0001_diag", "--json"] "" 15000
+          let showOk := rShow.succeeded && match Lean.Json.parse rShow.stdout with
+            | .ok j =>
+              (j.getObjValAs? String "command").toOption == some "store" &&
+              (j.getObjValAs? String "action").toOption == some "show" &&
+              match j.getObjVal? "baseline" with
+              | .ok bj => (bj.getObjValAs? String "name").toOption == some "0001_diag"
+              | .error _ => false
+            | .error _ => false
+          let rDiff ← execTimed #[melBin, "store", "diff", "--config", cfgPath, "0001_diag", "0002_cmp", "-v", "--json"] "" 15000
+          let diffOk := rDiff.succeeded && match Lean.Json.parse rDiff.stdout with
+            | .ok j =>
+              (j.getObjValAs? String "command").toOption == some "store" &&
+              (j.getObjValAs? String "action").toOption == some "diff" &&
+              (j.getObjValAs? Bool "offline_snapshot_diff").toOption == some true
+            | .error _ => false
+          let rDel ← execTimed #[melBin, "store", "delete", "--config", cfgPath, "0001_diag", "--json"] "" 15000
+          let delOk := rDel.succeeded && match Lean.Json.parse rDel.stdout with
+            | .ok j =>
+              (j.getObjValAs? String "command").toOption == some "store" &&
+              (j.getObjValAs? String "action").toOption == some "delete" &&
+              (j.getObjValAs? String "deleted").toOption == some "0001_diag"
+            | .error _ => false
+          pure (if rDel.succeeded then (0 : UInt32) else 1, showOk && diffOk && delOk)
+        else
+          let rc ← Melpomene.Cli.runCli ["store", "delete", "--config", cfgPath, "0001_diag", "--json"]
+          pure (rc, true)
       let cmpSavedExists ← (projDir / ".melpomene" / "baselines" / "0002_cmp.json").pathExists
       let diagDeleted := !(← (projDir / ".melpomene" / "baselines" / "0001_diag.json").pathExists)
-      -- Validation / error paths: partial runtime pair, conflict with --base/--runtime, `--` on doctor or non-{py_suite}
+      -- Validation / error paths: partial runtime pair, conflict with --base/--runtime, `--` on store or non-{py_suite}
       let rcOneRt ← Melpomene.Cli.runCli ["compare", "--config", cfgPath, "--base-runtime", "rt_a"]
       let rcRtConflict ← Melpomene.Cli.runCli [
         "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b", "--base", "HEAD"
       ]
-      let rcBadPassDoc ← Melpomene.Cli.runCli ["doctor", "--", "--scale", "2"]
+      let rcBadPassStore ← Melpomene.Cli.runCli ["store", "--", "--scale", "2"]
       let rcBadPassPlain ← Melpomene.Cli.runCli ["diagnose", "--cmd", "/bin/echo hi", "--", "--scale", "2"]
       let rcBadSmokeNonSuite ← Melpomene.Cli.runCli ["diagnose", "--cmd", "/bin/echo hi", "--smoke"]
       check "CLI Section 3a: diagnose --smoke/--save/--overwrite & --base-runtime/--cand-runtime (skip-verify default, --verify opt-in, skip intersection)" (
@@ -4312,11 +4411,11 @@ private def testStoreAndWorkflow : IO Unit := do
       check "CLI Section 3c: probe multi-rep python/auto ITIMER_PROF fallback & intersected-out allowlist" (
         rcProbePyFallback == 0 && rcProbeAutoFallback == 0 && probeAutoProfOk && probeAllowlistOk)
       check "CLI Section 3d: PyPy dual-threshold warmup (early inner-loop compile + 1.25ms/call cliff)" pypyWarmOk
-      check "CLI Section 3e: mel history CRUD, skipped_corrupt JSON, and fail-closed flag validation" (
-        rcHistList == 0 && histCorruptJsonOk && rcHistBadCfg == 1 &&
-        rcHistShow == 0 && rcHistDiff == 0 && rcHistDel == 0 &&
+      check "CLI Section 3e: mel store CRUD, skipped_corrupt JSON, and fail-closed flag validation" (
+        rcStoreList == 0 && storeCorruptJsonOk && rcStoreBadCfg == 1 &&
+        rcStoreShow == 0 && rcStoreDiff == 0 && rcStoreDel == 0 && storeCrudJsonOk &&
         cmpSavedExists && diagDeleted &&
-        rcOneRt == 1 && rcRtConflict == 1 && rcBadPassDoc == 1 && rcBadPassPlain == 1 && rcBadSmokeNonSuite == 1)
+        rcOneRt == 1 && rcRtConflict == 1 && rcBadPassStore == 1 && rcBadPassPlain == 1 && rcBadSmokeNonSuite == 1)
 
 private def testCliUvLive : IO Unit := do
   IO.println "\n=== CLI uv & Orthogonal Extras Live Tests ==="
@@ -4434,18 +4533,45 @@ private def testCliUvLive : IO Unit := do
       "assert not inits, f'copied project source found: {inits}'\n" ++
       "assert len(dists) >= 1, 'dist-info missing!'\n" ++
       "print('audit_ok')\n", uvRepo.toString] "" 10000
-    -- 2) Post-worktree diagnose & scale MUST still import mypkg cleanly via PYTHONPATH!
+    -- 2) Post-worktree diagnose & diagnose --scale MUST still import mypkg cleanly via PYTHONPATH!
     let rcUvDiag ← Melpomene.Cli.runCli [
       "diagnose", "--config", uvCfgPath, "--bench", "iso", "--runtime", "uv_rt",
       "--reps", "1", "--profiler", "none", "--json"
     ]
     let rcUvScale ← Melpomene.Cli.runCli [
-      "scale", "--config", uvCfgPath, "--bench", "sc", "--runtime", "uv_rt", "--json"
+      "diagnose", "--scale", "--config", uvCfgPath, "--bench", "sc", "--runtime", "uv_rt", "--json"
     ]
-    -- 3) mel cache list & clean
+    -- 3) mel store cache & mel store cache --clean (exit code + JSON schema)
     let listBeforeClean ← listUvVenvCache uvRepo.toString
-    let rcCacheList ← Melpomene.Cli.runCli ["cache", "list", "--config", uvCfgPath, "--json"]
-    let rcCacheClean ← Melpomene.Cli.runCli ["cache", "clean", "--config", uvCfgPath, "--json"]
+    let (rcCacheList, cacheListJsonOk) ←
+      if ← isExecutable melBin then
+        let r ← execTimed #[melBin, "store", "cache", "--config", uvCfgPath, "--json"] "" 15000
+        let ok := r.succeeded && match Lean.Json.parse r.stdout with
+          | .ok j =>
+            (j.getObjValAs? String "command").toOption == some "store" &&
+            (j.getObjValAs? String "action").toOption == some "cache_list" &&
+            (j.getObjValAs? Nat "count").toOption == some 1 &&
+            (j.getObjValAs? Nat "total_bytes").isOk &&
+            match j.getObjVal? "venvs" with
+            | .ok (Lean.Json.arr arr) => arr.size == 1
+            | _ => false
+          | .error _ => false
+        pure (if r.succeeded then (0 : UInt32) else 1, ok)
+      else
+        pure (← Melpomene.Cli.runCli ["store", "cache", "--config", uvCfgPath, "--json"], true)
+    let (rcCacheClean, cacheCleanJsonOk) ←
+      if ← isExecutable melBin then
+        let r ← execTimed #[melBin, "store", "cache", "--clean", "--config", uvCfgPath, "--json"] "" 15000
+        let ok := r.succeeded && match Lean.Json.parse r.stdout with
+          | .ok j =>
+            (j.getObjValAs? String "command").toOption == some "store" &&
+            (j.getObjValAs? String "action").toOption == some "cache_clean" &&
+            (j.getObjValAs? Nat "removed").toOption == some 1 &&
+            (j.getObjValAs? Nat "freed_bytes").isOk
+          | .error _ => false
+        pure (if r.succeeded then (0 : UInt32) else 1, ok)
+      else
+        pure (← Melpomene.Cli.runCli ["store", "cache", "--clean", "--config", uvCfgPath, "--json"], true)
     let listAfterClean ← listUvVenvCache uvRepo.toString
     -- 4) Deferred provisioning: dirty WORKTREE uv.toml MUST NOT be provisioned during `--base v1 --cand v2`!
     IO.FS.writeFile (uvRepo / "uv.toml") "offline = true\n# dirty_worktree_only\n"
@@ -4640,12 +4766,34 @@ private def testCliUvLive : IO Unit := do
           "--runtime", "py", "--extra", "fmt", "--extra", "fmt",
           "--reps", "1", "--profiler", "none", "--json"] "" 60000
         let diagRepOk := rDiagRep.succeeded && rDiagRep.stdout.contains "\"extras\": [\"fmt\"]"
+        -- `diagnose --scales` with `--extra fmt` and `--all-extras` emits extras/all_extras JSON
+        let rDiagScaleEx ← execTimed #[melBin, "diagnose", "--config", lockCfg, "--runtime", "py",
+          "--extra", "fmt", "--scales", "10,20,40", "--reps", "1", "--json",
+          "--cmd", "{runtime} -c 'import extdep, sys; assert extdep.EXT_VAL == 7; print(sys.argv[1])' {input}"] "" 60000
+        let diagScaleExOk := rDiagScaleEx.succeeded && match Lean.Json.parse rDiagScaleEx.stdout with
+          | .ok j =>
+            (j.getObjValAs? String "command").toOption == some "diagnose" &&
+            (j.getObjValAs? Bool "scale").toOption == some true &&
+            (j.getObjValAs? String "runtime").toOption == some "py" &&
+            (j.getObjValAs? (Array String) "extras").toOption == some #["fmt"]
+          | .error _ => false
+        let rDiagScaleAllEx ← execTimed #[melBin, "diagnose", "--config", lockCfg, "--runtime", "py",
+          "--all-extras", "--scales", "10,20,40", "--reps", "1", "--json",
+          "--cmd", "{runtime} -c 'import extdep, sys; assert extdep.EXT_VAL == 7; print(sys.argv[1])' {input}"] "" 60000
+        let diagScaleAllExOk := rDiagScaleAllEx.succeeded && match Lean.Json.parse rDiagScaleAllEx.stdout with
+          | .ok j =>
+            (j.getObjValAs? String "command").toOption == some "diagnose" &&
+            (j.getObjValAs? Bool "scale").toOption == some true &&
+            (j.getObjValAs? Bool "all_extras").toOption == some true
+          | .error _ => false
         if !r.succeeded then IO.eprintln s!"  uvLive lockSync fail: {r.errSummary}"
         if !binAudit.succeeded then IO.eprintln s!"  uvLive binAudit fail: {binAudit.errSummary}"
         if !abJsonOk then IO.eprintln s!"  uvLive abJson fail: {rAb.errSummary} stdout={rAb.stdout.take 240}"
         if !probeAbOk then IO.eprintln s!"  uvLive probeAb fail: {rProbeAb.errSummary}"
         if !diagRepOk then IO.eprintln s!"  uvLive diagRep fail: {rDiagRep.errSummary}"
-        pure (r.succeeded && binAudit.succeeded && abJsonOk && probeAbOk && diagRepOk)
+        if !diagScaleExOk then IO.eprintln s!"  uvLive diagScaleEx fail: {rDiagScaleEx.errSummary}"
+        if !diagScaleAllExOk then IO.eprintln s!"  uvLive diagScaleAllEx fail: {rDiagScaleAllEx.errSummary}"
+        pure (r.succeeded && binAudit.succeeded && abJsonOk && probeAbOk && diagRepOk && diagScaleExOk && diagScaleAllExOk)
       else
         if !uvLockGen.succeeded then IO.eprintln s!"  uvLive uv lock fail: {uvLockGen.errSummary}"
         pure false
@@ -4813,7 +4961,7 @@ private def testCliUvLive : IO Unit := do
     let subEvictOk := match subVenvsAfterEvict with
       | .ok arr => arr.size <= maxSourceKeyedUvVenvs
       | .error _ => false
-    -- Cold rebuild after `mel cache clean` (deletes `.native` marker!) + source edit without touching
+    -- Cold rebuild after `mel store cache --clean` (deletes `.native` marker!) + source edit without touching
     -- `pyproject.toml`: MUST bypass `~/.cache/uv` (building fresh `u3`) AND compile only ONCE!
     let subBuildsBeforeClean ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.filter (!·.isEmpty) |>.length) catch _ => pure 0
     let _ ← cleanUvVenvCache subNatDir.toString
@@ -5023,8 +5171,8 @@ private def testCliUvLive : IO Unit := do
     if rcUvDiag != 0 then IO.eprintln s!"  uvLive fail: rcUvDiag={rcUvDiag}"
     if rcUvScale != 0 then IO.eprintln s!"  uvLive fail: rcUvScale={rcUvScale}"
     if listBeforeClean.toOption.map Array.size != some 1 then IO.eprintln s!"  uvLive fail: listBeforeClean={listBeforeClean.toOption.map Array.size}"
-    if rcCacheList != 0 then IO.eprintln s!"  uvLive fail: rcCacheList={rcCacheList}"
-    if rcCacheClean != 0 then IO.eprintln s!"  uvLive fail: rcCacheClean={rcCacheClean}"
+    if rcCacheList != 0 || !cacheListJsonOk then IO.eprintln s!"  uvLive fail: rcCacheList={rcCacheList} jsonOk={cacheListJsonOk}"
+    if rcCacheClean != 0 || !cacheCleanJsonOk then IO.eprintln s!"  uvLive fail: rcCacheClean={rcCacheClean} jsonOk={cacheCleanJsonOk}"
     if listAfterClean.toOption.map Array.size != some 0 then IO.eprintln s!"  uvLive fail: listAfterClean={listAfterClean.toOption.map Array.size}"
     if rcUvV1V2 != 0 then IO.eprintln s!"  uvLive fail: rcUvV1V2={rcUvV1V2}"
     if listAfterV1V2.toOption.map Array.size != some 1 then IO.eprintln s!"  uvLive fail: listAfterV1V2={listAfterV1V2.toOption.map Array.size}"
@@ -5058,7 +5206,7 @@ private def testCliUvLive : IO Unit := do
     let uvLiveOk := keySensOk && dedupKeyOk && rcUvCmp == 0 && venvAudit.succeeded &&
       rcUvDiag == 0 && rcUvScale == 0 &&
       (listBeforeClean.toOption.map Array.size == some 1) &&
-      rcCacheList == 0 && rcCacheClean == 0 &&
+      rcCacheList == 0 && cacheListJsonOk && rcCacheClean == 0 && cacheCleanJsonOk &&
       (listAfterClean.toOption.map Array.size == some 0) &&
       rcUvV1V2 == 0 && (listAfterV1V2.toOption.map Array.size == some 1) &&
       rcUvSub == 0 && rcUvMat == 0 && rcUvOrthogonalNoEx == 0 && rcBracketFail == 1 &&
@@ -5069,7 +5217,1083 @@ private def testCliUvLive : IO Unit := do
       rcScaleSave == 0 && savedScaleInputOk &&
       natPyPathUnsetOk && cleanBusyOk &&
       rcInpMatPair == 0 && mixedMatCellsOk && pureEnvScrubOk
-    check "CLI Section 3f: offline uv isolation, orthogonal --extra/--cand-extra/--no-extras, native reinstall/no-churn, and mel cache GC" uvLiveOk
+    check "CLI Section 3f: offline uv isolation, orthogonal --extra/--cand-extra/--no-extras, native reinstall/no-churn, and mel store cache GC" uvLiveOk
+
+/-- End-to-end CLI text & JSON output convention checks across compare, probe (live & offline
+    `--profile-base` / `--profile-cand`), diagnose (`--scales` & `--profile`), and store
+    (list/show/diff), plus formatting & math boundary unit tests. -/
+private def testOutputConventions : IO Unit := do
+  -- 0. Pure unit checks for Format/Scaling edge cases & boundaries
+  let fmtBoundariesOk :=
+    Melpomene.Format.divRound 5 2 == 3 && Melpomene.Format.divRound 4 2 == 2 &&
+    Melpomene.Format.divRound 10 0 == 0 &&
+    Melpomene.Format.plural 1 "case" "cases" == "case" &&
+    Melpomene.Format.plural 0 "case" "cases" == "cases" &&
+    Melpomene.Format.plural 2 "case" "cases" == "cases" &&
+    Melpomene.Format.fmtDurationNs 999 == "999 ns" &&
+    Melpomene.Format.fmtDurationNs 1000 == "1.00 us" &&
+    Melpomene.Format.fmtDurationNs 999994 == "999.99 us" &&
+    Melpomene.Format.fmtDurationNs 999995 == "1.00 ms" &&
+    Melpomene.Format.fmtDurationNs 999994999 == "999.99 ms" &&
+    Melpomene.Format.fmtDurationNs 999995000 == "1.00 s" &&
+    Melpomene.Format.fmtBytes 1023 == "1023 B" &&
+    Melpomene.Format.fmtBytes 1024 == "1.00 KiB" &&
+    Melpomene.Format.fmtBytes 1048570 == "1023.99 KiB" &&
+    Melpomene.Format.fmtBytes 1048571 == "1.00 MiB" &&
+    Melpomene.Format.fmtBytes 1073741824 == "1.00 GiB" &&
+    Melpomene.Format.fmtCountShort 999 == "999" &&
+    Melpomene.Format.fmtCountShort 999995 == "1.00M" &&
+    Melpomene.Format.fmtDeltaBps 0 == "0.00%" &&
+    Melpomene.Format.fmtDeltaBps (-1822) == "-18.22%" &&
+    Melpomene.Format.fmtDeltaBps 2500 == "+25.00%" &&
+    Melpomene.Format.fmtPeakRssDelta 0 0 == "n/a" &&
+    Melpomene.Format.fmtPeakRssDelta 1024 (-2000) == "-20.00%" &&
+    Melpomene.Format.fmtTimeDeltaBps 0 0 0.0 == "n/a" &&
+    Melpomene.Format.fmtTimeDeltaWithFactor 0 0 0.0 == "n/a" &&
+    Melpomene.Format.fmtTimeDeltaWithFactor 100 (-10000) 0.0 == "-100.00%" &&
+    Melpomene.Format.fmtTimeDeltaWithFactor 0 (-6000) 2.5 == "-60.00%, 2.50x faster" &&
+    Melpomene.Format.fmtFactor 0.0 == "n/a" &&
+    Melpomene.Format.fmtFactor 1.004 == "1.00x" &&
+    Melpomene.Format.fmtFactor 0.996 == "1.00x" &&
+    Melpomene.Format.fmtFactor 1.22 == "1.22x faster" &&
+    Melpomene.Format.fmtFactor 0.8 == "1.25x slower" &&
+    Melpomene.Format.fmtDeltaRange 0.0 2.0 == "[range: n/a]" &&
+    Melpomene.Format.fmtDeltaRange (0.0 / 0.0) 2.0 == "[range: n/a]" &&
+    Melpomene.Format.fmtDeltaRange (1.0 / 0.0) 2.0 == "[range: n/a]" &&
+    Melpomene.Format.fmtDeltaRange 0.8 2.0 == "[range: -50.00% .. +25.00%]" &&
+    -- Amdahl ceiling dedup on formatted-string equality (even when exact Rats differ slightly!)
+    Melpomene.Format.fmtAmdahlSummary (.bound (mkRat 1411 1000)) (.bound (mkRat 1419 1000)) false == "max speedup <= 1.42x" &&
+    Melpomene.Format.fmtAmdahlSummary (.unavailable "no wall") (.bound (mkRat 2 1)) true == "max on-CPU speedup <= 2.00x" &&
+    Melpomene.Format.fmtCeil .unbounded == "unbounded" &&
+    Melpomene.Format.fmtCeil (.unavailable "multi-threaded") == "n/a: multi-threaded" &&
+    -- formatCellLabel merges extras cleanly into existing [...] instead of ][...]
+    Melpomene.Format.formatCellLabel (some "parse[n=10]") (some "cpython") (some { extras := ["fmt"] }) == some "parse[n=10,extras=fmt]@cpython" &&
+    Melpomene.Format.formatCellLabel (some "parse[extras=fmt]") (some "cpython") (some { extras := ["fmt"] }) == some "parse[extras=fmt]@cpython" &&
+    Melpomene.Format.formatCellLabel (some "parse") (some "cpython") (some { extras := ["fmt"] }) == some "parse[extras=fmt]@cpython" &&
+    -- verdictReason? covers provisionalWin, memRegression (no redundant '+'), and all fmtVerdictReason / ScalingClass variants
+    Melpomene.Format.verdictReason? .provisionalWin true == some "below_layout_floor" &&
+    Melpomene.Format.verdictReason? (.memRegression 2850) false == some "peak RSS increased by 28.50%" &&
+    Melpomene.Format.verdictReason? (.memRegression 2850) true == some "max peak RSS increased by 28.50%" &&
+    Melpomene.Format.fmtVerdictReason "below_layout_floor" 300 == "below 3.00% layout floor" &&
+    Melpomene.Format.fmtVerdictReason "below_layout_floor" 0 == "below layout floor" &&
+    Melpomene.Format.fmtVerdictReason "underpowered" == "underpowered; try increasing --blocks" &&
+    Melpomene.Format.fmtVerdictReason "differential_drift" == "differential drift detected, rho > 0.45" &&
+    Melpomene.Format.fmtVerdictReason "insufficient_df_eff" == "insufficient effective df < 3" &&
+    Melpomene.Format.fmtVerdictReason "e_core_skew" == "asymmetric Apple Silicon E-core scheduling" &&
+    Melpomene.Format.fmtVerdictReason "suspected_case_regression" == "suspected per-case regression" &&
+    Melpomene.Format.fmtVerdictReason "mixed_shifts" == "mixed shifts: case win offset by aggregate slowdown" &&
+    Melpomene.Format.fmtVerdictReason "insufficient_samples" == "insufficient samples" &&
+    Melpomene.Format.fmtVerdictReason "empty_suite" == "empty suite" &&
+    Melpomene.Scaling.ScalingClass.flatOrNoise.jsonName == "flat_or_noise" &&
+    Melpomene.Scaling.ScalingClass.sublinear.jsonName == "sublinear" &&
+    Melpomene.Scaling.ScalingClass.linear.jsonName == "linear" &&
+    Melpomene.Scaling.ScalingClass.logLinear.jsonName == "n_log_n" &&
+    (Melpomene.Scaling.ScalingClass.mixedQuadratic 2500).jsonName == "quadratic_mixed" &&
+    (Melpomene.Scaling.ScalingClass.superlinear 8500).jsonName == "superlinear" &&
+    Melpomene.Scaling.ScalingClass.exponential.jsonName == "exponential" &&
+    Melpomene.Scaling.ScalingClass.insufficientData.jsonName == "insufficient_data" &&
+    (Melpomene.Scaling.ScalingClass.mixedQuadratic 2500).toString == "mixed linear + quadratic (25.00% quadratic at N_max)"
+  check "Format & Scaling boundary unit tests (divRound, carry, zero-n/a, Amdahl dedup, cell labels, verdictReason?)" fmtBoundariesOk
+
+  let melBin := ".lake/build/bin/mel"
+  if !(← isExecutable melBin) then
+    throw <| IO.userError s!"expected executable '{melBin}' (build 'mel' before running 'lake test')"
+  let some pyBin ← findInPath "python3" | return
+  IO.FS.withTempDir fun dir => do
+    -- 1. Single-benchmark compare (text + JSON, symmetric pre-READY CPU warmup so macOS keeps both
+    --    sides on P-cores + deterministic alternating jitter so lag-1 rho clamps to 0.0):
+    let spinScript := (dir / "single.py").toString
+    let togBase := (dir / "tog_base.txt").toString
+    let togCand := (dir / "tog_cand.txt").toString
+    IO.FS.writeFile ⟨spinScript⟩ (
+      "import os, sys, time\n" ++
+      "ms = float(sys.argv[1])\n" ++
+      "tog_path = sys.argv[2]\n" ++
+      "n = int(open(tog_path).read().strip()) if os.path.exists(tog_path) else 0\n" ++
+      "open(tog_path, 'w').write(str(n + 1))\n" ++
+      "jitter = 400_000 if (tog_path.endswith('base.txt') and n % 2 == 0) else 0\n" ++
+      "w_end = time.perf_counter_ns() + 8_000_000\n" ++
+      "while time.perf_counter_ns() < w_end: pass\n" ++
+      "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
+      "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
+      "end = time.perf_counter_ns() + int(ms * 1_000_000) + jitter\n" ++
+      "while time.perf_counter_ns() < end: pass\n" ++
+      "if fd >= 0: os.write(fd, b'DONE\\n')\n" ++
+      "print('ok')\n")
+    let rCmpTxt ← execTimed #[melBin, "compare", "--blocks", "16", "--min-win-blocks", "16",
+      "--rope", "1", "--layout-floor", "0",
+      "--cmd-base", s!"{pyBin} {spinScript} 16 {togBase}",
+      "--cmd-cand", s!"{pyBin} {spinScript} 4 {togCand}"] "" 30000
+    let rCmpJson ← execTimed #[melBin, "compare", "--blocks", "16", "--min-win-blocks", "16",
+      "--rope", "1", "--layout-floor", "0", "--json",
+      "--cmd-base", s!"{pyBin} {spinScript} 16 {togBase}",
+      "--cmd-cand", s!"{pyBin} {spinScript} 4 {togCand}"] "" 30000
+    let cmpTxtOk :=
+      rCmpTxt.succeeded &&
+      rCmpTxt.stdout.contains "Verdict: DOMINANT_WIN" &&
+      rCmpTxt.stdout.contains "Steady-state (mean):" &&
+      rCmpTxt.stdout.contains "Startup (median):" &&
+      rCmpTxt.stdout.contains "x faster" &&
+      rCmpTxt.stdout.contains "(-" &&
+      rCmpTxt.stdout.contains "95% CI [-" &&
+      rCmpTxt.stdout.contains "Peak RSS:" &&
+      (rCmpTxt.stdout.contains "MiB" || rCmpTxt.stdout.contains "KiB") &&
+      !rCmpTxt.stdout.contains "1 looks"
+    let cmpJsonOk :=
+      rCmpJson.succeeded &&
+      !rCmpJson.stdout.contains "\"speedup_bps\"" &&
+      !rCmpJson.stdout.contains "\"speedup_ci_low_bps\"" &&
+      match Lean.Json.parse rCmpJson.stdout with
+      | .ok j =>
+        let d := (j.getObjValAs? Int "delta_bps").toOption.getD 0
+        let lo := (j.getObjValAs? Int "delta_ci_low_bps").toOption.getD 0
+        let hi := (j.getObjValAs? Int "delta_ci_high_bps").toOption.getD 0
+        let fac := (j.getObjValAs? Float "factor").toOption.getD 0.0
+        let memB := (j.getObjValAs? Nat "base_peak_mem_bytes").toOption.getD 0
+        (j.getObjValAs? String "verdict").toOption == some "DOMINANT_WIN" &&
+        d < -5000 && lo <= hi && hi < 0 && fac > 2.0 && memB > 0
+      | .error _ => false
+    -- Also test REGRESSION (exit 3) and MEMORY_REGRESSION (exit 4, no redundant '+')
+    let rCmpReg ← execTimed #[melBin, "compare", "--blocks", "16", "--min-win-blocks", "16",
+      "--rope", "1", "--layout-floor", "0",
+      "--cmd-base", s!"{pyBin} {spinScript} 4 {togBase}",
+      "--cmd-cand", s!"{pyBin} {spinScript} 16 {togCand}"] "" 30000
+    let cmpRegOk :=
+      rCmpReg.exitCode == 3 &&
+      rCmpReg.stdout.contains "Verdict: REGRESSION" &&
+      rCmpReg.stdout.contains "x slower" &&
+      rCmpReg.stdout.contains "(+"
+    let memScript := (dir / "mem.py").toString
+    IO.FS.writeFile ⟨memScript⟩ (
+      "import os, sys, time\n" ++
+      "mb = int(sys.argv[1])\n" ++
+      "buf = bytearray(mb * 1024 * 1024)\n" ++
+      "for i in range(0, len(buf), 4096): buf[i] = 1\n" ++
+      "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
+      "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
+      "end = time.perf_counter_ns() + 2_000_000\n" ++
+      "while time.perf_counter_ns() < end: pass\n" ++
+      "if fd >= 0: os.write(fd, b'DONE\\n')\n" ++
+      "print('ok')\n")
+    let rCmpMem ← execTimed #[melBin, "compare", "--blocks", "16", "--min-win-blocks", "16",
+      "--rope", "50", "--layout-floor", "0",
+      "--cmd-base", s!"{pyBin} {memScript} 1",
+      "--cmd-cand", s!"{pyBin} {memScript} 40"] "" 30000
+    let cmpMemOk :=
+      rCmpMem.exitCode == 4 &&
+      rCmpMem.stdout.contains "Verdict: MEMORY_REGRESSION (peak RSS increased by " &&
+      !rCmpMem.stdout.contains "increased by +"
+    -- 2. Suite compare early-stop (16 of 32 blocks) + -v:
+    --    - Long group name preserves `(n=1):`
+    --    - Early-stop note emitted ONCE unconditionally
+    --    - `Top >=5% shifts` shows `base -> cand/iter` and negative delta
+    --    - `Drifted / low-df cases` are NOT duplicated in `Uncertified >=5% shifts`
+    --    - `probe -v` omits duplicate `Med(B/C)`, shows `Factor`, and `probe --json` includes `"factor"`
+    --    - `n = 1` suite skips redundant 1-row `-v` table in `probe`
+    let suiteScript := (dir / "suite.py").toString
+    IO.FS.writeFile ⟨suiteScript⟩ (
+      "import json, os, sys\n" ++
+      "mode = sys.argv[1]\n" ++
+      "b_ns = 10000000 if mode == 'base' else 5000000\n" ++
+      "c_ns = 8000000 if mode == 'base' else 6000000\n" ++
+      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
+      "    json.dump({'cases': [\n" ++
+      "        {'id': 'very_long_group_name_exceeding_28_chars[very_long_benchmark_case_name_that_exceeds_forty_columns_easily]', 'group': 'very_long_group_name_exceeding_28_chars', 'total_ns': b_ns, 'iters': 10, 'parity': 'ok'},\n" ++
+      "        {'id': 'grp2[beta]', 'group': 'grp2', 'total_ns': c_ns, 'iters': 10, 'parity': 'ok'}\n" ++
+      "    ]}, f)\n")
+    let rSuiteEarly ← execTimed #[melBin, "compare", "--suite", "--blocks", "32", "--min-win-blocks", "16",
+      "--rope", "1", "--layout-floor", "0", "-v",
+      "--cmd-base", s!"{pyBin} {suiteScript} base",
+      "--cmd-cand", s!"{pyBin} {suiteScript} cand"] "" 30000
+    let earlyNoteCount := (rSuiteEarly.stdout.splitOn "stopped early on aggregate win").length - 1
+    let suiteEarlyOk :=
+      rSuiteEarly.succeeded &&
+      earlyNoteCount == 1 &&
+      rSuiteEarly.stdout.contains "Suite aggregate (n=2, tested): -" &&
+      rSuiteEarly.stdout.contains "Suite geomean (n=2): -" &&
+      rSuiteEarly.stdout.contains "very_long_group_name_exce... (n=1):" &&
+      rSuiteEarly.stdout.contains "Note: stopped early on aggregate win (per-case win tests skipped)" &&
+      rSuiteEarly.stdout.contains "Top >=5% shifts (2):" &&
+      rSuiteEarly.stdout.contains "1.00 ms -> 500.00 us/iter (-50.00%, 2.00x faster)" &&
+      rSuiteEarly.stdout.contains "800.00 us -> 600.00 us/iter (-25.00%, 1.33x faster)" &&
+      rSuiteEarly.stdout.contains "All active cases (2, per-iter means):" &&
+      rSuiteEarly.stdout.contains "..." &&
+      rSuiteEarly.stdout.contains "Factor" &&
+      rSuiteEarly.stdout.contains "Med(B/C)" &&
+      !rSuiteEarly.stdout.contains "0.50x ("
+    -- Drifted suite case must appear in `Drifted / low-df cases` and NOT in `Uncertified >=5% shifts`
+    let driftStateFile := (dir / "drift_cnt.txt").toString
+    let driftSuiteScript := (dir / "drift_suite.py").toString
+    IO.FS.writeFile ⟨driftSuiteScript⟩ (
+      "import json, os, sys\n" ++
+      "mode = sys.argv[1]\n" ++
+      "st = sys.argv[2]\n" ++
+      "n = 0\n" ++
+      "if mode == 'cand':\n" ++
+      "    if os.path.exists(st): n = int(open(st).read().strip() or '0')\n" ++
+      "    open(st, 'w').write(str(n + 1))\n" ++
+      "d_ns = 10000000 if mode == 'base' else (10000000 + n * 400000)\n" ++
+      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
+      "    json.dump({'cases': [\n" ++
+      "        {'id': 'g[clean]', 'group': 'g', 'total_ns': 10000000, 'iters': 10, 'parity': 'ok'},\n" ++
+      "        {'id': 'g[drifty]', 'group': 'g', 'total_ns': d_ns, 'iters': 10, 'parity': 'ok'}\n" ++
+      "    ]}, f)\n")
+    let rSuiteDrift ← execTimed #[melBin, "compare", "--suite", "--blocks", "16", "--min-win-blocks", "16",
+      "--rope", "1", "--layout-floor", "0",
+      "--cmd-base", s!"{pyBin} {driftSuiteScript} base {driftStateFile}",
+      "--cmd-cand", s!"{pyBin} {driftSuiteScript} cand {driftStateFile}"] "" 30000
+    let suiteDriftOk :=
+      rSuiteDrift.succeeded &&
+      rSuiteDrift.stdout.contains "Verdict: INCONCLUSIVE (differential drift detected" &&
+      rSuiteDrift.stdout.contains "Drifted / low-df cases (1):" &&
+      rSuiteDrift.stdout.contains "g[drifty]:" &&
+      !rSuiteDrift.stdout.contains "Uncertified >=5% shifts"
+    let rProbeSuite ← execTimed #[melBin, "probe", "--suite", "--reps", "1", "--profiler", "none", "-v",
+      "--cmd-base", s!"{pyBin} {suiteScript} base",
+      "--cmd-cand", s!"{pyBin} {suiteScript} cand"] "" 30000
+    let rProbeSuiteJson ← execTimed #[melBin, "probe", "--suite", "--reps", "1", "--profiler", "none", "--json",
+      "--cmd-base", s!"{pyBin} {suiteScript} base",
+      "--cmd-cand", s!"{pyBin} {suiteScript} cand"] "" 30000
+    let singleCaseSuite := (dir / "suite1.py").toString
+    IO.FS.writeFile ⟨singleCaseSuite⟩ (
+      "import json, os, sys\n" ++
+      "ns = 10000000 if sys.argv[1] == 'base' else 5000000\n" ++
+      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
+      "    json.dump({'cases': [{'id': 'g[only]', 'group': 'g', 'total_ns': ns, 'iters': 10, 'parity': 'ok'}]}, f)\n")
+    let rProbeSuite1 ← execTimed #[melBin, "probe", "--suite", "--reps", "1", "--profiler", "none", "-v",
+      "--cmd-base", s!"{pyBin} {singleCaseSuite} base",
+      "--cmd-cand", s!"{pyBin} {singleCaseSuite} cand"] "" 30000
+    let probeSuiteOk :=
+      rProbeSuite.succeeded &&
+      rProbeSuite.stdout.contains "Largest shifts (top 2 of 2 >=3%):" &&
+      rProbeSuite.stdout.contains "All active cases (2, per-iter medians):" &&
+      rProbeSuite.stdout.contains "Factor" &&
+      !rProbeSuite.stdout.contains "Med(B/C)" &&
+      rProbeSuite.stdout.contains "-50.00%" &&
+      rProbeSuite.stdout.contains "2.00x faster" &&
+      rProbeSuite1.succeeded &&
+      rProbeSuite1.stdout.contains "Case (median): g[only]: 1.00 ms -> 500.00 us/iter (-50.00%, 2.00x faster)" &&
+      !rProbeSuite1.stdout.contains "All active cases" &&
+      rProbeSuiteJson.succeeded &&
+      match Lean.Json.parse rProbeSuiteJson.stdout with
+      | .ok j =>
+        let fac := (j.getObjValAs? Float "factor").toOption.getD 0.0
+        fac > 1.5 && (j.getObjValAs? Int "delta_bps").toOption.getD 0 < -3000
+      | .error _ => false
+    -- 3. probe --profile-base/--profile-cand text (adaptive units, signed, empty `(none)`) &
+    --    JSON (`cost_a_ns`, `cost_b_ns`, `delta_ns`, `total_delta_ns`)
+    let fA := (dir / "a.folded").toString
+    let fB := (dir / "b.folded").toString
+    let fEmpty := (dir / "empty.folded").toString
+    IO.FS.writeFile ⟨fA⟩ "main;app::work 100\n"
+    IO.FS.writeFile ⟨fB⟩ "main;app::work 50\n"
+    IO.FS.writeFile ⟨fEmpty⟩ ""
+    let rDpTxt ← execTimed #[melBin, "probe", "--owned-prefix", "app::", "--profile-base", fA, "--profile-cand", fB] "" 10000
+    let rDpEmpty ← execTimed #[melBin, "probe", "--owned-prefix", "app::", "--profile-base", fEmpty, "--profile-cand", fEmpty] "" 10000
+    let rDpJson ← execTimed #[melBin, "probe", "--owned-prefix", "app::", "--profile-base", fA, "--profile-cand", fB, "--json"] "" 10000
+    let dpOk :=
+      rDpTxt.succeeded &&
+      rDpTxt.stdout.contains "total delta = -50.00 ms" &&
+      rDpTxt.stdout.contains "app::work: -50.00 ms (100.00 ms -> 50.00 ms)" &&
+      rDpEmpty.succeeded &&
+      rDpEmpty.stdout.contains "(none)" &&
+      rDpJson.succeeded &&
+      match Lean.Json.parse rDpJson.stdout with
+      | .ok j =>
+        let diffKeysOk := match j.getObjVal? "diffs" with
+          | .ok (Lean.Json.arr arr) =>
+            match arr[0]? with
+            | some d0 =>
+              arr.size == 1 &&
+              (d0.getObjValAs? Nat "cost_a_ns").toOption == some 100000000 &&
+              (d0.getObjValAs? Nat "cost_b_ns").toOption == some 50000000 &&
+              (d0.getObjValAs? Int "delta_ns").toOption == some (-50000000)
+            | none => false
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? String "profiler").toOption == some "file" &&
+        (j.getObjValAs? Int "total_delta_ns").toOption == some (-50000000) &&
+        diffKeysOk
+      | .error _ => false
+    -- 4. diagnose offline `--profile` (omits repeated `wall n/a: no wall-time measurement`) &
+    --    `diagnose --scales` text/JSON using deterministic busy-wait + steady-state READY/DONE
+    let rDiagProf ← execTimed #[melBin, "diagnose", "--owned-prefix", "app::", "--profile", fA] "" 10000
+    let rDiagEmpty ← execTimed #[melBin, "diagnose", "--owned-prefix", "app::", "--profile", fEmpty] "" 10000
+    let diagProfOk :=
+      rDiagProf.succeeded &&
+      rDiagProf.stdout.contains "app::work: 100.00% (max on-CPU speedup unbounded)" &&
+      !rDiagProf.stdout.contains "wall n/a: no wall-time measurement" &&
+      rDiagEmpty.succeeded &&
+      rDiagEmpty.stdout.contains "(no samples)"
+    let scScript := (dir / "sc.py").toString
+    IO.FS.writeFile ⟨scScript⟩ (
+      "import os, sys, time\n" ++
+      "n = int(sys.argv[1])\n" ++
+      "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
+      "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
+      "end = time.perf_counter_ns() + n * 400_000\n" ++
+      "while time.perf_counter_ns() < end: pass\n" ++
+      "if fd >= 0: os.write(fd, b'DONE\\n')\n")
+    let rScTxt ← execTimed #[melBin, "diagnose", "--cmd", s!"{pyBin} {scScript} \{input}", "--scales", "10,20,40,80"] "" 30000
+    let rScJson ← execTimed #[melBin, "diagnose", "--cmd", s!"{pyBin} {scScript} \{input}", "--scales", "10,20,40,80", "--json"] "" 30000
+    let scOk :=
+      rScTxt.succeeded && rScTxt.stdout.contains "O(N) linear" &&
+      rScJson.succeeded &&
+      match Lean.Json.parse rScJson.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "diagnose" &&
+        (j.getObjValAs? Bool "scale").toOption == some true &&
+        (j.getObjValAs? String "classification").toOption == some "linear" &&
+        (j.getObjValAs? String "timing_mode").toOption == some "steady_state" &&
+        (j.getObjValAs? Nat "quad_share_bps").isOk &&
+        match j.getObjVal? "observations" with
+        | .ok (Lean.Json.arr arr) => arr.size == 4
+        | _ => false
+      | .error _ => false
+    -- 5. `--list --json` preserves actual subcommand (`diagnose`/`compare`/`probe`) + `"list": true`
+    let pySuiteMod := (dir / "list_bench.py").toString
+    IO.FS.writeFile ⟨pySuiteMod⟩ (
+      "def register(b):\n" ++
+      "    b.case('g[a]', lambda: 1, expect=1)\n")
+    let listCmd := s!"{pyBin} \{py_suite} {pySuiteMod}"
+    let rListDiag ← execTimed #[melBin, "diagnose", "--list", "--json", "--cmd", listCmd] "" 10000
+    let rListCmp ← execTimed #[melBin, "compare", "--list", "--json", "--cmd-base", listCmd, "--cmd-cand", listCmd] "" 10000
+    let rListPrb ← execTimed #[melBin, "probe", "--list", "--json", "--cmd-base", listCmd, "--cmd-cand", listCmd] "" 10000
+    let checkListJson (r : ExecResult) (expectedCmd : String) : Bool :=
+      r.succeeded && match Lean.Json.parse r.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some expectedCmd &&
+        (j.getObjValAs? Bool "list").toOption == some true
+      | .error _ => false
+    let listJsonOk :=
+      checkListJson rListDiag "diagnose" &&
+      checkListJson rListCmp "compare" &&
+      checkListJson rListPrb "probe"
+    -- 6. Multi-cell `compare --all`: Summary table, `Verification:` header, `PROVISIONAL_WIN` reason in text & JSON
+    let mcDir := dir / "mc_repo"
+    IO.FS.createDirAll mcDir
+    let _ ← execTimed #["git", "init", "-q", "--template="] mcDir.toString 10000
+    let _ ← execTimed #["git", "config", "user.email", "t@example.com"] mcDir.toString 10000
+    let _ ← execTimed #["git", "config", "user.name", "T"] mcDir.toString 10000
+    let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] mcDir.toString 10000
+    IO.FS.writeFile (mcDir / "work.py") (
+      "import json, os, sys\n" ++
+      "cid = sys.argv[1]\n" ++
+      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
+      "    json.dump({'cases': [{'id': cid, 'group': 'g', 'total_ns': 10000000, 'iters': 10, 'parity': 'ok'}]}, f)\n")
+    IO.FS.writeFile (mcDir / "melpomene.toml") (
+      "build_cmd = false\n" ++
+      "[objectives]\nrope_percent = 1.0\nlayout_floor_percent = 80.0\n" ++
+      "[[benchmarks]]\nid = \"b1\"\nsuite = true\n" ++
+      s!"command = \"{pyBin} work.py b1\"\n" ++
+      "[[benchmarks]]\nid = \"b2\"\nsuite = true\n" ++
+      s!"command = \"{pyBin} work.py b2\"\n" ++
+      "[[verify]]\nname = \"smoke\"\ncommand = \"/bin/echo ok\"\n")
+    let _ ← execTimed #["git", "add", "."] mcDir.toString 10000
+    let _ ← execTimed #["git", "commit", "-q", "-m", "base"] mcDir.toString 10000
+    -- Speed up cand to 5ms (-50%), below 80% layout_floor -> PROVISIONAL_WIN
+    IO.FS.writeFile (mcDir / "work.py") (
+      "import json, os, sys\n" ++
+      "cid = sys.argv[1]\n" ++
+      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
+      "    json.dump({'cases': [{'id': cid, 'group': 'g', 'total_ns': 5000000, 'iters': 10, 'parity': 'ok'}]}, f)\n")
+    let mcCfg := (mcDir / "melpomene.toml").toString
+    let rMcTxt ← execTimed #[melBin, "compare", "--all", "--config", mcCfg, "--blocks", "16", "--min-win-blocks", "16"] "" 60000
+    let rMcJson ← execTimed #[melBin, "compare", "--all", "--config", mcCfg, "--blocks", "16", "--min-win-blocks", "16", "--json"] "" 60000
+    let mcOk :=
+      rMcTxt.succeeded &&
+      rMcTxt.stdout.contains "Verification:" &&
+      rMcTxt.stdout.contains "Verify [smoke]: PASS" &&
+      rMcTxt.stdout.contains "Summary (2 cells):" &&
+      rMcTxt.stdout.contains "Suite Verdict (2 cells): PROVISIONAL_WIN (below 80.00% layout floor)" &&
+      rMcJson.succeeded &&
+      match Lean.Json.parse rMcJson.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "verdict").toOption == some "PROVISIONAL_WIN" &&
+        (j.getObjValAs? String "reason").toOption == some "below_layout_floor"
+      | .error _ => false
+    -- 7. store list/show/diff text & JSON (negative delta for faster, human RSS, Steady-state/Verdict/empty-filter,
+    --    `base_ns_per_iter`, `>=3%`, `n=1` skips redundant `-v` table & matches exact `overall_geo_mean_delta_bps`)
+    IO.FS.writeFile (dir / "pyproject.toml") "[project]\nname = \"store-test\"\nversion = \"0.1.0\"\n"
+    let snap1 : SavedBaseline := {
+      name := "0001_b", createdEpochS := 1000, os := "Darwin", arch := "arm64",
+      suiteMode := true, wallNs := 100000000, peakMemBytes := 52428800,
+      verdict? := some "PROVISIONAL_WIN", verdictReason? := some "below_layout_floor",
+      cases := #[
+        { id := "g[a]", group := "g", iters := 10, perIterNs := 100000, medianPerIterNs? := some 100000 },
+        { id := "g[b]", group := "g", iters := 10, perIterNs := 200000, medianPerIterNs? := some 200000 }
+      ]
+    }
+    let snap2 : SavedBaseline := {
+      name := "0002_c", createdEpochS := 2000, os := "Darwin", arch := "arm64",
+      suiteMode := true, wallNs := 50000000, peakMemBytes := 41943040,
+      cases := #[
+        { id := "g[a]", group := "g", iters := 10, perIterNs := 50000, medianPerIterNs? := some 50000 },
+        { id := "g[b]", group := "g", iters := 10, perIterNs := 250000, medianPerIterNs? := some 250000 }
+      ]
+    }
+    let snapSteady0 : SavedBaseline := {
+      name := "0003_st", createdEpochS := 3000, os := "", arch := "",
+      suiteMode := false, timingMode? := some "steady_state",
+      wallNs := 1000000, medianWallNs? := some 1000000, iqrWallNs? := some 50000,
+      peakMemBytes := 0, ipcX100? := some 245
+    }
+    let _ ← saveBaseline dir.toString snap1 true
+    let _ ← saveBaseline dir.toString snap2 true
+    let _ ← saveBaseline dir.toString snapSteady0 true
+    let cfgStore := (dir / "melpomene.toml").toString
+    IO.FS.writeFile ⟨cfgStore⟩ "build_cmd = false\n"
+    let rSList ← execTimed #[melBin, "store", "list", "--config", cfgStore] "" 10000
+    let rSShow ← execTimed #[melBin, "store", "show", "0001_b", "--config", cfgStore] "" 10000
+    let rSShowEmpty ← execTimed #[melBin, "store", "show", "0001_b", "-k", "no_match", "--config", cfgStore] "" 10000
+    let rSShowSt ← execTimed #[melBin, "store", "show", "0003_st", "--config", cfgStore] "" 10000
+    let rSDiff ← execTimed #[melBin, "store", "diff", "0001_b", "0002_c", "-v", "--config", cfgStore] "" 10000
+    let rSDiff1 ← execTimed #[melBin, "store", "diff", "0001_b", "0002_c", "-k", "g[a]", "-v", "--config", cfgStore] "" 10000
+    let rSDiffJson ← execTimed #[melBin, "store", "diff", "0001_b", "0002_c", "--json", "--config", cfgStore] "" 10000
+    let storeOk :=
+      rSList.succeeded && rSList.stdout.contains "50.00 MiB" && rSList.stdout.contains "40.00 MiB" &&
+      rSShow.succeeded && rSShow.stdout.contains "Peak RSS: 50.00 MiB" &&
+      rSShow.stdout.contains "Verdict:  PROVISIONAL_WIN (below layout floor)" &&
+      !rSShow.stdout.contains "median=" &&
+      rSShowEmpty.succeeded && rSShowEmpty.stdout.contains "(none)" &&
+      rSShowSt.succeeded && rSShowSt.stdout.contains "Steady-state: 1.00 ms (IQR 50.00 us) | Peak RSS: n/a | IPC 2.45" &&
+      !rSShowSt.stdout.contains ", /)" &&
+      rSDiff.succeeded &&
+      rSDiff.stdout.contains "Largest shifts (top 2 of 2 >=3%):" &&
+      rSDiff.stdout.contains "100.00 us -> 50.00 us/iter (-50.00%, 2.00x faster)" &&
+      rSDiff.stdout.contains "200.00 us -> 250.00 us/iter (+25.00%, 1.25x slower)" &&
+      rSDiff.stdout.contains "Peak RSS: 50.00 MiB -> 40.00 MiB (-20.00%)" &&
+      !rSDiff.stdout.contains "0.80x (" &&
+      rSDiff1.succeeded && rSDiff1.stdout.contains "Case: g[a]:" && !rSDiff1.stdout.contains "All matched cases" &&
+      rSDiffJson.succeeded &&
+      match Lean.Json.parse rSDiffJson.stdout with
+      | .ok j =>
+        let casesKeyOk := match j.getObjVal? "cases" with
+          | .ok (Lean.Json.arr arr) =>
+            match arr[0]? with
+            | some c0 => (c0.getObjValAs? Nat "base_ns_per_iter").toOption == some 100000 &&
+                         (c0.getObjValAs? Nat "cand_ns_per_iter").toOption == some 50000
+            | none => false
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "store" &&
+        (j.getObjValAs? String "action").toOption == some "diff" &&
+        (j.getObjValAs? Int "wall_delta_bps").toOption == some (-5000) &&
+        (j.getObjValAs? Int "mem_delta_bps").toOption == some (-2000) &&
+        casesKeyOk
+      | .error _ => false
+    if !cmpTxtOk then IO.eprintln s!"  outConv fail cmpTxt:\n{rCmpTxt.stdout}"
+    if !cmpJsonOk then IO.eprintln s!"  outConv fail cmpJson:\n{rCmpJson.stdout}"
+    if !cmpRegOk then IO.eprintln s!"  outConv fail cmpReg rc={rCmpReg.exitCode}:\n{rCmpReg.stdout}"
+    if !cmpMemOk then IO.eprintln s!"  outConv fail cmpMem rc={rCmpMem.exitCode}:\n{rCmpMem.stdout}"
+    if !suiteEarlyOk then IO.eprintln s!"  outConv fail suiteEarly:\n{rSuiteEarly.stdout}"
+    if !suiteDriftOk then IO.eprintln s!"  outConv fail suiteDrift:\n{rSuiteDrift.stdout}"
+    if !probeSuiteOk then IO.eprintln s!"  outConv fail probeSuite:\n{rProbeSuite.stdout}\n{rProbeSuite1.stdout}\n{rProbeSuiteJson.stdout}"
+    if !dpOk then IO.eprintln s!"  outConv fail dp:\n{rDpTxt.stdout}\n{rDpEmpty.stdout}\n{rDpJson.stdout}"
+    if !diagProfOk then IO.eprintln s!"  outConv fail diagProf:\n{rDiagProf.stdout}\n{rDiagEmpty.stdout}"
+    if !scOk then IO.eprintln s!"  outConv fail sc:\n{rScTxt.stdout}\n{rScJson.stdout}"
+    if !listJsonOk then IO.eprintln s!"  outConv fail listJson:\n{rListDiag.stdout}\n{rListCmp.stdout}\n{rListPrb.stdout}"
+    if !mcOk then IO.eprintln s!"  outConv fail mc:\n{rMcTxt.stdout}\n{rMcJson.stdout}"
+    if !storeOk then IO.eprintln s!"  outConv fail store:\n{rSList.stdout}\n{rSShow.stdout}\n{rSShowEmpty.stdout}\n{rSShowSt.stdout}\n{rSDiff.stdout}\n{rSDiff1.stdout}\n{rSDiffJson.stdout}"
+    check "CLI output conventions: unified delta signs, steady-state, reg/mem-reg, early-stop, drift dedup, probe -v/json, offline profile, --list json, multi-cell --all, and store"
+      (cmpTxtOk && cmpJsonOk && cmpRegOk && cmpMemOk && suiteEarlyOk && suiteDriftOk &&
+       probeSuiteOk && dpOk && diagProfOk && scOk && listJsonOk && mcOk && storeOk)
+
+/-- Comprehensive tests for the simplified 4-verb CLI (`diagnose`, `probe`, `compare`, `store`):
+    removed-subcommand rejections, `mel --help` subcommand list, `diagnose --scale`/`--scales`
+    modes & conflict matrix, `probe --profile-base`/`--profile-cand` modes & conflict matrix,
+    and `store cache` / `store cache --clean` text/JSON & error paths. -/
+private def testCliSimplification : IO Unit := do
+  IO.println "\n=== CLI 4-Verb Simplification Tests ==="
+  let melBin := ".lake/build/bin/mel"
+  let parseHelpSubcommands (helpOut : String) : List String := Id.run do
+    let mut inSubs := false
+    let mut subs : Array String := #[]
+    for line in helpOut.splitOn "\n" do
+      if line.trimAscii.toString == "SUBCOMMANDS:" then
+        inSubs := true
+      else if inSubs then
+        if line.isEmpty then
+          continue
+        else if !line.startsWith " " then
+          break
+        else if line.startsWith "    " && !line.startsWith "     " then
+          let trimmed := line.trimAsciiStart.toString
+          let name := String.ofList (trimmed.toList.takeWhile fun c => c != ' ' && c != '\t')
+          if !name.isEmpty then subs := subs.push name
+    return subs.toList
+
+  -- 1. Removed top-level subcommands return exit 1, and `mel --help` lists strictly the 4 verbs (+ help)
+  let removedCases : List (List String) := [
+    ["doctor"],
+    ["diff-profiles"],
+    ["diff-profiles", "/tmp/a.folded", "/tmp/b.folded"],
+    ["scale"],
+    ["scale", "--scales", "10,20,40", "--cmd", "/bin/echo {input}"],
+    ["history"],
+    ["history", "list"],
+    ["cache"],
+    ["cache", "list"]
+  ]
+  let mut allRemovedFail := true
+  for args in removedCases do
+    let rc ← Melpomene.Cli.runCli args
+    if rc != 1 then
+      IO.eprintln s!"  cliSimp fail: removed subcommand {args} returned rc={rc} (expected 1)"
+      allRemovedFail := false
+  let (helpOk, storeHelpOk) ←
+    if ← isExecutable melBin then
+      let rHelp ← execTimed #[melBin, "--help"] "" 10000
+      let subs := parseHelpSubcommands rHelp.stdout
+      let removedNames := ["doctor", "diff-profiles", "scale", "history", "cache"]
+      let hOk :=
+        rHelp.succeeded &&
+        subs == ["diagnose", "probe", "compare", "store", "help"] &&
+        ["diagnose", "probe", "compare", "store"].all (subs.contains ·) &&
+        removedNames.all (!subs.contains ·)
+      if !hOk then
+        IO.eprintln s!"  cliSimp fail: mel --help rc={rHelp.exitCode} subs={repr subs}"
+      let rStoreHelp ← execTimed #[melBin, "store", "--help"] "" 10000
+      let storeSubs := parseHelpSubcommands rStoreHelp.stdout
+      let shOk :=
+        rStoreHelp.succeeded &&
+        ["list", "show", "diff", "delete", "cache"].all (storeSubs.contains ·) &&
+        rStoreHelp.stdout.contains "(default: list)" &&
+        rStoreHelp.stdout.contains "(--clean)"
+      if !shOk then
+        IO.eprintln s!"  cliSimp fail: mel store --help rc={rStoreHelp.exitCode} subs={repr storeSubs}\n{rStoreHelp.stdout}"
+      pure (hOk, shOk)
+    else
+      throw <| IO.userError s!"expected executable '{melBin}' (build 'mel' before running 'lake test')"
+  check "CLI 4-verb surface: removed subcommands rejected (exit 1), mel --help lists strictly diagnose/probe/compare/store, and mel store --help documents (default: list) & (--clean)"
+    (allRemovedFail && helpOk && storeHelpOk)
+
+  let some pyBin ← findInPath "python3" | return
+  IO.FS.withTempDir fun rawDir => do
+    let dir ← IO.FS.realPath rawDir
+    IO.FS.writeFile (dir / "pyproject.toml") "[project]\nname = \"cli-simp\"\nversion = \"0.1.0\"\n"
+    let scScript := (dir / "sc_bench.py").toString
+    IO.FS.writeFile ⟨scScript⟩ (
+      "import os, sys, time\n" ++
+      "n = int(sys.argv[1])\n" ++
+      "cnt = os.environ.get('MEL_COUNT_FILE')\n" ++
+      "if cnt:\n" ++
+      "    with open(cnt, 'a') as f:\n" ++
+      "        f.write(f'{n}\\n')\n" ++
+      "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
+      "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
+      "target = time.perf_counter_ns() + 500_000 * n\n" ++
+      "while time.perf_counter_ns() < target:\n" ++
+      "    pass\n" ++
+      "if fd >= 0: os.write(fd, b'DONE\\n')\n")
+    let cfgPath := (dir / "melpomene.toml").toString
+    IO.FS.writeFile ⟨cfgPath⟩ (
+      "build_cmd = false\n" ++
+      "owned_prefixes = [\"app::\"]\n" ++
+      "[runtimes]\n" ++
+      s!"py = \"{pyBin}\"\n" ++
+      s!"py2 = \"{pyBin}\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"sc_toml\"\n" ++
+      s!"command = \"\{runtime} {scScript} \{input}\"\n" ++
+      "scales = [\"10\", \"20\", \"40\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"sc_mat\"\n" ++
+      s!"command = \"\{runtime} {scScript} \{input}\"\n" ++
+      "scales = [\"10\", \"20\", \"40\"]\n" ++
+      "[benchmarks.matrix]\n" ++
+      "runtime = [\"py\", \"py2\"]\n" ++
+      "input = [\"100\", \"200\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"sc_suite\"\n" ++
+      s!"command = \"\{runtime} {scScript} \{input}\"\n" ++
+      "suite = true\n" ++
+      "scales = [\"10\", \"20\", \"40\"]\n" ++
+      "[benchmarks.matrix]\n" ++
+      "runtime = [\"py\", \"py2\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"sc_pysuite\"\n" ++
+      s!"command = \"\{runtime} \{py_suite} dummy.py \{input}\"\n" ++
+      "scales = [\"10\", \"20\", \"40\"]\n" ++
+      "[benchmarks.matrix]\n" ++
+      "runtime = [\"py\", \"py2\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"sc_empty\"\n" ++
+      s!"command = \"\{runtime} {scScript} \{input}\"\n" ++
+      "scales = []\n")
+    let fA := (dir / "prof_a.folded").toString
+    let fB := (dir / "prof_b.folded").toString
+    IO.FS.writeFile ⟨fA⟩ "main;app::foo 100\nmain;ext::bar 50\n"
+    IO.FS.writeFile ⟨fB⟩ "main;app::foo 40\nmain;ext::bar 80\n"
+
+    -- 2. `diagnose --scale` / `--scales`: TOML scales, `--reps 1` (no warmup) vs `--reps 2` (warmup + 2),
+    --    `--scales` override, text/JSON contract, error paths (`--reps 0`, etc.), & full conflict matrix
+    let cntReps1 := (dir / "cnt_reps1.txt").toString
+    let rScReps1 ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
+      "--bench", "sc_toml", "--runtime", "py", "--reps", "1", "--json"] "" 30000
+      #[("MEL_COUNT_FILE", cntReps1)]
+    let reps1Lines := (← IO.FS.readFile ⟨cntReps1⟩).splitOn "\n" |>.filter (!·.isEmpty)
+    let scReps1Ok :=
+      rScReps1.succeeded &&
+      reps1Lines == ["10", "20", "40"] &&
+      match Lean.Json.parse rScReps1.stdout with
+      | .ok j =>
+        let obsOk := match j.getObjVal? "observations" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 3 &&
+            arr.toList.map (fun o => (o.getObjValAs? Nat "n").toOption) == [some 10, some 20, some 40] &&
+            arr.all (fun o => (o.getObjValAs? Nat "wall_ns").toOption.getD 0 > 0)
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "diagnose" &&
+        (j.getObjValAs? Bool "scale").toOption == some true &&
+        (j.getObjValAs? String "classification").toOption == some "linear" &&
+        (j.getObjValAs? Nat "quad_share_bps").isOk &&
+        (j.getObjValAs? String "timing_mode").toOption == some "steady_state" &&
+        (j.getObjValAs? String "benchmark_id").toOption == some "sc_toml" &&
+        (j.getObjValAs? String "runtime").toOption == some "py" &&
+        obsOk
+      | .error _ => false
+
+    let cntReps2 := (dir / "cnt_reps2.txt").toString
+    let rScReps2 ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
+      "--bench", "sc_toml", "--runtime", "py", "--reps", "2", "--json"] "" 30000
+      #[("MEL_COUNT_FILE", cntReps2)]
+    let reps2Lines := (← IO.FS.readFile ⟨cntReps2⟩).splitOn "\n" |>.filter (!·.isEmpty)
+    -- 1 warmup at first scale (10) + 2 measured reps at each of 10, 20, 40 = 7 runs
+    let scReps2Ok := rScReps2.succeeded && reps2Lines == ["10", "10", "10", "20", "20", "40", "40"]
+
+    let rScOverride ← execTimed #[melBin, "diagnose", "--config", cfgPath,
+      "--bench", "sc_toml", "--runtime", "py", "--scales", "10,20,30,40", "--reps", "1", "--json"] "" 30000
+    let scOverrideOk :=
+      rScOverride.succeeded &&
+      match Lean.Json.parse rScOverride.stdout with
+      | .ok j =>
+        let obsOk := match j.getObjVal? "observations" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 4 &&
+            arr.toList.map (fun o => (o.getObjValAs? Nat "n").toOption) == [some 10, some 20, some 30, some 40]
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "diagnose" &&
+        (j.getObjValAs? Bool "scale").toOption == some true &&
+        (j.getObjValAs? String "benchmark_id").toOption == some "sc_toml" &&
+        (j.getObjValAs? String "runtime").toOption == some "py" &&
+        obsOk
+      | .error _ => false
+
+    let rScTxt ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
+      "--bench", "sc_toml", "--runtime", "py", "--reps", "1"] "" 30000
+    let scTxtOk :=
+      rScTxt.succeeded &&
+      rScTxt.stdout.contains "Scaling Diagnosis [sc_toml@py] (steady-state): O(N) linear"
+
+    let missingCfg := (dir / "does_not_exist.toml").toString
+    let scaleErrorCases : List (String × List String) := [
+      ("reps=0", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--reps", "0"]),
+      ("<3 scales", ["diagnose", "--scales", "10,20", "--cmd", s!"{pyBin} {scScript} \{input}"]),
+      ("empty --scales", ["diagnose", "--scales", "", "--cmd", s!"{pyBin} {scScript} \{input}"]),
+      ("blank --scales", ["diagnose", "--scales", " , ", "--cmd", s!"{pyBin} {scScript} \{input}"]),
+      ("empty TOML scales", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_empty"]),
+      ("missing --config", ["diagnose", "--scale", "--config", missingCfg, "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}"]),
+      ("non-nat scale", ["diagnose", "--scales", "10,abc,40", "--cmd", s!"{pyBin} {scScript} \{input}"]),
+      ("missing {input}", ["diagnose", "--scales", "10,20,40", "--cmd", "/bin/echo hi"]),
+      ("cmd+bench", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--cmd", "/bin/echo {input}", "--scales", "10,20,40"]),
+      ("--profile", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--profile", fA]),
+      ("--syms", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--syms", fA]),
+      ("--profiler", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--profiler", "none"]),
+      ("--input", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--input", "10"]),
+      ("--suite", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--suite"]),
+      ("-k", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "-k", "foo"]),
+      ("--filter", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--filter", "foo"]),
+      ("--list", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--list"]),
+      ("--smoke", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--smoke"]),
+      ("--save", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--save", "snap1"]),
+      ("--overwrite", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--overwrite"]),
+      ("--owned-prefix", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--owned-prefix", "app::"]),
+      ("-v", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "-v"]),
+      ("-- passthrough", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--", "--extra-arg"]),
+      ("--scales + --profiler", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--profiler", "none"]),
+      ("--scales + --save", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--save", "snap1"]),
+      ("--scales + --", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--", "--extra-arg"])
+    ]
+    let mut scaleErrorsOk := true
+    for (lbl, args) in scaleErrorCases do
+      let rc ← Melpomene.Cli.runCli args
+      if rc != 1 then
+        IO.eprintln s!"  cliSimp fail: diagnose --scale error case '{lbl}' returned rc={rc} (expected 1)"
+        scaleErrorsOk := false
+
+    -- `diagnose --scale` rejects suite = true and {py_suite} benchmarks (with no matrix note) & --cmd {py_suite}
+    let rScSuiteToml ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath, "--bench", "sc_suite"] "" 10000
+    let rScPySuiteToml ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath, "--bench", "sc_pysuite"] "" 10000
+    let rScPySuiteCmd ← execTimed #[melBin, "diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} \{py_suite} dummy.py \{input}"] "" 10000
+    let scSuiteRejectOk :=
+      rScSuiteToml.exitCode == 1 &&
+      rScSuiteToml.stderr.contains "cannot be used with suite benchmarks" &&
+      !rScSuiteToml.stderr.contains "matrix cells" &&
+      rScPySuiteToml.exitCode == 1 &&
+      rScPySuiteToml.stderr.contains "cannot be used with suite benchmarks" &&
+      !rScPySuiteToml.stderr.contains "matrix cells" &&
+      rScPySuiteCmd.exitCode == 1 &&
+      rScPySuiteCmd.stderr.contains "cannot be used with suite benchmarks"
+
+    -- `diagnose --scale` ignores matrix `input` axis: benchmark_id has no `[input=...]` & stderr note omits `--input`
+    let rScMatJson ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
+      "--bench", "sc_mat", "--reps", "1", "--json"] "" 30000
+    let rScMatTxt ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
+      "--bench", "sc_mat", "--reps", "1"] "" 30000
+    let scMatrixOk :=
+      rScMatJson.succeeded &&
+      (match Lean.Json.parse rScMatJson.stdout with
+        | .ok j =>
+          (j.getObjValAs? String "benchmark_id").toOption == some "sc_mat" &&
+          !(j.getObjValAs? String "benchmark_id").toOption.any (·.contains "input=") &&
+          (j.getObjValAs? String "runtime").toOption == some "py" &&
+          (j.getObjValAs? Bool "scale").toOption == some true
+        | .error _ => false) &&
+      rScMatTxt.succeeded &&
+      rScMatTxt.stderr.contains "expands to 2 matrix cells" &&
+      rScMatTxt.stderr.contains "--runtime" &&
+      !rScMatTxt.stderr.contains "--input"
+
+    -- `diagnose --scale` fail-fast validation BEFORE runtime / uv resolution (no .melpomene/venvs/ created)
+    let ffDir := dir / "fail_fast_uv"
+    IO.FS.createDirAll ffDir
+    IO.FS.writeFile (ffDir / "pyproject.toml") "[project]\nname = \"ff-uv\"\nversion = \"0.1.0\"\n"
+    let ffCfg := (ffDir / "melpomene.toml").toString
+    IO.FS.writeFile ⟨ffCfg⟩ (
+      "build_cmd = false\n" ++
+      "[runtimes]\n" ++
+      "fake_uv = \"uv:no_such_python_999\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"ff_short\"\n" ++
+      s!"command = \"\{runtime} {scScript} \{input}\"\n" ++
+      "scales = [\"10\", \"20\"]\n" ++
+      "runtimes = [\"fake_uv\"]\n")
+    let rFfShort ← execTimed #[melBin, "diagnose", "--scale", "--config", ffCfg, "--bench", "ff_short"] "" 10000
+    let rFfNoInp ← execTimed #[melBin, "diagnose", "--scales", "10,20,40", "--config", ffCfg,
+      "--runtime", "fake_uv", "--cmd", "{runtime} -c 'print(1)'"] "" 10000
+    let rFfBadRt ← execTimed #[melBin, "diagnose", "--scales", "10,20", "--runtime", "no_such_rt_999",
+      "--cmd", s!"\{runtime} {scScript} \{input}"] "" 10000
+    let ffNoVenvs := !(← (ffDir / ".melpomene" / "venvs").pathExists)
+    let scFailFastOk :=
+      rFfShort.exitCode == 1 &&
+      rFfShort.stderr.contains "at least 3 input sizes" &&
+      !rFfShort.stderr.contains "no_such_python_999" &&
+      rFfNoInp.exitCode == 1 &&
+      rFfNoInp.stderr.contains "{input}" &&
+      !rFfNoInp.stderr.contains "no_such_python_999" &&
+      rFfBadRt.exitCode == 1 &&
+      rFfBadRt.stderr.contains "at least 3 input sizes" &&
+      !rFfBadRt.stderr.contains "no_such_rt_999" &&
+      ffNoVenvs
+
+    if !scReps1Ok then IO.eprintln s!"  cliSimp fail: scReps1 lines={repr reps1Lines} out={rScReps1.stdout}"
+    if !scReps2Ok then IO.eprintln s!"  cliSimp fail: scReps2 lines={repr reps2Lines}"
+    if !scOverrideOk then IO.eprintln s!"  cliSimp fail: scOverride out={rScOverride.stdout}"
+    if !scTxtOk then IO.eprintln s!"  cliSimp fail: scTxt out={rScTxt.stdout}"
+    if !scSuiteRejectOk then IO.eprintln s!"  cliSimp fail: scSuiteReject toml={rScSuiteToml.errSummary} pys={rScPySuiteToml.errSummary} cmd={rScPySuiteCmd.errSummary}"
+    if !scMatrixOk then IO.eprintln s!"  cliSimp fail: scMatrix json={rScMatJson.stdout} txtErr={rScMatTxt.stderr}"
+    if !scFailFastOk then IO.eprintln s!"  cliSimp fail: scFailFast short={rFfShort.errSummary} noInp={rFfNoInp.errSummary} badRt={rFfBadRt.errSummary} noVenvs={ffNoVenvs}"
+    check "CLI diagnose --scale/--scales: TOML scales, --reps 1 vs warmup+reps, --scales override, suite rejection, matrix input-axis exclusion, fail-fast before uv/runtime, JSON schema, and conflict rejections"
+      (scReps1Ok && scReps2Ok && scOverrideOk && scTxtOk && scaleErrorsOk && scSuiteRejectOk && scMatrixOk && scFailFastOk)
+
+    -- 3. `probe --profile-base` / `--profile-cand`: config owned_prefixes, --owned-prefix override,
+    --    text/JSON contract, error paths, & full conflict matrix
+    let rProfCfg ← execTimed #[melBin, "probe", "--profile-base", fA, "--profile-cand", fB,
+      "--config", cfgPath, "--format", "json"] "" 10000
+    let profCfgOk :=
+      rProfCfg.succeeded &&
+      match Lean.Json.parse rProfCfg.stdout with
+      | .ok j =>
+        let diffOk := match j.getObjVal? "diffs" with
+          | .ok (Lean.Json.arr arr) =>
+            match arr[0]?, arr[1]? with
+            | some d0, some d1 =>
+              arr.size == 2 &&
+              (d0.getObjValAs? String "symbol").toOption == some "app::foo" &&
+              (d0.getObjValAs? Nat "cost_a_ns").toOption == some 100000000 &&
+              (d0.getObjValAs? Nat "cost_b_ns").toOption == some 40000000 &&
+              (d0.getObjValAs? Int "delta_ns").toOption == some (-60000000) &&
+              (d1.getObjValAs? String "symbol").toOption == some "<external>" &&
+              (d1.getObjValAs? Int "delta_ns").toOption == some 30000000
+            | _, _ => false
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? String "profiler").toOption == some "file" &&
+        (j.getObjValAs? Int "total_delta_ns").toOption == some (-30000000) &&
+        diffOk
+      | .error _ => false
+
+    let rProfOv ← execTimed #[melBin, "probe", "--profile-base", fA, "--profile-cand", fB,
+      "--owned-prefix", "ext::", "--json"] "" 10000
+    let profOvOk :=
+      rProfOv.succeeded &&
+      match Lean.Json.parse rProfOv.stdout with
+      | .ok j =>
+        let diffOk := match j.getObjVal? "diffs" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 2 &&
+            arr.any (fun d => (d.getObjValAs? String "symbol").toOption == some "ext::bar" &&
+                              (d.getObjValAs? Int "delta_ns").toOption == some 30000000) &&
+            arr.any (fun d => (d.getObjValAs? String "symbol").toOption == some "<external>" &&
+                              (d.getObjValAs? Int "delta_ns").toOption == some (-60000000))
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? String "profiler").toOption == some "file" &&
+        (j.getObjValAs? Int "total_delta_ns").toOption == some (-30000000) &&
+        diffOk
+      | .error _ => false
+
+    let rProfTxt ← execTimed #[melBin, "probe", "--profile-base", fA, "--profile-cand", fB,
+      "--owned-prefix", "app::"] "" 10000
+    let profTxtOk :=
+      rProfTxt.succeeded &&
+      rProfTxt.stdout.contains "Owned-Code McKenney Profile Diff (total delta = -30.00 ms):" &&
+      rProfTxt.stdout.contains "app::foo: -60.00 ms (100.00 ms -> 40.00 ms)" &&
+      rProfTxt.stdout.contains "<external>: +30.00 ms (50.00 ms -> 80.00 ms)"
+
+    let probeErrorCases : List (String × List String) := [
+      ("only --profile-base", ["probe", "--profile-base", fA]),
+      ("only --profile-cand", ["probe", "--profile-cand", fB]),
+      ("empty --profile-base", ["probe", "--profile-base", "", "--profile-cand", fB]),
+      ("empty --profile-cand", ["probe", "--profile-base", fA, "--profile-cand", ""]),
+      ("missing base file", ["probe", "--profile-base", s!"{dir}/nope_a.folded", "--profile-cand", fB]),
+      ("missing cand file", ["probe", "--profile-base", fA, "--profile-cand", s!"{dir}/nope_b.folded"]),
+      ("missing --config", ["probe", "--profile-base", fA, "--profile-cand", fB, "--config", missingCfg]),
+      ("--cmd-base/--cmd-cand", ["probe", "--profile-base", fA, "--profile-cand", fB, "--cmd-base", "/bin/echo a", "--cmd-cand", "/bin/echo b"]),
+      ("--cmd", ["probe", "--profile-base", fA, "--profile-cand", fB, "--cmd", "/bin/echo a"]),
+      ("--base", ["probe", "--profile-base", fA, "--profile-cand", fB, "--base", "HEAD"]),
+      ("--cand", ["probe", "--profile-base", fA, "--profile-cand", fB, "--cand", "WORKTREE"]),
+      ("--bench", ["probe", "--profile-base", fA, "--profile-cand", fB, "--bench", "sc_toml"]),
+      ("--runtime", ["probe", "--profile-base", fA, "--profile-cand", fB, "--runtime", "py"]),
+      ("--base-runtime/--cand-runtime", ["probe", "--profile-base", fA, "--profile-cand", fB, "--base-runtime", "py", "--cand-runtime", "py"]),
+      ("--extra", ["probe", "--profile-base", fA, "--profile-cand", fB, "--extra", "fmt"]),
+      ("--all-extras", ["probe", "--profile-base", fA, "--profile-cand", fB, "--all-extras"]),
+      ("--no-extras", ["probe", "--profile-base", fA, "--profile-cand", fB, "--no-extras"]),
+      ("--base-extra", ["probe", "--profile-base", fA, "--profile-cand", fB, "--base-extra", "fmt"]),
+      ("--cand-extra", ["probe", "--profile-base", fA, "--profile-cand", fB, "--cand-extra", "fmt"]),
+      ("--input", ["probe", "--profile-base", fA, "--profile-cand", fB, "--input", "10"]),
+      ("--no-build", ["probe", "--profile-base", fA, "--profile-cand", fB, "--no-build"]),
+      ("--no-share-caches", ["probe", "--profile-base", fA, "--profile-cand", fB, "--no-share-caches"]),
+      ("--harness-from", ["probe", "--profile-base", fA, "--profile-cand", fB, "--harness-from", "cand"]),
+      ("--reps", ["probe", "--profile-base", fA, "--profile-cand", fB, "--reps", "1"]),
+      ("--profiler", ["probe", "--profile-base", fA, "--profile-cand", fB, "--profiler", "none"]),
+      ("--suite", ["probe", "--profile-base", fA, "--profile-cand", fB, "--suite"]),
+      ("-k", ["probe", "--profile-base", fA, "--profile-cand", fB, "-k", "foo"]),
+      ("--list", ["probe", "--profile-base", fA, "--profile-cand", fB, "--list"]),
+      ("-v", ["probe", "--profile-base", fA, "--profile-cand", fB, "-v"]),
+      ("-- passthrough", ["probe", "--profile-base", fA, "--profile-cand", fB, "--", "--arg", "1"])
+    ]
+    let mut probeErrorsOk := true
+    for (lbl, args) in probeErrorCases do
+      let rc ← Melpomene.Cli.runCli args
+      if rc != 1 then
+        IO.eprintln s!"  cliSimp fail: probe offline error case '{lbl}' returned rc={rc} (expected 1)"
+        probeErrorsOk := false
+    -- Offline profile ownership with `--config <otherDir>/melpomene.toml` (CWD != <otherDir>):
+    -- relative `owned_prefixes = ["my_pkg/", "!my_pkg/benchmarks/"]` resolves against `<otherDir>`'s
+    -- repoRoot for both `probe --profile-base/--profile-cand` (normalizing `file`) and `diagnose --profile`!
+    let otherDir := dir / "ext_proj"
+    IO.FS.createDirAll otherDir
+    let realOther := (← IO.FS.realPath otherDir).toString
+    IO.FS.writeFile (otherDir / "pyproject.toml") "[project]\nname = \"ext-proj\"\nversion = \"0.1.0\"\n"
+    let otherCfg := (otherDir / "melpomene.toml").toString
+    IO.FS.writeFile ⟨otherCfg⟩ (
+      "build_cmd = false\n" ++
+      "owned_prefixes = [\"my_pkg/\", \"!my_pkg/benchmarks/\"]\n")
+    let ffA := (dir / "ff_a.json").toString
+    let ffB := (dir / "ff_b.json").toString
+    let mkFfJson (wCore wBench : Nat) : String :=
+      let corePath := s!"{realOther}/my_pkg/core.py"
+      let benchPath := s!"{realOther}/my_pkg/benchmarks/b.py"
+      "{\"meta\":{\"interval\":1.0},\"threads\":[{\"stringArray\":[\"hot_core\",\"bench_driver\"," ++
+      s!"{Lean.Json.str corePath},{Lean.Json.str benchPath}]," ++
+      "\"funcTable\":{\"name\":[0,1],\"fileName\":[2,3],\"lineNumber\":[10,20]}," ++
+      "\"frameTable\":{\"func\":[0,1],\"line\":[10,20]}," ++
+      "\"stackTable\":{\"frame\":[0,1],\"prefix\":[null,null]}," ++
+      s!"\"samples\":\{\"stack\":[0,1],\"weight\":[{wCore},{wBench}]}}]}"
+    IO.FS.writeFile ⟨ffA⟩ (mkFfJson 100 50)
+    IO.FS.writeFile ⟨ffB⟩ (mkFfJson 40 80)
+    let rExtProbe ← execTimed #[melBin, "probe", "--profile-base", ffA, "--profile-cand", ffB,
+      "--config", otherCfg, "--json"] "" 10000
+    let extProbeOk :=
+      rExtProbe.succeeded &&
+      match Lean.Json.parse rExtProbe.stdout with
+      | .ok j =>
+        let diffsOk := match j.getObjVal? "diffs" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 2 &&
+            arr.any (fun d =>
+              (d.getObjValAs? String "symbol").toOption == some "hot_core" &&
+              (d.getObjValAs? String "file").toOption == some "my_pkg/core.py" &&
+              (d.getObjValAs? Nat "cost_a_ns").toOption == some 100000000 &&
+              (d.getObjValAs? Nat "cost_b_ns").toOption == some 40000000 &&
+              (d.getObjValAs? Int "delta_ns").toOption == some (-60000000)) &&
+            arr.any (fun d =>
+              (d.getObjValAs? String "symbol").toOption == some "<external>" &&
+              (d.getObjValAs? Nat "cost_a_ns").toOption == some 50000000 &&
+              (d.getObjValAs? Nat "cost_b_ns").toOption == some 80000000 &&
+              (d.getObjValAs? Int "delta_ns").toOption == some 30000000) &&
+            !arr.any (fun d => (d.getObjValAs? String "symbol").toOption == some "bench_driver")
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? String "profiler").toOption == some "file" &&
+        (j.getObjValAs? Int "total_delta_ns").toOption == some (-30000000) &&
+        diffsOk
+      | .error _ => false
+    let rExtDiag ← execTimed #[melBin, "diagnose", "--profile", ffA, "--config", otherCfg, "--json"] "" 10000
+    let extDiagOk :=
+      rExtDiag.succeeded &&
+      match Lean.Json.parse rExtDiag.stdout with
+      | .ok j =>
+        let targetsOk := match j.getObjVal? "owned_targets" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 1 &&
+            match arr[0]? with
+            | some t0 =>
+              (t0.getObjValAs? String "symbol").toOption == some "hot_core" &&
+              (t0.getObjValAs? Nat "attributed_ns").toOption == some 100000000
+            | none => false
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "diagnose" &&
+        (j.getObjValAs? String "profiler").toOption == some "file" &&
+        (j.getObjValAs? Nat "external_ns").toOption == some 50000000 &&
+        (j.getObjValAs? Nat "total_profile_ns").toOption == some 150000000 &&
+        targetsOk
+      | .error _ => false
+
+    -- `probe` missing-target error (empty config with no benchmarks) mentions `--profile-base/--profile-cand`
+    let emptyProbeCfg := (dir / "empty_probe.toml").toString
+    IO.FS.writeFile ⟨emptyProbeCfg⟩ "build_cmd = false\n"
+    let rProbeNoTarget ← execTimed #[melBin, "probe", "--config", emptyProbeCfg] "" 10000
+    let probeNoTargetOk :=
+      rProbeNoTarget.exitCode == 1 &&
+      rProbeNoTarget.stderr.contains "--profile-base/--profile-cand"
+
+    if !profCfgOk then IO.eprintln s!"  cliSimp fail: profCfg out={rProfCfg.stdout}"
+    if !profOvOk then IO.eprintln s!"  cliSimp fail: profOv out={rProfOv.stdout}"
+    if !profTxtOk then IO.eprintln s!"  cliSimp fail: profTxt out={rProfTxt.stdout}"
+    if !extProbeOk then IO.eprintln s!"  cliSimp fail: extProbe out={rExtProbe.stdout} err={rExtProbe.stderr}"
+    if !extDiagOk then IO.eprintln s!"  cliSimp fail: extDiag out={rExtDiag.stdout} err={rExtDiag.stderr}"
+    if !probeNoTargetOk then IO.eprintln s!"  cliSimp fail: probeNoTarget rc={rProbeNoTarget.exitCode} err={rProbeNoTarget.stderr}"
+    check "CLI probe --profile-base/--profile-cand: config/owned-prefix modes, cross-dir repoRoot ownership & file normalization (probe & diagnose), missing-target hint, and error/conflict rejections"
+      (profCfgOk && profOvOk && profTxtOk && probeErrorsOk && extProbeOk && extDiagOk && probeNoTargetOk)
+
+    -- 4. `store cache` (empty & populated, text & JSON `cache_list`) and `store cache --clean`
+    --    (text & JSON `cache_clean`), plus missing `--config` error across store actions
+    let rCacheEmptyTxt ← execTimed #[melBin, "store", "cache", "--config", cfgPath] "" 10000
+    let rCacheEmptyJson ← execTimed #[melBin, "store", "cache", "--config", cfgPath, "--json"] "" 10000
+    let cacheEmptyOk :=
+      rCacheEmptyTxt.succeeded &&
+      rCacheEmptyTxt.stdout.contains "No cached uv virtualenvs in .melpomene/venvs/." &&
+      rCacheEmptyJson.succeeded &&
+      match Lean.Json.parse rCacheEmptyJson.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "store" &&
+        (j.getObjValAs? String "action").toOption == some "cache_list" &&
+        (j.getObjValAs? Nat "count").toOption == some 0 &&
+        (j.getObjValAs? Nat "total_bytes").toOption == some 0 &&
+        match j.getObjVal? "venvs" with
+        | .ok (Lean.Json.arr arr) => arr.isEmpty
+        | _ => false
+      | .error _ => false
+
+    let vReady := dir / ".melpomene" / "venvs" / "venv_ready"
+    let vIncomp := dir / ".melpomene" / "venvs" / "venv_incomplete"
+    IO.FS.createDirAll vReady
+    IO.FS.createDirAll vIncomp
+    IO.FS.writeFile (vReady / ".mel_uv_ready") "ok\n"
+    IO.FS.writeFile (vReady / "payload.bin") (String.ofList (List.replicate 256 'a'))
+    IO.FS.writeFile (vIncomp / "partial.bin") (String.ofList (List.replicate 128 'b'))
+
+    let rCachePopTxt ← execTimed #[melBin, "store", "cache", "--config", cfgPath] "" 10000
+    let rCachePopJson ← execTimed #[melBin, "store", "cache", "--config", cfgPath, "--json"] "" 10000
+    let cachePopOk :=
+      rCachePopTxt.succeeded &&
+      rCachePopTxt.stdout.contains "Cached uv virtualenvs (2, total" &&
+      rCachePopTxt.stdout.contains "venv_ready" &&
+      rCachePopTxt.stdout.contains ", ready)" &&
+      rCachePopTxt.stdout.contains "venv_incomplete" &&
+      rCachePopTxt.stdout.contains ", incomplete)" &&
+      rCachePopJson.succeeded &&
+      match Lean.Json.parse rCachePopJson.stdout with
+      | .ok j =>
+        let venvsOk := match j.getObjVal? "venvs" with
+          | .ok (Lean.Json.arr arr) =>
+            match arr[0]?, arr[1]? with
+            | some v0, some v1 =>
+              arr.size == 2 &&
+              (v0.getObjValAs? String "name").toOption == some "venv_incomplete" &&
+              (v0.getObjValAs? Bool "ready").toOption == some false &&
+              (v0.getObjValAs? String "path").isOk &&
+              (v0.getObjValAs? Nat "size_bytes").toOption.getD 0 >= 128 &&
+              (v1.getObjValAs? String "name").toOption == some "venv_ready" &&
+              (v1.getObjValAs? Bool "ready").toOption == some true &&
+              (v1.getObjValAs? String "path").isOk &&
+              (v1.getObjValAs? Nat "size_bytes").toOption.getD 0 >= 256
+            | _, _ => false
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "store" &&
+        (j.getObjValAs? String "action").toOption == some "cache_list" &&
+        (j.getObjValAs? Nat "count").toOption == some 2 &&
+        (j.getObjValAs? Nat "total_bytes").toOption.getD 0 >= 384 &&
+        venvsOk
+      | .error _ => false
+
+    let rCleanTxt ← execTimed #[melBin, "store", "cache", "--clean", "--config", cfgPath] "" 10000
+    let cleanTxtOk :=
+      rCleanTxt.succeeded &&
+      rCleanTxt.stdout.contains "Cleaned 2 cached uv virtualenvs (freed "
+
+    let vOne := dir / ".melpomene" / "venvs" / "venv_one"
+    IO.FS.createDirAll vOne
+    IO.FS.writeFile (vOne / ".mel_uv_ready") "ok\n"
+    IO.FS.writeFile (vOne / "blob.bin") (String.ofList (List.replicate 512 'x'))
+    let rCleanJson ← execTimed #[melBin, "store", "cache", "--clean", "--config", cfgPath, "--json"] "" 10000
+    let venvsAfterClean ← listUvVenvCache dir.toString
+    let cleanJsonOk :=
+      rCleanJson.succeeded &&
+      venvsAfterClean.toOption == some #[] &&
+      match Lean.Json.parse rCleanJson.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "store" &&
+        (j.getObjValAs? String "action").toOption == some "cache_clean" &&
+        (j.getObjValAs? Nat "removed").toOption == some 1 &&
+        (j.getObjValAs? Nat "freed_bytes").toOption.getD 0 >= 512
+      | .error _ => false
+
+    let storeMissingCfgCases : List (String × List String) := [
+      ("store cache", ["store", "cache", "--config", missingCfg]),
+      ("store cache --clean", ["store", "cache", "--clean", "--config", missingCfg]),
+      ("store list", ["store", "list", "--config", missingCfg]),
+      ("store show", ["store", "show", "snap_a", "--config", missingCfg]),
+      ("store diff", ["store", "diff", "snap_a", "snap_b", "--config", missingCfg]),
+      ("store delete", ["store", "delete", "snap_a", "--config", missingCfg])
+    ]
+    let mut storeMissingCfgOk := true
+    for (lbl, args) in storeMissingCfgCases do
+      let rc ← Melpomene.Cli.runCli args
+      if rc != 1 then
+        IO.eprintln s!"  cliSimp fail: missing --config case '{lbl}' returned rc={rc} (expected 1)"
+        storeMissingCfgOk := false
+
+    -- Also verify empty `store list` text & `store delete` text output
+    let rEmptyStoreTxt ← execTimed #[melBin, "store", "list", "--config", cfgPath] "" 10000
+    let _ ← saveBaseline dir.toString {
+      name := "0001_tmp", createdEpochS := 100, os := "Darwin", arch := "arm64",
+      suiteMode := false, wallNs := 1000000, peakMemBytes := 1048576
+    } true
+    let rDelTxt ← execTimed #[melBin, "store", "delete", "0001_tmp", "--config", cfgPath] "" 10000
+    let storeTxtExtraOk :=
+      rEmptyStoreTxt.succeeded && rEmptyStoreTxt.stdout.contains "No saved baselines found" &&
+      rDelTxt.succeeded && rDelTxt.stdout.contains "Deleted baseline '0001_tmp'."
+
+    if !cacheEmptyOk then IO.eprintln s!"  cliSimp fail: cacheEmpty txt={rCacheEmptyTxt.stdout} json={rCacheEmptyJson.stdout}"
+    if !cachePopOk then IO.eprintln s!"  cliSimp fail: cachePop txt={rCachePopTxt.stdout} json={rCachePopJson.stdout}"
+    if !cleanTxtOk then IO.eprintln s!"  cliSimp fail: cleanTxt={rCleanTxt.stdout}"
+    if !cleanJsonOk then IO.eprintln s!"  cliSimp fail: cleanJson={rCleanJson.stdout}"
+    if !storeTxtExtraOk then IO.eprintln s!"  cliSimp fail: storeTxtExtra empty={rEmptyStoreTxt.stdout} del={rDelTxt.stdout}"
+    check "CLI store cache / store cache --clean (text & JSON cache_list/cache_clean) and missing --config errors"
+      (cacheEmptyOk && cachePopOk && cleanTxtOk && cleanJsonOk && storeMissingCfgOk && storeTxtExtraOk)
 
 def main : IO Unit := do
   testExec
@@ -5082,4 +6306,6 @@ def main : IO Unit := do
   testStoreAndWorkflow
   testCli
   testCliUvLive
+  testOutputConventions
+  testCliSimplification
   IO.println "\nALL TESTS PASSED!"

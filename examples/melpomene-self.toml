@@ -13,7 +13,7 @@ blocks = 32
 
 [[benchmarks]]
 id = "diff_profiles"
-command = "./.lake/build/bin/mel diff-profiles fixtures/{input}_a.folded fixtures/{input}_b.folded"
+command = "./.lake/build/bin/mel probe --profile-base fixtures/{input}_a.folded --profile-cand fixtures/{input}_b.folded"
 scales = ["1000", "4000", "16000"]
 timeout_seconds = 120
 

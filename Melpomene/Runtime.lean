@@ -592,7 +592,7 @@ private def warnIfFreeThreadedUnexpected (rtLabel : String) (spec : UvRuntimeSpe
       IO.eprintln s!"[mel] Note: runtime '{rtLabel}' (python='{spec.python}') resolved to free-threaded Python {ver}t (GIL disabled); use python = \"{spec.python}+gil\" (or python_preference = \"system\") for standard GIL CPython."
 
 /-- Process-scoped shared `flock(LOCK_SH)` handles on `<anchor>/.melpomene/.venvs.use.lock`,
-    held from first `uv` venv provisioning until `runCli` exits so `mel cache clean` (which takes
+    held from first `uv` venv provisioning until `runCli` exits so `mel store cache --clean` (which takes
     non-blocking `LOCK_EX | LOCK_NB` on both `.venvs.lock` and `.venvs.use.lock`) never blocks or
     deletes a cached venv out from under a running benchmark. -/
 initialize activeUvUseLocksRef : IO.Ref (Array (String × IO.FS.Handle)) ← IO.mkRef #[]
@@ -1622,10 +1622,10 @@ def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
 def printVerifyOutcomes (outcomes : Array VerifyOutcome) : IO Unit := do
   for v in outcomes do
     if v.passed then
-      IO.println s!"  Verify [{v.name}]: PASS ({fmtMs v.wallNs})"
+      IO.println s!"  Verify [{v.name}]: PASS ({fmtDurationNs v.wallNs})"
     else
       let eStr := v.error?.getD "failed"
-      IO.println s!"  Verify [{v.name}]: FAIL ({fmtMs v.wallNs}) {eStr}"
+      IO.println s!"  Verify [{v.name}]: FAIL ({fmtDurationNs v.wallNs}) {eStr}"
 
 def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
     (inputFlag? runtimeFlag? : Option String) (anchorDir : String := ".") (quiet : Bool := false)

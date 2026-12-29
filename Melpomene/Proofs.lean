@@ -1154,7 +1154,7 @@ theorem earlyStopVerdict_equiv_requires_minWin (ev : LookEval) (minWin floorBps 
     · cases h
     · split at h
       · rename_i hEq
-        exact decide_eq_true_eq.mp ((Bool.and_eq_true _ _).mp hEq).1
+        exact decide_eq_true_eq.mp ((Bool.and_eq_true _ _).mp ((Bool.and_eq_true _ _).mp hEq).1).1
       · cases h
 
 private theorem kimDeMetsSchedule_go_length (alpha : Rat) (batchK : PosNat) (uMax : Nat) :
@@ -1864,11 +1864,347 @@ theorem suiteEarlyStopVerdict_consistent_with_finalize (agg : LookEval) (caseEva
           have h1 : (agg.blocksUsed ≥ minWin && agg.speedCert) = true := by
             simp only [Bool.and_eq_true] at hCond ⊢
             exact ⟨hCond.1.1.1, hCond.1.1.2⟩
-          have h2 : agg.speedupBps ≥ (floorBps : Int) := by
+          have h2 : agg.deltaCeilBps ≤ -(floorBps : Int) := by
             simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
             exact hCond.1.2
           simp [h1, h2]
         · cases hStop
+
+theorem earlyStopVerdict_consistent_with_finalize (ev : LookEval)
+    (looks minWin floorBps : Nat) (v : Verdict)
+    (hStop : earlyStopVerdict ev minWin floorBps = some v) :
+    (finalizeDecision ev looks minWin floorBps).verdict = v := by
+  unfold earlyStopVerdict at hStop
+  unfold finalizeDecision
+  dsimp only
+  by_cases hReg : ev.regCert = true
+  · simp [hReg] at hStop ⊢; cases hStop; rfl
+  · simp only [hReg, Bool.false_eq_true, ↓reduceIte] at hStop ⊢
+    by_cases hWin : (ev.blocksUsed ≥ minWin && ev.speedCert && decide (ev.deltaCeilBps ≤ -(floorBps : Int))) = true
+    · simp only [hWin, ↓reduceIte, Option.some.injEq] at hStop
+      have h1 : (ev.blocksUsed ≥ minWin && ev.speedCert) = true := by
+        simp only [Bool.and_eq_true] at hWin ⊢; exact hWin.1
+      have h2 : ev.deltaCeilBps ≤ -(floorBps : Int) := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hWin; exact hWin.2
+      subst hStop; simp [h1, h2]
+    · simp only [hWin, Bool.false_eq_true, ↓reduceIte] at hStop
+      by_cases hEq : (ev.blocksUsed ≥ minWin && !ev.speedCert && ev.equivCert) = true
+      · simp only [hEq, ↓reduceIte, Option.some.injEq] at hStop
+        simp only [Bool.and_eq_true, Bool.not_eq_true'] at hEq
+        subst hStop
+        simp [hEq.1.1, hEq.1.2, hEq.2]
+      · simp [hEq] at hStop
+
+private theorem rat_mul_den_eq_num (q : Rat) : q * (q.den : Rat) = (q.num : Rat) := by
+  have hDenPos : 0 < q.den := Nat.pos_of_ne_zero q.den_nz
+  have hQ : q = (q.num : Rat) / (q.den : Rat) := by
+    rw [← Rat.mkRat_eq_div]; apply Rat.ext <;> simp
+  conv => lhs; rw [hQ]
+  rw [Rat.div_def]
+  have hNz : (q.den : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr hDenPos)
+  grind
+
+private theorem rat_le_iff_mul_pos {a b c : Rat} (hc : 0 < c) : a ≤ b ↔ a * c ≤ b * c := by
+  constructor
+  · intro h; exact Rat.mul_le_mul_of_nonneg_right h (Rat.le_of_lt hc)
+  · intro h
+    have hInv : 0 < c⁻¹ := Rat.inv_pos.mpr hc
+    have h1 := Rat.mul_le_mul_of_nonneg_right h (Rat.le_of_lt hInv)
+    have hNz : c ≠ 0 := Rat.ne_of_gt hc
+    have hL : a * c * c⁻¹ = a := by grind
+    have hR : b * c * c⁻¹ = b := by grind
+    rw [hL, hR] at h1; exact h1
+
+private theorem rat_floor_le (q : Rat) : (q.floor : Rat) ≤ q := by
+  have hDenPos : 0 < q.den := Nat.pos_of_ne_zero q.den_nz
+  have hDenRatPos : (0 : Rat) < (q.den : Rat) := Rat.natCast_pos.mpr hDenPos
+  rw [rat_le_iff_mul_pos hDenRatPos, rat_mul_den_eq_num]
+  have hCast : (q.floor : Rat) * (q.den : Rat) = (((q.floor * (q.den : Int)) : Int) : Rat) := by push_cast; rfl
+  rw [hCast]
+  apply Rat.intCast_le_intCast.mpr
+  unfold Rat.floor
+  split
+  · rename_i hD1; rw [hD1]; omega
+  · have hLe := Int.ediv_mul_le q.num (by omega : (q.den : Int) ≠ 0)
+    exact hLe
+
+private theorem rat_lt_floor_add_one (q : Rat) : q < (q.floor : Rat) + 1 := by
+  have hDenPos : 0 < q.den := Nat.pos_of_ne_zero q.den_nz
+  have hDenRatPos : (0 : Rat) < (q.den : Rat) := Rat.natCast_pos.mpr hDenPos
+  apply Rat.not_le.mp
+  intro hGe
+  have hMul := (rat_le_iff_mul_pos hDenRatPos).mp hGe
+  rw [rat_mul_den_eq_num] at hMul
+  have hCast : ((q.floor : Rat) + 1) * (q.den : Rat) = ((((q.floor + 1) * (q.den : Int)) : Int) : Rat) := by
+    push_cast; grind
+  rw [hCast] at hMul
+  have hInt : (q.floor + 1) * (q.den : Int) ≤ q.num := Rat.intCast_le_intCast.mp hMul
+  unfold Rat.floor at hInt
+  split at hInt
+  · rename_i hD1; rw [hD1] at hInt; omega
+  · have hLt := Int.lt_ediv_add_one_mul_self q.num (by omega : (0 : Int) < (q.den : Int))
+    omega
+
+private theorem rat_floor_intCast (k : Int) : ((k : Rat)).floor = k := by
+  unfold Rat.floor
+  have hD : ((k : Rat)).den = 1 := rfl
+  have hN : ((k : Rat)).num = k := rfl
+  simp [hD, hN]
+
+private theorem rat_floor_mono {a b : Rat} (h : a ≤ b) : a.floor ≤ b.floor := by
+  by_cases hLe : a.floor ≤ b.floor
+  · exact hLe
+  · exfalso
+    have hGe : b.floor + 1 ≤ a.floor := by omega
+    have h1 : ((b.floor + 1 : Int) : Rat) ≤ (a.floor : Rat) := Rat.intCast_le_intCast.mpr hGe
+    have h2 : (b.floor : Rat) + 1 ≤ a := by
+      have hC : ((b.floor + 1 : Int) : Rat) = (b.floor : Rat) + 1 := by push_cast; rfl
+      rw [hC] at h1
+      exact Rat.le_trans h1 (rat_floor_le a)
+    exact Std.not_lt.mpr (Rat.le_trans h2 h) (rat_lt_floor_add_one b)
+
+private theorem rat_ceil_le_iff (q : Rat) (k : Int) : q.ceil ≤ k ↔ q ≤ (k : Rat) := by
+  have hDenPos : 0 < q.den := Nat.pos_of_ne_zero q.den_nz
+  have hDenRatPos : (0 : Rat) < (q.den : Rat) := Rat.natCast_pos.mpr hDenPos
+  have hMulIff : q ≤ (k : Rat) ↔ q.num ≤ k * (q.den : Int) := by
+    rw [rat_le_iff_mul_pos hDenRatPos, rat_mul_den_eq_num]
+    have hCast : (k : Rat) * (q.den : Rat) = (((k * (q.den : Int)) : Int) : Rat) := by push_cast; rfl
+    rw [hCast]
+    exact ⟨Rat.intCast_le_intCast.mp, Rat.intCast_le_intCast.mpr⟩
+  rw [hMulIff]
+  unfold Rat.ceil
+  have hDenIntPos : (0 : Int) < (q.den : Int) := Int.natCast_pos.mpr hDenPos
+  split
+  · rename_i hD1; rw [hD1]; omega
+  · rename_i hDne1
+    have hNeMul : q.num ≠ k * (q.den : Int) := by
+      intro hEq
+      have hAbs : q.num.natAbs = k.natAbs * q.den := by
+        rw [hEq, Int.natAbs_mul, Int.natAbs_natCast]
+      have hDvd : q.den ∣ q.num.natAbs := ⟨k.natAbs, by rw [hAbs, Nat.mul_comm]⟩
+      have hGcd : Nat.gcd q.num.natAbs q.den = q.den := Nat.gcd_eq_right hDvd
+      have hRed : Nat.gcd q.num.natAbs q.den = 1 := q.reduced
+      omega
+    constructor
+    · intro h
+      have hLe : q.num / (q.den : Int) + 1 ≤ k := h
+      have hLt := Int.lt_ediv_add_one_mul_self q.num hDenIntPos
+      have hMulLe : (q.num / (q.den : Int) + 1) * (q.den : Int) ≤ k * (q.den : Int) :=
+        Int.mul_le_mul_of_nonneg_right hLe (Int.le_of_lt hDenIntPos)
+      omega
+    · intro h
+      have hStrict : q.num < k * (q.den : Int) := by omega
+      have hDivLt : q.num / (q.den : Int) < k := Int.ediv_lt_of_lt_mul hDenIntPos hStrict
+      omega
+
+private theorem rat_floor_nonneg_of_nonneg {q : Rat} (hr : 0 ≤ q) : 0 ≤ q.floor := by
+  have h := rat_floor_mono hr
+  have hZ : (0 : Rat).floor = 0 := rfl
+  rwa [hZ] at h
+
+private theorem half_floor_eq_zero : (mkRat 1 2).floor = 0 := rfl
+
+theorem roundRat_neg (r : Rat) : roundRat (-r) = -roundRat r := by
+  unfold roundRat
+  by_cases h0 : r = 0
+  · subst h0
+    have hZ : -(0 : Rat) = 0 := by grind
+    simp [hZ, Rat.zero_add, half_floor_eq_zero]
+  · by_cases hp : (0 : Rat) ≤ r
+    · have hgt : 0 < r := Std.lt_of_le_of_ne hp (Ne.symm h0)
+      have hneg : ¬ ((0 : Rat) ≤ -r) := by
+        intro hle
+        have := rat_add_le_add hle (Rat.le_refl (a := r))
+        have hEq : -r + r = 0 := by grind
+        rw [Rat.zero_add, hEq] at this
+        exact Std.not_lt.mpr this hgt
+      have hnn : -(-r) = r := by grind
+      simp [hp, hneg, hnn]
+    · have hlt : r < 0 := Rat.not_le.mp hp
+      have hpos : (0 : Rat) ≤ -r := by
+        have := rat_neg_le_neg (Rat.le_of_lt hlt)
+        simpa using this
+      simp [hp, hpos]
+
+theorem roundRat_bounds (r : Rat) :
+    r - mkRat 1 2 ≤ (roundRat r : Rat) ∧ (roundRat r : Rat) ≤ r + mkRat 1 2 := by
+  have hHalf : mkRat 1 2 + mkRat 1 2 = 1 := by rw [Rat.mkRat_eq_div]; grind
+  unfold roundRat
+  by_cases hp : (0 : Rat) ≤ r
+  · simp only [hp, ↓reduceIte]
+    have hLe := rat_floor_le (r + mkRat 1 2)
+    have hLt := rat_lt_floor_add_one (r + mkRat 1 2)
+    constructor
+    · have h1 := Rat.add_le_add_right (c := -(1 : Rat)).mpr (Rat.le_of_lt hLt)
+      have hL : r + mkRat 1 2 + -1 = r - mkRat 1 2 := by grind
+      have hR : ((r + mkRat 1 2).floor : Rat) + 1 + -1 = ((r + mkRat 1 2).floor : Rat) := by grind
+      rw [hL, hR] at h1; exact h1
+    · exact hLe
+  · simp only [hp, ↓reduceIte]
+    have hLe := rat_floor_le (-r + mkRat 1 2)
+    have hLt := rat_lt_floor_add_one (-r + mkRat 1 2)
+    have hCast : ((-((-r + mkRat 1 2).floor) : Int) : Rat) = -(((-r + mkRat 1 2).floor : Rat)) := by push_cast; rfl
+    rw [hCast]
+    constructor
+    · have h1 := rat_neg_le_neg hLe
+      have hL : -(-r + mkRat 1 2) = r - mkRat 1 2 := by grind
+      rw [hL] at h1; exact h1
+    · have h1 := rat_neg_le_neg (Rat.le_of_lt hLt)
+      have h2 := Rat.add_le_add_right (c := (1 : Rat)).mpr h1
+      have hL : -(((-r + mkRat 1 2).floor : Rat) + 1) + 1 = -(((-r + mkRat 1 2).floor : Rat)) := by grind
+      have hR : -(-r + mkRat 1 2) + 1 = r + mkRat 1 2 := by grind
+      rw [hL, hR] at h2; exact h2
+
+theorem roundRat_intCast (k : Int) : roundRat (k : Rat) = k := by
+  have ⟨hLo, hHi⟩ := roundRat_bounds (k : Rat)
+  have hHalfLt : mkRat 1 2 < (1 : Rat) := by decide
+  have h1 : ((k - 1 : Int) : Rat) < (roundRat (k : Rat) : Rat) := by
+    have hSub : ((k - 1 : Int) : Rat) < (k : Rat) - mkRat 1 2 := by
+      have hC : ((k - 1 : Int) : Rat) = (k : Rat) - 1 := by push_cast; rfl
+      rw [hC]
+      have hN : (-1 : Rat) < -(mkRat 1 2) := by decide
+      have := Rat.add_lt_add_left (c := (k : Rat)).mpr hN
+      have hL : (k : Rat) + -1 = (k : Rat) - 1 := by grind
+      have hR : (k : Rat) + -(mkRat 1 2) = (k : Rat) - mkRat 1 2 := by grind
+      rwa [hL, hR] at this
+    exact Std.lt_of_lt_of_le hSub hLo
+  have h2 : (roundRat (k : Rat) : Rat) < ((k + 1 : Int) : Rat) := by
+    have hAdd : (k : Rat) + mkRat 1 2 < ((k + 1 : Int) : Rat) := by
+      have hC : ((k + 1 : Int) : Rat) = (k : Rat) + 1 := by push_cast; rfl
+      rw [hC]
+      exact Rat.add_lt_add_left.mpr hHalfLt
+    exact Std.lt_of_le_of_lt hHi hAdd
+  have hGt : k - 1 < roundRat (k : Rat) := Rat.intCast_lt_intCast.mp h1
+  have hLt : roundRat (k : Rat) < k + 1 := Rat.intCast_lt_intCast.mp h2
+  omega
+
+theorem roundRat_mono {r1 r2 : Rat} (h : r1 ≤ r2) : roundRat r1 ≤ roundRat r2 := by
+  unfold roundRat
+  by_cases h1 : (0 : Rat) ≤ r1
+  · have h2 : (0 : Rat) ≤ r2 := Rat.le_trans h1 h
+    simp only [h1, h2, ↓reduceIte]
+    exact rat_floor_mono (Rat.add_le_add_right.mpr h)
+  · by_cases h2 : (0 : Rat) ≤ r2
+    · simp only [h1, h2, ↓reduceIte]
+      have hPos1 : (0 : Rat) ≤ -r1 + mkRat 1 2 := by
+        have hN : (0 : Rat) ≤ -r1 := by
+          have := rat_neg_le_neg (Rat.le_of_lt (Rat.not_le.mp h1)); simpa using this
+        have hSum := rat_add_le_add hN (show (0 : Rat) ≤ mkRat 1 2 by decide)
+        rwa [Rat.add_zero] at hSum
+      have hPos2 : (0 : Rat) ≤ r2 + mkRat 1 2 := by
+        have hSum := rat_add_le_add h2 (show (0 : Rat) ≤ mkRat 1 2 by decide)
+        rwa [Rat.add_zero] at hSum
+      have hf1 := rat_floor_nonneg_of_nonneg hPos1
+      have hf2 := rat_floor_nonneg_of_nonneg hPos2
+      omega
+    · simp only [h1, h2, ↓reduceIte]
+      have hNeg := rat_neg_le_neg h
+      have hFl := rat_floor_mono (Rat.add_le_add_right (c := mkRat 1 2).mpr hNeg)
+      omega
+
+theorem relDeltaBps_bounds (b c : Nat) (hb : 0 < b) :
+    (mkRat (c : Int) b - 1) * 10000 - mkRat 1 2 ≤ (relDeltaBps b c : Rat) ∧
+    (relDeltaBps b c : Rat) ≤ (mkRat (c : Int) b - 1) * 10000 + mkRat 1 2 := by
+  have hNe : b ≠ 0 := Nat.ne_of_gt hb
+  unfold relDeltaBps
+  simp only [hNe, beq_iff_eq, ↓reduceIte]
+  exact roundRat_bounds ((mkRat (c : Int) b - 1) * 10000)
+
+theorem relDeltaCeilBps_le_iff (b c : Nat) (hb : 0 < b) (k : Int) :
+    relDeltaCeilBps b c ≤ k ↔ (mkRat (c : Int) b - 1) * 10000 ≤ (k : Rat) := by
+  have hNe : b ≠ 0 := Nat.ne_of_gt hb
+  unfold relDeltaCeilBps
+  simp only [hNe, beq_iff_eq, ↓reduceIte]
+  exact rat_ceil_le_iff ((mkRat (c : Int) b - 1) * 10000) k
+
+theorem relDeltaCeilBps_gt_iff (b c : Nat) (hb : 0 < b) (k : Int) :
+    relDeltaCeilBps b c > k ↔ (mkRat (c : Int) b - 1) * 10000 > (k : Rat) := by
+  have hIff := relDeltaCeilBps_le_iff b c hb k
+  constructor
+  · intro hGt
+    exact Rat.not_le.mp (fun hLe => by have := hIff.mpr hLe; omega)
+  · intro hGt
+    by_cases hGtInt : relDeltaCeilBps b c > k
+    · exact hGtInt
+    · exfalso
+      have hRatLe := hIff.mp (by omega)
+      exact Std.not_lt.mpr hRatLe hGt
+
+theorem relDeltaBps_self (b : Nat) : relDeltaBps b b = 0 := by
+  unfold relDeltaBps
+  by_cases hb : b = 0
+  · simp [hb]
+  · have hPos : 0 < b := Nat.pos_of_ne_zero hb
+    have hOne : mkRat (b : Int) b = 1 := by
+      rw [Rat.mkRat_eq_div, Rat.div_def]
+      have hNz : (b : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr hPos)
+      grind
+    have hZero : ((1 : Rat) - 1) * 10000 = 0 := by grind
+    simp [hb, hOne, hZero, roundRat, Rat.zero_add, half_floor_eq_zero]
+
+theorem relDeltaBps_nonpos_of_le (b c : Nat) (h : c ≤ b) : relDeltaBps b c ≤ 0 := by
+  unfold relDeltaBps
+  by_cases hb : b = 0
+  · simp [hb]
+  · have hPos : 0 < b := Nat.pos_of_ne_zero hb
+    have hLe1 : mkRat (c : Int) b ≤ 1 := by
+      have h1 : mkRat (c : Int) b ≤ mkRat (b : Int) b := mkRat_nat_mono hPos h
+      have hOne : mkRat (b : Int) b = 1 := by
+        rw [Rat.mkRat_eq_div, Rat.div_def]
+        have hNz : (b : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr hPos)
+        grind
+      simpa [hOne] using h1
+    have hDiffLe : mkRat (c : Int) b - 1 ≤ 0 := by
+      have := Rat.add_le_add_right (c := (-1 : Rat)).mpr hLe1
+      have hL : mkRat (c : Int) b + -1 = mkRat (c : Int) b - 1 := by grind
+      have hR : (1 : Rat) + -1 = 0 := by grind
+      rw [hL, hR] at this; exact this
+    have hR : (mkRat (c : Int) b - 1) * 10000 ≤ 0 := by
+      have hTen : (0 : Rat) ≤ 10000 := by decide
+      have := Rat.mul_le_mul_of_nonneg_right hDiffLe hTen
+      simpa using this
+    simp only [hb, beq_iff_eq, ↓reduceIte]
+    unfold roundRat
+    by_cases hge : 0 ≤ (mkRat (c : Int) b - 1) * 10000
+    · have hEq : (mkRat (c : Int) b - 1) * 10000 = 0 := Rat.le_antisymm hR hge
+      simp [hEq, Rat.zero_add, half_floor_eq_zero]
+    · simp only [hge, ↓reduceIte]
+      have hNonneg : (0 : Rat) ≤ -((mkRat (c : Int) b - 1) * 10000) + mkRat 1 2 := by
+        have hNeg : (0 : Rat) ≤ -((mkRat (c : Int) b - 1) * 10000) := by
+          simpa using rat_neg_le_neg hR
+        have hHalf : (0 : Rat) ≤ mkRat 1 2 := by decide
+        have hSum := rat_add_le_add hNeg hHalf
+        rwa [Rat.add_zero] at hSum
+      have hFl := rat_floor_nonneg_of_nonneg hNonneg
+      omega
+
+theorem relDeltaBps_nonneg_of_ge (b c : Nat) (h : b ≤ c) : 0 ≤ relDeltaBps b c := by
+  unfold relDeltaBps
+  by_cases hb : b = 0
+  · simp [hb]
+  · have hPos : 0 < b := Nat.pos_of_ne_zero hb
+    have hGe1 : 1 ≤ mkRat (c : Int) b := by
+      have h1 : mkRat (b : Int) b ≤ mkRat (c : Int) b := mkRat_nat_mono hPos h
+      have hOne : mkRat (b : Int) b = 1 := by
+        rw [Rat.mkRat_eq_div, Rat.div_def]
+        have hNz : (b : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr hPos)
+        grind
+      simpa [hOne] using h1
+    have hDiffGe : 0 ≤ mkRat (c : Int) b - 1 := by
+      have := Rat.add_le_add_right (c := (-1 : Rat)).mpr hGe1
+      have hL : (1 : Rat) + -1 = 0 := by grind
+      have hR : mkRat (c : Int) b + -1 = mkRat (c : Int) b - 1 := by grind
+      rw [hL, hR] at this; exact this
+    have hR : 0 ≤ (mkRat (c : Int) b - 1) * 10000 :=
+      rat_mul_nonneg hDiffGe (by decide)
+    simp only [hb, beq_iff_eq, ↓reduceIte]
+    unfold roundRat
+    simp only [hR, ↓reduceIte]
+    have hHalf : (0 : Rat) ≤ mkRat 1 2 := by decide
+    have hNonneg : (0 : Rat) ≤ (mkRat (c : Int) b - 1) * 10000 + mkRat 1 2 := by
+      have hSum := rat_add_le_add hR hHalf
+      rwa [Rat.add_zero] at hSum
+    exact rat_floor_nonneg_of_nonneg hNonneg
 
 /-! ### 2. Owned-Code Attribution Conservation, Amdahl Ceilings & McKenney Diffs -/
 
@@ -2663,6 +2999,17 @@ run_cmd do
     ``finalizeSuiteDecision_slow_untestable_blocks_win,
     ``finalizeSuiteDecision_regWarn_blocks_win,
     ``suiteEarlyStopVerdict_consistent_with_finalize,
+    ``earlyStopVerdict_consistent_with_finalize,
+    ``roundRat_neg,
+    ``roundRat_bounds,
+    ``roundRat_intCast,
+    ``roundRat_mono,
+    ``relDeltaBps_bounds,
+    ``relDeltaCeilBps_le_iff,
+    ``relDeltaCeilBps_gt_iff,
+    ``relDeltaBps_self,
+    ``relDeltaBps_nonpos_of_le,
+    ``relDeltaBps_nonneg_of_ge,
     ``deepestOwnedAncestor_is_owned,
     ``aggregateCctArr_eq_spec,
     ``computeOwnedAttribution_exact_conservation,

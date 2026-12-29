@@ -1,14 +1,14 @@
 # Example `melpomene.toml` Manifests
 
 Every manifest in this directory is validated against `Melpomene.Config.loadConfig` in `lake test`.
-Melpomene also works zero-config (`mel doctor`, `mel diagnose --cmd ...`, `mel probe`, `mel compare`) and auto-detects build commands for Lean, Rust, Go, Python, and Make repositories.
+Melpomene also works zero-config (`mel diagnose --cmd ...`, `mel probe`, `mel compare`) and auto-detects build commands for Lean, Rust, Go, Python, and Make repositories.
 
 ## Samples
 
 - [jsonschema.toml](jsonschema.toml) — multi-runtime Python `{py_suite}` benchmark using `[uv]` shared defaults, concise inline `"uv:..."` aliases (CPython 3.15, free-threaded 3.15t, PyPy 3.12), `[benchmarks.matrix]` Cartesian product over `runtime × extras`, and `virtue` verification.
 - [referencing.toml](referencing.toml) — pure Python library with `{py_suite}`, `[uv]` defaults, `uv`-provisioned CPython/PyPy runtimes, and `pytest` verification.
 - [rpylean.toml](rpylean.toml) — RPython-to-C binary with embedded JIT (`jit = true`), `{repo_root}` / `{input}` scaling corpus paths, and post-compare test verification.
-- [rust-criterion.toml](rust-criterion.toml) — Rust release binary with `{input}` scaling sizes (`mel scale` / `mel compare`) and `cargo test --release`.
+- [rust-criterion.toml](rust-criterion.toml) — Rust release binary with `{input}` scaling sizes (`mel diagnose --scale` / `mel compare`) and `cargo test --release`.
 - [melpomene-self.toml](melpomene-self.toml) — self-hosted Lean 4 binary + `c_shim/` verifying both `lake build MelpomeneProofs` and `lake test`.
 
 ## Schema Reference

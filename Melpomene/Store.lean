@@ -57,16 +57,16 @@ structure SavedBaseline where
   ipcX100?       : Option Nat := none
   cases          : Array SavedCaseStat := #[]
   skippedCases   : Array (String × String × String) := #[]
-  deriving Repr, BEq
+  deriving Repr, BEq, Inhabited
 
 structure BaselineCaseDiff where
-  id         : String
-  group      : String
-  baseNs     : Nat
-  candNs     : Nat
-  factor     : Float
-  speedupBps : Int
-  deriving Repr
+  id       : String
+  group    : String
+  baseNs   : Nat
+  candNs   : Nat
+  factor   : Float
+  deltaBps : Int
+  deriving Repr, Inhabited
 
 structure BaselineDiffReport where
   baseSnap         : SavedBaseline
@@ -75,7 +75,7 @@ structure BaselineDiffReport where
   baseWallNs       : Nat
   candWallNs       : Nat
   wallFactor       : Float
-  wallSpeedupBps   : Int
+  wallDeltaBps     : Int
   memDeltaBps      : Int
   geoCount         : Nat := 0
   overallGeoFactor : Option Float := none
@@ -481,10 +481,6 @@ private def caseMetricNs (c : SavedCaseStat) (preferMedian : Bool) : Nat :=
 private def fmtSuiteArgsSummary (args : Array String) : String :=
   if args.isEmpty then "none" else String.intercalate " " args.toList
 
-private def summarizeCaseList (xs : Array String) (cap : Nat := 4) : String :=
-  let shown := String.intercalate ", " (xs.extract 0 cap).toList
-  if xs.size > cap then s!"{shown}, ... (+{xs.size - cap})" else shown
-
 def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
     Except String BaselineDiffReport := do
   if a.suiteMode != b.suiteMode then
@@ -528,26 +524,25 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
     warnings := warnings.push s!"candidate '{b.name}' was captured from a dirty working tree"
   if let some pw := pCoreSkewWarning? a.pCoreShareBps? b.pCoreShareBps? then
     warnings := warnings.push pw
-  let memDeltaBps : Int :=
-    if a.peakMemBytes == 0 then 0
-    else (((mkRat b.peakMemBytes a.peakMemBytes) - 1) * 10000).floor
-  let baseWall := a.medianWallNs?.getD a.wallNs
-  let candWall := b.medianWallNs?.getD b.wallNs
-  let wallFactor := if baseWall > 0 && candWall > 0 then Float.ofNat baseWall / Float.ofNat candWall else 0.0
-  let wallSpeedupBps := if baseWall > 0 && candWall > 0 then factorToSpeedupBps wallFactor else 0
+  let memDeltaBps : Int := relDeltaBps a.peakMemBytes b.peakMemBytes
+  let useWallMed := a.medianWallNs?.isSome && b.medianWallNs?.isSome
+  let baseWall := if useWallMed then a.medianWallNs?.getD a.wallNs else a.wallNs
+  let candWall := if useWallMed then b.medianWallNs?.getD b.wallNs else b.wallNs
+  let wallFactor := speedupRatio baseWall candWall
+  let wallDeltaBps := relDeltaBps baseWall candWall
   if !a.suiteMode then
     if filter?.isSome then
       throw "--filter requires suite snapshots"
     if let some iqrA := a.iqrWallNs? then
       if baseWall > 0 && iqrA * 100 >= baseWall * 15 then
-        warnings := warnings.push s!"high timing variance in '{a.name}' (IQR {fmtFixed2 ((iqrA * 10000) / baseWall)}% of wall)"
+        warnings := warnings.push s!"high timing variance in '{a.name}' (IQR {fmtFixed2 (divRound (iqrA * 10000) baseWall)}% of timing)"
     if let some iqrB := b.iqrWallNs? then
       if candWall > 0 && iqrB * 100 >= candWall * 15 then
-        warnings := warnings.push s!"high timing variance in '{b.name}' (IQR {fmtFixed2 ((iqrB * 10000) / candWall)}% of wall)"
+        warnings := warnings.push s!"high timing variance in '{b.name}' (IQR {fmtFixed2 (divRound (iqrB * 10000) candWall)}% of timing)"
     return {
       baseSnap := a, candSnap := b, suiteMode := false,
       baseWallNs := baseWall, candWallNs := candWall,
-      wallFactor, wallSpeedupBps, memDeltaBps, warnings
+      wallFactor, wallDeltaBps, memDeltaBps, warnings
     }
   let keep (cid : String) : Bool := match filter? with
     | none     => true
@@ -576,8 +571,8 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
       let useMed := ca.medianPerIterNs?.isSome && cb.medianPerIterNs?.isSome
       let bNs := caseMetricNs ca useMed
       let cNs := caseMetricNs cb useMed
-      let fac := if bNs > 0 && cNs > 0 then Float.ofNat bNs / Float.ofNat cNs else 0.0
-      let spd := if bNs > 0 && cNs > 0 then factorToSpeedupBps fac else 0
+      let fac := speedupRatio bNs cNs
+      let dBps := relDeltaBps bNs cNs
       if ca.parity? != cb.parity? then parityDiffs := parityDiffs.push ca.id
       if ca.extraInfo? != cb.extraInfo? then extraInfoDiffs := extraInfoDiffs.push ca.id
       if ca.iters != cb.iters then itersDiffs := itersDiffs.push s!"{ca.id} ({ca.iters} vs {cb.iters})"
@@ -589,7 +584,7 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
         grpItems := grpItems.push (ca.group, bNs, cNs)
         minFac? := some (match minFac? with | some cur => min cur fac | none => fac)
         maxFac? := some (match maxFac? with | some cur => max cur fac | none => fac)
-      diffs := diffs.push { id := ca.id, group := ca.group, baseNs := bNs, candNs := cNs, factor := fac, speedupBps := spd }
+      diffs := diffs.push { id := ca.id, group := ca.group, baseNs := bNs, candNs := cNs, factor := fac, deltaBps := dBps }
   let mut onlyInCand : Array String := #[]
   let mut cSeen : Std.HashMap String Bool := {}
   for cb in bCases do
@@ -599,21 +594,21 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
   if diffs.isEmpty then
     throw s!"no matching suite cases in common between '{a.name}' and '{b.name}'"
   if !parityDiffs.isEmpty then
-    warnings := warnings.push s!"case parity differs on {parityDiffs.size} matched case(s): {summarizeCaseList parityDiffs}"
+    warnings := warnings.push s!"case parity differs on {parityDiffs.size} matched {plural parityDiffs.size "case" "cases"}: {fmtTruncatedList parityDiffs 4}"
   if !extraInfoDiffs.isEmpty then
-    warnings := warnings.push s!"case extra_info differs on {extraInfoDiffs.size} matched case(s): {summarizeCaseList extraInfoDiffs}"
+    warnings := warnings.push s!"case metadata differs on {extraInfoDiffs.size} matched {plural extraInfoDiffs.size "case" "cases"}: {fmtTruncatedList extraInfoDiffs 4}"
   if !itersDiffs.isEmpty then
-    warnings := warnings.push s!"calibration iters differ on {itersDiffs.size} matched case(s): {summarizeCaseList itersDiffs}"
+    warnings := warnings.push s!"calibration iters differ on {itersDiffs.size} matched {plural itersDiffs.size "case" "cases"}: {fmtTruncatedList itersDiffs 4}"
   if !highVarCases.isEmpty then
-    warnings := warnings.push s!"high per-case variance (IQR >= 15%) on {highVarCases.size} matched case(s): {summarizeCaseList highVarCases}"
+    warnings := warnings.push s!"high per-case variance (IQR >= 15%) on {highVarCases.size} matched {plural highVarCases.size "case" "cases"}: {fmtTruncatedList highVarCases 4}"
   if !onlyInBase.isEmpty || !onlyInCand.isEmpty then
-    warnings := warnings.push s!"suite case sets differ ({onlyInBase.size} only in '{a.name}', {onlyInCand.size} only in '{b.name}'); whole-suite wall_ns and peak_mem_bytes reflect different workloads"
+    warnings := warnings.push s!"suite case sets differ ({onlyInBase.size} only in '{a.name}', {onlyInCand.size} only in '{b.name}'); whole-suite wall time and peak RSS reflect different workloads"
   else if filter?.isSome && (aCases.size < a.cases.size || bCases.size < b.cases.size) then
-    warnings := warnings.push "filtered subset diff; whole-suite wall_ns and peak_mem_bytes reflect full saved snapshots"
+    warnings := warnings.push "filtered subset diff; whole-suite wall time and peak RSS reflect full saved snapshots"
   return {
     baseSnap := a, candSnap := b, suiteMode := true,
     baseWallNs := baseWall, candWallNs := candWall,
-    wallFactor, wallSpeedupBps, memDeltaBps,
+    wallFactor, wallDeltaBps, memDeltaBps,
     geoCount := gmPairs.size,
     overallGeoFactor := geoMeanFactor gmPairs.toList,
     minFactor := minFac?, maxFactor := maxFac?,
@@ -633,7 +628,7 @@ def printBaselineList (snaps : Array SavedBaseline) (jsonMode : Bool)
   if jsonMode then
     let arr := snaps.map SavedBaseline.toJsonObj
     IO.println <| (Json.mkObj [
-      ("command", Json.str "history"),
+      ("command", Json.str "store"),
       ("action", Json.str "list"),
       ("baselines", Json.arr arr),
       ("skipped_corrupt", Json.arr (skippedCorrupt.map Json.str))
@@ -642,17 +637,21 @@ def printBaselineList (snaps : Array SavedBaseline) (jsonMode : Bool)
   if snaps.isEmpty then
     IO.println "No saved baselines found (save one with `mel diagnose --save <name>` or `mel compare --save <name>`)."
     return
-  let nameW := min 36 (max 8 (snaps.foldl (fun m s => max m s.name.length) 0))
-  let rtW := min 16 (max 7 (snaps.foldl (fun m s => max m (s.runtime?.getD "-").length) 0))
+  let nameW := min 36 (colWidth 8 (snaps.map SavedBaseline.name))
+  let rtW := min 16 (colWidth 7 (snaps.map fun s => s.runtime?.getD "-"))
+  let caseStrs := snaps.map fun s => if s.suiteMode then toString s.cases.size else "1"
+  let wallStrs := snaps.map fun s => if s.wallNs > 0 then fmtDurationNs s.wallNs else "-"
+  let rssStrs := snaps.map fun s => if s.peakMemBytes > 0 then fmtBytes s.peakMemBytes else "-"
+  let caseW := colWidth 5 caseStrs
+  let wallW := colWidth 4 wallStrs
+  let rssW := colWidth 8 rssStrs
   IO.println s!"Saved Baselines ({snaps.size}):"
-  IO.println s!"  {padRight "Name" nameW}  {padRight "Git" 10}  {padRight "Runtime" rtW}  {padLeft "Cases" 6}  {padLeft "Wall" 10}  {padLeft "Peak RSS" 10}"
-  for s in snaps do
+  IO.println s!"  {padRight "Name" nameW}  {padRight "Git" 10}  {padRight "Runtime" rtW}  {padLeft "Cases" caseW}  {padLeft "Wall" wallW}  {padLeft "Peak RSS" rssW}"
+  for i in [0:snaps.size] do
+    let s := snaps[i]!
     let shaS := shortShaStr s.gitSha? s.gitDirty?
     let rtS := s.runtime?.getD "-"
-    let cS := if s.suiteMode then toString s.cases.size else "1"
-    let wS := if s.wallNs > 0 then fmtDurationNs s.wallNs else "-"
-    let rssS := if s.peakMemBytes > 0 then s!"{s.peakMemBytes / 1024} KiB" else "-"
-    IO.println s!"  {padRight s.name nameW}  {padRight shaS 10}  {padRight rtS rtW}  {padLeft cS 6}  {padLeft wS 10}  {padLeft rssS 10}"
+    IO.println s!"  {truncRight s.name nameW}  {padRight shaS 10}  {truncRight rtS rtW}  {padLeft caseStrs[i]! caseW}  {padLeft wallStrs[i]! wallW}  {padLeft rssStrs[i]! rssW}"
 
 def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : Bool) : IO Unit := do
   let keptCases := match filter? with
@@ -663,7 +662,7 @@ def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : 
     | some pat => s.skippedCases.filter (fun (sid, _, _) => matchesFilter pat sid)
   if jsonMode then
     let obj := SavedBaseline.toJsonObj { s with cases := keptCases, skippedCases := keptSkipped }
-    IO.println <| (Json.mkObj [("command", Json.str "history"), ("action", Json.str "show"),
+    IO.println <| (Json.mkObj [("command", Json.str "store"), ("action", Json.str "show"),
                                ("baseline", obj)]).pretty
     return
   let shaS := shortShaStr s.gitSha? s.gitDirty?
@@ -673,56 +672,77 @@ def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : 
     else match s.extras? with
       | some xs => if xs.isEmpty then " | extras=none" else s!" | extras={String.intercalate "," xs.toList}"
       | none    => ""
-  let rsTag := match s.runtimeSpec? with | some rs => s!" ({rs})" | none => ""
   let bTag := match s.benchmarkId? with | some b => s!" | bench={b}" | none => ""
-  IO.println s!"Saved Baseline '{s.name}' (git={shaS}{bTag}{rtTag}{exTag}{rsTag}, {s.os}/{s.arch})"
+  let hostTag := if s.os.isEmpty && s.arch.isEmpty then "" else s!", {s.os}/{s.arch}"
+  IO.println s!"Saved Baseline '{s.name}' (git={shaS}{bTag}{rtTag}{exTag}{hostTag})"
+  let rsPart := match s.runtimeSpec? with | some rs => s!"spec={rs}" | none => ""
   let fPart := match s.filter? with | some f => s!"filter={f}" | none => ""
   let aPart := if s.suiteArgs.isEmpty then "" else s!"args={fmtSuiteArgsSummary s.suiteArgs}"
   let iPart := match s.input? with | some inp => s!"input={inp}" | none => ""
   let cPart := match s.cmd? with | some c => s!"cmd={c}" | none => ""
   let tPart := match s.timingMode? with | some tm => s!"timing={tm}" | none => ""
-  let metaParts := [fPart, aPart, iPart, cPart, tPart].filter (!·.isEmpty)
+  let metaParts := [rsPart, fPart, aPart, iPart, cPart, tPart].filter (!·.isEmpty)
   if !metaParts.isEmpty then
     IO.println s!"  Workload: {String.intercalate " | " metaParts}"
+  if let some v := s.verdict? then
+    let rStr := match s.verdictReason? with | some r => s!" ({fmtVerdictReason r})" | none => ""
+    IO.println s!"  Verdict:  {v}{rStr}"
   if s.wallNs > 0 || s.peakMemBytes > 0 then
+    let timeLbl := if s.timingMode? == some "steady_state" then "Steady-state" else "Wall"
     let wStr := if s.wallNs > 0 then fmtDurationNs s.wallNs else "n/a"
+    let distPart :=
+      if s.suiteMode then ""
+      else
+        let medP := match s.medianWallNs? with
+          | some m => if m > 0 && m != s.wallNs then s!"median {fmtDurationNs m}" else ""
+          | none   => ""
+        let iqrP := match s.iqrWallNs? with
+          | some q => if q > 0 then s!"IQR {fmtDurationNs q}" else ""
+          | none   => ""
+        let dp := [medP, iqrP].filter (!·.isEmpty)
+        if dp.isEmpty then "" else s!" ({String.intercalate ", " dp})"
+    let rStr := if s.peakMemBytes > 0 then fmtBytes s.peakMemBytes else "n/a"
+    let ipcPart := match s.ipcX100? with | some ipc => s!" | IPC {fmtFixed2 ipc}" | none => ""
     let pPart := match s.pCoreShareBps? with | some p => s!" | P-core {fmtFixed2 p}%" | none => ""
-    IO.println s!"  Wall: {wStr} | Peak RSS: {s.peakMemBytes / 1024} KiB{pPart}"
+    IO.println s!"  {timeLbl}: {wStr}{distPart} | Peak RSS: {rStr}{ipcPart}{pPart}"
   if s.suiteMode then
     let sorted := keptCases.qsort (fun a b => a.perIterNs > b.perIterNs)
     IO.println s!"  Suite Cases ({sorted.size} active, slowest per-iter first):"
-    for c in sorted do
-      let medTag := match c.medianPerIterNs? with
-        | some m => s!", median={fmtDurationNs m}"
-        | none   => ""
-      IO.println s!"    {c.id}: {fmtDurationNs c.perIterNs}/iter (iters={c.iters}{medTag})"
-    if !keptSkipped.isEmpty then
-      IO.println s!"  Skipped ({keptSkipped.size}):"
-      for (sid, _, rsn) in keptSkipped do
-        IO.println s!"    {sid}: {rsn}"
+    if sorted.isEmpty then
+      IO.println "    (none)"
+    else
+      for c in sorted do
+        let medTag := match c.medianPerIterNs? with
+          | some m => if m != c.perIterNs then s!", median={fmtDurationNs m}/iter" else ""
+          | none   => ""
+        IO.println s!"    {c.id}: {fmtDurationNs c.perIterNs}/iter (iters={c.iters}{medTag})"
+    printSkippedCases keptSkipped (verbose := true)
 
 def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO Unit := do
   if jsonMode then
     let casesJson := rep.cases.map fun c =>
       Json.mkObj [
         ("id", Json.str c.id), ("group", Json.str c.group),
-        ("base_ns", toJson c.baseNs), ("cand_ns", toJson c.candNs),
-        ("factor", jsonFloat c.factor), ("speedup_bps", toJson c.speedupBps)
+        ("base_ns_per_iter", toJson c.baseNs), ("cand_ns_per_iter", toJson c.candNs),
+        ("factor", jsonFloat c.factor), ("delta_bps", toJson c.deltaBps)
       ]
     let mut fields : List (String × Json) := [
-      ("command", Json.str "history"), ("action", Json.str "diff"),
+      ("command", Json.str "store"), ("action", Json.str "diff"),
       ("offline_snapshot_diff", Json.bool true),
       ("base_name", Json.str rep.baseSnap.name), ("cand_name", Json.str rep.candSnap.name),
       ("suite_mode", Json.bool rep.suiteMode),
       ("base_wall_ns", toJson rep.baseWallNs), ("cand_wall_ns", toJson rep.candWallNs),
-      ("wall_factor", jsonFloat rep.wallFactor), ("wall_speedup_bps", toJson rep.wallSpeedupBps),
+      ("wall_factor", jsonFloat rep.wallFactor), ("wall_delta_bps", toJson rep.wallDeltaBps),
       ("base_peak_mem_bytes", toJson rep.baseSnap.peakMemBytes),
       ("cand_peak_mem_bytes", toJson rep.candSnap.peakMemBytes),
       ("mem_delta_bps", toJson rep.memDeltaBps)
     ]
     if let some gm := rep.overallGeoFactor then
+      let geoDelta :=
+        if rep.geoCount == 1 && rep.cases.size == 1 then rep.cases[0]!.deltaBps
+        else factorToDeltaBps gm
       fields := fields ++ [("overall_geo_mean_factor", jsonFloat gm),
-                           ("overall_geo_mean_speedup_bps", toJson (factorToSpeedupBps gm))]
+                           ("overall_geo_mean_delta_bps", toJson geoDelta)]
     if rep.suiteMode then
       fields := fields ++ [
         ("matched_cases", toJson rep.cases.size),
@@ -742,44 +762,44 @@ def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO 
   IO.println s!"Offline Snapshot Diff: '{rep.baseSnap.name}' ({bSha}) -> '{rep.candSnap.name}' ({cSha}) [not an interleaved A/B certification]"
   for w in rep.warnings do
     IO.println s!"  Warning: {w}"
+  let bothSteady :=
+    rep.baseSnap.timingMode? == some "steady_state" &&
+    rep.candSnap.timingMode? == some "steady_state"
   if !rep.suiteMode then
-    let deltaPart :=
-      if rep.baseWallNs > 0 && rep.candWallNs > 0 then
-        s!" ({fmtBps rep.wallSpeedupBps}, {fmtFactor rep.wallFactor})"
-      else " (n/a)"
-    IO.println s!"  Wall: {fmtDurationNs rep.baseWallNs} -> {fmtDurationNs rep.candWallNs}{deltaPart}"
+    let lblW := if bothSteady then 13 else 9
+    let timeLbl := padRight (if bothSteady then "Steady-state:" else "Wall:") lblW
+    let rssLbl := padRight "Peak RSS:" lblW
+    IO.println s!"  {timeLbl} {fmtDurationNs rep.baseWallNs} -> {fmtDurationNs rep.candWallNs} ({fmtTimeDeltaWithFactor rep.baseWallNs rep.wallDeltaBps rep.wallFactor})"
+    if rep.baseSnap.peakMemBytes > 0 || rep.candSnap.peakMemBytes > 0 then
+      IO.println s!"  {rssLbl} {fmtBytes rep.baseSnap.peakMemBytes} -> {fmtBytes rep.candSnap.peakMemBytes} ({fmtPeakRssDelta rep.baseSnap.peakMemBytes rep.memDeltaBps})"
   else
-    if let some gm := rep.overallGeoFactor then
-      let rangeS := match rep.minFactor, rep.maxFactor with
-        | some lo, some hi => s!" [min={fmtFactorShort lo}, max={fmtFactorShort hi}]"
-        | _, _             => ""
-      IO.println s!"  Overall geomean (n={rep.geoCount}): {fmtFactor gm} ({fmtBps (factorToSpeedupBps gm)}){rangeS}"
-    if rep.groups.size > 1 then
-      IO.println "  By group:"
-      for g in rep.groups do
-        IO.println (fmtGroupRollupLine g)
-    let shifts := (rep.cases.filter fun c => c.baseNs > 0 && c.candNs > 0 && (c.speedupBps >= 300 || c.speedupBps <= -300)).qsort
-      (fun a b => a.speedupBps.natAbs > b.speedupBps.natAbs)
-    if !shifts.isEmpty then
-      IO.println s!"  Largest shifts (top {min 10 shifts.size} of {shifts.size} >3%):"
-      for c in shifts.extract 0 10 do
-        IO.println s!"    {c.id}: {fmtDurationNs c.baseNs} -> {fmtDurationNs c.candNs} ({fmtBps c.speedupBps}, {fmtFactor c.factor})"
-    if verbose then
-      let idW := min 44 (max 12 (rep.cases.foldl (fun m c => max m c.id.length) 0))
-      IO.println s!"  All matched cases ({rep.cases.size}):"
-      IO.println s!"    {padRight "Case" idW}  {padLeft "Base" 10}  {padLeft "Cand" 10}  {padLeft "Delta" 8}  Factor"
-      for c in rep.cases do
-        let dltS := if c.baseNs > 0 && c.candNs > 0 then fmtBps c.speedupBps else "n/a"
-        IO.println s!"    {padRight c.id idW}  {padLeft (fmtDurationNs c.baseNs) 10}  {padLeft (fmtDurationNs c.candNs) 10}  {padLeft dltS 8}  {fmtFactor c.factor}"
-    let fmtExtra (lbl : String) (xs : Array String) : IO Unit := do
-      if !xs.isEmpty then
-        let shown := String.intercalate ", " (xs.extract 0 5).toList
-        let more := if xs.size > 5 then s!", ... (+{xs.size - 5})" else ""
-        IO.println s!"  {lbl} ({xs.size}): {shown}{more}"
-    fmtExtra s!"Only in '{rep.baseSnap.name}'" rep.onlyInBase
-    fmtExtra s!"Only in '{rep.candSnap.name}'" rep.onlyInCand
-  if rep.baseSnap.peakMemBytes > 0 || rep.candSnap.peakMemBytes > 0 then
-    let memDeltaS := if rep.baseSnap.peakMemBytes > 0 then fmtBps rep.memDeltaBps else "n/a"
-    IO.println s!"  Peak RSS: {rep.baseSnap.peakMemBytes / 1024} KiB -> {rep.candSnap.peakMemBytes / 1024} KiB ({memDeltaS})"
+    if rep.cases.size == 1 then
+      let c := rep.cases[0]!
+      IO.println s!"  Case: {c.id}: {fmtDurationNs c.baseNs} -> {fmtDurationNs c.candNs}/iter ({fmtTimeDeltaWithFactor c.baseNs c.deltaBps c.factor})"
+    else
+      if let some gm := rep.overallGeoFactor then
+        let rangeS := match rep.minFactor, rep.maxFactor with
+          | some lo, some hi => if rep.geoCount > 1 then s!" {fmtDeltaRange lo hi}" else ""
+          | _, _             => ""
+        IO.println s!"  Suite geomean (n={rep.geoCount}): {fmtDeltaParenFactor (factorToDeltaBps gm) gm}{rangeS}"
+      printGroupRollups rep.groups
+      let shifts := (rep.cases.filter fun c => c.baseNs > 0 && c.candNs > 0 && c.deltaBps.natAbs >= 300).qsort
+        (fun a b => a.deltaBps.natAbs > b.deltaBps.natAbs)
+      printHighlightBucket s!"Largest shifts (top {min 10 shifts.size} of {shifts.size} >=3%):" shifts fun c =>
+        s!"    {c.id}: {fmtDurationNs c.baseNs} -> {fmtDurationNs c.candNs}/iter ({fmtTimeDeltaWithFactor c.baseNs c.deltaBps c.factor})"
+    if verbose && rep.cases.size > 1 then
+      let rows : Array CaseTableRow := rep.cases.map fun c =>
+        { id := c.id
+          baseStr := fmtDurationNs c.baseNs
+          candStr := fmtDurationNs c.candNs
+          deltaStr := fmtTimeDeltaBps c.baseNs c.deltaBps c.factor
+          facStr := fmtFactor c.factor }
+      printCaseTable s!"All matched cases ({rep.cases.size}, per-iter):" rows (showMedians := false) (showCerts := false)
+    if !rep.onlyInBase.isEmpty then
+      IO.println s!"  Only in '{rep.baseSnap.name}' ({rep.onlyInBase.size}): {fmtTruncatedList rep.onlyInBase 5}"
+    if !rep.onlyInCand.isEmpty then
+      IO.println s!"  Only in '{rep.candSnap.name}' ({rep.onlyInCand.size}): {fmtTruncatedList rep.onlyInCand 5}"
+    if rep.baseSnap.peakMemBytes > 0 || rep.candSnap.peakMemBytes > 0 then
+      IO.println s!"  Peak RSS: {fmtBytes rep.baseSnap.peakMemBytes} -> {fmtBytes rep.candSnap.peakMemBytes} ({fmtPeakRssDelta rep.baseSnap.peakMemBytes rep.memDeltaBps})"
 
 end Melpomene.Store

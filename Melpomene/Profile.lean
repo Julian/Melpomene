@@ -1770,7 +1770,8 @@ private def liveBackends : List (ProfilerOpt × LiveCaptureFn) := [
 
 private def captureNativeAuto (cmdArgv : Array String) (isOwnedFn : String → Option String → Bool)
     (timeoutMs : Nat) (cwd : String) (env : Array (String × String))
-    (unsetEnv : Array String := #[]) (priorErrs : Array String := #[]) : IO LiveCaptureResult := do
+    (unsetEnv : Array String := #[]) (priorErrs : Array String := #[])
+    (offlineFlagHint : String := "--profile <file>") : IO LiveCaptureResult := do
   let mut errs := priorErrs
   for (opt, fn) in liveBackends do
     if let some bin ← findInPath opt.asStr then
@@ -1779,8 +1780,8 @@ private def captureNativeAuto (cmdArgv : Array String) (isOwnedFn : String → O
       | .error err      => errs := errs.push err
   if !errs.isEmpty then
     let joined := String.intercalate "; " errs.toList
-    return .unavailable s!"live capture skipped ({joined}; pass --profiler samply|perf|xctrace|python to fail hard or --profile <file>)"
-  return .unavailable "neither 'samply', 'perf', nor 'xctrace' found in PATH; install samply or pass --profile <file>"
+    return .unavailable s!"live capture skipped ({joined}; pass --profiler samply|perf|xctrace|python to fail hard or {offlineFlagHint})"
+  return .unavailable s!"neither 'samply', 'perf', nor 'xctrace' found in PATH; install samply or pass {offlineFlagHint}"
 
 /-- Live-profile `cmdArgv` with `python`, `samply`, `perf`, or `xctrace`.
     In `.auto` mode, Python commands prefer the Python profiler (Tachyon `--gecko` with
@@ -1790,7 +1791,8 @@ def captureLiveProfile (cmdArgv : Array String)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
     (backend : ProfilerOpt := .auto) (timeoutMs : Nat := 120000) (cwd : String := "")
     (env : Array (String × String) := #[]) (pyLock? : Option Bool := none)
-    (timingScope : Bool := false) (unsetEnv : Array String := #[]) : IO LiveCaptureResult := do
+    (timingScope : Bool := false) (unsetEnv : Array String := #[])
+    (offlineFlagHint : String := "--profile <file>") : IO LiveCaptureResult := do
   if cmdArgv.isEmpty then
     return .failed "cannot profile empty command"
   let runOne (opt : ProfilerOpt) (fn : LiveCaptureFn) : IO LiveCaptureResult := do
@@ -1822,7 +1824,7 @@ def captureLiveProfile (cmdArgv : Array String)
       | .unavailable err                     =>
         if pyLock? == some true then return .unavailable err
         errs := errs.push err
-    captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv errs
+    captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv errs offlineFlagHint
 
 private def filterMergedNote (merged : ProfileIR) (note? : Option String) : Option String :=
   note?.filter fun msg => totalSelfNs merged.cctNodes == 0 || !msg.contains "captured 0 samples"
@@ -1834,10 +1836,11 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     (backend : ProfilerOpt := .auto) (reps : Nat := 1) (timeoutMs : Nat := 120000)
     (cwd : String := "") (env : Array (String × String) := #[])
     (pyLock? : Option Bool := none) (timingScope : Bool := false)
-    (unsetEnv : Array String := #[]) : IO LiveCaptureResult := do
+    (unsetEnv : Array String := #[])
+    (offlineFlagHint : String := "--profile <file>") : IO LiveCaptureResult := do
   let n := max 1 reps
   if n == 1 then
-    return ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv
+    return ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv offlineFlagHint
   let tryPyFirst := backend == .python || (backend == .auto && isPythonCommand cmdArgv)
   let mut pyErrs : Array String := #[]
   if tryPyFirst then
@@ -1869,9 +1872,9 @@ def captureLiveProfileMulti (cmdArgv : Array String)
       pyErrs := pyErrs.push err
   let firstRes ←
     if backend == .auto && tryPyFirst then
-      captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv pyErrs
+      captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv pyErrs offlineFlagHint
     else
-      captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv
+      captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv offlineFlagHint
   match firstRes with
   | .unavailable r => return .unavailable r
   | .failed e      => return .failed e
@@ -1880,7 +1883,7 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     let mut lastNote := note0
     let mut allScoped := scoped0
     for _ in [1:n] do
-      match ← captureLiveProfile cmdArgv isOwnedFn opt timeoutMs cwd env usedTach? timingScope unsetEnv with
+      match ← captureLiveProfile cmdArgv isOwnedFn opt timeoutMs cwd env usedTach? timingScope unsetEnv offlineFlagHint with
       | .captured _ irK noteK _ scopedK =>
         irs := irs.push irK
         if noteK.isSome then lastNote := noteK

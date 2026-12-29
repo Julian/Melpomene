@@ -273,7 +273,8 @@ private def boundedProdAxes (axes : List (String × List String)) (cap : Nat) :
 def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
     (inputFlag? runtimeFlag? : Option String)
     (extrasFlag? : Option MatrixExtrasOpt := none)
-    (ignoreExtrasAxis : Bool := false) : Except String (Array ExpandedBenchPoint) := do
+    (ignoreExtrasAxis : Bool := false)
+    (ignoreInputAxis : Bool := false) : Except String (Array ExpandedBenchPoint) := do
   match cfg.effectiveMatrixFor b with
   | none =>
     let rtList : List (Option String) :=
@@ -302,7 +303,7 @@ def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
     let argsAxis : List (Option String) :=
       if mat.args.isEmpty then [none] else mat.args.map some
     let effVarAxes : List (String × List String) :=
-      mat.varAxes.map fun (k, vs) =>
+      (if ignoreInputAxis then mat.varAxes.filter (fun (k, _) => k != "input") else mat.varAxes).map fun (k, vs) =>
         if k == "input" then
           match inputFlag? with
           | some inp => (k, [inp])

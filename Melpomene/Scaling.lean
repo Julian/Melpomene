@@ -23,14 +23,26 @@ inductive ScalingClass where
 private def pad2 (n : Nat) : String :=
   if n < 10 then s!"0{n}" else toString n
 
+/-- Clean machine-readable classification token for `--json`. -/
+def ScalingClass.jsonName : ScalingClass → String
+  | .insufficientData => "insufficient_data"
+  | .flatOrNoise      => "flat_or_noise"
+  | .sublinear        => "sublinear"
+  | .linear           => "linear"
+  | .logLinear        => "n_log_n"
+  | .mixedQuadratic _ => "quadratic_mixed"
+  | .superlinear _    => "superlinear"
+  | .exponential      => "exponential"
+
+/-- Human-readable scaling diagnosis label for text output. -/
 def ScalingClass.toString : ScalingClass → String
-  | .insufficientData   => "insufficient_data"
-  | .flatOrNoise        => "flat_or_noise"
-  | .sublinear          => "sublinear"
-  | .linear             => "linear"
-  | .logLinear          => "n_log_n"
-  | .mixedQuadratic bps => s!"quadratic_mixed ({bps / 100}.{pad2 (bps % 100)}% quad at N_max)"
-  | .superlinear bps    => s!"superlinear ({bps / 100}.{pad2 (bps % 100)}% quad at N_max)"
+  | .insufficientData   => "insufficient data"
+  | .flatOrNoise        => "O(1) / noise-dominated"
+  | .sublinear          => "sublinear (O(log N) / O(sqrt N))"
+  | .linear             => "O(N) linear"
+  | .logLinear          => "O(N log N)"
+  | .mixedQuadratic bps => s!"mixed linear + quadratic ({bps / 100}.{pad2 (bps % 100)}% quadratic at N_max)"
+  | .superlinear bps    => s!"superlinear / O(N^2+) ({bps / 100}.{pad2 (bps % 100)}% quadratic at N_max)"
   | .exponential        => "exponential"
 
 def insertByN (x : Nat × Rat) : List (Nat × Rat) → List (Nat × Rat)

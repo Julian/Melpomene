@@ -7,7 +7,7 @@ open Melpomene.Profile
 # Melpomene Self-Benchmark Driver (`mel-bench`)
 
 Deterministic workloads over Melpomene's own core hot paths for dogfooding
-`mel diagnose`, `mel scale`, and `mel compare`:
+`mel diagnose` (including `--scale`), `mel probe`, and `mel compare`:
   - `attrib <n>`       : build a deep-chain CCT (`n` chains × depth 40 external frames) and run `computeOwnedAttribution`.
   - `profile-json <n>` : gzip-compress, inflate via `Zip.Native.GzipDecode`, parse a multi-symbol Firefox Profiler JSON +
                          `.syms.json` sidecar (128 RVAs, 64 stacks, `n` samples), and run `computeOwnedAttribution`.

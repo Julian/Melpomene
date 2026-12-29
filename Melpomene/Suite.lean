@@ -1322,13 +1322,18 @@ private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : O
   | .error e => return .error s!"{tag} worker spawn failed: {e}"
   | .ok handle => return .ok { handle, tag, timeoutMs }
 
+private def fmtTimeoutMs (ms : Nat) : String :=
+  if ms >= 1000 && ms % 1000 == 0 then s!"{ms / 1000} s"
+  else if ms >= 1000 then s!"{ms / 1000}.{(ms % 1000) / 100} s"
+  else s!"{ms} ms"
+
 private def finishPendingWorker (p : PendingSuiteWorker) (allowEmpty : Bool := false) :
     IO (Except String SuiteWorker) := do
   let rawLine ← match ← workerReadLine p.handle p.timeoutMs with
     | .line s => pure s
     | .timedOut =>
       let (rc, errTxt) ← workerClose p.handle 0
-      return .error s!"{p.tag} worker timed out during init after {p.timeoutMs} ms {formatCloseTail rc errTxt}"
+      return .error s!"{p.tag} worker timed out during init after {fmtTimeoutMs p.timeoutMs} {formatCloseTail rc errTxt}"
     | .lineTooLong =>
       p.abort
       return .error s!"{p.tag} worker init output exceeded 4 MiB line cap"
@@ -1386,7 +1391,7 @@ private def SuiteWorker.readReplyJson (w : SuiteWorker) (phase : String) :
     | .line s => pure s
     | .timedOut =>
       let (rc, errTxt) ← workerClose w.handle 0
-      return .error s!"{w.tag} worker timed out{phase} after {w.timeoutMs} ms {formatCloseTail rc errTxt}"
+      return .error s!"{w.tag} worker timed out{phase} after {fmtTimeoutMs w.timeoutMs} {formatCloseTail rc errTxt}"
     | .lineTooLong =>
       w.abort
       return .error s!"{w.tag} worker reply exceeded 4 MiB line cap{phase}"
@@ -1905,7 +1910,7 @@ def runSuiteSmokeSingle (argv : Array String) (cwd : String) (filter? : Option S
     | .line s => pure s
     | .timedOut =>
       let (rc, errTxt) ← workerClose p.handle 0
-      return .error s!"{tag} smoke worker timed out after {p.timeoutMs} ms {formatCloseTail rc errTxt}"
+      return .error s!"{tag} smoke worker timed out after {fmtTimeoutMs p.timeoutMs} {formatCloseTail rc errTxt}"
     | .lineTooLong =>
       p.abort
       return .error s!"{tag} smoke worker output exceeded 4 MiB line cap"
