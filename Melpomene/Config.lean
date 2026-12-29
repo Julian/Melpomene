@@ -169,6 +169,7 @@ structure BenchmarkSpec where
   suite          : Bool := false
   timeoutSeconds : Option Nat := none
   minStackMb     : Option Nat := none
+  blocks         : Option Nat := none
   metric         : Option CompareMetric := none
   env            : List (String × String) := []
   deriving Repr, BEq
@@ -245,6 +246,18 @@ def Config.effectiveVerifyMinStackBytes (cfg : Config) (v : VerifySpec)
     (cliMb? : Option Nat := none) : Nat :=
   let mb? := cliMb?.orElse (fun _ => v.minStackMb) |>.orElse fun _ => cfg.minStackMb
   (mb?.map (· * 1024 * 1024)).getD 0
+
+/-- Resolve the effective `(blocks, isExplicit)` for a benchmark cell (`CLI --blocks > [[benchmarks]].blocks > [objectives].blocks`).
+    `isExplicit` is `true` only when CLI `--blocks` or per-benchmark `[[benchmarks]].blocks` was explicitly specified,
+    preserving the safe JIT default floor when only global `[objectives].blocks` applies. -/
+def Config.effectiveBlocks (cfg : Config) (bench? : Option BenchmarkSpec := none)
+    (cliBlocks? : Option Nat := none) : Nat × Bool :=
+  match cliBlocks? with
+  | some n => (n, true)
+  | none   =>
+    match bench?.bind (·.blocks) with
+    | some n => (n, true)
+    | none   => (cfg.blocks, false)
 
 /-- Resolve the effective primary comparison metric (`CLI > benchmark > [objectives].metric`).
     Suite targets default to `.wall` rather than inheriting `[objectives].metric` (which is
@@ -1511,7 +1524,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
-            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "timeout_seconds", "min_stack_mb", "metric", "env"] then
+            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "timeout_seconds", "min_stack_mb", "blocks", "metric", "env"] then
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
@@ -1594,6 +1607,12 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             match parsePosNatField fileName s!"benchmarks.{id}.min_stack_mb" sv with
             | .ok n    => pure (some n)
             | .error e => return .error e
+        let bBlocks ← match tblGet bt "blocks" with
+          | none    => pure none
+          | some bv =>
+            match parsePosNatField fileName s!"benchmarks.{id}.blocks" bv with
+            | .ok n    => pure (some n)
+            | .error e => return .error e
         let bMetric ← match tblGet bt "metric" with
           | none    => pure none
           | some mv =>
@@ -1608,7 +1627,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             match parseStringTable fileName s!"benchmarks.{id}.env" ev (allowEmptyVal := true) (isEnv := true) with
             | .ok xs   => pure xs
             | .error e => return .error e
-        benches := benches.push { id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, timeoutSeconds, minStackMb := bMinStackMb, metric := bMetric, env := bEnv }
+        benches := benches.push { id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, timeoutSeconds, minStackMb := bMinStackMb, blocks := bBlocks, metric := bMetric, env := bEnv }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     let mut verifies : Array VerifySpec := #[]
     match tblGet t "verify" with

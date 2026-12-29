@@ -1184,10 +1184,77 @@ theorem hasAsymmetricInvolCtxSwitches_comm (a b : Option Nat) :
     hasAsymmetricInvolCtxSwitches a b = hasAsymmetricInvolCtxSwitches b a := by
   cases a <;> cases b <;> simp [hasAsymmetricInvolCtxSwitches, Nat.max_comm, Nat.min_comm]
 
+theorem hasMissingChildPmuCounters_none (userNs : Nat) :
+    hasMissingChildPmuCounters userNs none = false := rfl
+
+theorem hasMissingChildPmuCounters_below_min (userNs : Nat) (cycles? : Option Nat)
+    (hLt : userNs < missingChildPmuMinUserNs) :
+    hasMissingChildPmuCounters userNs cycles? = false := by
+  cases cycles? with
+  | none => rfl
+  | some _ =>
+    unfold hasMissingChildPmuCounters missingChildPmuMinUserNs at *
+    simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+    left; left; omega
+
+theorem hasMissingChildPmuCounters_normal_clock (userNs c : Nat) (hNorm : userNs ≤ c * 2) :
+    hasMissingChildPmuCounters userNs (some c) = false := by
+  unfold hasMissingChildPmuCounters
+  simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  right; omega
+
+theorem hasMissingChildPmuCounters_iff (userNs : Nat) (cycles? : Option Nat) :
+    hasMissingChildPmuCounters userNs cycles? = true ↔
+    ∃ c, cycles? = some c ∧ missingChildPmuMinUserNs ≤ userNs ∧ 0 < c ∧ c * 2 < userNs := by
+  cases cycles? with
+  | none =>
+    unfold hasMissingChildPmuCounters
+    constructor
+    · intro h; cases h
+    · intro h; rcases h with ⟨_, hEq, _⟩; cases hEq
+  | some c =>
+    unfold hasMissingChildPmuCounters
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    constructor
+    · intro h
+      rcases h with ⟨⟨hMin, hPos⟩, hRatio⟩
+      exact ⟨c, rfl, hMin, hPos, hRatio⟩
+    · intro h
+      rcases h with ⟨c', hEq, hMin, hPos, hRatio⟩
+      cases hEq
+      exact ⟨⟨hMin, hPos⟩, hRatio⟩
+
+theorem effectiveBlockParamsWithOverrides_default_eq (uMax minWin : Nat) (isJit : Bool) :
+    effectiveBlockParamsWithOverrides uMax minWin isJit false false =
+    effectiveBlockParams uMax minWin isJit := rfl
+
+theorem effectiveBlockParamsWithOverrides_sound (uMax minWin : Nat)
+    (isJit uMaxExplicit minWinExplicit : Bool) :
+    let (u, m) := effectiveBlockParamsWithOverrides uMax minWin isJit uMaxExplicit minWinExplicit
+    4 ≤ u ∧ uMax ≤ u ∧ minWin ≤ m ∧ m ≤ u := by
+  cases isJit <;> cases uMaxExplicit <;> cases minWinExplicit <;>
+    simp [effectiveBlockParamsWithOverrides] <;> omega
+
+theorem effectiveBlockParamsWithOverrides_respects_explicit_uMax (uMax minWin : Nat)
+    (isJit minWinExplicit : Bool) (hGe : minWin ≤ uMax) :
+    (effectiveBlockParamsWithOverrides uMax minWin isJit true minWinExplicit).1 = max 4 uMax := by
+  cases isJit <;> cases minWinExplicit <;> simp [effectiveBlockParamsWithOverrides] <;> omega
+
+theorem effectiveBlockParamsWithOverrides_respects_explicit_minWin (uMax minWin : Nat)
+    (isJit uMaxExplicit : Bool) :
+    (effectiveBlockParamsWithOverrides uMax minWin isJit uMaxExplicit true).2 = minWin := by
+  cases isJit <;> cases uMaxExplicit <;> simp [effectiveBlockParamsWithOverrides]
+
+theorem effectiveBlockParamsWithOverrides_jit_no_premature_win (uMax minWin : Nat)
+    (uMaxExplicit : Bool) :
+    let (u, m) := effectiveBlockParamsWithOverrides uMax minWin true uMaxExplicit false
+    min u 32 ≤ m := by
+  cases uMaxExplicit <;> simp [effectiveBlockParamsWithOverrides] <;> omega
+
 theorem effectiveBlockParams_sound (uMax minWin : Nat) (isJit : Bool) :
     let (u, m) := effectiveBlockParams uMax minWin isJit
     4 ≤ u ∧ uMax ≤ u ∧ minWin ≤ m ∧ m ≤ u ∧ (isJit = true → 32 ≤ m) := by
-  cases isJit <;> simp [effectiveBlockParams] <;> omega
+  cases isJit <;> simp [effectiveBlockParams, effectiveBlockParamsWithOverrides] <;> omega
 
 theorem earlyStopVerdict_equiv_requires_minWin (ev : LookEval) (minWin floorBps : Nat)
     (h : earlyStopVerdict ev minWin floorBps = some .equivalent) :
@@ -2813,6 +2880,282 @@ theorem scaleProfileIR_total_le_upper (ir : ProfileIR) (div : Nat) (hDiv : 0 < d
       rw [← hCombine]
       exact Nat.add_le_add hHead ih
 
+private theorem splitGlobSegments_no_star :
+    ∀ (ps : List Char), '*' ∉ ps → splitGlobSegments ps = [ps] := by
+  intro ps
+  induction ps with
+  | nil => intro _; rfl
+  | cons c rest ih =>
+    intro h
+    have hNe : c ≠ '*' := fun hEq => by subst hEq; exact h List.mem_cons_self
+    have hRest : '*' ∉ rest := fun hMem => h (List.mem_cons_of_mem c hMem)
+    have hBeq : (c == '*') = false := beq_false_of_ne hNe
+    simp only [splitGlobSegments, hBeq, Bool.false_eq_true, ↓reduceIte, ih hRest]
+
+private theorem splitGlobSegments_prefix_star_suffix :
+    ∀ (p q : List Char), '*' ∉ p → '*' ∉ q → splitGlobSegments (p ++ '*' :: q) = [p, q] := by
+  intro p q
+  induction p with
+  | nil =>
+    intro _ hq
+    simp only [List.nil_append, splitGlobSegments, beq_self_eq_true, ↓reduceIte,
+      splitGlobSegments_no_star q hq]
+  | cons c rest ih =>
+    intro hp hq
+    have hNe : c ≠ '*' := fun hEq => by subst hEq; exact hp List.mem_cons_self
+    have hRest : '*' ∉ rest := fun hMem => hp (List.mem_cons_of_mem c hMem)
+    have hBeq : (c == '*') = false := beq_false_of_ne hNe
+    simp only [List.cons_append, splitGlobSegments, hBeq, Bool.false_eq_true, ↓reduceIte,
+      ih hRest hq]
+
+private theorem splitGlobSegments_prefix_star :
+    ∀ (ps : List Char), '*' ∉ ps → splitGlobSegments (ps ++ ['*']) = [ps, []] :=
+  fun ps h => splitGlobSegments_prefix_star_suffix ps [] h (fun hMem => by cases hMem)
+
+theorem stripCharPrefix_eq_some_iff :
+    ∀ (p s rest : List Char), stripCharPrefix p s = some rest ↔ s = p ++ rest := by
+  intro p
+  induction p with
+  | nil =>
+    intro s rest
+    simp [stripCharPrefix]
+  | cons a ps ih =>
+    intro s rest
+    cases s with
+    | nil =>
+      simp [stripCharPrefix]
+    | cons c cs =>
+      simp only [stripCharPrefix, List.cons_append]
+      by_cases hEq : a = c
+      · subst hEq
+        simp only [beq_self_eq_true, ↓reduceIte, ih cs rest]
+        exact ⟨(fun h => by rw [h]), (fun h => by cases h; rfl)⟩
+      · have hBeq : (a == c) = false := beq_false_of_ne hEq
+        simp only [hBeq, Bool.false_eq_true, ↓reduceIte]
+        constructor
+        · intro h; cases h
+        · intro h; cases h; exact absurd rfl hEq
+
+theorem stripCharPrefix_isSome_iff :
+    ∀ (p s : List Char), (stripCharPrefix p s).isSome = true ↔ ∃ rest, s = p ++ rest := by
+  intro p s
+  cases h : stripCharPrefix p s with
+  | none =>
+    constructor
+    · intro hSome; cases hSome
+    · intro hEx
+      rcases hEx with ⟨rest, hEq⟩
+      have hSome := (stripCharPrefix_eq_some_iff p s rest).mpr hEq
+      rw [h] at hSome
+      cases hSome
+  | some rest =>
+    constructor
+    · intro _; exact ⟨rest, (stripCharPrefix_eq_some_iff p s rest).mp h⟩
+    · intro _; rfl
+
+theorem hasCharSuffix_iff :
+    ∀ (sfx s : List Char), hasCharSuffix sfx s = true ↔ ∃ pre, s = pre ++ sfx := by
+  intro sfx s
+  cases sfx with
+  | nil =>
+    constructor
+    · intro _
+      refine ⟨s, ?_⟩
+      rw [List.append_nil]
+    · intro _; rfl
+  | cons c cs =>
+    simp only [hasCharSuffix, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte]
+    rw [stripCharPrefix_isSome_iff]
+    constructor
+    · intro h
+      rcases h with ⟨rest, hEq⟩
+      have hRev : s.reverse.reverse = rest.reverse ++ (c :: cs).reverse.reverse := by
+        rw [hEq, List.reverse_append]
+      rw [List.reverse_reverse, List.reverse_reverse] at hRev
+      exact ⟨rest.reverse, hRev⟩
+    · intro h
+      rcases h with ⟨pre, hEq⟩
+      refine ⟨pre.reverse, ?_⟩
+      rw [hEq, List.reverse_append]
+
+theorem findAfterCharSublist_sound :
+    ∀ (needle s post : List Char),
+      findAfterCharSublist needle s = some post → ∃ pre, s = pre ++ needle ++ post := by
+  intro needle s
+  induction s with
+  | nil =>
+    intro post h
+    cases needle with
+    | nil =>
+      change some [] = some post at h
+      cases h
+      exact ⟨[], rfl⟩
+    | cons _ _ =>
+      change none = some post at h
+      cases h
+  | cons c cs ih =>
+    intro post h
+    unfold findAfterCharSublist at h
+    cases hStrip : stripCharPrefix needle (c :: cs) with
+    | some rest =>
+      rw [hStrip] at h
+      change some rest = some post at h
+      cases h
+      refine ⟨[], ?_⟩
+      rw [List.nil_append]
+      exact (stripCharPrefix_eq_some_iff needle (c :: cs) _).mp hStrip
+    | none =>
+      rw [hStrip] at h
+      change findAfterCharSublist needle cs = some post at h
+      rcases ih post h with ⟨pre, hEq⟩
+      refine ⟨c :: pre, ?_⟩
+      simp only [hEq, List.cons_append]
+
+theorem findAfterCharSublist_complete :
+    ∀ (needle s pre post : List Char),
+      s = pre ++ needle ++ post → (findAfterCharSublist needle s).isSome = true := by
+  intro needle s pre post h
+  subst h
+  induction pre with
+  | nil =>
+    cases needle with
+    | nil =>
+      cases post with
+      | nil      => rfl
+      | cons _ _ => rfl
+    | cons a as =>
+      change (findAfterCharSublist (a :: as) (a :: (as ++ post))).isSome = true
+      have hStrip : stripCharPrefix (a :: as) (a :: (as ++ post)) = some post :=
+        (stripCharPrefix_eq_some_iff (a :: as) (a :: (as ++ post)) post).mpr rfl
+      unfold findAfterCharSublist
+      rw [hStrip]
+      rfl
+  | cons c cs ih =>
+    change (findAfterCharSublist needle (c :: (cs ++ needle ++ post))).isSome = true
+    unfold findAfterCharSublist
+    cases stripCharPrefix needle (c :: (cs ++ needle ++ post)) with
+    | some _ => rfl
+    | none   => exact ih
+
+theorem findAfterCharSublist_isSome_iff :
+    ∀ (needle s : List Char),
+      (findAfterCharSublist needle s).isSome = true ↔ ∃ pre post, s = pre ++ needle ++ post := by
+  intro needle s
+  constructor
+  · intro h
+    cases hFind : findAfterCharSublist needle s with
+    | none => rw [hFind] at h; cases h
+    | some post =>
+      rcases findAfterCharSublist_sound needle s post hFind with ⟨pre, hEq⟩
+      exact ⟨pre, post, hEq⟩
+  · intro h
+    rcases h with ⟨pre, post, hEq⟩
+    exact findAfterCharSublist_complete needle s pre post hEq
+
+theorem globMatchChars_no_star (pat s : List Char) (h : '*' ∉ pat) :
+    globMatchChars pat s = (pat == s) := by
+  simp only [globMatchChars, globMatchSegments, splitGlobSegments_no_star pat h]
+
+theorem globMatchChars_prefix_star (p s : List Char) (h : '*' ∉ p) :
+    globMatchChars (p ++ ['*']) s = (stripCharPrefix p s).isSome := by
+  simp only [globMatchChars, globMatchSegments, splitGlobSegments_prefix_star p h]
+  cases stripCharPrefix p s with
+  | none   => rfl
+  | some _ => rfl
+
+theorem globMatchChars_prefix_star_iff (p s : List Char) (h : '*' ∉ p) :
+    globMatchChars (p ++ ['*']) s = true ↔ ∃ rest, s = p ++ rest := by
+  rw [globMatchChars_prefix_star p s h]
+  exact stripCharPrefix_isSome_iff p s
+
+theorem globMatchChars_prefix_star_suffix_iff :
+    ∀ (p q s : List Char), '*' ∉ p → '*' ∉ q →
+      (globMatchChars (p ++ '*' :: q) s = true ↔ ∃ mid, s = p ++ mid ++ q) := by
+  intro p q s hp hq
+  unfold globMatchChars
+  rw [splitGlobSegments_prefix_star_suffix p q hp hq]
+  change (match stripCharPrefix p s with
+    | none => false
+    | some rem => hasCharSuffix q rem) = true ↔ ∃ mid, s = p ++ mid ++ q
+  cases hStrip : stripCharPrefix p s with
+  | none =>
+    change false = true ↔ ∃ mid, s = p ++ mid ++ q
+    constructor
+    · intro hFalse; cases hFalse
+    · intro hEx
+      rcases hEx with ⟨mid, hEq⟩
+      have hAssoc : s = p ++ (mid ++ q) := by
+        rw [hEq, List.append_assoc]
+      have hSome : stripCharPrefix p s = some (mid ++ q) :=
+        (stripCharPrefix_eq_some_iff p s (mid ++ q)).mpr hAssoc
+      rw [hStrip] at hSome
+      cases hSome
+  | some rem =>
+    change hasCharSuffix q rem = true ↔ ∃ mid, s = p ++ mid ++ q
+    have hRem : s = p ++ rem := (stripCharPrefix_eq_some_iff p s rem).mp hStrip
+    rw [hasCharSuffix_iff]
+    constructor
+    · intro h
+      rcases h with ⟨mid, hEq⟩
+      refine ⟨mid, ?_⟩
+      rw [hRem, hEq, List.append_assoc]
+    · intro h
+      rcases h with ⟨mid, hEq⟩
+      have hAssoc : s = p ++ (mid ++ q) := by
+        rw [hEq, List.append_assoc]
+      have hSome : stripCharPrefix p s = some (mid ++ q) :=
+        (stripCharPrefix_eq_some_iff p s (mid ++ q)).mpr hAssoc
+      rw [hStrip] at hSome
+      cases hSome
+      exact ⟨mid, rfl⟩
+
+theorem globMatchChars_star_mid_star_iff :
+    ∀ (mid s : List Char), '*' ∉ mid →
+      (globMatchChars ('*' :: mid ++ ['*']) s = true ↔ ∃ pre post, s = pre ++ mid ++ post) := by
+  intro mid s hMid
+  have hSeg : splitGlobSegments ('*' :: mid ++ ['*']) = [[], mid, []] := by
+    change splitGlobSegments ('*' :: (mid ++ ['*'])) = [[], mid, []]
+    simp only [splitGlobSegments, beq_self_eq_true, ↓reduceIte,
+      splitGlobSegments_prefix_star mid hMid]
+  have hEq : globMatchChars ('*' :: mid ++ ['*']) s = (findAfterCharSublist mid s).isSome := by
+    unfold globMatchChars
+    rw [hSeg]
+    change (match findAfterCharSublist mid s with
+      | none => false
+      | some rem' => hasCharSuffix [] rem') = (findAfterCharSublist mid s).isSome
+    cases findAfterCharSublist mid s with
+    | none   => rfl
+    | some _ => rfl
+  rw [hEq]
+  exact findAfterCharSublist_isSome_iff mid s
+
+theorem globMatchChars_star_all (s : List Char) :
+    globMatchChars ['*'] s = true :=
+  globMatchChars_prefix_star [] s (fun h => by cases h)
+
+theorem globMatchChars_star_star_all (s : List Char) :
+    globMatchChars ['*', '*'] s = true := by
+  have hSeg : splitGlobSegments ['*', '*'] = [[], [], []] := by
+    simp only [splitGlobSegments, beq_self_eq_true, ↓reduceIte]
+  unfold globMatchChars
+  rw [hSeg]
+  cases s <;> rfl
+
+theorem globMatchChars_self (s : List Char) (h : '*' ∉ s) :
+    globMatchChars s s = true := by
+  rw [globMatchChars_no_star s s h, beq_self_eq_true]
+
+theorem globMatch_star_all (s : String) :
+    globMatch "*" s = true := by
+  simp only [globMatch, beq_self_eq_true, ↓reduceIte]
+
+theorem globMatch_self (s : String) (h : '*' ∉ s.toList) :
+    globMatch s s = true := by
+  unfold globMatch
+  split
+  · rfl
+  · exact globMatchChars_self s.toList h
+
 /-! ### 3. Unconditional Scaling Classifier Additive-Offset Invariance (`T(N) + c₀`) -/
 
 private theorem weightsForN_pos : ∀ (ns : List Rat) (w : Rat), w ∈ weightsForN ns → 0 < w := by
@@ -3030,6 +3373,15 @@ run_cmd do
     ``hasAsymmetricInvolCtxSwitches_symmetric,
     ``hasAsymmetricInvolCtxSwitches_below_peak,
     ``hasAsymmetricInvolCtxSwitches_comm,
+    ``hasMissingChildPmuCounters_none,
+    ``hasMissingChildPmuCounters_below_min,
+    ``hasMissingChildPmuCounters_normal_clock,
+    ``hasMissingChildPmuCounters_iff,
+    ``effectiveBlockParamsWithOverrides_default_eq,
+    ``effectiveBlockParamsWithOverrides_sound,
+    ``effectiveBlockParamsWithOverrides_respects_explicit_uMax,
+    ``effectiveBlockParamsWithOverrides_respects_explicit_minWin,
+    ``effectiveBlockParamsWithOverrides_jit_no_premature_win,
     ``effectiveBlockParams_sound,
     ``earlyStopVerdict_equiv_requires_minWin,
     ``buildLookPlan_reg_fwer_bound,
@@ -3070,6 +3422,22 @@ run_cmd do
     ``scaleProfileIR_le_one,
     ``scaleProfileIR_total_mul_le,
     ``scaleProfileIR_total_le_upper,
+    ``stripCharPrefix_eq_some_iff,
+    ``stripCharPrefix_isSome_iff,
+    ``hasCharSuffix_iff,
+    ``findAfterCharSublist_sound,
+    ``findAfterCharSublist_complete,
+    ``findAfterCharSublist_isSome_iff,
+    ``globMatchChars_no_star,
+    ``globMatchChars_prefix_star,
+    ``globMatchChars_prefix_star_iff,
+    ``globMatchChars_prefix_star_suffix_iff,
+    ``globMatchChars_star_mid_star_iff,
+    ``globMatchChars_star_all,
+    ``globMatchChars_star_star_all,
+    ``globMatchChars_self,
+    ``globMatch_star_all,
+    ``globMatch_self,
     ``classifyScaling_offset_invariant
   ]
   let env ← getEnv

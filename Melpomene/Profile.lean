@@ -60,6 +60,8 @@ def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool :=
     "pthread_", "_platform_", "_tlv_", "OUTLINED_FUNCTION_",
     "std::", "core::", "alloc::", "runtime.", "runtime_", "gc_",
     "<native>", "<GC>",
+    "pypy_g_IncrementalMiniMarkGC_", "pypy_g_ArenaCollection_",
+    "pypy_g_ll_malloc", "pypy_g__ll_malloc", "pypy_g_ll_arena", "pypy_g_rgc_",
     "lean_", "lean::", "[kernel", "[vdso]", "[unknown]", "kernel",
     "kevent", "mach_msg", "select", "poll"
   ]
@@ -94,21 +96,105 @@ private def normMacAliasPath (s : String) : String :=
   else if s.startsWith "/private/tmp/" then "/tmp/" ++ (s.drop 13).toString
   else s
 
-/-- Build a symbol/file ownership predicate supporting optional `!` exclusion prefixes (e.g.
-    `["jsonschema/", "!jsonschema/benchmarks/"]`). When `ownedPrefixes` contains positive entries,
-    at least one positive entry must match and no `!` exclusion entry may match; when only `!`
-    exclusions are given, `defaultSymbolIsOwned` is refined by those exclusions. Relative file
-    prefixes match files inside any `projectRoots` even when profiles emit absolute or
-    `/private/var`-aliased source paths. -/
+/-- Split a character list on `'*'` into literal segments (always non-empty). -/
+def splitGlobSegments : List Char → List (List Char)
+  | []      => [[]]
+  | c :: ps =>
+    if c == '*' then [] :: splitGlobSegments ps
+    else
+      match splitGlobSegments ps with
+      | []      => [[c]]
+      | s :: ss => (c :: s) :: ss
+
+/-- Strip prefix `pfx` from `str`, returning the remaining suffix or `none`. -/
+def stripCharPrefix : List Char → List Char → Option (List Char)
+  | [], s            => some s
+  | _ :: _, []       => none
+  | p :: ps, c :: cs => if p == c then stripCharPrefix ps cs else none
+
+/-- True when `sfx` is a suffix of `str`. -/
+def hasCharSuffix (sfx str : List Char) : Bool :=
+  if sfx.isEmpty then true
+  else (stripCharPrefix sfx.reverse str.reverse).isSome
+
+/-- Find the earliest occurrence of `needle` in `haystack` and return the suffix after it. -/
+def findAfterCharSublist (needle : List Char) : List Char → Option (List Char)
+  | []      => if needle.isEmpty then some [] else none
+  | c :: cs =>
+    match stripCharPrefix needle (c :: cs) with
+    | some rest => some rest
+    | none      => findAfterCharSublist needle cs
+
+/-- Match the literal segments following the first `'*'` against `rem`: each non-final segment is
+    matched greedily at its earliest occurrence (preventing exponential backtracking), and the final
+    segment must match as a suffix of the remaining characters (preventing prefix/suffix overlap). -/
+def matchGlobTail : List (List Char) → List Char → Bool
+  | [], _            => false
+  | [sfx], rem       => hasCharSuffix sfx rem
+  | seg :: more, rem =>
+    match findAfterCharSublist seg rem with
+    | none      => false
+    | some rem' => matchGlobTail more rem'
+
+/-- Match pre-split `*`-glob literal segments against a character list (anchored to full input). -/
+def globMatchSegments (segs : List (List Char)) (str : List Char) : Bool :=
+  match segs with
+  | []          => false
+  | [exact]     => exact == str
+  | pfx :: rest =>
+    match stripCharPrefix pfx str with
+    | none     => false
+    | some rem => matchGlobTail rest rem
+
+/-- Pure, total, non-backtracking `*`-glob matcher on character lists (anchored to full input). -/
+def globMatchChars (pat str : List Char) : Bool :=
+  globMatchSegments (splitGlobSegments pat) str
+
+/-- Pure, total, non-backtracking `*`-glob matcher anchored to the full string
+    (`*` matches zero or more arbitrary characters). -/
+def globMatch (pat str : String) : Bool :=
+  if pat == "*" then true
+  else globMatchChars pat.toList str.toList
+
+private structure CompiledOwnershipPat where
+  isGlob        : Bool
+  raw           : String
+  norm          : String
+  rel           : String
+  rawStar       : Bool
+  normStar      : Bool
+  relStar       : Bool
+  rawSegs       : List (List Char)
+  normSegs      : List (List Char)
+  relSegs       : List (List Char)
+  allowNormRel  : Bool
+  allowRelFiles : Bool
+
+/-- Build a symbol/file ownership predicate supporting optional `!` exclusion patterns and `*`
+    globs (e.g. `["jsonschema/", "!jsonschema/benchmarks/"]` or `["pypy_g_*", "!*GC_*"]`).
+    Patterns without `*` use backwards-compatible prefix matching; patterns containing `*` use
+    full-string `*`-glob matching (`globMatch`) across symbol names, raw/normalized paths, and
+    project-root-relative paths. When `ownedPrefixes` contains positive entries, at least one
+    positive entry must match and no `!` exclusion entry may match; when only `!` exclusions are
+    given, `defaultSymbolIsOwned` is refined by those exclusions. Degenerate prefixes (`""`,
+    `"/"`, `"."`, `"./"`) are ignored, and all-wildcard exclusions (`"!*"`, `"!**"`, `"!./*"`)
+    are rejected so exclusions cannot silently discard all symbols (while `"*"` is permitted as
+    an explicit positive include). Relative file patterns match files inside any `projectRoots`
+    even when profiles emit absolute or `/private/var`-aliased source paths. -/
 def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String := []) :
     String → Option String → Bool :=
   let isDegeneratePrefix (p : String) : Bool :=
     p.isEmpty || p == "/" || p == "." || p == "./"
+  let isAllWildcards (p : String) : Bool :=
+    !p.isEmpty && p.all (· == '*')
+  let stripDotSlash (s : String) : String :=
+    if s.startsWith "./" then (s.drop 2).toString else s
   let cleaned := ownedPrefixes.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
   let excludes := cleaned.filterMap fun p =>
     if p.startsWith "!" then
       let rest := (p.drop 1).trimAscii.toString
-      if isDegeneratePrefix rest then none else some rest
+      if isDegeneratePrefix rest || isAllWildcards rest || isAllWildcards (stripDotSlash rest) then none
+      else some rest
     else none
   let includes := cleaned.filter fun p => !p.startsWith "!" && !isDegeneratePrefix p
   if includes.isEmpty && excludes.isEmpty then defaultSymbolIsOwned
@@ -116,26 +202,50 @@ def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String :=
     let rootPrefixes : List String := projectRoots.filterMap fun r =>
       let clean := ((normMacAliasPath r).dropEndWhile (· == '/')).toString
       if clean.isEmpty then none else some (clean ++ "/")
+    let compilePat (p : String) : CompiledOwnershipPat :=
+      let pNorm := normMacAliasPath p
+      let pRel := stripDotSlash p
+      let isGlob := p.contains '*'
+      { isGlob := isGlob,
+        raw := p,
+        norm := pNorm,
+        rel := pRel,
+        rawStar := p == "*",
+        normStar := pNorm == "*",
+        relStar := pRel == "*",
+        rawSegs := if isGlob then splitGlobSegments p.toList else [],
+        normSegs := if isGlob then splitGlobSegments pNorm.toList else [],
+        relSegs := if isGlob then splitGlobSegments pRel.toList else [],
+        allowNormRel := !pRel.isEmpty && (!isGlob || !isAllWildcards pRel),
+        allowRelFiles := !pRel.isEmpty }
+    let compiledIncludes := includes.map compilePat
+    let compiledExcludes := excludes.map compilePat
+    let matchSegs (isStar : Bool) (segs : List (List Char)) (s : String) : Bool :=
+      isStar || globMatchSegments segs s.toList
     fun sym fileOpt =>
-      let stripDotSlash (s : String) : String :=
-        if s.startsWith "./" then (s.drop 2).toString else s
       let normFile? := fileOpt.map normMacAliasPath
       let normRelFile? := normFile?.map stripDotSlash
       let relFiles : List String := match normFile? with
         | some f => rootPrefixes.filterMap fun rp =>
             if f.startsWith rp then some (f.drop rp.length).toString else none
         | none => []
-      let matchesPfx (p : String) : Bool :=
-        let pRel := stripDotSlash p
-        sym.startsWith p ||
-        (fileOpt.map (·.startsWith p) |>.getD false) ||
-        (normFile?.map (·.startsWith (normMacAliasPath p)) |>.getD false) ||
-        (!pRel.isEmpty && (normRelFile?.map (·.startsWith pRel) |>.getD false)) ||
-        (!pRel.isEmpty && relFiles.any (·.startsWith pRel))
+      let matchesPat (cp : CompiledOwnershipPat) : Bool :=
+        if cp.isGlob then
+          matchSegs cp.rawStar cp.rawSegs sym ||
+          (fileOpt.map (matchSegs cp.rawStar cp.rawSegs) |>.getD false) ||
+          (normFile?.map (matchSegs cp.normStar cp.normSegs) |>.getD false) ||
+          (cp.allowNormRel && (normRelFile?.map (matchSegs cp.relStar cp.relSegs) |>.getD false)) ||
+          (cp.allowRelFiles && relFiles.any (matchSegs cp.relStar cp.relSegs))
+        else
+          sym.startsWith cp.raw ||
+          (fileOpt.map (·.startsWith cp.raw) |>.getD false) ||
+          (normFile?.map (·.startsWith cp.norm) |>.getD false) ||
+          (cp.allowNormRel && (normRelFile?.map (·.startsWith cp.rel) |>.getD false)) ||
+          (cp.allowRelFiles && relFiles.any (·.startsWith cp.rel))
       let incOk :=
-        if includes.isEmpty then defaultSymbolIsOwned sym fileOpt
-        else includes.any matchesPfx
-      incOk && !excludes.any matchesPfx
+        if compiledIncludes.isEmpty then defaultSymbolIsOwned sym fileOpt
+        else compiledIncludes.any matchesPat
+      incOk && !compiledExcludes.any matchesPat
 
 /-- Walk up the CCT from `nodeIdx` to find the deepest owned ancestor symbol ID. -/
 def deepestOwnedAncestor (ir : ProfileIR) (nodeIdx : Nat) : Option Nat :=

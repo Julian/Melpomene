@@ -898,8 +898,16 @@ private def testConfig : IO Unit := do
                 if c.argv.any (fun t => t.contains "${" || t.contains "{lka" || t.contains "{input}" || t.contains "{runtime}" || t.contains "{repo_root}") then
                   allExamplesOk := false
             | .error _ => allExamplesOk := false
+          let checkStMet := (cfg.benchmarks.find? (·.id == "check_st")).bind (·.metric)
+          let jitPerfMet := (cfg.benchmarks.find? (·.id == "jit_perf")).bind (·.metric)
+          let checkParMet := (cfg.benchmarks.find? (·.id == "check_parallel")).bind (·.metric)
           if cfg.buildTimeoutSeconds != some 900 || cfg.minStackMb != some 64 || totalCells != 16 ||
-             !cfg.vars.any (·.1 == "lka_tests") || cfg.env.any (·.1 == "LKA_TESTS") then
+             !cfg.vars.any (·.1 == "lka_tests") || cfg.env.any (·.1 == "LKA_TESTS") ||
+             cfg.sharePaths != [".env"] ||
+             !cfg.benchmarks.all (fun b => b.blocks == some 8) ||
+             checkStMet != some .instructions || jitPerfMet != some .instructions ||
+             checkParMet != some .wall ||
+             !cfg.ownedPrefixes.contains "pypy_g_*" then
             allExamplesOk := false
         if ef == "examples/jsonschema.toml" then
           let matCellsOk := match cfg.benchmarks.head? with
@@ -1345,6 +1353,31 @@ private def testConfig : IO Unit := do
   check "Config parses build_timeout_seconds & [vars] (sequential, injection-safe, shell ${...} untouched, VerifyOutcome aligned) and expandBenchmarkMatrixPair is symmetric & fail-closed"
     (buildToOk && buildToDefOk && badBuildToRejected && varsOk && badVarsRejected && badVarsExpOk && matPairOk)
 
+  -- Per-benchmark `[[benchmarks]].blocks` parsing, validation, and `Config.effectiveBlocks` precedence
+  let benchBlocksToml :=
+    "[objectives]\nblocks = 32\n" ++
+    "[[benchmarks]]\nid = \"fast\"\ncommand = \"echo ok\"\nblocks = 8\n" ++
+    "[[benchmarks]]\nid = \"def\"\ncommand = \"echo ok\"\n"
+  let benchBlocksOk ← match ← parseTomlString benchBlocksToml with
+    | .ok cfg =>
+      match cfg.benchmarks with
+      | [bFast, bDef] =>
+        pure (
+          bFast.blocks == some 8 &&
+          bDef.blocks == none &&
+          cfg.effectiveBlocks (some bFast) (some 12) == (12, true) &&
+          cfg.effectiveBlocks (some bFast) none == (8, true) &&
+          cfg.effectiveBlocks (some bDef) none == (32, false) &&
+          cfg.effectiveBlocks none none == (32, false) &&
+          cfg.effectiveBlocks none (some 6) == (6, true))
+      | _ => pure false
+    | .error _ => pure false
+  let badBenchBlocksZero ← parseTomlString "[[benchmarks]]\nid = \"a\"\ncommand = \"echo ok\"\nblocks = 0\n"
+  let badBenchBlocksNeg  ← parseTomlString "[[benchmarks]]\nid = \"a\"\ncommand = \"echo ok\"\nblocks = -1\n"
+  let badBenchBlocksStr  ← parseTomlString "[[benchmarks]]\nid = \"a\"\ncommand = \"echo ok\"\nblocks = \"8\"\n"
+  check "Config parses [[benchmarks]].blocks, enforces effectiveBlocks precedence/isExplicit, and rejects invalid blocks (0, -1, string)"
+    (benchBlocksOk && !badBenchBlocksZero.isOk && !badBenchBlocksNeg.isOk && !badBenchBlocksStr.isOk)
+
 /-- Exact closed-form upper-tail CDF for Student-t with `df = 3`:
     `P(T_3 >= t) = 0.5 - ((t/√3)/(1 + t²/3) + atan(t/√3)) / π`. -/
 private def exactDf3UpperPVal (t : Float) : Float :=
@@ -1443,6 +1476,22 @@ private def testStats : IO Unit := do
     effectiveBlockParams 8 16 false == (16, 16) &&
     effectiveBlockParams 16 8 true == (32, 32) &&
     effectiveBlockParams 64 48 true == (64, 48))
+  check "effectiveBlockParamsWithOverrides honors explicit uMax/minWin overrides on JIT while preserving safe defaults" (
+    -- Default JIT (false, false) matches effectiveBlockParams (32, 32)
+    effectiveBlockParamsWithOverrides 16 8 true false false == (32, 32) &&
+    effectiveBlockParamsWithOverrides 16 8 true false false == effectiveBlockParams 16 8 true &&
+    effectiveBlockParamsWithOverrides 64 48 true false false == effectiveBlockParams 64 48 true &&
+    -- Explicit uMax on JIT
+    effectiveBlockParamsWithOverrides 8 8 true true false == (8, 8) &&
+    effectiveBlockParamsWithOverrides 64 16 true true false == (64, 32) &&
+    effectiveBlockParamsWithOverrides 2 2 true true false == (4, 4) &&
+    -- Explicit minWin on JIT
+    effectiveBlockParamsWithOverrides 16 8 true true true == (16, 8) &&
+    effectiveBlockParamsWithOverrides 32 8 true false true == (32, 8) &&
+    -- Non-JIT
+    effectiveBlockParamsWithOverrides 8 8 false true false == (8, 8) &&
+    effectiveBlockParamsWithOverrides 2 2 false true false == (4, 2) &&
+    effectiveBlockParamsWithOverrides 8 16 false false true == (16, 16))
   let p1 := buildLookPlan 16 8 (batchK := PosNat.one)
   let p2 := buildLookPlan 16 8 (batchK := ⟨2, by omega⟩)
   let pJit := buildLookPlan 32 32 (batchK := ⟨2, by omega⟩)
@@ -1899,6 +1948,24 @@ private def testStats : IO Unit := do
     (Melpomene.Format.fmtSingleRusageLine? (some 420) (some 0) (some 15) (some 2)) == some "420 minor faults, 0 major | 15 vol, 2 invol ctx switches"
   check "CompareMetric parsing, metric-aware E-core gating, asymmetric invol-ctx-switch detection, and metric-aware formatting work cleanly" metricOk
 
+  -- Missing child PMU counter detection and taskScopedPmuWarning?
+  let pmuChildOk :=
+    !hasMissingChildPmuCounters 200000000 none &&
+    !hasMissingChildPmuCounters 49999999 (some 1000000) &&
+    !hasMissingChildPmuCounters 200000000 (some 0) &&
+    !hasMissingChildPmuCounters 100000000 (some 300000000) &&
+    !hasMissingChildPmuCounters 50000000 (some 25000000) &&
+    hasMissingChildPmuCounters 50000000 (some 24999999) &&
+    hasMissingChildPmuCounters 200000000 (some 20000000) &&
+    (Melpomene.Format.taskScopedPmuWarning? .instructions (some 200000000) (some 100000000) (some 20000000) (some 300000000)).isSome &&
+    (Melpomene.Format.taskScopedPmuWarning? .instructions (some 100000000) (some 200000000) (some 300000000) (some 20000000)).isSome &&
+    (Melpomene.Format.taskScopedPmuWarning? .cycles (some 200000000) (some 200000000) (some 20000000) (some 20000000)).isSome &&
+    (Melpomene.Format.taskScopedPmuWarning? .instructions (some 100000000) (some 100000000) (some 300000000) (some 300000000)).isNone &&
+    (Melpomene.Format.taskScopedPmuWarning? .wall (some 200000000) (some 200000000) (some 20000000) (some 20000000)).isNone &&
+    (Melpomene.Format.taskScopedPmuWarning? .user (some 200000000) (some 200000000) (some 20000000) (some 20000000)).isNone &&
+    (Melpomene.Format.taskScopedPmuWarning? .minorFaults (some 200000000) (some 200000000) (some 20000000) (some 20000000)).isNone
+  check "hasMissingChildPmuCounters and Format.taskScopedPmuWarning? detect forked-child PMU gaps only for instructions/cycles" pmuChildOk
+
 private def testProfile : IO Unit := do
   let folded := "main;app::parse;libc::malloc 60\nmain;app::parse;libc::memcpy 20\nmain;runtime_gc 20\n"
   let irScoped := importFoldedStacks folded 1000000 (makeOwnershipFn ["app::"])
@@ -2277,6 +2344,55 @@ private def testProfile : IO Unit := do
     !defaultSymbolIsOwned "urljoin" (some "/opt/homebrew/Cellar/python@3.15/lib/python3.15/urllib/parse.py") &&
     !defaultSymbolIsOwned "__init__" (some "<attrs generated init referencing._core.Resource>") &&
     !defaultSymbolIsOwned "_find_and_load" (some "<frozen importlib._bootstrap>"))
+
+  -- globMatch, glob-aware makeOwnershipFn, and RPython defaultSymbolIsOwned helpers
+  let globOk :=
+    globMatch "abc" "abc" && !globMatch "abc" "abcd" && !globMatch "abc" "ab" &&
+    globMatch "*" "" && globMatch "*" "anything" &&
+    globMatch "**" "" && globMatch "**" "foo/bar" &&
+    globMatch "pypy_g_*" "pypy_g_ExprArena_cons_app" &&
+    globMatch "pypy_g_*" "pypy_g_" &&
+    !globMatch "pypy_g_*" "xpypy_g_foo" &&
+    globMatch "*_alloc" "gc_alloc" &&
+    globMatch "*_alloc" "_alloc" &&
+    !globMatch "*_alloc" "gc_alloc_fast" &&
+    globMatch "*GC_*" "pypy_g_IncrementalMiniMarkGC_collect" &&
+    !globMatch "*GC_*" "pypy_g_ExprArena" &&
+    !globMatch "a*a" "a" && globMatch "a*a" "aa" && globMatch "a*a" "aba" &&
+    globMatch "a*b*c" "axbxc" && globMatch "a*b*c" "abc" &&
+    !globMatch "a*b*c" "ac" && !globMatch "a*b*c" "abx"
+  let ownPfxCompat := makeOwnershipFn ["app::"]
+  let ownRpy := makeOwnershipFn ["rpylean/", "pypy_g_*", "!pypy_g_IncrementalMiniMarkGC_*", "!pypy_g_ll_*"] ["/repo"]
+  let ownDegWild := makeOwnershipFn ["pypy_g_*", "!*", "!**", "!./*"]
+  let ownOnlyDegWild := makeOwnershipFn ["!*", "!**", "!./*"]
+  let ownStarExcl := makeOwnershipFn ["*", "!*GC_*"]
+  let ownRelGlob := makeOwnershipFn ["src/*.py"] ["/repo"]
+  let ownGlobOk :=
+    ownPfxCompat "app::foo" none && !ownPfxCompat "other::app::foo" none &&
+    ownRpy "pypy_g_ExprArena_cons_app" none &&
+    ownRpy "infer" (some "/repo/rpylean/kernel.py") &&
+    !ownRpy "pypy_g_IncrementalMiniMarkGC_collect_and_reserve" none &&
+    !ownRpy "pypy_g_ll_malloc" none &&
+    !ownRpy "other_sym" none &&
+    ownDegWild "pypy_g_ExprArena_cons_app" none &&
+    ownOnlyDegWild "app::foo" none &&
+    !ownOnlyDegWild "libc::malloc" none &&
+    ownStarExcl "anything_else" none &&
+    !ownStarExcl "pypy_g_IncrementalMiniMarkGC_collect" none &&
+    ownRelGlob "main" (some "/repo/src/app.py") &&
+    !ownRelGlob "main" (some "/repo/tests/app.py") &&
+    !ownRelGlob "main" (some "/other/src/app.py")
+  let rpyDefaultOk :=
+    !defaultSymbolIsOwned "pypy_g_IncrementalMiniMarkGC_collect_and_reserve" none &&
+    !defaultSymbolIsOwned "pypy_g_ArenaCollection_malloc" none &&
+    !defaultSymbolIsOwned "pypy_g_ll_malloc" none &&
+    !defaultSymbolIsOwned "pypy_g__ll_malloc" none &&
+    !defaultSymbolIsOwned "pypy_g_ll_arena" none &&
+    !defaultSymbolIsOwned "pypy_g_rgc_collect" none &&
+    defaultSymbolIsOwned "pypy_g_ExprArena_cons_app" none &&
+    defaultSymbolIsOwned "pypy_g_KernelChecker__infer_app" none
+  check "Profile.globMatch, glob-aware makeOwnershipFn (prefix compat, ! globs, degenerate wildcards, * include, root-relative glob), and defaultSymbolIsOwned RPython helpers"
+    (globOk && ownGlobOk && rpyDefaultOk)
 
   -- mergeProfileIRs & scaleProfileIR edge cases (empty, <root>, file/line, div=0/1)
   let mA := importFoldedStacks "main;app::a 40\nmain;app::b 10\n" 1000000 defaultSymbolIsOwned
@@ -3482,6 +3598,164 @@ private def testSuite : IO Unit := do
     (match vgOrder1, vgOrder2 with
      | .ok g1, .ok g2 => g1.size == 2 && g1.map (fun g => (g.name, g.extras?, g.effExtras?)) == g2.map (fun g => (g.name, g.extras?, g.effExtras?))
      | _, _ => false))
+
+  -- expandVerifyGates expands `{runtime}` in `[[verify]].env` even when `command` does not contain `{runtime}`,
+  -- populates `runtimeExe?`, and `uvVenvHasNative` / `runVerifyGatesLocal` recognizes `.mel_uv_has_native` next to `runtimeExe?`
+  let vgEnvCfg : Config := {
+    verify := [
+      { name := some "env_gate", command := "/bin/echo ok", env := [("TARGET_RT", "{runtime}"), ("KEEP", "lit")] },
+      { name := none, command := "/bin/echo unnamed", env := [("RT_BIN", "{runtime}")] },
+      { name := some "static_gate", command := "/bin/echo static", env := [("KEEP", "lit")] }
+    ]
+  }
+  let vgEnvCells : Array CompareCell := #[
+    { benchId? := some "b", runtime? := some "rtA", runtimeExe? := some "/bin/sh", argv := #["/bin/sh"], isJit := false },
+    { benchId? := some "b", runtime? := some "rtB", runtimeExe? := some "/bin/echo", argv := #["/bin/echo"], isJit := false }
+  ]
+  let vgEnvRes ← expandVerifyGates vgEnvCfg vgEnvCells
+  let vgEnvNoRt ← expandVerifyGates { verify := [{ name := some "env_gate", command := "/bin/echo ok", env := [("TARGET_RT", "{runtime}")] }] } #[
+    { benchId? := some "b", runtime? := none, runtimeExe? := none, argv := #["/bin/echo"], isJit := false }
+  ]
+  let vgEnvEmpty ← expandVerifyGates { verify := [{ name := some "env_gate", command := "/bin/echo ok", env := [("TARGET_RT", "{runtime}")] }] } #[]
+  let vgEnvOk :=
+    (match vgEnvRes with
+     | .ok gs =>
+       match gs.toList with
+       | [g0, g1, g2, g3, g4] =>
+         g0.name == "env_gate@rtA" &&
+         g0.runtime? == some "rtA" &&
+         g0.runtimeExe? == some "/bin/sh" &&
+         g0.command == "/bin/echo ok" &&
+         g0.env == #[("TARGET_RT", "/bin/sh"), ("KEEP", "lit")] &&
+         g1.name == "env_gate@rtB" &&
+         g1.runtime? == some "rtB" &&
+         g1.runtimeExe? == some "/bin/echo" &&
+         g1.env == #[("TARGET_RT", "/bin/echo"), ("KEEP", "lit")] &&
+         g2.name == "/bin/echo unnamed@rtA" &&
+         g2.runtimeExe? == some "/bin/sh" &&
+         g2.env == #[("RT_BIN", "/bin/sh")] &&
+         g3.name == "/bin/echo unnamed@rtB" &&
+         g3.runtimeExe? == some "/bin/echo" &&
+         g3.env == #[("RT_BIN", "/bin/echo")] &&
+         g4.name == "static_gate" &&
+         g4.runtime? == none &&
+         g4.runtimeExe? == none
+       | _ => false
+     | .error _ => false) &&
+    !vgEnvNoRt.isOk && !vgEnvEmpty.isOk
+  let vgNativeMarkerOk ← IO.FS.withTempDir fun tmpDir => do
+    let natVenv := tmpDir / "uv_nat_venv"
+    let pureVenv := tmpDir / "uv_pure_venv"
+    IO.FS.createDirAll (natVenv / "bin")
+    IO.FS.createDirAll (pureVenv / "bin")
+    let natPy := (natVenv / "bin" / "python").toString
+    let purePy := (pureVenv / "bin" / "python").toString
+    IO.FS.writeFile ⟨natPy⟩ "#!/bin/sh\nexit 0\n"
+    IO.FS.writeFile ⟨purePy⟩ "#!/bin/sh\nexit 0\n"
+    IO.FS.writeFile (natVenv / ".mel_uv_has_native") "1\n"
+    let _ ← execTimed #["/bin/chmod", "+x", natPy, purePy] "" 5000
+    let hasNat ← uvVenvHasNative natPy
+    let hasPure ← uvVenvHasNative purePy
+    let natCfg : Config := {
+      repoRoot := tmpDir.toString
+      verify := [{
+        name := some "check_native_env"
+        command := "/bin/sh -c 'test \"$MEL_UV_NATIVE\" = \"1\" && test \"$PYTHONSAFEPATH\" = \"1\" && test -z \"${PYTHONPATH:-}\"'"
+        env := [("TARGET_RT", "{runtime}")]
+      }]
+    }
+    let natCells : Array CompareCell := #[{
+      benchId? := some "b", runtime? := some "uv_nat", runtimeExe? := some natPy,
+      uvSpec? := some { python := "3.13" }, argv := #[natPy], isJit := false
+    }]
+    let natRunOk ← match ← expandVerifyGates natCfg natCells tmpDir.toString false with
+      | .error _ => pure false
+      | .ok gs =>
+        let gateExeOk := match gs.toList with
+          | [g] => g.runtimeExe? == some natPy && g.env == #[("TARGET_RT", natPy)]
+          | _   => false
+        let (outs, failed?) ← runVerifyGatesLocal natCfg gs tmpDir.toString tmpDir.toString #[("uv_nat", some { extras := [] })]
+        let outOk := match outs.toList with
+          | [o] => o.passed
+          | _   => false
+        pure (gateExeOk && failed?.isNone && outOk)
+    let pureCfg : Config := {
+      repoRoot := tmpDir.toString
+      verify := [{
+        name := some "check_pure_env"
+        command := "/bin/sh -c 'test \"$MEL_UV_NATIVE\" = \"0\"'"
+        env := [("TARGET_RT", "{runtime}")]
+      }]
+    }
+    let pureCells : Array CompareCell := #[{
+      benchId? := some "b", runtime? := some "uv_pure", runtimeExe? := some purePy,
+      uvSpec? := some { python := "3.13" }, argv := #[purePy], isJit := false
+    }]
+    let pureRunOk ← match ← expandVerifyGates pureCfg pureCells tmpDir.toString false with
+      | .error _ => pure false
+      | .ok gs =>
+        let gateExeOk := match gs.toList with
+          | [g] => g.runtimeExe? == some purePy
+          | _   => false
+        let (outs, failed?) ← runVerifyGatesLocal pureCfg gs tmpDir.toString tmpDir.toString #[("uv_pure", some { extras := [] })]
+        let outOk := match outs.toList with
+          | [o] => o.passed
+          | _   => false
+        pure (gateExeOk && failed?.isNone && outOk)
+    return hasNat && !hasPure && natRunOk && pureRunOk
+  check "Runtime.expandVerifyGates expands {runtime} in [[verify]].env (populating runtimeExe?), recognizes .mel_uv_has_native next to runtimeExe?, and fails closed without active runtimes"
+    (vgEnvOk && vgNativeMarkerOk)
+
+  -- Runtime.warnIdenticalExecutables detects same path, symlink, same-venv alias, and >64 KiB byte-for-byte copy,
+  -- while allowing distinct PEP 405 virtualenvs sharing a base executable, distinct >64 KiB files, and missing files
+  IO.FS.withTempDir fun tmpDir => do
+    let fA := (tmpDir / "bin_a.sh").toString
+    let fCopy := (tmpDir / "bin_copy.sh").toString
+    let fDiff := (tmpDir / "bin_diff.sh").toString
+    let fLink := (tmpDir / "bin_link.sh").toString
+    let fMissing := (tmpDir / "does_not_exist.sh").toString
+    IO.FS.writeFile ⟨fA⟩ "#!/bin/sh\necho identical_payload\n"
+    IO.FS.writeFile ⟨fCopy⟩ "#!/bin/sh\necho identical_payload\n"
+    IO.FS.writeFile ⟨fDiff⟩ "#!/bin/sh\necho different_payload\n"
+    let _ ← execTimed #["/bin/chmod", "+x", fA, fCopy, fDiff] "" 5000
+    let _ ← execTimed #["/bin/ln", "-s", fA, fLink] "" 5000
+    -- Distinct PEP 405 virtualenvs symlinking to the SAME base executable vs aliases inside the SAME virtualenv
+    let venvA := tmpDir / "venv_a"
+    let venvB := tmpDir / "venv_b"
+    IO.FS.createDirAll (venvA / "bin")
+    IO.FS.createDirAll (venvB / "bin")
+    IO.FS.writeFile (venvA / "pyvenv.cfg") "home = /usr/bin\nimplementation = CPython\n"
+    IO.FS.writeFile (venvB / "pyvenv.cfg") "home = /usr/bin\nimplementation = CPython\n"
+    let venvAPy := (venvA / "bin" / "python").toString
+    let venvAPy3 := (venvA / "bin" / "python3").toString
+    let venvBPy := (venvB / "bin" / "python").toString
+    let _ ← execTimed #["/bin/ln", "-s", fA, venvAPy] "" 5000
+    let _ ← execTimed #["/bin/ln", "-s", fA, venvAPy3] "" 5000
+    let _ ← execTimed #["/bin/ln", "-s", fA, venvBPy] "" 5000
+    -- Streaming chunked byte comparison across >64 KiB boundary (130 KiB files differing ONLY at last byte vs identical)
+    let bigPrefix := ByteArray.mk (Array.replicate (130 * 1024 - 1) (UInt8.ofNat 65))
+    let bigA := (tmpDir / "big_a.bin").toString
+    let bigSame := (tmpDir / "big_same.bin").toString
+    let bigDiffLast := (tmpDir / "big_diff_last.bin").toString
+    IO.FS.writeBinFile ⟨bigA⟩ (bigPrefix.push (UInt8.ofNat 48))
+    IO.FS.writeBinFile ⟨bigSame⟩ (bigPrefix.push (UInt8.ofNat 48))
+    IO.FS.writeBinFile ⟨bigDiffLast⟩ (bigPrefix.push (UInt8.ofNat 49))
+    let _ ← execTimed #["/bin/chmod", "+x", bigA, bigSame, bigDiffLast] "" 5000
+    let wSame ← warnIdenticalExecutables fA fA
+    let wRelSame ← warnIdenticalExecutables "./bin_a.sh" "./bin_a.sh" tmpDir.toString
+    let wSymlink ← warnIdenticalExecutables fA fLink
+    let wCopy ← warnIdenticalExecutables fA fCopy
+    let wDiff ← warnIdenticalExecutables fA fDiff
+    let wMissing ← warnIdenticalExecutables fA fMissing
+    let wDistinctVenvs ← warnIdenticalExecutables venvAPy venvBPy
+    let wDistinctVenvsRel ← warnIdenticalExecutables "./venv_a/bin/python" "./venv_b/bin/python" tmpDir.toString
+    let wSameVenv ← warnIdenticalExecutables venvAPy venvAPy3
+    let wBigSame ← warnIdenticalExecutables bigA bigSame
+    let wBigDiffLast ← warnIdenticalExecutables bigA bigDiffLast
+    check "Runtime.warnIdenticalExecutables handles same path, symlinks, distinct vs same PEP 405 virtualenvs, >64 KiB streaming byte comparisons, and distinct/missing files"
+      (wSame.isSome && wRelSame.isSome && wSymlink.isSome && wCopy.isSome && wDiff.isNone && wMissing.isNone &&
+       wDistinctVenvs.isNone && wDistinctVenvsRel.isNone && wSameVenv.isSome &&
+       wBigSame.isSome && wBigDiffLast.isNone)
 
   -- Config suite, timeout_seconds, share_paths & ${ENV:-default}/{repo_root} expansion
   let cfgSuiteOk ← parseTomlString "share_paths = [\".cache/benchmarks/\"]\n[[benchmarks]]\nid = \"s\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\ntimeout_seconds = 600\n"
@@ -5683,6 +5957,108 @@ private def testOutputConventions : IO Unit := do
     (Melpomene.Scaling.ScalingClass.mixedQuadratic 2500).toString == "mixed linear + quadratic (25.00% quadratic at N_max)"
   check "Format & Scaling boundary unit tests (divRound, carry, zero-n/a, Amdahl dedup, cell labels, verdictReason?)" fmtBoundariesOk
 
+  -- Multi-cell group derivation, factor geomean, rollups, and JSON fields
+  let grpDeriveOk :=
+    Melpomene.Format.deriveBenchGroup "check_st[input=cslib]@rpylean" == "check_st" &&
+    Melpomene.Format.deriveBenchGroup "validate[extras=a,b]@cpython" == "validate" &&
+    Melpomene.Format.deriveBenchGroup "foo@bar" == "foo" &&
+    Melpomene.Format.deriveBenchGroup "plain" == "plain" &&
+    Melpomene.Format.deriveBenchGroup "check_st[input=cslib]" == "check_st" &&
+    Melpomene.Format.deriveBenchGroup "pkg@v2@rpylean" == "pkg@v2" &&
+    Melpomene.Format.deriveBenchGroup "pkg@v2[input=a]@rpylean" == "pkg@v2" &&
+    Melpomene.Format.deriveBenchGroup "pkg@v2[input=a]" == "pkg@v2"
+  let gmFactorsOk :=
+    (Melpomene.Format.geoMeanFactors []).isNone &&
+    (Melpomene.Format.geoMeanFactors [0.0, -1.0, 0.0 / 0.0, 1.0 / 0.0]).isNone &&
+    Melpomene.Format.geoMeanFactors [2.5] == some 2.5 &&
+    (match Melpomene.Format.geoMeanFactors [1.0, 4.0] with
+     | some gm => Float.abs (gm - 2.0) < 1.0e-9
+     | none    => false) &&
+    (match Melpomene.Format.geoMeanFactors [0.0, 1.0, 4.0, -2.0] with
+     | some gm => Float.abs (gm - 2.0) < 1.0e-9
+     | none    => false)
+  let homRows : Array MultiCellSummaryRow := #[
+    { label := "alpha[input=a]@rt", group := "alpha", metric := .wall, basePrimary := 100, candPrimary := 100, factor := 1.0 },
+    { label := "alpha[input=b]@rt", group := "alpha", metric := .wall, basePrimary := 400, candPrimary := 100, factor := 4.0 },
+    { label := "beta[input=c]@rt",  group := "beta",  metric := .wall, basePrimary := 100, candPrimary := 200, factor := 0.5 }
+  ]
+  let homRoll := computeMultiCellRollups homRows
+  let homJson := Lean.Json.mkObj (multiCellRollupJsonFields homRows)
+  let homOk :=
+    homRoll.groups.size == 2 &&
+    homRoll.groups[0]!.group == "alpha" &&
+    homRoll.groups[0]!.metric == .wall &&
+    homRoll.groups[0]!.summary.count == 2 &&
+    Float.abs (homRoll.groups[0]!.summary.geoMeanFactor - 2.0) < 1.0e-9 &&
+    homRoll.groups[0]!.summary.minFactor == 1.0 &&
+    homRoll.groups[0]!.summary.maxFactor == 4.0 &&
+    homRoll.groups[1]!.group == "beta" &&
+    homRoll.groups[1]!.summary.count == 1 &&
+    homRoll.groups[1]!.summary.geoMeanFactor == 0.5 &&
+    (match homRoll.overall? with
+     | some (m, cnt, gm, lo, hi) =>
+       m == .wall && cnt == 3 && Float.abs (gm - Float.pow 2.0 (1.0 / 3.0)) < 1.0e-9 && lo == 0.5 && hi == 4.0
+     | none => false) &&
+    (homJson.getObjValAs? String "overall_geo_mean_metric").toOption == some "wall" &&
+    (homJson.getObjValAs? Float "overall_geo_mean_factor").isOk &&
+    (homJson.getObjValAs? Int "overall_geo_mean_delta_bps").isOk &&
+    (match homJson.getObjVal? "groups" with | .ok (Lean.Json.arr arr) => arr.size == 2 | _ => false)
+  let mixRows : Array MultiCellSummaryRow := #[
+    { label := "check_st[input=a]", group := "check_st", metric := .instructions, basePrimary := 200, candPrimary := 100, factor := 2.0 },
+    { label := "check_par[input=a]", group := "check_parallel", metric := .wall, basePrimary := 400, candPrimary := 100, factor := 4.0 }
+  ]
+  let mixRoll := computeMultiCellRollups mixRows
+  let mixJson := Lean.Json.mkObj (multiCellRollupJsonFields mixRows)
+  let mixOk :=
+    mixRoll.overall?.isNone &&
+    mixRoll.groups.size == 2 &&
+    mixRoll.groups[0]!.group == "check_parallel" && mixRoll.groups[0]!.metric == .wall &&
+    mixRoll.groups[1]!.group == "check_st" && mixRoll.groups[1]!.metric == .instructions &&
+    !(mixJson.getObjVal? "overall_geo_mean_factor").isOk &&
+    (match mixJson.getObjVal? "groups" with | .ok (Lean.Json.arr arr) => arr.size == 2 | _ => false)
+  let paritySkipRows : Array MultiCellSummaryRow := #[
+    { label := "g1[a]", group := "g1", metric := .wall, basePrimary := 200, candPrimary := 100, factor := 2.0 },
+    { label := "g1[b]", group := "g1", metric := .wall, basePrimary := 800, candPrimary := 100, factor := 8.0 },
+    { label := "bad[x]", group := "bad", metric := .instructions, parityMismatch := true, factor := 99.0 }
+  ]
+  let parityRoll := computeMultiCellRollups paritySkipRows
+  let paritySkipOk :=
+    parityRoll.groups.size == 1 &&
+    parityRoll.groups[0]!.group == "g1" &&
+    parityRoll.groups[0]!.summary.count == 2 &&
+    Float.abs (parityRoll.groups[0]!.summary.geoMeanFactor - 4.0) < 1.0e-9 &&
+    (match parityRoll.overall? with
+     | some (m, cnt, gm, _, _) => m == .wall && cnt == 2 && Float.abs (gm - 4.0) < 1.0e-9
+     | none => false)
+  let oneValidOneParityRows : Array MultiCellSummaryRow := #[
+    { label := "g1[a]", group := "g1", metric := .wall, basePrimary := 200, candPrimary := 100, factor := 2.0 },
+    { label := "bad[x]", group := "bad", metric := .wall, parityMismatch := true, factor := 99.0 }
+  ]
+  let oneValidRoll := computeMultiCellRollups oneValidOneParityRows
+  let oneValidJson := Lean.Json.mkObj (multiCellRollupJsonFields oneValidOneParityRows)
+  let oneValidParityJsonOk :=
+    oneValidRoll.overall?.isNone &&
+    oneValidRoll.groups.size == 1 &&
+    !(oneValidJson.getObjVal? "overall_geo_mean_factor").isOk &&
+    (match oneValidJson.getObjVal? "groups" with
+     | .ok (Lean.Json.arr arr) =>
+       arr.size == 1 &&
+       (arr[0]!.getObjValAs? String "group").toOption == some "g1" &&
+       (arr[0]!.getObjValAs? String "metric").toOption == some "wall" &&
+       (arr[0]!.getObjValAs? Nat "count").toOption == some 1 &&
+       (arr[0]!.getObjValAs? Float "geo_mean_factor").toOption == some 2.0
+     | _ => false)
+  let emptyRoll := computeMultiCellRollups #[]
+  let singleRow : Array MultiCellSummaryRow := #[
+    { label := "solo", group := "solo", metric := .wall, basePrimary := 200, candPrimary := 100, factor := 2.0 }
+  ]
+  let singleRoll := computeMultiCellRollups singleRow
+  let emptySingleOk :=
+    emptyRoll.overall?.isNone && emptyRoll.groups.isEmpty && (multiCellRollupJsonFields #[]).isEmpty &&
+    singleRoll.overall?.isNone && singleRoll.groups.size == 1 && (multiCellRollupJsonFields singleRow).isEmpty
+  check "Format.deriveBenchGroup, geoMeanFactors, computeMultiCellRollups, and multiCellRollupJsonFields handle homogeneous, mixed-metric, parityMismatch, single-group/no-overall JSON parity, empty, and single-row inputs"
+    (grpDeriveOk && gmFactorsOk && homOk && mixOk && paritySkipOk && oneValidParityJsonOk && emptySingleOk)
+
   let melBin := ".lake/build/bin/mel"
   if !(← isExecutable melBin) then
     throw <| IO.userError s!"expected executable '{melBin}' (build 'mel' before running 'lake test')"
@@ -7212,6 +7588,807 @@ private def testCliSimplification : IO Unit := do
     check "CLI store cache / store cache --clean (text & JSON cache_list/cache_clean) and missing --config errors"
       (cacheEmptyOk && cachePopOk && cleanTxtOk && cleanJsonOk && storeMissingCfgOk && storeTxtExtraOk)
 
+/-- End-to-end CLI tests for multi-cell `probe`/`compare`, per-benchmark `blocks` overrides,
+    `[[verify]].env` `{runtime}` expansion, glob ownership attribution, and regression checks
+    (suite-cell probe rollups, deferred block validation under `--all -k`, zero-block rejection,
+    `@` in benchmark IDs, `--profiler none|python`, identical-binary warning, and Darwin PMU warning). -/
+private def testMultiCellProbeAndOverrides : IO Unit := do
+  IO.println "\n=== Multi-Cell Probe, Overrides & Regression CLI Tests ==="
+  let melBin := ".lake/build/bin/mel"
+  if !(← isExecutable melBin) then
+    throw <| IO.userError s!"expected executable '{melBin}' (build 'mel' before running 'lake test')"
+  let some pyBin ← findInPath "python3" | return
+  IO.FS.withTempDir fun rawDir => do
+    let dir ← IO.FS.realPath rawDir
+
+    -- 1. Per-benchmark `blocks`, explicit `--blocks` on `jit = true`, and `--blocks 0` / `--min-win-blocks 0` rejections
+    let jitRepo := dir / "jit_blocks_repo"
+    IO.FS.createDirAll jitRepo
+    IO.FS.writeFile (jitRepo / "pyproject.toml") "[project]\nname = \"jit-blocks\"\nversion = \"0.1.0\"\n"
+    let jitRtBase := (jitRepo / "rt_base.sh").toString
+    let jitRtCand := (jitRepo / "rt_cand.sh").toString
+    IO.FS.writeFile ⟨jitRtBase⟩ s!"#!/bin/sh\n# base\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨jitRtCand⟩ s!"#!/bin/sh\n# cand\nexec '{pyBin}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", jitRtBase, jitRtCand] "" 5000
+    let jitCfg := (jitRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨jitCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "blocks = 32\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"jit_fast\"\n" ++
+      "command = \"{runtime} -c 'print(1)'\"\n" ++
+      "jit = true\n" ++
+      "blocks = 4\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"jit_def\"\n" ++
+      "command = \"{runtime} -c 'print(1)'\"\n" ++
+      "jit = true\n")
+    let rJitBench ← execTimed #[melBin, "compare", "--config", jitCfg, "--bench", "jit_fast",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh", "--json"] "" 25000
+    let jitBenchOk := rJitBench.succeeded && match Lean.Json.parse rJitBench.stdout with
+      | .ok j =>
+        (j.getObjValAs? Nat "blocks_used").toOption == some 4 &&
+        (j.getObjValAs? Bool "jit").toOption == some true &&
+        (j.getObjValAs? Nat "min_win_blocks").toOption == some 4 &&
+        (j.getObjValAs? String "jit_blocks_note").isOk
+      | .error _ => false
+    let rJitCli ← execTimed #[melBin, "compare", "--config", jitCfg, "--bench", "jit_def",
+      "--blocks", "6", "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh", "--json"] "" 25000
+    let jitCliOk := rJitCli.succeeded && match Lean.Json.parse rJitCli.stdout with
+      | .ok j =>
+        (j.getObjValAs? Nat "blocks_used").toOption == some 6 &&
+        (j.getObjValAs? Bool "jit").toOption == some true &&
+        (j.getObjValAs? Nat "min_win_blocks").toOption == some 6 &&
+        (j.getObjValAs? String "jit_blocks_note").isOk
+      | .error _ => false
+    let rJitBadMinWin ← execTimed #[melBin, "compare", "--config", jitCfg, "--bench", "jit_fast",
+      "--min-win-blocks", "8", "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 15000
+    let jitBadMinWinOk :=
+      rJitBadMinWin.exitCode == 1 &&
+      rJitBadMinWin.stderr.contains "--min-win-blocks (8) cannot exceed" &&
+      rJitBadMinWin.stderr.contains "blocks (4)"
+    let rBlocksZero ← execTimed #[melBin, "compare", "--blocks", "0",
+      "--cmd-base", "/bin/echo ok", "--cmd-cand", "/bin/echo ok"] "" 10000
+    let rMinWinZero ← execTimed #[melBin, "compare", "--min-win-blocks", "0",
+      "--cmd-base", "/bin/echo ok", "--cmd-cand", "/bin/echo ok"] "" 10000
+    let zeroBlocksOk :=
+      rBlocksZero.exitCode == 1 && rBlocksZero.stderr.contains "--blocks must be at least 1" &&
+      rMinWinZero.exitCode == 1 && rMinWinZero.stderr.contains "--min-win-blocks must be at least 1"
+    if !(jitBenchOk && jitCliOk && jitBadMinWinOk && zeroBlocksOk) then
+      IO.eprintln s!"  mcpo jit/blocks fail: bench={rJitBench.exitCode}({rJitBench.stdout}|{rJitBench.stderr}) cli={rJitCli.exitCode}({rJitCli.stdout}|{rJitCli.stderr}) badMinWin={rJitBadMinWin.exitCode}({rJitBadMinWin.stderr}) b0={rBlocksZero.exitCode}({rBlocksZero.stderr}) mw0={rMinWinZero.exitCode}({rMinWinZero.stderr})"
+    check "CLI compare: per-benchmark blocks and explicit --blocks override JIT 32-block floor (with jit_blocks_note), reject --min-win-blocks > bench blocks, and reject --blocks 0 / --min-win-blocks 0"
+      (jitBenchOk && jitCliOk && jitBadMinWinOk && zeroBlocksOk)
+
+    -- 2. Multi-cell `mel probe` (`--all`, `--all -k`, multi-point matrix, parity mismatch, identical binaries, git-ref mode, conflicts)
+    let probeRepo := dir / "probe_multi_repo"
+    IO.FS.createDirAll probeRepo
+    let _ ← execTimed #["git", "init", "-q"] probeRepo.toString 10000
+    let _ ← execTimed #["git", "config", "user.email", "t@example.com"] probeRepo.toString 5000
+    let _ ← execTimed #["git", "config", "user.name", "Test"] probeRepo.toString 5000
+    let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] probeRepo.toString 5000
+    let pRtBase := (probeRepo / "rt_base.sh").toString
+    let pRtCand := (probeRepo / "rt_cand.sh").toString
+    let pSame := (probeRepo / "same.sh").toString
+    let pSameCopy := (probeRepo / "same_copy.sh").toString
+    IO.FS.writeFile ⟨pRtBase⟩ s!"#!/bin/sh\nexport MEL_SIDE=BASE\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨pRtCand⟩ s!"#!/bin/sh\nexport MEL_SIDE=CAND\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨pSame⟩ s!"#!/bin/sh\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨pSameCopy⟩ s!"#!/bin/sh\nexec '{pyBin}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", pRtBase, pRtCand, pSame, pSameCopy] "" 5000
+    let probeCfg := (probeRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨probeCfg⟩ (
+      "build_cmd = false\n" ++
+      "[runtimes]\n" ++
+      "rt = \"./rt_base.sh\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"alpha\"\n" ++
+      "command = \"{runtime} -c \\\"import sys; print(sys.argv[1], sum(i*i for i in range(10000)))\\\" {input}\"\n" ++
+      "runtimes = [\"rt\"]\n" ++
+      "[benchmarks.matrix]\n" ++
+      "input = [\"small\", \"big\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"beta\"\n" ++
+      "command = \"{runtime} -c \\\"import sys; print(sys.argv[1], sum(i*i for i in range(10000)))\\\" {input}\"\n" ++
+      "runtimes = [\"rt\"]\n" ++
+      "[benchmarks.matrix]\n" ++
+      "input = [\"one\"]\n")
+    let parityCfg := (probeRepo / "parity.toml").toString
+    IO.FS.writeFile ⟨parityCfg⟩ (
+      "build_cmd = false\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"ok_cell\"\n" ++
+      "command = \"{runtime} -c 'print(42)'\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"bad_cell\"\n" ++
+      "command = \"{runtime} -c \\\"import os; print(os.environ.get('MEL_SIDE', ''))\\\"\"\n")
+    let profA := (probeRepo / "a.folded").toString
+    let profB := (probeRepo / "b.folded").toString
+    IO.FS.writeFile ⟨profA⟩ "main;app::f 10\n"
+    IO.FS.writeFile ⟨profB⟩ "main;app::f 8\n"
+    let _ ← execTimed #["git", "add", "."] probeRepo.toString 5000
+    let _ ← execTimed #["git", "commit", "-q", "-m", "init"] probeRepo.toString 5000
+
+    let rPrbAllJson ← execTimed #[melBin, "probe", "--config", probeCfg, "--all", "--reps", "1", "--json",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 30000
+    let prbAllJsonOk := rPrbAllJson.succeeded && match Lean.Json.parse rPrbAllJson.stdout with
+      | .ok j =>
+        let benchCnt := match j.getObjVal? "benchmarks" with
+          | .ok (Lean.Json.arr arr) => arr.size
+          | _ => 0
+        let grpCnt := match j.getObjVal? "groups" with
+          | .ok (Lean.Json.arr arr) => arr.size
+          | _ => 0
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? Bool "suite").toOption == some true &&
+        (j.getObjValAs? String "verdict").toOption == some "OK" &&
+        benchCnt == 3 && grpCnt == 2 &&
+        (j.getObjValAs? Float "overall_geo_mean_factor").toOption.getD 0.0 > 0.0 &&
+        (j.getObjValAs? String "profile_note").isOk
+      | .error _ => false
+    let rPrbAllTxt ← execTimed #[melBin, "probe", "--config", probeCfg, "--all", "--reps", "1",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 30000
+    let prbAllTxtOk :=
+      rPrbAllTxt.succeeded &&
+      rPrbAllTxt.stdout.contains "Summary (3 cells):" &&
+      rPrbAllTxt.stdout.contains "By group:" &&
+      rPrbAllTxt.stdout.contains "Overall geomean"
+    let rPrbFilt ← execTimed #[melBin, "probe", "--config", probeCfg, "--all", "-k", "big", "--reps", "1", "--json",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 25000
+    let prbFiltOk := rPrbFilt.succeeded && match Lean.Json.parse rPrbFilt.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? Bool "suite").toOption == some true &&
+        (j.getObjValAs? String "verdict").toOption == some "OK" &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 1 &&
+          (arr[0]!.getObjValAs? String "benchmark_id").toOption == some "alpha[input=big]"
+        | _ => false
+      | .error _ => false
+    let rPrbMat ← execTimed #[melBin, "probe", "--config", probeCfg, "--bench", "alpha", "--reps", "1", "--json",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 25000
+    let prbMatOk := rPrbMat.succeeded && match Lean.Json.parse rPrbMat.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? Bool "suite").toOption == some true &&
+        (j.getObjValAs? String "verdict").toOption == some "OK" &&
+        (j.getObjValAs? Float "overall_geo_mean_factor").toOption.getD 0.0 > 0.0 &&
+        (j.getObjValAs? String "profile_note").isOk &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 2 &&
+          arr.filterMap (fun x => (x.getObjValAs? String "benchmark_id").toOption) ==
+            #["alpha[input=small]", "alpha[input=big]"]
+        | _ => false
+      | .error _ => false
+    let rPrbParity ← execTimed #[melBin, "probe", "--config", parityCfg, "--all", "--reps", "1", "--json",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 25000
+    let prbParityOk := rPrbParity.exitCode == 5 && match Lean.Json.parse rPrbParity.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? Bool "suite").toOption == some true &&
+        (j.getObjValAs? String "verdict").toOption == some "PARITY_MISMATCH" &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 2 &&
+          arr.any (fun x => (x.getObjValAs? String "verdict").toOption == some "PARITY_MISMATCH")
+        | _ => false
+      | .error _ => false
+    let rPrbIdent ← execTimed #[melBin, "probe", "--config", probeCfg, "--all", "--reps", "1", "--json",
+      "--base-runtime", "./same.sh", "--cand-runtime", "./same_copy.sh"] "" 30000
+    let prbIdentOk :=
+      rPrbIdent.succeeded &&
+      rPrbIdent.stderr.contains "warning:" &&
+      match Lean.Json.parse rPrbIdent.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? String "verdict").toOption == some "OK" &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) => arr.size == 3
+        | _ => false
+      | .error _ => false
+    let rPrbGit ← execTimed #[melBin, "probe", "--config", probeCfg, "--all",
+      "--base", "HEAD", "--cand", "WORKTREE", "--reps", "1", "--json"] "" 30000
+    let prbGitOk := rPrbGit.succeeded && match Lean.Json.parse rPrbGit.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? Bool "suite").toOption == some true &&
+        (j.getObjValAs? String "verdict").toOption == some "OK" &&
+        (j.getObjValAs? String "base_ref").toOption == some "HEAD" &&
+        (j.getObjValAs? String "cand_ref").toOption == some "WORKTREE" &&
+        (j.getObjValAs? Float "overall_geo_mean_factor").toOption.getD 0.0 > 0.0 &&
+        (j.getObjValAs? String "profile_note").isOk &&
+        match j.getObjVal? "benchmarks", j.getObjVal? "groups" with
+        | .ok (Lean.Json.arr bArr), .ok (Lean.Json.arr gArr) => bArr.size == 3 && gArr.size == 2
+        | _, _ => false
+      | .error _ => false
+    let rPrbBadBench ← execTimed #[melBin, "probe", "--config", probeCfg, "--all", "--bench", "alpha"] "" 10000
+    let rPrbBadCmd ← execTimed #[melBin, "probe", "--config", probeCfg, "--all",
+      "--cmd-base", "/bin/echo a", "--cmd-cand", "/bin/echo a"] "" 10000
+    let rPrbBadProf ← execTimed #[melBin, "probe", "--config", probeCfg, "--all",
+      "--profile-base", profA, "--profile-cand", profB] "" 10000
+    let prbConflictsOk :=
+      rPrbBadBench.exitCode == 1 && rPrbBadCmd.exitCode == 1 && rPrbBadProf.exitCode == 1
+    if !(prbAllJsonOk && prbAllTxtOk && prbFiltOk && prbMatOk && prbParityOk && prbIdentOk && prbGitOk && prbConflictsOk) then
+      IO.eprintln s!"  mcpo probe fail: allJson={prbAllJsonOk}({rPrbAllJson.exitCode}|{rPrbAllJson.stderr}) allTxt={prbAllTxtOk}({rPrbAllTxt.exitCode}) filt={prbFiltOk}({rPrbFilt.exitCode}) mat={prbMatOk}({rPrbMat.exitCode}) parity={prbParityOk}({rPrbParity.exitCode}) ident={prbIdentOk}({rPrbIdent.exitCode}|{rPrbIdent.stderr}) git={prbGitOk}({rPrbGit.exitCode}|{rPrbGit.stderr}) conf={prbConflictsOk}"
+    check "CLI multi-cell probe: --all (JSON/text), --all -k, matrix --bench, parity mismatch (exit 5), identical-binary stderr warning with clean JSON stdout, git-ref --all, and conflict rejections"
+      (prbAllJsonOk && prbAllTxtOk && prbFiltOk && prbMatOk && prbParityOk && prbIdentOk && prbGitOk && prbConflictsOk)
+
+    -- 3. Multi-cell `mel compare --all` mixed-metric rollups & `[[verify]].env` `{runtime}` expansion
+    let mixRepo := dir / "mix_compare_repo"
+    IO.FS.createDirAll mixRepo
+    IO.FS.writeFile (mixRepo / "pyproject.toml") "[project]\nname = \"mix-compare\"\nversion = \"0.1.0\"\n"
+    let mRtBase := (mixRepo / "rt_base.sh").toString
+    let mRtCand := (mixRepo / "rt_cand.sh").toString
+    IO.FS.writeFile ⟨mRtBase⟩ s!"#!/bin/sh\n# base\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨mRtCand⟩ s!"#!/bin/sh\n# cand\nexec '{pyBin}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", mRtBase, mRtCand] "" 5000
+    let verifyScript := (mixRepo / "verify_rt.py").toString
+    IO.FS.writeFile ⟨verifyScript⟩ (
+      "import os, sys\n" ++
+      "rt = os.path.realpath(os.environ['TARGET_RT'])\n" ++
+      "cand = os.path.realpath(sys.argv[1])\n" ++
+      "base = os.path.realpath(sys.argv[2])\n" ++
+      "assert rt == cand and rt != base, f'TARGET_RT={rt} cand={cand} base={base}'\n" ++
+      "with open(sys.argv[3], 'w') as f:\n" ++
+      "    f.write(rt)\n")
+    let verifyFlag := mixRepo / "verify_seen.txt"
+    let mixCfg := (mixRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨mixCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"grp_wall\"\n" ++
+      "command = \"{runtime} -c \\\"import sys; print(sys.argv[1], sum(i*i for i in range(60000)))\\\" {input}\"\n" ++
+      "metric = \"wall\"\n" ++
+      "blocks = 4\n" ++
+      "[benchmarks.matrix]\n" ++
+      "input = [\"a\", \"b\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"grp_user\"\n" ++
+      "command = \"{runtime} -c \\\"import sys; print(sys.argv[1], sum(i*i for i in range(60000)))\\\" {input}\"\n" ++
+      "metric = \"user\"\n" ++
+      "blocks = 4\n" ++
+      "[benchmarks.matrix]\n" ++
+      "input = [\"c\", \"d\"]\n" ++
+      "[[verify]]\n" ++
+      "name = \"check_env_rt\"\n" ++
+      s!"command = \"'{pyBin}' verify_rt.py ./rt_cand.sh ./rt_base.sh verify_seen.txt\"\n" ++
+      "env = { TARGET_RT = \"{runtime}\" }\n")
+    let rMixJson ← execTimed #[melBin, "compare", "--config", mixCfg, "--all", "--verify", "--json",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 40000
+    let verifySeenOk ← do
+      if !(← verifyFlag.pathExists) then pure false
+      else
+        let got := (← IO.FS.readFile verifyFlag).trimAscii.toString
+        let exp := (← IO.FS.realPath ⟨mRtCand⟩).toString
+        pure (got == exp)
+    let mixJsonOk := rMixJson.succeeded && verifySeenOk && match Lean.Json.parse rMixJson.stdout with
+      | .ok j =>
+        let groupsOk := match j.getObjVal? "groups" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 2 &&
+            (arr[0]!.getObjValAs? String "group").toOption == some "grp_user" &&
+            (arr[0]!.getObjValAs? String "metric").toOption == some "user" &&
+            (arr[0]!.getObjValAs? Nat "count").toOption == some 2 &&
+            (arr[1]!.getObjValAs? String "group").toOption == some "grp_wall" &&
+            (arr[1]!.getObjValAs? String "metric").toOption == some "wall" &&
+            (arr[1]!.getObjValAs? Nat "count").toOption == some 2
+          | _ => false
+        let verifyOk := match j.getObjVal? "verify" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 1 &&
+            (arr[0]!.getObjValAs? String "name").toOption == some "check_env_rt@./rt_cand.sh" &&
+            (arr[0]!.getObjValAs? Bool "passed").toOption == some true
+          | _ => false
+        !(j.getObjVal? "overall_geo_mean_factor").isOk &&
+        groupsOk && verifyOk
+      | .error _ => false
+    let rMixTxt ← execTimed #[melBin, "compare", "--config", mixCfg, "--all",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 40000
+    let mixTxtOk :=
+      rMixTxt.succeeded &&
+      rMixTxt.stdout.contains "Metric" &&
+      rMixTxt.stdout.contains "Wall Δ" &&
+      rMixTxt.stdout.contains "By group:" &&
+      !rMixTxt.stdout.contains "Overall geomean"
+    if !(mixJsonOk && mixTxtOk) then
+      IO.eprintln s!"  mcpo mix fail: json={mixJsonOk}({rMixJson.exitCode}|vSeen={verifySeenOk}|{rMixJson.stderr}) txt={mixTxtOk}({rMixTxt.exitCode})\nJSON:\n{rMixJson.stdout}\nTXT:\n{rMixTxt.stdout}"
+    check "CLI compare --all: mixed-metric rollups (distinct group metrics, no mixed overall geomean, Metric + Wall Δ columns) and [[verify]].env {runtime} binds candidate executable"
+      (mixJsonOk && mixTxtOk)
+
+    -- 4. Glob ownership attribution end-to-end via `mel diagnose --profile ... --owned-prefix ... --json`
+    let rpyFolded := (dir / "rpy_glob.folded").toString
+    IO.FS.writeFile ⟨rpyFolded⟩ (
+      "main;pypy_g_ExprArena_cons_app;pypy_g_IncrementalMiniMarkGC_collect_and_reserve 70\n" ++
+      "main;pypy_g_ExprArena_cons_app 30\n")
+    let rDiagGlob ← execTimed #[melBin, "diagnose", "--profile", rpyFolded,
+      "--owned-prefix", "pypy_g_*,!pypy_g_IncrementalMiniMarkGC_*", "--json"] "" 15000
+    let diagGlobOk := rDiagGlob.succeeded && match Lean.Json.parse rDiagGlob.stdout with
+      | .ok j =>
+        let extOk := (j.getObjValAs? Nat "external_ns").toOption == some 0
+        let totOk := (j.getObjValAs? Nat "total_profile_ns").toOption == some 100000000
+        let targetsOk := match j.getObjVal? "owned_targets" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 1 &&
+            (arr[0]!.getObjValAs? String "symbol").toOption == some "pypy_g_ExprArena_cons_app" &&
+            (arr[0]!.getObjValAs? Nat "attributed_ns").toOption == some 100000000 &&
+            (arr[0]!.getObjValAs? Nat "share_bps").toOption == some 10000
+          | _ => false
+        extOk && totOk && targetsOk
+      | .error _ => false
+    if !diagGlobOk then
+      IO.eprintln s!"  mcpo diagGlob fail: rc={rDiagGlob.exitCode} out={rDiagGlob.stdout} err={rDiagGlob.stderr}"
+    check "CLI diagnose --profile with glob/exclusion --owned-prefix rolls excluded RPython GC helper onto owned caller with external_ns == 0"
+      diagGlobOk
+
+    -- 5. Multi-cell `mel probe` with `{py_suite}` AND custom `suite = true`:
+    --    calibrated suite delta (NOT raw whole-process startup delta) in `Summary (2 cells):` Wall/Wall Δ,
+    --    plus `--all -k`, `--all --list --json`, and multi-point matrix `{py_suite}` `--bench ...`
+    let suitePrbRepo := dir / "suite_probe_repo"
+    IO.FS.createDirAll suitePrbRepo
+    IO.FS.writeFile (suitePrbRepo / "pyproject.toml") "[project]\nname = \"suite-probe\"\nversion = \"0.1.0\"\n"
+    let spRtBase := (suitePrbRepo / "rt_base.sh").toString
+    let spRtCand := (suitePrbRepo / "rt_cand.sh").toString
+    IO.FS.writeFile ⟨spRtBase⟩ s!"#!/bin/sh\nexport MEL_SIDE=BASE\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨spRtCand⟩ s!"#!/bin/sh\nexport MEL_SIDE=CAND\nexec '{pyBin}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", spRtBase, spRtCand] "" 5000
+    let pySuiteFile := (suitePrbRepo / "py_s.py").toString
+    IO.FS.writeFile ⟨pySuiteFile⟩ (
+      "import os\n" ++
+      "def bench_py_s(b):\n" ++
+      "    n = 80000 if os.environ.get('MEL_SIDE') == 'BASE' else 2000\n" ++
+      "    tag = 1 if '--b' in b.args else 0\n" ++
+      "    def work():\n" ++
+      "        s = sum(range(n))\n" ++
+      "        return (1 if s >= 0 else 0) + tag\n" ++
+      "    b.case('shared_py', work, expect=1 + tag, iters=4, warmup=1)\n" ++
+      "    b.case('other_py', work, expect=1 + tag, iters=4, warmup=1)\n")
+    let customSuiteFile := (suitePrbRepo / "custom_s.py").toString
+    IO.FS.writeFile ⟨customSuiteFile⟩ (
+      "import json, os, time\n" ++
+      "side = os.environ.get('MEL_SIDE', '')\n" ++
+      "if side == 'CAND':\n" ++
+      "    time.sleep(0.06)\n" ++
+      "ns = 10000000 if side == 'BASE' else 5000000\n" ++
+      "flt = os.environ.get('MEL_SUITE_FILTER', '')\n" ++
+      "all_cases = [\n" ++
+      "    {'id': 'custom_s[shared_custom]', 'group': 'custom_s', 'total_ns': ns, 'iters': 10, 'parity': 'ok'},\n" ++
+      "    {'id': 'custom_s[other_custom]', 'group': 'custom_s', 'total_ns': ns, 'iters': 10, 'parity': 'ok'},\n" ++
+      "]\n" ++
+      "cases = [c for c in all_cases if not flt or flt in c['id']]\n" ++
+      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
+      "    json.dump({'cases': cases}, f)\n")
+    let suitePrbCfg := (suitePrbRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨suitePrbCfg⟩ (
+      "build_cmd = false\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"py_s\"\n" ++
+      "command = \"{runtime} {py_suite} py_s.py\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"custom_s\"\n" ++
+      "command = \"{runtime} custom_s.py\"\n" ++
+      "suite = true\n")
+    let suiteMatCfg := (suitePrbRepo / "mat_suite.toml").toString
+    IO.FS.writeFile ⟨suiteMatCfg⟩ (
+      "build_cmd = false\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"py_mat\"\n" ++
+      "command = \"{runtime} {py_suite} py_s.py\"\n" ++
+      "[benchmarks.matrix]\n" ++
+      "args = [\"--a\", \"--b\"]\n")
+    let rSpTxt ← execTimed #[melBin, "probe", "--config", suitePrbCfg, "--all", "--reps", "1",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 35000
+    let spSummaryTail := match rSpTxt.stdout.splitOn "Summary (2 cells):" with
+      | _ :: rest :: _ => rest
+      | _              => ""
+    let (spTablePart, spRollupPart) := match spSummaryTail.splitOn "By group:" with
+      | tbl :: roll :: _ => (tbl, roll)
+      | _                => ("", "")
+    let spRowTokens (cellName : String) : List String :=
+      match (spTablePart.splitOn "\n").find? fun ln =>
+        let toks := (ln.splitOn " ").filter (!·.isEmpty)
+        toks.head? == some cellName
+      with
+      | some ln => (ln.splitOn " ").filter (!·.isEmpty)
+      | none    => []
+    let spCustomRow := spRowTokens "custom_s"
+    let spPyRow := spRowTokens "py_s"
+    let spTxtOk :=
+      rSpTxt.succeeded &&
+      !spTablePart.isEmpty &&
+      spCustomRow[0]? == some "custom_s" &&
+      spCustomRow[1]? == some "-" &&
+      spCustomRow[2]? == some "-50.00%" &&
+      spPyRow[0]? == some "py_s" &&
+      spPyRow[1]? == some "-" &&
+      (spPyRow[2]?.map (·.startsWith "-")).getD false &&
+      spRollupPart.contains "custom_s (n=1): -50.00% (2.00x faster)" &&
+      spRollupPart.contains "py_s (n=1):" &&
+      spRollupPart.contains "Overall geomean (n=2): -"
+    let rSpJson ← execTimed #[melBin, "probe", "--config", suitePrbCfg, "--all", "--reps", "1", "--json",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 35000
+    let spJsonOk := rSpJson.succeeded && match Lean.Json.parse rSpJson.stdout with
+      | .ok j =>
+        let benchesOk := match j.getObjVal? "benchmarks" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 2 &&
+            arr.any (fun b =>
+              (b.getObjValAs? String "benchmark_id").toOption == some "custom_s" &&
+              (b.getObjValAs? Bool "suite_mode").toOption == some true &&
+              (b.getObjValAs? Int "delta_bps").toOption == some (-5000) &&
+              (b.getObjValAs? Nat "cand_wall_ns").toOption.getD 0 > (b.getObjValAs? Nat "base_wall_ns").toOption.getD 0) &&
+            arr.any (fun b =>
+              (b.getObjValAs? String "benchmark_id").toOption == some "py_s" &&
+              (b.getObjValAs? Bool "suite_mode").toOption == some true &&
+              (b.getObjValAs? Int "delta_bps").toOption.getD 0 < 0)
+          | _ => false
+        let groupsOk := match j.getObjVal? "groups" with
+          | .ok (Lean.Json.arr arr) => arr.size == 2
+          | _ => false
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? Bool "suite").toOption == some true &&
+        (j.getObjValAs? String "verdict").toOption == some "OK" &&
+        (j.getObjValAs? Float "overall_geo_mean_factor").toOption.getD 0.0 > 1.0 &&
+        (j.getObjValAs? Int "overall_geo_mean_delta_bps").toOption.getD 0 < 0 &&
+        benchesOk && groupsOk
+      | .error _ => false
+    let rSpFilt ← execTimed #[melBin, "probe", "--config", suitePrbCfg, "--all", "-k", "shared", "--reps", "1", "--json",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 35000
+    let spFiltOk := rSpFilt.succeeded && match Lean.Json.parse rSpFilt.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "verdict").toOption == some "OK" &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 2 &&
+          arr.all (fun b => (b.getObjValAs? Nat "active_cases").toOption == some 1)
+        | _ => false
+      | .error _ => false
+    let rSpList ← execTimed #[melBin, "probe", "--config", suitePrbCfg, "--all", "--list", "--json",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 20000
+    let spListOk := rSpList.succeeded && match Lean.Json.parse rSpList.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? Bool "list").toOption == some true &&
+        (j.getObjValAs? Nat "active_cases").toOption == some 2 &&
+        rSpList.stdout.contains "shared_py" && rSpList.stdout.contains "other_py"
+      | .error _ => false
+    let rSpMat ← execTimed #[melBin, "probe", "--config", suiteMatCfg, "--bench", "py_mat", "--reps", "1", "--json",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 35000
+    let spMatOk := rSpMat.succeeded && match Lean.Json.parse rSpMat.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "probe" &&
+        (j.getObjValAs? Bool "suite").toOption == some true &&
+        (j.getObjValAs? String "verdict").toOption == some "OK" &&
+        (j.getObjValAs? Float "overall_geo_mean_factor").toOption.getD 0.0 > 1.0 &&
+        (j.getObjValAs? String "profile_note").isOk &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 2 &&
+          arr.all (fun b => (b.getObjValAs? Bool "suite_mode").toOption == some true) &&
+          arr.filterMap (fun b => (b.getObjValAs? String "benchmark_id").toOption) ==
+            #["py_mat[args=--a]", "py_mat[args=--b]"]
+        | _ => false
+      | .error _ => false
+    if !(spTxtOk && spJsonOk && spFiltOk && spListOk && spMatOk) then
+      IO.eprintln s!"  mcpo suiteProbe fail: txt={spTxtOk}(custom={repr spCustomRow} py={repr spPyRow}) json={spJsonOk}({rSpJson.exitCode}|{rSpJson.stderr}) filt={spFiltOk}({rSpFilt.exitCode}|{rSpFilt.stderr}) list={spListOk}({rSpList.exitCode}|{rSpList.stderr}) mat={spMatOk}({rSpMat.exitCode}|{rSpMat.stderr})\nTXT:\n{rSpTxt.stdout}\nJSON:\n{rSpJson.stdout}"
+    check "CLI multi-cell probe ({py_suite} + custom suite = true): Summary renders '-' Wall and calibrated suite Wall Δ (not raw startup delta), plus --all -k, --all --list, and matrix {py_suite}"
+      (spTxtOk && spJsonOk && spFiltOk && spListOk && spMatOk)
+
+    -- 6. Mixed `{py_suite}` (`blocks = 8`) + plain (`blocks = 16`) `mel compare --all -k <plain> --min-win-blocks 12`:
+    --    must succeed in BOTH runtime-pair and git-ref modes (NOT falsely rejected by unmatched suite's `blocks = 8`),
+    --    while matching the suite case still rejects `--min-win-blocks 12 > 8`
+    let mixBlkRepo := dir / "mix_blocks_filter_repo"
+    IO.FS.createDirAll mixBlkRepo
+    let _ ← execTimed #["git", "init", "-q"] mixBlkRepo.toString 10000
+    let _ ← execTimed #["git", "config", "user.email", "t@example.com"] mixBlkRepo.toString 5000
+    let _ ← execTimed #["git", "config", "user.name", "Test"] mixBlkRepo.toString 5000
+    let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] mixBlkRepo.toString 5000
+    let mbRtBase := (mixBlkRepo / "rt_base.sh").toString
+    let mbRtCand := (mixBlkRepo / "rt_cand.sh").toString
+    IO.FS.writeFile ⟨mbRtBase⟩ s!"#!/bin/sh\n# base\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨mbRtCand⟩ s!"#!/bin/sh\n# cand\nexec '{pyBin}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", mbRtBase, mbRtCand] "" 5000
+    let mbSuite := (mixBlkRepo / "mb_suite.py").toString
+    IO.FS.writeFile ⟨mbSuite⟩ (
+      "def bench_mb(b):\n" ++
+      "    b.case('suite_case', lambda: 1, expect=1, iters=2, warmup=1)\n")
+    let mbCfg := (mixBlkRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨mbCfg⟩ (
+      "build_cmd = false\n" ++
+      "[runtimes]\n" ++
+      "rt = \"./rt_base.sh\"\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"suite_small\"\n" ++
+      "command = \"{runtime} {py_suite} mb_suite.py\"\n" ++
+      "runtimes = [\"rt\"]\n" ++
+      "blocks = 8\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"plain_big\"\n" ++
+      "command = \"{runtime} -c 'print(1)'\"\n" ++
+      "runtimes = [\"rt\"]\n" ++
+      "blocks = 16\n")
+    let _ ← execTimed #["git", "add", "."] mixBlkRepo.toString 5000
+    let _ ← execTimed #["git", "commit", "-q", "-m", "init"] mixBlkRepo.toString 5000
+    let rMbRtOk ← execTimed #[melBin, "compare", "--config", mbCfg, "--all", "-k", "plain_big",
+      "--min-win-blocks", "12", "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh", "--json"] "" 40000
+    let mbRtOk := rMbRtOk.succeeded && match Lean.Json.parse rMbRtOk.stdout with
+      | .ok j =>
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 1 && (arr[0]!.getObjValAs? String "benchmark_id").toOption == some "plain_big"
+        | _ => false
+      | .error _ => false
+    let rMbGitOk ← execTimed #[melBin, "compare", "--config", mbCfg, "--all", "-k", "plain_big",
+      "--min-win-blocks", "12", "--base", "HEAD", "--cand", "WORKTREE", "--json"] "" 40000
+    let mbGitOk := rMbGitOk.succeeded && match Lean.Json.parse rMbGitOk.stdout with
+      | .ok j =>
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 1 && (arr[0]!.getObjValAs? String "benchmark_id").toOption == some "plain_big"
+        | _ => false
+      | .error _ => false
+    let rMbSuiteReject ← execTimed #[melBin, "compare", "--config", mbCfg, "--all", "-k", "suite_case",
+      "--min-win-blocks", "12", "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 20000
+    let mbSuiteRejectOk :=
+      rMbSuiteReject.exitCode == 1 &&
+      rMbSuiteReject.stderr.contains "--min-win-blocks (12) cannot exceed" &&
+      rMbSuiteReject.stderr.contains "blocks (8)"
+    if !(mbRtOk && mbGitOk && mbSuiteRejectOk) then
+      IO.eprintln s!"  mcpo mixBlk fail: rt={mbRtOk}({rMbRtOk.exitCode}|{rMbRtOk.stderr}) git={mbGitOk}({rMbGitOk.exitCode}|{rMbGitOk.stderr}) rej={mbSuiteRejectOk}({rMbSuiteReject.exitCode}|{rMbSuiteReject.stderr})"
+    check "CLI compare --all -k <plain> --min-win-blocks N: succeeds when unmatched {py_suite} has smaller blocks (runtime-pair & git-ref) and still rejects when suite matches"
+      (mbRtOk && mbGitOk && mbSuiteRejectOk)
+
+    -- 7. Benchmark IDs containing `@` (`pkg@v1`, `pkg@v2`) preserve distinct `"groups"` in `--all --json` (`compare` & `probe`)
+    let atRepo := dir / "at_bench_id_repo"
+    IO.FS.createDirAll atRepo
+    IO.FS.writeFile (atRepo / "pyproject.toml") "[project]\nname = \"at-id\"\nversion = \"0.1.0\"\n"
+    let atRtBase := (atRepo / "rt_base.sh").toString
+    let atRtCand := (atRepo / "rt_cand.sh").toString
+    IO.FS.writeFile ⟨atRtBase⟩ s!"#!/bin/sh\n# base\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨atRtCand⟩ s!"#!/bin/sh\n# cand\nexec '{pyBin}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", atRtBase, atRtCand] "" 5000
+    let atCfg := (atRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨atCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"pkg@v1\"\n" ++
+      "command = \"{runtime} -c 'print(1)'\"\n" ++
+      "blocks = 4\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"pkg@v2\"\n" ++
+      "command = \"{runtime} -c 'print(2)'\"\n" ++
+      "blocks = 4\n")
+    let checkAtGroups (raw : String) : Bool :=
+      match Lean.Json.parse raw with
+      | .ok j =>
+        match j.getObjVal? "groups" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.filterMap (fun g => (g.getObjValAs? String "group").toOption) == #["pkg@v1", "pkg@v2"]
+        | _ => false
+      | .error _ => false
+    let rAtCmp ← execTimed #[melBin, "compare", "--config", atCfg, "--all",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh", "--json"] "" 30000
+    let rAtPrb ← execTimed #[melBin, "probe", "--config", atCfg, "--all", "--reps", "1",
+      "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh", "--json"] "" 30000
+    let atGroupsOk := rAtCmp.succeeded && checkAtGroups rAtCmp.stdout && rAtPrb.succeeded && checkAtGroups rAtPrb.stdout
+    if !atGroupsOk then
+      IO.eprintln s!"  mcpo atGroups fail: cmp={rAtCmp.exitCode}({rAtCmp.stdout}|{rAtCmp.stderr}) prb={rAtPrb.exitCode}({rAtPrb.stdout}|{rAtPrb.stderr})"
+    check "CLI compare/probe --all --json: benchmark IDs containing '@' (pkg@v1, pkg@v2) keep distinct groups instead of collapsing into 'pkg'"
+      atGroupsOk
+
+    -- 8. Git-ref `mel compare --base HEAD --cand WORKTREE --verify` expands `{runtime}` in `[[verify]].env`
+    let gitVerRepo := dir / "git_verify_env_repo"
+    IO.FS.createDirAll gitVerRepo
+    let _ ← execTimed #["git", "init", "-q"] gitVerRepo.toString 10000
+    let _ ← execTimed #["git", "config", "user.email", "t@example.com"] gitVerRepo.toString 5000
+    let _ ← execTimed #["git", "config", "user.name", "Test"] gitVerRepo.toString 5000
+    let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] gitVerRepo.toString 5000
+    let gvRt := (gitVerRepo / "rt_git.sh").toString
+    IO.FS.writeFile ⟨gvRt⟩ s!"#!/bin/sh\nexec '{pyBin}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", gvRt] "" 5000
+    let gvCheck := (gitVerRepo / "check_git_rt.py").toString
+    IO.FS.writeFile ⟨gvCheck⟩ (
+      "import os, sys\n" ++
+      "rt = os.path.realpath(os.environ['TARGET_RT'])\n" ++
+      "exp = os.path.realpath(sys.argv[1])\n" ++
+      "assert rt == exp and os.access(rt, os.X_OK), f'TARGET_RT={rt} exp={exp}'\n" ++
+      "with open(sys.argv[2], 'w') as f:\n" ++
+      "    f.write(rt)\n")
+    let gvSeen := gitVerRepo / "verify_git_seen.txt"
+    let gvCfg := (gitVerRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨gvCfg⟩ (
+      "build_cmd = false\n" ++
+      "[runtimes]\n" ++
+      "rt = \"./rt_git.sh\"\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"b_git\"\n" ++
+      "command = \"{runtime} -c 'print(1)'\"\n" ++
+      "runtimes = [\"rt\"]\n" ++
+      "blocks = 4\n" ++
+      "[[verify]]\n" ++
+      "name = \"check_git_env_rt\"\n" ++
+      s!"command = \"'{pyBin}' check_git_rt.py ./rt_git.sh verify_git_seen.txt\"\n" ++
+      "env = { TARGET_RT = \"{runtime}\" }\n")
+    let _ ← execTimed #["git", "add", "."] gitVerRepo.toString 5000
+    let _ ← execTimed #["git", "commit", "-q", "-m", "init"] gitVerRepo.toString 5000
+    let rGv ← execTimed #[melBin, "compare", "--config", gvCfg, "--base", "HEAD", "--cand", "WORKTREE",
+      "--verify", "--json"] "" 30000
+    let gvSeenOk ← do
+      if !(← gvSeen.pathExists) then pure false
+      else
+        let got := (← IO.FS.readFile gvSeen).trimAscii.toString
+        let exp := (← IO.FS.realPath ⟨gvRt⟩).toString
+        pure (got == exp)
+    let gvOk := rGv.succeeded && gvSeenOk && match Lean.Json.parse rGv.stdout with
+      | .ok j =>
+        match j.getObjVal? "verify" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 1 &&
+          (arr[0]!.getObjValAs? String "name").toOption == some "check_git_env_rt@rt" &&
+          (arr[0]!.getObjValAs? Bool "passed").toOption == some true
+        | _ => false
+      | .error _ => false
+    if !gvOk then
+      IO.eprintln s!"  mcpo gitVerifyEnv fail: rc={rGv.exitCode} seen={gvSeenOk} out={rGv.stdout} err={rGv.stderr}"
+    check "CLI git-ref compare --base HEAD --cand WORKTREE --verify expands {runtime} in [[verify]].env cleanly and passes"
+      gvOk
+
+    -- 9. Multi-cell `mel probe` `--profiler none` (omits `profile_note`) vs `--profiler python` (live profiling opt-in)
+    let pyProfRepo := dir / "probe_py_prof_repo"
+    IO.FS.createDirAll pyProfRepo
+    let _ ← execTimed #["git", "init", "-q"] pyProfRepo.toString 10000
+    let _ ← execTimed #["git", "config", "user.email", "t@example.com"] pyProfRepo.toString 5000
+    let _ ← execTimed #["git", "config", "user.name", "Test"] pyProfRepo.toString 5000
+    let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] pyProfRepo.toString 5000
+    let pyBurn := (pyProfRepo / "burn.py").toString
+    IO.FS.writeFile ⟨pyBurn⟩ (
+      "import sys\n" ++
+      "def hot(n):\n" ++
+      "    return sum(i * i for i in range(n))\n" ++
+      "print(sys.argv[1], sum(hot(6000) for _ in range(30)))\n")
+    let pyProfCfg := (pyProfRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨pyProfCfg⟩ (
+      "build_cmd = false\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"py_a\"\n" ++
+      s!"command = \"'{pyBin}' burn.py a\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"py_b\"\n" ++
+      s!"command = \"'{pyBin}' burn.py b\"\n")
+    let _ ← execTimed #["git", "add", "."] pyProfRepo.toString 5000
+    let _ ← execTimed #["git", "commit", "-q", "-m", "init"] pyProfRepo.toString 5000
+    let rPrbNone ← execTimed #[melBin, "probe", "--config", pyProfCfg, "--all",
+      "--base", "HEAD", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let prbNoneOk := rPrbNone.succeeded && match Lean.Json.parse rPrbNone.stdout with
+      | .ok j =>
+        !(j.getObjVal? "profile_note").isOk &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 2 &&
+          arr.all (fun b => (b.getObjValAs? String "profiler").toOption == some "none" && !(b.getObjVal? "profile_note").isOk)
+        | _ => false
+      | .error _ => false
+    let rPrbPy ← execTimed #[melBin, "probe", "--config", pyProfCfg, "--all",
+      "--base", "HEAD", "--cand", "WORKTREE", "--reps", "1", "--profiler", "python", "--json"] "" 40000
+    let prbPyOk := rPrbPy.succeeded && !rPrbPy.stdout.contains "live profiling skipped" && match Lean.Json.parse rPrbPy.stdout with
+      | .ok j =>
+        !(j.getObjVal? "profile_note").isOk &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 2 &&
+          arr.all (fun b =>
+            (b.getObjValAs? String "profiler").toOption == some "python" &&
+            (match b.getObjVal? "diffs" with | .ok (Lean.Json.arr _) => true | _ => false))
+        | _ => false
+      | .error _ => false
+    if !(prbNoneOk && prbPyOk) then
+      IO.eprintln s!"  mcpo probeProf fail: none={prbNoneOk}({rPrbNone.exitCode}|{rPrbNone.stdout}|{rPrbNone.stderr}) py={prbPyOk}({rPrbPy.exitCode}|{rPrbPy.stdout}|{rPrbPy.stderr})"
+    check "CLI multi-cell probe: --profiler none omits profile_note, and --profiler python runs live profiling on every cell with profiler='python'"
+      (prbNoneOk && prbPyOk)
+
+    -- 10. `mel compare` identical-binary stderr warning with strictly valid JSON stdout (direct & non-argv[0] `{runtime}`)
+    let identCmpRepo := dir / "ident_compare_repo"
+    IO.FS.createDirAll identCmpRepo
+    IO.FS.writeFile (identCmpRepo / "pyproject.toml") "[project]\nname = \"ident-cmp\"\nversion = \"0.1.0\"\n"
+    let icSame := (identCmpRepo / "same.sh").toString
+    let icSameCopy := (identCmpRepo / "same_copy.sh").toString
+    IO.FS.writeFile ⟨icSame⟩ s!"#!/bin/sh\nexec '{pyBin}' \"$@\"\n"
+    IO.FS.writeFile ⟨icSameCopy⟩ s!"#!/bin/sh\nexec '{pyBin}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", icSame, icSameCopy] "" 5000
+    let icCfg := (identCmpRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨icCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"ident_direct\"\n" ++
+      "command = \"{runtime} -c 'print(42)'\"\n" ++
+      "blocks = 4\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"ident_wrapped\"\n" ++
+      "command = \"/usr/bin/env MEL_WRAP=1 {runtime} -c 'print(42)'\"\n" ++
+      "blocks = 4\n")
+    let rIcDirect ← execTimed #[melBin, "compare", "--config", icCfg, "--bench", "ident_direct",
+      "--base-runtime", "./same.sh", "--cand-runtime", "./same_copy.sh", "--json"] "" 25000
+    let icDirectOk :=
+      rIcDirect.succeeded &&
+      rIcDirect.stderr.contains "warning:" &&
+      match Lean.Json.parse rIcDirect.stdout with
+      | .ok j => (j.getObjValAs? String "command").toOption == some "compare"
+      | .error _ => false
+    let rIcWrapped ← execTimed #[melBin, "compare", "--config", icCfg, "--bench", "ident_wrapped",
+      "--base-runtime", "./same.sh", "--cand-runtime", "./same_copy.sh", "--json"] "" 25000
+    let icWrappedOk :=
+      rIcWrapped.succeeded &&
+      rIcWrapped.stderr.contains "warning:" &&
+      match Lean.Json.parse rIcWrapped.stdout with
+      | .ok j => (j.getObjValAs? String "command").toOption == some "compare"
+      | .error _ => false
+    if !(icDirectOk && icWrappedOk) then
+      IO.eprintln s!"  mcpo identCmp fail: direct={icDirectOk}({rIcDirect.exitCode}|{rIcDirect.stderr}) wrap={icWrappedOk}({rIcWrapped.exitCode}|{rIcWrapped.stderr})"
+    check "CLI compare identical-binary warning: emits warning on stderr while keeping stdout strictly valid JSON (direct & non-argv[0] {runtime})"
+      (icDirectOk && icWrappedOk)
+
+    -- 11. `pmu_warning` end-to-end on macOS / task-scoped PMU (child subprocess CPU work omitted from task-scoped counters)
+    let rUname ← execTimed #["/usr/bin/uname", "-s"] "" 5000
+    let isDarwin := rUname.succeeded && rUname.stdout.trimAscii.toString == "Darwin"
+    let pmuHostProbe ← execTimed #[pyBin, "-c", "sum(range(50000))"] "" 10000
+    if isDarwin && pmuHostProbe.usage.instructions.isSome && pmuHostProbe.usage.cycles.isSome then
+      let pmuDir := dir / "pmu_warn_repo"
+      IO.FS.createDirAll pmuDir
+      let pmuCfg := (pmuDir / "melpomene.toml").toString
+      IO.FS.writeFile ⟨pmuCfg⟩ (
+        "build_cmd = false\n" ++
+        "[objectives]\n" ++
+        "rope_percent = 500\n" ++
+        "max_regression_percent = 500\n")
+      let childCpuPy := (pmuDir / "child_cpu.py").toString
+      IO.FS.writeFile ⟨childCpuPy⟩ (
+        "import time\n" ++
+        "t0 = time.process_time_ns()\n" ++
+        "x = 0\n" ++
+        "while time.process_time_ns() - t0 < 90_000_000:\n" ++
+        "    x += sum(range(50000))\n")
+      let pmuChildCmd := s!"/bin/sh -c \"'{pyBin}' '{childCpuPy}'; echo ok\""
+      let rPmuJson ← execTimed #[melBin, "compare", "--config", pmuCfg, "--metric", "instructions",
+        "--blocks", "4", "--min-win-blocks", "4",
+        "--cmd-base", pmuChildCmd, "--cmd-cand", pmuChildCmd, "--json"] "" 35000
+      let rPmuTxt ← execTimed #[melBin, "compare", "--config", pmuCfg, "--metric", "instructions",
+        "--blocks", "4", "--min-win-blocks", "4",
+        "--cmd-base", pmuChildCmd, "--cmd-cand", pmuChildCmd] "" 35000
+      let pmuJsonOk := rPmuJson.succeeded && match Lean.Json.parse rPmuJson.stdout with
+        | .ok j =>
+          match (j.getObjValAs? String "pmu_warning").toOption with
+          | some w => w.contains "task-scoped PMU counters"
+          | none   => false
+        | .error _ => false
+      let pmuTxtOk :=
+        rPmuTxt.succeeded &&
+        rPmuTxt.stdout.contains "Warning:" &&
+        rPmuTxt.stdout.contains "task-scoped PMU counters"
+      if !(pmuJsonOk && pmuTxtOk) then
+        IO.eprintln s!"  mcpo pmuWarn fail: json={pmuJsonOk}({rPmuJson.exitCode}|{rPmuJson.stdout}|{rPmuJson.stderr}) txt={pmuTxtOk}({rPmuTxt.exitCode}|{rPmuTxt.stdout}|{rPmuTxt.stderr})"
+      check "CLI compare --metric instructions on Darwin emits pmu_warning (JSON & text Warning:) when forked child work dominates task-scoped PMU counters"
+        (pmuJsonOk && pmuTxtOk)
+    else
+      IO.println "[SKIP] CLI pmu_warning test (requires Darwin with hardware instructions/cycles PMU counters)"
+
 def main : IO Unit := do
   testExec
   testConfig
@@ -7225,4 +8402,5 @@ def main : IO Unit := do
   testCliUvLive
   testOutputConventions
   testCliSimplification
+  testMultiCellProbeAndOverrides
   IO.println "\nALL TESTS PASSED!"

@@ -2,20 +2,30 @@
 # arena corpus matrices, and binary-vs-binary or git-ref A/B gating.
 #
 # Typical workflows:
+#   # Fast multi-cell probe on key corpora (1 rep, no live profiler overhead):
+#   mel probe --all -k "cslib,navier-stokes-euler" --reps 1 --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
 #   # Binary-vs-binary A/B across all corpora (no git worktree rebuild):
 #   mel compare --all --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
-#   # Fast inner-loop check on specific corpora (e.g. cslib + navier-stokes-euler):
-#   mel compare --all -k "cslib,navier-stokes-euler" --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
-#   # Instruction-count gate (E-core invariant) with translated-test verification
+#   # Fast inner-loop compare on specific corpora with translated-test verification
 #   # (note: `just test-translated` verifies `./rpylean-c`):
-#   mel compare --all --metric instructions --verify --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
+#   mel compare --all -k "cslib,navier-stokes-euler" --verify --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
 #   # Git-ref comparison (rebuilds via build_cmd in detached worktrees):
 #   mel compare --all --base main --cand WORKTREE
 
 build_cmd = "just translate --batch"
 build_timeout_seconds = 900
+# Share .env into detached git worktrees so justfile's `set dotenv-required` succeeds.
+share_paths = [".env"]
 min_stack_mb = 64
-owned_prefixes = ["rpylean/"]
+owned_prefixes = [
+  "rpylean/",
+  "pypy_g_*",
+  "!pypy_g_IncrementalMiniMarkGC_*",
+  "!pypy_g_ArenaCollection_*",
+  "!pypy_g_ll_*",
+  "!pypy_g__ll_*",
+  "!pypy_g_rgc_*",
+]
 
 [vars]
 lka = "${LEAN_KERNEL_ARENA:-{repo_root}/../lean-kernel-arena}"
@@ -40,6 +50,8 @@ id = "check_st"
 command = "{runtime} check -j 1 {lka_tests}/good/{input}.ndjson"
 runtimes = ["rpylean"]
 jit = true
+metric = "instructions"
+blocks = 8
 timeout_seconds = 300
 
 [benchmarks.matrix]
@@ -50,6 +62,10 @@ id = "check_parallel"
 command = "{runtime} check -j auto {lka_tests}/good/{input}.ndjson"
 runtimes = ["rpylean"]
 jit = true
+# Forked `-j auto` workers are excluded from macOS task-scoped `instructions`, so parallel runs
+# use `wall` (or override with `--metric user` / `--metric minor-faults`).
+metric = "wall"
+blocks = 8
 timeout_seconds = 300
 
 [benchmarks.matrix]
@@ -60,6 +76,8 @@ id = "jit_perf"
 command = "{runtime} check -j 1 {lka_tests}/perf/{input}.ndjson"
 runtimes = ["rpylean"]
 jit = true
+metric = "instructions"
+blocks = 8
 timeout_seconds = 300
 
 [benchmarks.matrix]

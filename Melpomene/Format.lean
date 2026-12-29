@@ -118,6 +118,14 @@ def fmtDeltaParenFactor (deltaBps : Int) (factor : Float) : String :=
   | some fStr => s!"{fmtDeltaBps deltaBps} ({fStr})"
   | none      => fmtDeltaBps deltaBps
 
+/-- Pair a signed metric delta with a metric-aware parenthesized multiplier
+    (`-18.22% (1.22x faster)` / `-18.22% (1.22x fewer)`, or `-0.20%` when `1.00x`). -/
+def fmtMetricDeltaParenFactor (m : CompareMetric) (deltaBps : Int) (factor : Float) : String :=
+  let (lessW, moreW) := if m.isDuration then ("faster", "slower") else ("fewer", "more")
+  match meaningfulFactorWith? factor lessW moreW with
+  | some fStr => s!"{fmtDeltaBps deltaBps} ({fStr})"
+  | none      => fmtDeltaBps deltaBps
+
 /-- Relative timing delta, displaying `"n/a"` when timing ratio is undefined (`base == 0` with no
     positive `factor` from sub-ns per-iter totals). -/
 def fmtTimeDeltaBps (base : Nat) (deltaBps : Int) (factor : Float) : String :=
@@ -340,6 +348,43 @@ def formatCellLabel (benchId? runtime? : Option String)
   | none, some rt   => some (attachExtras rt)
   | none, none      => none
 
+/-- Derive the benchmark group name from a cell label by stripping trailing `@runtime` and
+    trailing `[axis=...]` suffixes (e.g. `check_st[input=cslib]@rpylean` -> `check_st`,
+    `validate[extras=format]@cpython` -> `validate`, `pkg@v2@rpylean` -> `pkg@v2`,
+    `import@pypy` -> `import`). -/
+def deriveBenchGroup (cellLabel : String) : String := Id.run do
+  let chars := cellLabel.toList.toArray
+  let n := chars.size
+  let mut depth : Nat := 0
+  let mut atIdx? : Option Nat := none
+  for i in [0:n] do
+    let c := chars[i]!
+    if c == '[' then depth := depth + 1
+    else if c == ']' && depth > 0 then depth := depth - 1
+    else if c == '@' && depth == 0 && i > 0 then
+      atIdx? := some i
+  let end1 := match atIdx? with
+    | some ai =>
+      if (chars.extract (ai + 1) n).any (fun c => c == '[' || c == ']') then n else ai
+    | none => n
+  let mut end2 := end1
+  if end1 > 0 && chars[end1 - 1]! == ']' then
+    let mut bDepth : Nat := 0
+    let mut openIdx? : Option Nat := none
+    let mut i := end1
+    while i > 0 do
+      i := i - 1
+      let c := chars[i]!
+      if c == ']' then bDepth := bDepth + 1
+      else if c == '[' then
+        if bDepth > 0 then bDepth := bDepth - 1
+        if bDepth == 0 then
+          openIdx? := some i
+          break
+    if let some oi := openIdx? then
+      if oi > 0 then end2 := oi
+  return String.ofList (chars.extract 0 end2).toList
+
 def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := false)
     (extras? : Option MatrixExtrasOpt := none) : String :=
   let cell? := formatCellLabel benchId? runtime? extras?
@@ -421,6 +466,19 @@ def involCtxSkewWarning? (baseInvol? candInvol? : Option Nat) : Option String :=
       some s!"asymmetric involuntary context switches ({fmtCountShort b} -> {fmtCountShort c}; OS preemption may have affected wall time)"
     | _, _ => none
   else none
+
+/-- Warn when hardware instruction/cycle counts appear far below total user CPU time, indicating
+    forked child processes whose work is omitted from task-scoped PMU counters (such as macOS
+    `proc_pid_rusage`). -/
+def taskScopedPmuWarning? (m : CompareMetric)
+    (baseUser? candUser? baseCyc? candCyc? : Option Nat) : Option String :=
+  if m != .instructions && m != .cycles then none
+  else
+    let bGap := match baseUser? with | some u => hasMissingChildPmuCounters u baseCyc? | none => false
+    let cGap := match candUser? with | some u => hasMissingChildPmuCounters u candCyc? | none => false
+    if bGap || cGap then
+      some "hardware instructions/cycles appear far below total user CPU time (forked child processes are not included in task-scoped PMU counters (such as macOS proc_pid_rusage); prefer --metric user, wall, or minor-faults for multi-process workloads)"
+    else none
 
 /-- Single-run OS `wait4` `rusage` summary line (`minor`/`major` page faults and context switches). -/
 def fmtSingleRusageLine? (minF? majF? vol? invol? : Option Nat) : Option String :=
@@ -768,5 +826,270 @@ def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) :=
     let statKind := if showCerts then "per-iter means" else "per-iter medians"
     printCaseTable s!"All active cases ({s.cases.size}, {statKind}):" rows (showMedians := showCerts) (showCerts := showCerts)
   printSkippedCases s.skippedCases verbose
+
+structure MultiCellSummaryRow where
+  label          : String
+  group          : String
+  metric         : CompareMetric := .wall
+  isSuite        : Bool := false
+  verdict?       : Option String := none
+  parityMismatch : Bool := false
+  basePrimary    : Nat := 0
+  candPrimary    : Nat := 0
+  deltaBps       : Int := 0
+  factor         : Float := 0.0
+  baseWallNs     : Nat := 0
+  candWallNs     : Nat := 0
+  baseInst?      : Option Nat := none
+  candInst?      : Option Nat := none
+  baseMinFaults? : Option Nat := none
+  candMinFaults? : Option Nat := none
+  basePeakMem    : Nat := 0
+  candPeakMem    : Nat := 0
+  memDeltaBps    : Int := 0
+  deriving Repr, Inhabited
+
+structure MultiCellGroupRollup where
+  group   : String
+  metric  : CompareMetric
+  summary : SuiteGroupSummary
+  deriving Repr, Inhabited
+
+structure MultiCellRollups where
+  overall? : Option (CompareMetric × Nat × Float × Float × Float) := none
+  groups   : Array MultiCellGroupRollup := #[]
+  deriving Repr, Inhabited
+
+private def isValidPositiveFactor (f : Float) : Bool :=
+  f > 0.0 && !f.isNaN && !f.isInf
+
+private def rowEffectiveFactor? (r : MultiCellSummaryRow) : Option Float :=
+  if r.parityMismatch then none
+  else if isValidPositiveFactor r.factor then some r.factor
+  else if r.basePrimary > 0 && r.candPrimary > 0 then
+    let f := speedupRatio r.basePrimary r.candPrimary
+    if isValidPositiveFactor f then some f else none
+  else none
+
+/-- Geometric mean of positive finite speedup/reduction factors (`> 1.0` = faster/fewer,
+    `< 1.0` = slower/more), computed in log-space for numerical stability. Returns `none` when
+    no positive finite factors exist. -/
+def geoMeanFactors (fs : List Float) : Option Float := Id.run do
+  let mut logSum : Float := 0.0
+  let mut cnt : Nat := 0
+  let mut firstF : Float := 1.0
+  for f in fs do
+    if isValidPositiveFactor f then
+      if cnt == 0 then firstF := f
+      logSum := logSum + Float.log f
+      cnt := cnt + 1
+  if cnt == 0 then return none
+  if cnt == 1 then return some firstF
+  let gm := Float.exp (logSum / Float.ofNat cnt)
+  if isValidPositiveFactor gm then return some gm else return none
+
+private def factorMinMax (fs : Array Float) : Float × Float := Id.run do
+  if fs.isEmpty then return (0.0, 0.0)
+  let mut lo := fs[0]!
+  let mut hi := lo
+  for f in fs do
+    if f < lo then lo := f
+    if f > hi then hi := f
+  return (lo, hi)
+
+/-- Compute homogeneous-metric per-group and overall geometric-mean rollups across multi-cell
+    comparison/probe rows. Excludes `parityMismatch` rows and rows without a positive finite
+    factor; never mixes distinct metrics (`wall` vs `instructions`, etc.) into a single geomean. -/
+def computeMultiCellRollups (rows : Array MultiCellSummaryRow) : MultiCellRollups := Id.run do
+  let mut valid : Array (String × CompareMetric × Float) := #[]
+  for r in rows do
+    if let some f := rowEffectiveFactor? r then
+      valid := valid.push (r.group, r.metric, f)
+  let overall? : Option (CompareMetric × Nat × Float × Float × Float) :=
+    if valid.size > 1 then
+      let m0 := valid[0]!.2.1
+      if valid.all (fun x => x.2.1 == m0) then
+        let fs := valid.map (·.2.2)
+        match geoMeanFactors fs.toList with
+        | some gm =>
+          let (lo, hi) := factorMinMax fs
+          some (m0, valid.size, gm, lo, hi)
+        | none => none
+      else none
+    else none
+  let mut byGroup : Array (String × Array (CompareMetric × Float)) := #[]
+  for (grp, met, f) in valid do
+    match byGroup.findIdx? (·.1 == grp) with
+    | some idx =>
+      byGroup := byGroup.modify idx fun (g, xs) => (g, xs.push (met, f))
+    | none =>
+      byGroup := byGroup.push (grp, #[(met, f)])
+  let mut groups : Array MultiCellGroupRollup := #[]
+  for (grp, xs) in byGroup do
+    if !xs.isEmpty then
+      let m0 := xs[0]!.1
+      if xs.all (fun x => x.1 == m0) then
+        let fs := xs.map Prod.snd
+        if let some gm := geoMeanFactors fs.toList then
+          let (lo, hi) := factorMinMax fs
+          groups := groups.push {
+            group := grp
+            metric := m0
+            summary := { group := grp, count := xs.size, geoMeanFactor := gm, minFactor := lo, maxFactor := hi }
+          }
+  return { overall?, groups := groups.qsort (·.group < ·.group) }
+
+private def shouldShowMultiCellGroups (rollups : MultiCellRollups) : Bool :=
+  rollups.groups.size > 1 || (rollups.groups.size == 1 && rollups.overall?.isNone)
+
+/-- Dynamically aligned multi-cell summary table with optional per-group and overall geometric-mean
+    rollups, shared by multi-cell `compare` (`isProbe = false`) and `probe` (`isProbe = true`). -/
+def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := false) : IO Unit := do
+  if rows.size <= 1 then return
+  let effFactor (r : MultiCellSummaryRow) : Float :=
+    if isValidPositiveFactor r.factor then r.factor
+    else speedupRatio r.basePrimary r.candPrimary
+  let cellStrs := rows.map (·.label)
+  let rssStrs := rows.map fun r =>
+    if r.parityMismatch then "-"
+    else s!"{fmtBytes r.candPeakMem} ({fmtPeakRssDelta r.basePeakMem r.memDeltaBps})"
+  let cellW := min 48 (colWidth 4 cellStrs)
+  let rssW := colWidth 8 rssStrs
+  IO.println s!"Summary ({rows.size} cells):"
+  if !isProbe then
+    let showMetric := rows.any (·.metric != .wall)
+    let showWallDelta := showMetric
+    let showInstDelta :=
+      rows.any (fun r => !r.parityMismatch && r.baseInst?.isSome && r.candInst?.isSome) &&
+      !rows.all (·.metric == .instructions)
+    let metStrs := rows.map fun r => r.metric.asStr
+    let verdStrs := rows.map fun r =>
+      if r.parityMismatch then Verdict.parityMismatch.name else r.verdict?.getD "-"
+    let deltaStrs := rows.map fun r =>
+      if r.parityMismatch then "-"
+      else fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
+    let facStrs := rows.map fun r =>
+      if r.parityMismatch then "-"
+      else fmtFactorForMetric r.metric (effFactor r)
+    let wallDStrs := rows.map fun r =>
+      if r.parityMismatch then "-"
+      else if r.metric == .wall then fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
+      else if r.baseWallNs == 0 then "-"
+      else fmtDeltaBps (relDeltaBps r.baseWallNs r.candWallNs)
+    let instDStrs := rows.map fun r =>
+      if r.parityMismatch then "-"
+      else match r.baseInst?, r.candInst? with
+        | some bi, some ci => if bi == 0 then "-" else fmtDeltaBps (relDeltaBps bi ci)
+        | _, _             => "-"
+    let metW := colWidth 6 metStrs
+    let verdW := colWidth 7 verdStrs
+    let deltaW := colWidth 5 deltaStrs
+    let facW := colWidth 6 facStrs
+    let wallDW := colWidth 6 wallDStrs
+    let instDW := colWidth 6 instDStrs
+    let mut hdr := s!"  {padRight "Cell" cellW}"
+    if showMetric then hdr := hdr ++ s!"  {padRight "Metric" metW}"
+    hdr := hdr ++ s!"  {padRight "Verdict" verdW}  {padLeft "Delta" deltaW}  {padLeft "Factor" facW}"
+    if showWallDelta then hdr := hdr ++ s!"  {padLeft "Wall Δ" wallDW}"
+    if showInstDelta then hdr := hdr ++ s!"  {padLeft "Inst Δ" instDW}"
+    hdr := hdr ++ s!"  {padLeft "Peak RSS" rssW}"
+    IO.println hdr
+    for i in [0:rows.size] do
+      let mut line := s!"  {truncRight cellStrs[i]! cellW}"
+      if showMetric then line := line ++ s!"  {padRight metStrs[i]! metW}"
+      line := line ++ s!"  {padRight verdStrs[i]! verdW}  {padLeft deltaStrs[i]! deltaW}  {padLeft facStrs[i]! facW}"
+      if showWallDelta then line := line ++ s!"  {padLeft wallDStrs[i]! wallDW}"
+      if showInstDelta then line := line ++ s!"  {padLeft instDStrs[i]! instDW}"
+      line := line ++ s!"  {padLeft rssStrs[i]! rssW}"
+      IO.println line
+  else
+    let showInstDelta :=
+      rows.any (fun r => !r.parityMismatch && r.baseInst?.isSome && r.candInst?.isSome)
+    let showMinFltDelta :=
+      rows.any (fun r => !r.parityMismatch && r.baseMinFaults?.isSome && r.candMinFaults?.isSome)
+    let wallStrs := rows.map fun r =>
+      if r.parityMismatch || r.isSuite || (r.baseWallNs == 0 && r.candWallNs == 0) then "-"
+      else s!"{fmtDurationNs r.baseWallNs} -> {fmtDurationNs r.candWallNs}"
+    let wallDStrs := rows.map fun r =>
+      if r.parityMismatch then Verdict.parityMismatch.name
+      else fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
+    let instDStrs := rows.map fun r =>
+      if r.parityMismatch then "-"
+      else match r.baseInst?, r.candInst? with
+        | some bi, some ci => if bi == 0 then "-" else fmtDeltaBps (relDeltaBps bi ci)
+        | _, _             => "-"
+    let minFltDStrs := rows.map fun r =>
+      if r.parityMismatch then "-"
+      else match r.baseMinFaults?, r.candMinFaults? with
+        | some bm, some cm => if bm == 0 then "-" else fmtDeltaBps (relDeltaBps bm cm)
+        | _, _             => "-"
+    let wallW := colWidth 4 wallStrs
+    let wallDW := colWidth 6 wallDStrs
+    let instDW := colWidth 6 instDStrs
+    let minFltDW := colWidth 8 minFltDStrs
+    let mut hdr := s!"  {padRight "Cell" cellW}  {padLeft "Wall" wallW}  {padLeft "Wall Δ" wallDW}"
+    if showInstDelta then hdr := hdr ++ s!"  {padLeft "Inst Δ" instDW}"
+    if showMinFltDelta then hdr := hdr ++ s!"  {padLeft "MinFlt Δ" minFltDW}"
+    hdr := hdr ++ s!"  {padLeft "Peak RSS" rssW}"
+    IO.println hdr
+    for i in [0:rows.size] do
+      let mut line := s!"  {truncRight cellStrs[i]! cellW}  {padLeft wallStrs[i]! wallW}  {padLeft wallDStrs[i]! wallDW}"
+      if showInstDelta then line := line ++ s!"  {padLeft instDStrs[i]! instDW}"
+      if showMinFltDelta then line := line ++ s!"  {padLeft minFltDStrs[i]! minFltDW}"
+      line := line ++ s!"  {padLeft rssStrs[i]! rssW}"
+      IO.println line
+  let rollups := computeMultiCellRollups rows
+  if shouldShowMultiCellGroups rollups then
+    let multiGroupMetrics :=
+      rollups.groups.size > 1 &&
+      rollups.groups.any (fun g => g.metric != rollups.groups[0]!.metric)
+    let showMetricOnGroup :=
+      multiGroupMetrics || (rollups.overall?.isNone && rollups.groups.any (·.metric != .wall))
+    IO.println "  By group:"
+    let lbls := rollups.groups.map fun g =>
+      let gName := if g.group.length <= 28 then g.group else (g.group.take 25).toString ++ "..."
+      let metPart := if showMetricOnGroup then s!", {g.metric.asStr}" else ""
+      s!"{gName} (n={g.summary.count}{metPart}):"
+    let vals := rollups.groups.map fun g =>
+      fmtMetricDeltaParenFactor g.metric (factorToDeltaBps g.summary.geoMeanFactor) g.summary.geoMeanFactor
+    let lblW := colWidth 0 lbls
+    let valW := colWidth 0 vals
+    for i in [0:rollups.groups.size] do
+      let g := rollups.groups[i]!
+      let bounds := if g.summary.count <= 1 then "" else s!"  {fmtDeltaRange g.summary.minFactor g.summary.maxFactor}"
+      let valStr := if bounds.isEmpty then vals[i]! else padRight vals[i]! valW
+      IO.println s!"    {padRight lbls[i]! lblW} {valStr}{bounds}"
+  if let some (met, cnt, gm, lo, hi) := rollups.overall? then
+    let metSuffix := if met != .wall then s!", {met.asStr}" else ""
+    let bounds := if cnt > 1 then s!" {fmtDeltaRange lo hi}" else ""
+    IO.println s!"  Overall geomean (n={cnt}{metSuffix}): {fmtMetricDeltaParenFactor met (factorToDeltaBps gm) gm}{bounds}"
+
+def multiCellGroupToJson (g : MultiCellGroupRollup) : Json :=
+  Json.mkObj [
+    ("group", Json.str g.group),
+    ("metric", Json.str g.metric.asStr),
+    ("count", toJson g.summary.count),
+    ("geo_mean_factor", jsonFloat g.summary.geoMeanFactor),
+    ("delta_bps", toJson (factorToDeltaBps g.summary.geoMeanFactor)),
+    ("min_factor", jsonFloat g.summary.minFactor),
+    ("max_factor", jsonFloat g.summary.maxFactor)
+  ]
+
+def multiCellRollupJsonFields (rows : Array MultiCellSummaryRow) : List (String × Json) :=
+  if rows.size <= 1 then []
+  else
+    let rollups := computeMultiCellRollups rows
+    let overallFields : List (String × Json) :=
+      match rollups.overall? with
+      | some (met, _, gm, _, _) =>
+        [("overall_geo_mean_factor", jsonFloat gm),
+         ("overall_geo_mean_delta_bps", toJson (factorToDeltaBps gm)),
+         ("overall_geo_mean_metric", Json.str met.asStr)]
+      | none => []
+    let groupFields : List (String × Json) :=
+      if shouldShowMultiCellGroups rollups then
+        [("groups", Json.arr (rollups.groups.map multiCellGroupToJson))]
+      else []
+    overallFields ++ groupFields
 
 end Melpomene.Format

@@ -700,12 +700,49 @@ def hasAsymmetricInvolCtxSwitches (baseInvol? candInvol? : Option Nat) : Bool :=
     hi >= involCtxSkewMinPeak && hi >= involCtxSkewRatio * lo
   | _, _ => false
 
+/-- Minimum user CPU duration (50 ms) before checking whether task-scoped hardware cycle counters
+    fall implausibly below total user CPU time (indicating forked child work was excluded). -/
+def missingChildPmuMinUserNs : Nat := 50000000
+
+/-- True when total user CPU time (including reaped children) is ≥ 50 ms and positive hardware
+    `cycles` imply an implausible effective frequency `< 0.5 GHz` (`cycles * 2 < userNs`),
+    indicating task-scoped PMU counters (such as macOS `proc_pid_rusage`) omitted forked child
+    processes' work. -/
+def hasMissingChildPmuCounters (userNs : Nat) (cycles? : Option Nat) : Bool :=
+  match cycles? with
+  | some c => userNs >= missingChildPmuMinUserNs && c > 0 && c * 2 < userNs
+  | none   => false
+
+/-- Effective `(uMax, minWin)` block budget for a comparison cell, honoring explicit user overrides
+    (`--blocks`, `--min-win-blocks`, or per-benchmark `blocks`) while preserving statistical safety
+    defaults for JIT runtimes (e.g. PyPy):
+    - Non-JIT (`!isJit`): enforces `uMax' = max 4 (max uMax minWin)` and preserves `minWin`.
+    - JIT with no explicit overrides: raises `minWin' = max 32 minWin` and `uMax' = max 4 (max uMax minWin')`.
+    - JIT with explicit `minWin`: enforces `uMax' = max 4 (max uMax minWin)` and honors `minWin`.
+    - JIT with explicit `uMax` only: enforces `uMax' = max 4 (max uMax minWin)` and clamps the
+      JIT `minWin` floor to `min uMax' (max 32 minWin)` so explicit `--blocks` is never silently
+      inflated while premature wins remain guarded up to `min uMax' 32`. -/
+def effectiveBlockParamsWithOverrides (uMax minWin : Nat) (isJit : Bool)
+    (uMaxExplicit minWinExplicit : Bool) : Nat × Nat :=
+  if !isJit then
+    let uMax' := max 4 (max uMax minWin)
+    (uMax', minWin)
+  else if !uMaxExplicit && !minWinExplicit then
+    let minWin' := max 32 minWin
+    let uMax' := max 4 (max uMax minWin')
+    (uMax', minWin')
+  else if minWinExplicit then
+    let uMax' := max 4 (max uMax minWin)
+    (uMax', minWin)
+  else
+    let uMax' := max 4 (max uMax minWin)
+    let minWin' := min uMax' (max 32 minWin)
+    (uMax', minWin')
+
 /-- Effective `(uMax, minWin)` block budget for a comparison cell: enforces `uMax ≥ max 4 minWin`
     and raises `minWin` (and `uMax`) to at least `32` for JIT runtimes (e.g. PyPy). -/
 def effectiveBlockParams (uMax minWin : Nat) (isJit : Bool) : Nat × Nat :=
-  let minWin' := if isJit then max 32 minWin else minWin
-  let uMax' := max 4 (max uMax minWin')
-  (uMax', minWin')
+  effectiveBlockParamsWithOverrides uMax minWin isJit false false
 
 /-! ### Exact-`Rat` Holm–Bonferroni Step-Down & Multi-Case Suite Statistics -/
 

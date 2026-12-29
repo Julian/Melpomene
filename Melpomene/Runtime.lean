@@ -1012,6 +1012,78 @@ def resolveRuntimeExe (rt : String) (aliases : List (String × String) := []) :
   | .ok (exe, _) => return .ok exe
   | .error e     => return .error e
 
+/-- Return the canonical PEP 405 virtualenv root directory for `exePath` when
+    `<venv>/bin/<exe>` has a sibling `<venv>/pyvenv.cfg`, without dereferencing the final
+    executable symlink (so distinct virtualenvs sharing a base interpreter return distinct roots). -/
+def venvRootOfExe? (exePath : System.FilePath) : IO (Option System.FilePath) := do
+  let some binDir := exePath.parent | return none
+  let binReal ← try IO.FS.realPath binDir catch _ => return none
+  let some venvDir := binReal.parent | return none
+  if ← (venvDir / "pyvenv.cfg").pathExists then
+    try return some (← IO.FS.realPath venvDir)
+    catch _ => return some venvDir
+  return none
+
+private def readUpTo (h : IO.FS.Handle) (n : Nat) : IO ByteArray := do
+  let first ← h.read n.toUSize
+  if first.size == 0 || first.size >= n then return first
+  let mut buf := first
+  while buf.size < n do
+    let chunk ← h.read (n - buf.size).toUSize
+    if chunk.size == 0 then break
+    buf := buf ++ chunk
+  return buf
+
+private def filesHaveIdenticalBytes (pathA pathB : System.FilePath) : IO Bool := do
+  try
+    IO.FS.withFile pathA .read fun hA =>
+      IO.FS.withFile pathB .read fun hB => do
+        let chunkBytes : Nat := 65536
+        let mut done := false
+        let mut equal := true
+        while !done do
+          let chunkA ← readUpTo hA chunkBytes
+          let chunkB ← readUpTo hB chunkBytes
+          if chunkA != chunkB then
+            equal := false
+            done := true
+          else if chunkA.size == 0 then
+            done := true
+        return equal
+  catch _ => return false
+
+/-- Detect when two executable references in a local runtime-pair A/B comparison resolve to the
+    same file or have byte-for-byte identical contents (via O(1)-memory streaming comparison).
+    Distinct PEP 405 virtualenvs sharing a base interpreter are not treated as identical.
+    Returns an explanatory warning message, or `none` if they differ or cannot be compared. -/
+def warnIdenticalExecutables (exeA exeB : String) (cwd : String := ".") : IO (Option String) := do
+  let resolveOne (exe : String) : IO (Option System.FilePath) := do
+    if exe.isEmpty then return none
+    if exe.contains '/' then
+      if exe.startsWith "/" then return some ⟨exe⟩
+      else
+        let base : System.FilePath := if cwd.isEmpty then ⟨"."⟩ else ⟨cwd⟩
+        return some (base / exe)
+    else
+      try return (← findInPath exe).map System.FilePath.mk
+      catch _ => return none
+  let some pathA ← resolveOne exeA | return none
+  let some pathB ← resolveOne exeB | return none
+  let venvA? ← venvRootOfExe? pathA
+  let venvB? ← venvRootOfExe? pathB
+  if (venvA?.isSome || venvB?.isSome) && venvA? != venvB? then
+    return none
+  let realA ← try IO.FS.realPath pathA catch _ => return none
+  let realB ← try IO.FS.realPath pathB catch _ => return none
+  if realA == realB then
+    return some s!"baseline and candidate resolve to the same executable ({realA})"
+  let metaA ← try realA.metadata catch _ => return none
+  let metaB ← try realB.metadata catch _ => return none
+  if metaA.type == .file && metaB.type == .file && metaA.byteSize == metaB.byteSize then
+    if ← filesHaveIdenticalBytes realA realB then
+      return some s!"baseline and candidate executables have identical contents ({exeA} and {exeB})"
+  return none
+
 /-- Inspect a PEP 405 `pyvenv.cfg` file for JIT vs non-JIT implementation.
     `implementation` is authoritative (e.g. `CPython` -> `some false`, `PyPy` -> `some true`),
     preventing false positives from unrelated user/directory names in `home`. -/
@@ -1048,10 +1120,9 @@ private def pyvenvCfgJit? (cfgPath : System.FilePath) : IO (Option Bool) := do
   return none
 
 private def exePyvenvJit? (exePath : System.FilePath) : IO (Option Bool) := do
-  let some binDir := exePath.parent | return none
-  let binReal ← try IO.FS.realPath binDir catch _ => return none
-  let some venvRoot := binReal.parent | return none
-  pyvenvCfgJit? (venvRoot / "pyvenv.cfg")
+  match ← venvRootOfExe? exePath with
+  | some venvRoot => pyvenvCfgJit? (venvRoot / "pyvenv.cfg")
+  | none          => return none
 
 /-- Classify whether a runtime target is a JIT runtime, honoring explicit `jit = true/false`,
     then inspecting the resolved executable (resolving bare names via `PATH`, canonical parent
@@ -1422,6 +1493,7 @@ def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Ar
 
 structure CompareCell where
   benchId?       : Option String
+  benchGroup?    : Option String := none
   runtime?       : Option String
   extras?        : Option MatrixExtrasOpt := none
   input?         : Option String := none
@@ -1433,6 +1505,7 @@ structure CompareCell where
   filter?        : Option String := none
   timeoutSeconds : Option Nat := none
   minStackBytes  : Nat := 0
+  blocks?        : Option Nat := none
   metric         : CompareMetric := .wall
   env            : Array (String × String) := #[]
 
@@ -1474,6 +1547,7 @@ def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option St
 structure ResolvedVerifyGate where
   name          : String
   runtime?      : Option String
+  runtimeExe?   : Option String := none
   extras?       : Option MatrixExtrasOpt := none
   effExtras?    : Option MatrixExtrasOpt := none
   command       : String
@@ -1523,7 +1597,8 @@ def checkExePreflight (label : String) (argv : Array String)
   return .ok ()
 
 /-- Expand and pre-validate `[[verify]]` gates before creating git worktrees. Gates containing
-    `{runtime}` expand once per distinct active `(runtime, extras)` pair across `cells`. -/
+    `{runtime}` (in `command` or `env`) expand once per distinct active `(runtime, extras)` pair
+    across `cells`. -/
 def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     (anchorDir : String := ".") (checkLocalRelative : Bool := false)
     (cliMinStackMb? : Option Nat := none) :
@@ -1546,7 +1621,9 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     let vStackBytes := cfg.effectiveVerifyMinStackBytes v cliMinStackMb?
     let vEnv := v.env.toArray
     let rawToks := splitArgv v.command
-    if rawToks.any (containsPlaceholder · "runtime") then
+    let cmdHasRt := rawToks.any (containsPlaceholder · "runtime")
+    let hasRtPlaceholder := cmdHasRt || v.env.any (fun (_, val) => containsPlaceholder val "runtime")
+    if hasRtPlaceholder then
       if activeRts.isEmpty then
         return .error s!"[[verify]] entry '{vName}' contains '\{runtime}' but no active runtime is configured for this comparison"
       for (rt, effEx?, exe) in activeRts do
@@ -1560,19 +1637,24 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
           | none    => ""
         let gName := match v.name with
           | some n => s!"{n}{exSuffix}@{rt}"
-          | none   => if exSuffix.isEmpty then expandedCmd else s!"{expandedCmd} {exSuffix}"
+          | none   =>
+            if cmdHasRt then
+              if exSuffix.isEmpty then expandedCmd else s!"{expandedCmd} {exSuffix}"
+            else
+              s!"{expandedCmd}{exSuffix}@{rt}"
         let argv := rawToks.map (expandBracedPlaceholders · (baseBindings ++ [("runtime", exe)]))
+        let gEnv := vEnv.map fun (k, val) => (k, expandBracedPlaceholders val [("runtime", exe)])
         if let .error e := ← checkExePreflight s!"verify gate '{gName}'" argv anchorDir checkLocalRelative then return .error e
         gates := gates.push {
-          name := gName, runtime? := some rt, extras? := showEx?, effExtras? := effEx?,
-          command := expandedCmd, argv, timeoutMs, minStackBytes := vStackBytes, env := vEnv
+          name := gName, runtime? := some rt, runtimeExe? := some exe, extras? := showEx?, effExtras? := effEx?,
+          command := expandedCmd, argv, timeoutMs, minStackBytes := vStackBytes, env := gEnv
         }
     else
       let argv := rawToks.map (expandBracedPlaceholders · baseBindings)
       let expandedCmd := expandBracedPlaceholders v.command baseBindings
       if let .error e := ← checkExePreflight s!"verify gate '{vName}'" argv anchorDir checkLocalRelative then return .error e
       gates := gates.push {
-        name := vName, runtime? := none, extras? := none, effExtras? := none,
+        name := vName, runtime? := none, runtimeExe? := none, extras? := none, effExtras? := none,
         command := expandedCmd, argv, timeoutMs, minStackBytes := vStackBytes, env := vEnv
       }
   return .ok gates
@@ -1586,9 +1668,24 @@ def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : Git
   let mut outcomes : Array VerifyOutcome := Array.mkEmpty gates.size
   let mut firstFailed? : Option String := none
   for g in gates do
-    let argv ← resolveWorktreeVenvArgv g.argv pair.candCwd anchorDir shareCaches pair.candRoot pair.liveRoot
-    let userEnv := stripSuiteEnv (cfg.env.toArray ++ g.env)
-    let isNativeUv ← argvHasNativeUv argv
+    let (effRtExe?, argv0, gateEnv) ← match g.runtimeExe? with
+      | some rtExe =>
+        let rw ← resolveWorktreeVenvArgv #[rtExe] pair.candCwd anchorDir shareCaches pair.candRoot pair.liveRoot
+        let newRtExe := rw[0]?.getD rtExe
+        if newRtExe != rtExe then
+          pure (some newRtExe, g.argv.map (·.replace rtExe newRtExe),
+                g.env.map fun (k, v) => (k, v.replace rtExe newRtExe))
+        else
+          pure (some rtExe, g.argv, g.env)
+      | none => pure (none, g.argv, g.env)
+    let argv ← resolveWorktreeVenvArgv argv0 pair.candCwd anchorDir shareCaches pair.candRoot pair.liveRoot
+    let userEnv := stripSuiteEnv (cfg.env.toArray ++ gateEnv)
+    let rtExeNative ← match effRtExe? with
+      | some e => uvVenvHasNative e
+      | none   => pure false
+    let isNativeUv ←
+      if (← argvHasNativeUv argv) || rtExeNative then pure true
+      else gateEnv.anyM fun (_, v) => uvVenvHasNative v
     let needPy ← if isNativeUv then pure false else needsPythonWorktreeEnv cfg argv pair.candRoot pair.candCwd
     let env ←
       if isNativeUv then pure (addNativeUvEnv userEnv)
@@ -1638,9 +1735,24 @@ def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
   let effCwd := if cwd.isEmpty then "." else cwd
   let effRoot := if cfg.repoRoot.isEmpty then anchorDir else cfg.repoRoot
   for g in gates do
-    let argv ← resolveAnchorVenvArgv g.argv anchorDir true
-    let baseEnv := stripSuiteEnv (cfg.env.toArray ++ g.env)
-    let isNativeUv ← argvHasNativeUv argv
+    let (effRtExe?, argv0, gateEnv) ← match g.runtimeExe? with
+      | some rtExe =>
+        let rw ← resolveAnchorVenvArgv #[rtExe] anchorDir true
+        let newRtExe := rw[0]?.getD rtExe
+        if newRtExe != rtExe then
+          pure (some newRtExe, g.argv.map (·.replace rtExe newRtExe),
+                g.env.map fun (k, v) => (k, v.replace rtExe newRtExe))
+        else
+          pure (some rtExe, g.argv, g.env)
+      | none => pure (none, g.argv, g.env)
+    let argv ← resolveAnchorVenvArgv argv0 anchorDir true
+    let baseEnv := stripSuiteEnv (cfg.env.toArray ++ gateEnv)
+    let rtExeNative ← match effRtExe? with
+      | some e => uvVenvHasNative e
+      | none   => pure false
+    let isNativeUv ←
+      if (← argvHasNativeUv argv) || rtExeNative then pure true
+      else gateEnv.anyM fun (_, v) => uvVenvHasNative v
     let gateEffEx? := g.effExtras?.orElse fun _ => g.extras?.map MatrixExtrasOpt.canonical
     let needsPy := !isNativeUv && match g.runtime? with
       | some rt => uvPyPathRuntimes.any fun (r, e?) => r == rt && e?.map MatrixExtrasOpt.canonical == gateEffEx?
@@ -1696,10 +1808,11 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
       let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
       let isSuiteCell := b.suite || argv.any (·.contains "{py_suite}")
       cells := cells.push {
-        benchId? := some pt.displayId, runtime? := resolvedRt?, extras? := pt.extras?,
+        benchId? := some pt.displayId, benchGroup? := some b.id, runtime? := resolvedRt?, extras? := pt.extras?,
         input? := resolvedInput?, runtimeExe? := resolvedExe?, uvSpec?, argv, isJit,
         isSuite := isSuiteCell, timeoutSeconds := b.timeoutSeconds,
         minStackBytes := cfg.effectiveMinStackBytes (some b) cliMinStackMb?,
+        blocks? := b.blocks,
         metric := cfg.effectiveMetric (some b) cliMetric? (isSuite := isSuiteCell),
         env := pt.env.toArray
       }
