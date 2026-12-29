@@ -1152,6 +1152,38 @@ theorem applyECoreGate_preserves_correctness (v : Verdict) (bp? cp? : Option Nat
     applyECoreGate v bp? cp? = v := by
   rcases hCorr with rfl | ⟨g, rfl⟩ | ⟨d, rfl⟩ <;> rfl
 
+theorem applyECoreGateForMetric_ecore_sensitive (m : CompareMetric) (v : Verdict)
+    (bp? cp? : Option Nat) (hSens : m = .wall ∨ m = .cycles ∨ m = .user) :
+    applyECoreGateForMetric m v bp? cp? = applyECoreGate v bp? cp? := by
+  rcases hSens with rfl | rfl | rfl <;> rfl
+
+theorem applyECoreGateForMetric_invariant_preserves (m : CompareMetric) (v : Verdict)
+    (bp? cp? : Option Nat) (hInv : m = .instructions ∨ m = .minorFaults) :
+    applyECoreGateForMetric m v bp? cp? = v := by
+  rcases hInv with rfl | rfl <;> rfl
+
+theorem compareMetric_parseNormalized?_asStr (m : CompareMetric) :
+    CompareMetric.parseNormalized? m.asStr = some m := by
+  cases m <;> rfl
+
+theorem hasAsymmetricInvolCtxSwitches_symmetric (n : Nat) :
+    hasAsymmetricInvolCtxSwitches (some n) (some n) = false := by
+  unfold hasAsymmetricInvolCtxSwitches involCtxSkewMinPeak involCtxSkewRatio
+  simp only [Nat.max_self, Nat.min_self]
+  by_cases h : n ≥ 50 <;> simp <;> omega
+
+theorem hasAsymmetricInvolCtxSwitches_below_peak (a b : Nat)
+    (ha : a < involCtxSkewMinPeak) (hb : b < involCtxSkewMinPeak) :
+    hasAsymmetricInvolCtxSwitches (some a) (some b) = false := by
+  unfold hasAsymmetricInvolCtxSwitches involCtxSkewMinPeak at *
+  have hMax : max a b < 50 := Nat.max_lt.mpr ⟨ha, hb⟩
+  simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  left; omega
+
+theorem hasAsymmetricInvolCtxSwitches_comm (a b : Option Nat) :
+    hasAsymmetricInvolCtxSwitches a b = hasAsymmetricInvolCtxSwitches b a := by
+  cases a <;> cases b <;> simp [hasAsymmetricInvolCtxSwitches, Nat.max_comm, Nat.min_comm]
+
 theorem effectiveBlockParams_sound (uMax minWin : Nat) (isJit : Bool) :
     let (u, m) := effectiveBlockParams uMax minWin isJit
     4 ≤ u ∧ uMax ≤ u ∧ minWin ≤ m ∧ m ≤ u ∧ (isJit = true → 32 ≤ m) := by
@@ -2992,6 +3024,12 @@ run_cmd do
     ``applyECoreGate_preserves_regression_when_cand_advantaged,
     ``applyECoreGate_preserves_inconclusive,
     ``applyECoreGate_preserves_correctness,
+    ``applyECoreGateForMetric_ecore_sensitive,
+    ``applyECoreGateForMetric_invariant_preserves,
+    ``compareMetric_parseNormalized?_asStr,
+    ``hasAsymmetricInvolCtxSwitches_symmetric,
+    ``hasAsymmetricInvolCtxSwitches_below_peak,
+    ``hasAsymmetricInvolCtxSwitches_comm,
     ``effectiveBlockParams_sound,
     ``earlyStopVerdict_equiv_requires_minWin,
     ``buildLookPlan_reg_fwer_bound,

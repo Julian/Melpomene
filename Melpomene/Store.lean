@@ -48,14 +48,23 @@ structure SavedBaseline where
   suiteArgs      : Array String := #[]
   verdict?       : Option String := none
   verdictReason? : Option String := none
-  wallNs         : Nat := 0
-  medianWallNs?  : Option Nat := none
-  minWallNs?     : Option Nat := none
-  iqrWallNs?     : Option Nat := none
-  peakMemBytes   : Nat := 0
-  pCoreShareBps? : Option Nat := none
-  ipcX100?       : Option Nat := none
-  cases          : Array SavedCaseStat := #[]
+  metric?        : Option String := none
+  wallNs            : Nat := 0
+  medianWallNs?     : Option Nat := none
+  minWallNs?        : Option Nat := none
+  iqrWallNs?        : Option Nat := none
+  userNs?           : Option Nat := none
+  sysNs?            : Option Nat := none
+  peakMemBytes      : Nat := 0
+  instructions?     : Option Nat := none
+  cycles?           : Option Nat := none
+  pCoreShareBps?    : Option Nat := none
+  ipcX100?          : Option Nat := none
+  minorFaults?      : Option Nat := none
+  majorFaults?      : Option Nat := none
+  volCtxSwitches?   : Option Nat := none
+  involCtxSwitches? : Option Nat := none
+  cases             : Array SavedCaseStat := #[]
   skippedCases   : Array (String × String × String) := #[]
   deriving Repr, BEq, Inhabited
 
@@ -176,11 +185,20 @@ def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
     (if !s.suiteArgs.isEmpty then [("suite_args", Json.arr (s.suiteArgs.map Json.str))] else []) ++
     (match s.verdict? with | some v => [("verdict", Json.str v)] | none => []) ++
     (match s.verdictReason? with | some v => [("verdict_reason", Json.str v)] | none => []) ++
+    (match s.metric? with | some v => if v != "wall" then [("metric", Json.str v)] else [] | none => []) ++
     (match s.medianWallNs? with | some v => [("median_wall_ns", toJson v)] | none => []) ++
     (match s.minWallNs? with | some v => [("min_wall_ns", toJson v)] | none => []) ++
     (match s.iqrWallNs? with | some v => [("iqr_wall_ns", toJson v)] | none => []) ++
+    (match s.userNs? with | some v => [("user_ns", toJson v)] | none => []) ++
+    (match s.sysNs? with | some v => [("sys_ns", toJson v)] | none => []) ++
+    (match s.instructions? with | some v => [("instructions", toJson v)] | none => []) ++
+    (match s.cycles? with | some v => [("cycles", toJson v)] | none => []) ++
     (match s.pCoreShareBps? with | some v => [("p_core_share_bps", toJson v)] | none => []) ++
     (match s.ipcX100? with | some v => [("ipc_x100", toJson v)] | none => []) ++
+    (match s.minorFaults? with | some v => [("minor_faults", toJson v)] | none => []) ++
+    (match s.majorFaults? with | some v => [("major_faults", toJson v)] | none => []) ++
+    (match s.volCtxSwitches? with | some v => [("vol_ctx_switches", toJson v)] | none => []) ++
+    (match s.involCtxSwitches? with | some v => [("invol_ctx_switches", toJson v)] | none => []) ++
     (if s.suiteMode || !s.cases.isEmpty then [("cases", Json.arr (s.cases.map savedCaseToJson))] else []) ++
     (if !s.skippedCases.isEmpty then
        [("skipped", Json.arr (s.skippedCases.map fun (sid, grp, rsn) => suiteSkippedToJson sid grp rsn))]
@@ -319,13 +337,22 @@ def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
     suiteArgs := ← jsonOptStrArrStrict doc "suite_args",
     verdict? := ← jsonOptStrStrict doc "verdict",
     verdictReason? := ← jsonOptStrStrict doc "verdict_reason",
+    metric? := ← jsonOptStrStrict doc "metric",
     wallNs,
     medianWallNs? := ← jsonOptNatStrict doc "median_wall_ns",
     minWallNs? := ← jsonOptNatStrict doc "min_wall_ns",
     iqrWallNs? := ← jsonOptNatStrict doc "iqr_wall_ns",
+    userNs? := ← jsonOptNatStrict doc "user_ns",
+    sysNs? := ← jsonOptNatStrict doc "sys_ns",
     peakMemBytes,
+    instructions? := ← jsonOptNatStrict doc "instructions",
+    cycles? := ← jsonOptNatStrict doc "cycles",
     pCoreShareBps? := ← jsonOptNatStrict doc "p_core_share_bps",
     ipcX100? := ← jsonOptNatStrict doc "ipc_x100",
+    minorFaults? := ← jsonOptNatStrict doc "minor_faults",
+    majorFaults? := ← jsonOptNatStrict doc "major_faults",
+    volCtxSwitches? := ← jsonOptNatStrict doc "vol_ctx_switches",
+    involCtxSwitches? := ← jsonOptNatStrict doc "invol_ctx_switches",
     cases, skippedCases
   }
 
@@ -520,6 +547,8 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
     warnings := warnings.push s!"candidate '{b.name}' was captured from a dirty working tree"
   if let some pw := pCoreSkewWarning? a.pCoreShareBps? b.pCoreShareBps? then
     warnings := warnings.push pw
+  if let some iw := involCtxSkewWarning? a.involCtxSwitches? b.involCtxSwitches? then
+    warnings := warnings.push iw
   let memDeltaBps : Int := relDeltaBps a.peakMemBytes b.peakMemBytes
   let useWallMed := a.medianWallNs?.isSome && b.medianWallNs?.isSome
   let baseWall := if useWallMed then a.medianWallNs?.getD a.wallNs else a.wallNs
@@ -682,7 +711,8 @@ def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : 
     IO.println s!"  Workload: {String.intercalate " | " metaParts}"
   if let some v := s.verdict? then
     let rStr := match s.verdictReason? with | some r => s!" ({fmtVerdictReason r})" | none => ""
-    IO.println s!"  Verdict:  {v}{rStr}"
+    let mStr := match s.metric? with | some m => if m != "wall" then s!" [metric: {m}]" else "" | none => ""
+    IO.println s!"  Verdict:  {v}{rStr}{mStr}"
   if s.wallNs > 0 || s.peakMemBytes > 0 then
     let timeLbl := if s.timingMode? == some "steady_state" then "Steady-state" else "Wall"
     let wStr := if s.wallNs > 0 then fmtDurationNs s.wallNs else "n/a"
@@ -701,6 +731,13 @@ def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : 
     let ipcPart := match s.ipcX100? with | some ipc => s!" | IPC {fmtFixed2 ipc}" | none => ""
     let pPart := match s.pCoreShareBps? with | some p => s!" | P-core {fmtFixed2 p}%" | none => ""
     IO.println s!"  {timeLbl}: {wStr}{distPart} | Peak RSS: {rStr}{ipcPart}{pPart}"
+    let instPart := match s.instructions? with | some n => s!"{fmtCountShort n} inst" | none => ""
+    let cycPart := match s.cycles? with | some n => s!"{fmtCountShort n} cyc" | none => ""
+    let cpuParts := [instPart, cycPart].filter (!·.isEmpty)
+    if !cpuParts.isEmpty then
+      IO.println s!"  CPU:  {String.intercalate ", " cpuParts}"
+    if let some osLine := fmtSingleRusageLine? s.minorFaults? s.majorFaults? s.volCtxSwitches? s.involCtxSwitches? then
+      IO.println s!"  OS:   {osLine}"
   if s.suiteMode then
     let sorted := keptCases.qsort (fun a b => a.perIterNs > b.perIterNs)
     IO.println s!"  Suite Cases ({sorted.size} active, slowest per-iter first):"
@@ -732,7 +769,12 @@ def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO 
       ("base_peak_mem_bytes", toJson rep.baseSnap.peakMemBytes),
       ("cand_peak_mem_bytes", toJson rep.candSnap.peakMemBytes),
       ("mem_delta_bps", toJson rep.memDeltaBps)
-    ]
+    ] ++ pairTelemetryJsonFields
+      rep.baseSnap.userNs? rep.candSnap.userNs? rep.baseSnap.sysNs? rep.candSnap.sysNs?
+      rep.baseSnap.instructions? rep.candSnap.instructions? rep.baseSnap.cycles? rep.candSnap.cycles?
+      rep.baseSnap.ipcX100? rep.candSnap.ipcX100?
+      rep.baseSnap.minorFaults? rep.candSnap.minorFaults? rep.baseSnap.majorFaults? rep.candSnap.majorFaults?
+      rep.baseSnap.volCtxSwitches? rep.candSnap.volCtxSwitches? rep.baseSnap.involCtxSwitches? rep.candSnap.involCtxSwitches?
     if let some gm := rep.overallGeoFactor then
       let geoDelta :=
         if rep.geoCount == 1 && rep.cases.size == 1 then rep.cases[0]!.deltaBps
@@ -768,6 +810,10 @@ def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO 
     IO.println s!"  {timeLbl} {fmtDurationNs rep.baseWallNs} -> {fmtDurationNs rep.candWallNs} ({fmtTimeDeltaWithFactor rep.baseWallNs rep.wallDeltaBps rep.wallFactor})"
     if rep.baseSnap.peakMemBytes > 0 || rep.candSnap.peakMemBytes > 0 then
       IO.println s!"  {rssLbl} {fmtBytes rep.baseSnap.peakMemBytes} -> {fmtBytes rep.candSnap.peakMemBytes} ({fmtPeakRssDelta rep.baseSnap.peakMemBytes rep.memDeltaBps})"
+    if let some cpuLine := fmtPairCpuLine? rep.baseSnap.instructions? rep.candSnap.instructions? rep.baseSnap.cycles? rep.candSnap.cycles? rep.baseSnap.ipcX100? rep.candSnap.ipcX100? then
+      IO.println s!"  {padRight "CPU:" lblW} {cpuLine}"
+    if let some osLine := fmtPairRusageLine? rep.baseSnap.minorFaults? rep.candSnap.minorFaults? rep.baseSnap.majorFaults? rep.candSnap.majorFaults? rep.baseSnap.volCtxSwitches? rep.candSnap.volCtxSwitches? rep.baseSnap.involCtxSwitches? rep.candSnap.involCtxSwitches? then
+      IO.println s!"  {padRight "OS:" lblW} {osLine}"
   else
     if rep.cases.size == 1 then
       let c := rep.cases[0]!
@@ -797,5 +843,9 @@ def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO 
       IO.println s!"  Only in '{rep.candSnap.name}' ({rep.onlyInCand.size}): {fmtTruncatedList rep.onlyInCand 5}"
     if rep.baseSnap.peakMemBytes > 0 || rep.candSnap.peakMemBytes > 0 then
       IO.println s!"  Peak RSS: {fmtBytes rep.baseSnap.peakMemBytes} -> {fmtBytes rep.candSnap.peakMemBytes} ({fmtPeakRssDelta rep.baseSnap.peakMemBytes rep.memDeltaBps})"
+    if let some cpuLine := fmtPairCpuLine? rep.baseSnap.instructions? rep.candSnap.instructions? rep.baseSnap.cycles? rep.candSnap.cycles? rep.baseSnap.ipcX100? rep.candSnap.ipcX100? then
+      IO.println s!"  CPU:      {cpuLine}"
+    if let some osLine := fmtPairRusageLine? rep.baseSnap.minorFaults? rep.candSnap.minorFaults? rep.baseSnap.majorFaults? rep.candSnap.majorFaults? rep.baseSnap.volCtxSwitches? rep.candSnap.volCtxSwitches? rep.baseSnap.involCtxSwitches? rep.candSnap.involCtxSwitches? then
+      IO.println s!"  OS:       {osLine}"
 
 end Melpomene.Store

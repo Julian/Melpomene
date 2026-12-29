@@ -628,6 +628,78 @@ def applyECoreGate (v : Verdict) (basePCore? candPCore? : Option Nat) : Verdict 
     if hasCandDisadvantagedECoreSkew basePCore? candPCore? then .inconclusive "e_core_skew" else v
   | other => other
 
+/-- Primary comparison metric for one-shot A/B certification. -/
+inductive CompareMetric where
+  | wall
+  | instructions
+  | cycles
+  | user
+  | minorFaults
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+def CompareMetric.asStr : CompareMetric → String
+  | .wall         => "wall"
+  | .instructions => "instructions"
+  | .cycles       => "cycles"
+  | .user         => "user"
+  | .minorFaults  => "minor-faults"
+
+def CompareMetric.displayName : CompareMetric → String
+  | .wall         => "Time"
+  | .instructions => "Instructions"
+  | .cycles       => "Cycles"
+  | .user         => "User CPU"
+  | .minorFaults  => "Minor faults"
+
+def CompareMetric.parseNormalized? : String → Option CompareMetric
+  | "wall" | "time"                              => some .wall
+  | "instructions" | "inst"                      => some .instructions
+  | "cycles" | "cyc"                             => some .cycles
+  | "user" | "user-cpu" | "user_cpu"             => some .user
+  | "minor-faults" | "minor_faults" | "reclaims" => some .minorFaults
+  | _                                            => none
+
+def CompareMetric.parse? (s : String) : Option CompareMetric :=
+  CompareMetric.parseNormalized? s.trimAscii.toString.toLower
+
+/-- True for duration metrics formatted in ns/us/ms/s (`wall`, `user`), false for counts. -/
+def CompareMetric.isDuration : CompareMetric → Bool
+  | .wall | .user => true
+  | _             => false
+
+/-- True when the metric is sensitive to Apple Silicon P-core vs E-core scheduling
+    (`wall`, `cycles`, `user`), and false for ISA- and OS-count-invariant metrics
+    (`instructions`, `minorFaults`). -/
+def CompareMetric.isECoreSensitive : CompareMetric → Bool
+  | .wall | .cycles | .user      => true
+  | .instructions | .minorFaults => false
+
+/-- Metric-aware E-core gate: applies `applyECoreGate` for core-type-sensitive metrics
+    (`wall`, `cycles`, `user`) and leaves ISA/OS-count-invariant metrics (`instructions`,
+    `minorFaults`) unchanged. -/
+def applyECoreGateForMetric (m : CompareMetric) (v : Verdict)
+    (basePCore? candPCore? : Option Nat) : Verdict :=
+  if m.isECoreSensitive then applyECoreGate v basePCore? candPCore? else v
+
+/-- Minimum peak involuntary context switches (`ru_nivcsw`) required before flagging asymmetric
+    OS scheduler preemption between baseline and candidate. -/
+def involCtxSkewMinPeak : Nat := 50
+
+/-- Ratio factor (`3x`) between higher and lower involuntary context switch counts required to
+    flag asymmetric scheduler preemption. -/
+def involCtxSkewRatio : Nat := 3
+
+/-- True when baseline and candidate experienced strongly asymmetric involuntary context switches
+    (`max ≥ 50` and `max ≥ 3 · min`), indicating OS scheduler preemption skew that may bias
+    wall-time measurements. -/
+def hasAsymmetricInvolCtxSwitches (baseInvol? candInvol? : Option Nat) : Bool :=
+  match baseInvol?, candInvol? with
+  | some b, some c =>
+    let hi := max b c
+    let lo := min b c
+    hi >= involCtxSkewMinPeak && hi >= involCtxSkewRatio * lo
+  | _, _ => false
+
 /-- Effective `(uMax, minWin)` block budget for a comparison cell: enforces `uMax ≥ max 4 minWin`
     and raises `minWin` (and `uMax`) to at least `32` for JIT runtimes (e.g. PyPy). -/
 def effectiveBlockParams (uMax minWin : Nat) (isJit : Bool) : Nat × Nat :=

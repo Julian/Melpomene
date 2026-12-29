@@ -1,8 +1,9 @@
 import Lake.Toml
+import Melpomene.Stats
 
 namespace Melpomene.Config
 
-open Lean Lake.Toml
+open Lean Lake.Toml Melpomene.Stats
 
 /-- Declarative `uv`-provisioned Python runtime specification (from `[runtimes.<name>]` in
     `melpomene.toml` or inline `uv:<python>`). -/
@@ -166,6 +167,8 @@ structure BenchmarkSpec where
   jit            : Option Bool := none
   suite          : Bool := false
   timeoutSeconds : Option Nat := none
+  minStackMb     : Option Nat := none
+  metric         : Option CompareMetric := none
   env            : List (String × String) := []
   deriving Repr, BEq
 
@@ -173,6 +176,7 @@ structure VerifySpec where
   name           : Option String := none
   command        : String
   timeoutSeconds : Option Nat := none
+  minStackMb     : Option Nat := none
   env            : List (String × String) := []
   deriving Repr, BEq
 
@@ -217,12 +221,38 @@ structure Config where
   env            : List (String × String) := []
   benchmarks     : List BenchmarkSpec := []
   verify         : List VerifySpec := []
+  minStackMb     : Option Nat := none
+  metric         : CompareMetric := .wall
   ropeBps        : Nat := 100
   regBps         : Nat := 200
   layoutFloorBps : Nat := 0
   maxMemRegBps   : Nat := 2500
   blocks         : Nat := 32
   deriving Repr, BEq
+
+def Config.effectiveMinStackBytes (cfg : Config) (bench? : Option BenchmarkSpec := none)
+    (cliMb? : Option Nat := none) : Nat :=
+  let mb? := cliMb?.orElse (fun _ => bench?.bind (·.minStackMb)) |>.orElse fun _ => cfg.minStackMb
+  (mb?.map (· * 1024 * 1024)).getD 0
+
+def Config.effectiveVerifyMinStackBytes (cfg : Config) (v : VerifySpec)
+    (cliMb? : Option Nat := none) : Nat :=
+  let mb? := cliMb?.orElse (fun _ => v.minStackMb) |>.orElse fun _ => cfg.minStackMb
+  (mb?.map (· * 1024 * 1024)).getD 0
+
+/-- Resolve the effective primary comparison metric (`CLI > benchmark > [objectives].metric`).
+    Suite targets default to `.wall` rather than inheriting `[objectives].metric` (which is
+    documented as the primary non-suite comparison metric), so explicit CLI `--metric` or
+    per-benchmark `metric` on a suite still fail closed while mixed configs work cleanly. -/
+def Config.effectiveMetric (cfg : Config) (bench? : Option BenchmarkSpec := none)
+    (cliMetric? : Option CompareMetric := none) (isSuite : Bool := false) : CompareMetric :=
+  let suiteTarget := isSuite || (bench?.map (fun b => b.suite || b.command.contains "{py_suite}") |>.getD false)
+  match cliMetric? with
+  | some m => m
+  | none =>
+    match bench?.bind (·.metric) with
+    | some m => m
+    | none   => if suiteTarget then .wall else cfg.metric
 
 def Config.lookupRuntimeAlias (cfg : Config) (name : String) : Option String :=
   cfg.runtimeAliases.find? (·.1 == name) |>.map Prod.snd
@@ -1147,6 +1177,21 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
     verify := verifies.toList
   }
 
+private def parsePosNatField (fileName fieldName : String) (v : Value) : Except String Nat :=
+  match asNat? v with
+  | some n =>
+    if n > 0 then .ok n
+    else .error s!"{fileName}: '{fieldName}' must be a positive integer"
+  | none => .error s!"{fileName}: '{fieldName}' must be a positive integer"
+
+private def parseMetricField (fileName fieldName : String) (v : Value) : Except String CompareMetric :=
+  match asStr? v with
+  | some s =>
+    match CompareMetric.parse? s with
+    | some m => .ok m
+    | none   => .error s!"{fileName}: '{fieldName}' must be one of wall, instructions, cycles, user, minor-faults (got '{s}')"
+  | none => .error s!"{fileName}: '{fieldName}' must be a string (wall, instructions, cycles, user, or minor-faults)"
+
 def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     (defaultFloorBps : Nat := 0) (defaultLang : String := "unknown")
     (defaultBuild : Option String := none) : IO (Except String Config) := do
@@ -1157,7 +1202,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     return .error (String.intercalate "; " msgs)
   | .ok t =>
     if let .error e := checkAllowedKeys fileName "top-level config" t
-        ["build_cmd", "share_caches", "share_paths", "owned_prefixes", "uv", "matrix", "runtimes", "env", "objectives", "benchmarks", "verify"] then
+        ["build_cmd", "share_caches", "share_paths", "owned_prefixes", "min_stack_mb", "uv", "matrix", "runtimes", "env", "objectives", "benchmarks", "verify"] then
       return .error e
     let buildCmd ← match tblGet t "build_cmd" with
       | none                   => pure defaultBuild
@@ -1179,6 +1224,12 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       | some v =>
         match parseStrListStrict fileName "owned_prefixes" v with
         | .ok xs   => pure xs
+        | .error e => return .error e
+    let topMinStackMb ← match tblGet t "min_stack_mb" with
+      | none   => pure none
+      | some v =>
+        match parsePosNatField fileName "min_stack_mb" v with
+        | .ok n    => pure (some n)
         | .error e => return .error e
     let uvDefaults ← match tblGet t "uv" with
       | none    => pure ({} : UvDefaults)
@@ -1207,13 +1258,13 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         match parseStringTable fileName "env" ev (allowEmptyVal := true) (isEnv := true) with
         | .ok xs   => pure xs
         | .error e => return .error e
-    let (ropeBps, regBps, floorBps, maxMemBps, blocks) ← match tblGet t "objectives" with
-      | none => pure (100, 200, defaultFloorBps, 2500, 32)
+    let (ropeBps, regBps, floorBps, maxMemBps, blocks, objMetric) ← match tblGet t "objectives" with
+      | none => pure (100, 200, defaultFloorBps, 2500, 32, CompareMetric.wall)
       | some ov =>
         let some objTbl := asTable? ov
           | return .error s!"{fileName}: 'objectives' must be a table"
         if let .error e := checkAllowedKeys fileName "[objectives]" objTbl
-            ["rope_percent", "max_regression_percent", "layout_floor_percent", "max_memory_regression_pct", "blocks"] then
+            ["rope_percent", "max_regression_percent", "layout_floor_percent", "max_memory_regression_pct", "blocks", "metric"] then
           return .error e
         let rope ← match parseBpsField fileName "objectives" objTbl "rope_percent" 100 with
           | .ok x => pure x | .error e => return .error e
@@ -1231,7 +1282,13 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
               if n > 0 then pure n
               else return .error s!"{fileName}: 'objectives.blocks' must be a positive integer"
             | none => return .error s!"{fileName}: 'objectives.blocks' must be a positive integer"
-        pure (rope, reg, flr, mem, blks)
+        let met ← match tblGet objTbl "metric" with
+          | none    => pure CompareMetric.wall
+          | some mv =>
+            match parseMetricField fileName "objectives.metric" mv with
+            | .ok m    => pure m
+            | .error e => return .error e
+        pure (rope, reg, flr, mem, blks, met)
     let mut benches : Array BenchmarkSpec := #[]
     match tblGet t "benchmarks" with
     | none => pure ()
@@ -1240,7 +1297,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
-            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "timeout_seconds", "env"] then
+            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "timeout_seconds", "min_stack_mb", "metric", "env"] then
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
@@ -1317,13 +1374,27 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
               if n > 0 then pure (some n)
               else return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'timeout_seconds' must be a positive integer"
             | none => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'timeout_seconds' must be a positive integer"
+        let bMinStackMb ← match tblGet bt "min_stack_mb" with
+          | none    => pure none
+          | some sv =>
+            match parsePosNatField fileName s!"benchmarks.{id}.min_stack_mb" sv with
+            | .ok n    => pure (some n)
+            | .error e => return .error e
+        let bMetric ← match tblGet bt "metric" with
+          | none    => pure none
+          | some mv =>
+            match parseMetricField fileName s!"benchmarks.{id}.metric" mv with
+            | .ok m    => pure (some m)
+            | .error e => return .error e
+        if (suite || cmd.contains "{py_suite}") && bMetric.isSome && bMetric != some .wall then
+          return .error s!"{fileName}: [[benchmarks]] entry '{id}' is a suite benchmark and cannot set non-wall metric '{(bMetric.getD .wall).asStr}' (suite benchmarks only support 'wall')"
         let bEnv ← match tblGet bt "env" with
           | none => pure ([] : List (String × String))
           | some ev =>
             match parseStringTable fileName s!"benchmarks.{id}.env" ev (allowEmptyVal := true) (isEnv := true) with
             | .ok xs   => pure xs
             | .error e => return .error e
-        benches := benches.push { id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, timeoutSeconds, env := bEnv }
+        benches := benches.push { id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, timeoutSeconds, minStackMb := bMinStackMb, metric := bMetric, env := bEnv }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     let mut verifies : Array VerifySpec := #[]
     match tblGet t "verify" with
@@ -1333,7 +1404,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some vt := asTable? vv
           | return .error s!"{fileName}: each [[verify]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[verify]]" vt
-            ["name", "command", "timeout_seconds", "env"] then
+            ["name", "command", "timeout_seconds", "min_stack_mb", "env"] then
           return .error e
         let some vcmd := tblGet vt "command" >>= asStr?
           | return .error s!"{fileName}: [[verify]] entry missing string 'command'"
@@ -1351,13 +1422,19 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             if n > 0 then pure (some n.toNat)
             else return .error s!"{fileName}: [[verify]] entry 'timeout_seconds' must be a positive integer"
           | some _ => return .error s!"{fileName}: [[verify]] entry 'timeout_seconds' must be a positive integer"
+        let vMinStackMb ← match tblGet vt "min_stack_mb" with
+          | none    => pure none
+          | some sv =>
+            match parsePosNatField fileName s!"verify.{vname.getD vcmd}.min_stack_mb" sv with
+            | .ok n    => pure (some n)
+            | .error e => return .error e
         let vEnv ← match tblGet vt "env" with
           | none => pure ([] : List (String × String))
           | some ev =>
             match parseStringTable fileName s!"verify.{vname.getD vcmd}.env" ev (allowEmptyVal := true) (isEnv := true) with
             | .ok xs   => pure xs
             | .error e => return .error e
-        verifies := verifies.push { name := vname, command := vcmd, timeoutSeconds, env := vEnv }
+        verifies := verifies.push { name := vname, command := vcmd, timeoutSeconds, minStackMb := vMinStackMb, env := vEnv }
     | some _ => return .error s!"{fileName}: 'verify' must be an array of tables"
     return .ok {
       language := defaultLang
@@ -1372,6 +1449,8 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       env := globalEnv
       benchmarks := benches.toList
       verify := verifies.toList
+      minStackMb := topMinStackMb
+      metric := objMetric
       ropeBps, regBps, layoutFloorBps := floorBps, maxMemRegBps := maxMemBps, blocks
     }
 

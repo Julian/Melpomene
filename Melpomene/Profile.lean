@@ -1538,7 +1538,7 @@ private def melTachyonAttachScript : String :=
 
 private abbrev LiveCaptureFn :=
   String → Array String → (String → Option String → Bool) → Nat → String →
-    Array (String × String) → Array String →
+    Array (String × String) → Array String → Nat →
     IO (Except String (ProfileIR × Option String))
 
 /-- Fast (~40 ms) probe checking whether CPython 3.15 Tachyon (`profiling.sampling`) is both
@@ -1570,7 +1570,7 @@ private inductive PyCaptureOutcome where
 private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → Option String → Bool)
     (timeoutMs : Nat) (cwd : String) (env : Array (String × String))
     (pyLock? : Option Bool := none) (timingScope : Bool := false)
-    (unsetEnv : Array String := #[]) : IO PyCaptureOutcome := do
+    (unsetEnv : Array String := #[]) (minStackBytes : Nat := 0) : IO PyCaptureOutcome := do
   let some inv := parsePythonInvocation cmdArgv
     | return .unavailable "python profiler requires a Python command (<python> [flags] <script|-m mod|-c code> ...)"
   try
@@ -1594,7 +1594,7 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
             let tEnv := cleanT.push ("MEL_TACHYON_OUT", tachPath)
               |>.push ("MEL_TACHYON_SCOPED_OUT", scopedPath)
               |>.push ("MEL_TACHYON_STATUS_OUT", statusPath)
-            let rt ← execTimed tachArgv cwd timeoutMs tEnv unsetEnv
+            let rt ← execTimed tachArgv cwd timeoutMs tEnv unsetEnv (minStackBytes := minStackBytes)
             if rt.succeeded && (← System.FilePath.pathExists ⟨tachPath⟩) then
               let wasScoped ← System.FilePath.pathExists ⟨scopedPath⟩
               match ← loadProfileFile tachPath isOwnedFn with
@@ -1625,7 +1625,7 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
             let tachArgv :=
               #[inv.pyExe, "-m", "profiling.sampling", "run", "--gecko", "--native", "-a", "-r", "5khz", "-o", tachPath] ++
               (if inv.mode == "module" then #["-m", inv.target] else #[inv.target]) ++ inv.targetArgs
-            let rt ← execTimed tachArgv cwd timeoutMs env unsetEnv
+            let rt ← execTimed tachArgv cwd timeoutMs env unsetEnv (minStackBytes := minStackBytes)
             if rt.succeeded && (← System.FilePath.pathExists ⟨tachPath⟩) then
               match ← loadProfileFile tachPath isOwnedFn with
               | .ok ir =>
@@ -1655,7 +1655,7 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
           e1.push ("MEL_PY_PROF_TIMING", "1") |>.push ("MEL_PY_PROF_SCOPED_OUT", scopedPath)
         else e1
       let pyUnset := unsetEnv ++ (if timingScope then #[] else #["MEL_PY_PROF_TIMING", "MEL_PY_PROF_SCOPED_OUT"])
-      let r ← execTimed itimerArgv cwd timeoutMs pyEnv pyUnset
+      let r ← execTimed itimerArgv cwd timeoutMs pyEnv pyUnset (minStackBytes := minStackBytes)
       if !r.succeeded then
         return .targetFailed s!"python profile capture failed {r.errSummary}"
       if !(← System.FilePath.pathExists ⟨itimerPath⟩) then
@@ -1675,19 +1675,19 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
   catch e =>
     return .unavailable s!"python profiler workspace error: {e}"
 
-private def captureWithSamply : LiveCaptureFn := fun samplyBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv => do
+private def captureWithSamply : LiveCaptureFn := fun samplyBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv minStackBytes => do
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
       let profPath := (tmpAbs / "profile.json.gz").toString
       let argv1 := #[samplyBin, "record", "--save-only", "--unstable-presymbolicate", "-o", profPath, "--"] ++ cmdArgv
-      let r1 ← execTimed argv1 cwd timeoutMs env unsetEnv
+      let r1 ← execTimed argv1 cwd timeoutMs env unsetEnv (minStackBytes := minStackBytes)
       let mut usedPresym := true
       let r ←
         if r1.spawnErrno == 0 && !r1.timedOut && r1.exitCode != 0 &&
            r1.stderr.contains "unstable-presymbolicate" then
           usedPresym := false
-          execTimed (#[samplyBin, "record", "--save-only", "-o", profPath, "--"] ++ cmdArgv) cwd timeoutMs env unsetEnv
+          execTimed (#[samplyBin, "record", "--save-only", "-o", profPath, "--"] ++ cmdArgv) cwd timeoutMs env unsetEnv (minStackBytes := minStackBytes)
         else pure r1
       if !r.succeeded then
         return .error s!"samply capture failed {r.errSummary}"
@@ -1702,13 +1702,13 @@ private def captureWithSamply : LiveCaptureFn := fun samplyBin cmdArgv isOwnedFn
   catch e =>
     return .error s!"samply workspace error: {e}"
 
-private def captureWithPerf : LiveCaptureFn := fun perfBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv => do
+private def captureWithPerf : LiveCaptureFn := fun perfBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv minStackBytes => do
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
       let perfData := (tmpAbs / "perf.data").toString
       let scriptOut := (tmpAbs / "perf.script").toString
-      let r ← execTimed (#[perfBin, "record", "-e", "cpu-clock", "-F", "999", "-g", "-o", perfData, "--"] ++ cmdArgv) cwd timeoutMs env unsetEnv
+      let r ← execTimed (#[perfBin, "record", "-e", "cpu-clock", "-F", "999", "-g", "-o", perfData, "--"] ++ cmdArgv) cwd timeoutMs env unsetEnv (minStackBytes := minStackBytes)
       if !r.succeeded then
         return .error s!"perf record failed {r.errSummary}"
       let scr ← execTimedToFile #[perfBin, "script", "-i", perfData, "-F", "comm,pid,time,period,event,ip,sym,dso"] scriptOut "" timeoutMs
@@ -1720,7 +1720,7 @@ private def captureWithPerf : LiveCaptureFn := fun perfBin cmdArgv isOwnedFn tim
   catch e =>
     return .error s!"perf workspace error: {e}"
 
-private def captureWithXctrace : LiveCaptureFn := fun xctraceBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv => do
+private def captureWithXctrace : LiveCaptureFn := fun xctraceBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv minStackBytes => do
   -- Fail fast on older Xcode (< 26) or CLT-only macOS where `xctrace show` is absent.
   let probe ← execTimed #[xctraceBin, "help", "show"] "" 10000
   if !probe.succeeded then
@@ -1739,7 +1739,7 @@ private def captureWithXctrace : LiveCaptureFn := fun xctraceBin cmdArgv isOwned
         else pure cmdArgv
       let recArgv := #[xctraceBin, "record", "--template", "Time Profiler", "--no-prompt",
                        "--output", tracePath, "--launch", "--"] ++ launchArgv
-      let r ← execTimed recArgv cwd timeoutMs env unsetEnv
+      let r ← execTimed recArgv cwd timeoutMs env unsetEnv (minStackBytes := minStackBytes)
       if !r.succeeded then
         return .error s!"xctrace record failed {r.errSummary}"
       if !(← System.FilePath.pathExists ⟨tracePath⟩) then
@@ -1771,11 +1771,11 @@ private def liveBackends : List (ProfilerOpt × LiveCaptureFn) := [
 private def captureNativeAuto (cmdArgv : Array String) (isOwnedFn : String → Option String → Bool)
     (timeoutMs : Nat) (cwd : String) (env : Array (String × String))
     (unsetEnv : Array String := #[]) (priorErrs : Array String := #[])
-    (offlineFlagHint : String := "--profile <file>") : IO LiveCaptureResult := do
+    (offlineFlagHint : String := "--profile <file>") (minStackBytes : Nat := 0) : IO LiveCaptureResult := do
   let mut errs := priorErrs
   for (opt, fn) in liveBackends do
     if let some bin ← findInPath opt.asStr then
-      match ← fn bin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv with
+      match ← fn bin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv minStackBytes with
       | .ok (ir, note?) => return .captured opt ir note?
       | .error err      => errs := errs.push err
   if !errs.isEmpty then
@@ -1792,7 +1792,7 @@ def captureLiveProfile (cmdArgv : Array String)
     (backend : ProfilerOpt := .auto) (timeoutMs : Nat := 120000) (cwd : String := "")
     (env : Array (String × String) := #[]) (pyLock? : Option Bool := none)
     (timingScope : Bool := false) (unsetEnv : Array String := #[])
-    (offlineFlagHint : String := "--profile <file>") : IO LiveCaptureResult := do
+    (offlineFlagHint : String := "--profile <file>") (minStackBytes : Nat := 0) : IO LiveCaptureResult := do
   if cmdArgv.isEmpty then
     return .failed "cannot profile empty command"
   let runOne (opt : ProfilerOpt) (fn : LiveCaptureFn) : IO LiveCaptureResult := do
@@ -1800,13 +1800,13 @@ def captureLiveProfile (cmdArgv : Array String)
     match ← findInPath name with
     | none => return .failed s!"profiler '{name}' not found in PATH"
     | some bin =>
-      match ← fn bin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv with
+      match ← fn bin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv minStackBytes with
       | .ok (ir, note?) => return .captured opt ir note? none false
       | .error err      => return .failed err
   match backend with
   | .none    => return .unavailable "live profiling disabled"
   | .python  =>
-    match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv with
+    match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv minStackBytes with
     | .captured ir note? usedTach isScoped => return .captured .python ir note? (some usedTach) isScoped
     | .targetFailed err                    => return .failed err
     | .unavailable err                     =>
@@ -1818,13 +1818,13 @@ def captureLiveProfile (cmdArgv : Array String)
   | .auto =>
     let mut errs : Array String := #[]
     if isPythonCommand cmdArgv then
-      match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv with
+      match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv minStackBytes with
       | .captured ir note? usedTach isScoped => return .captured .python ir note? (some usedTach) isScoped
       | .targetFailed err                    => return .failed err
       | .unavailable err                     =>
         if pyLock? == some true then return .unavailable err
         errs := errs.push err
-    captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv errs offlineFlagHint
+    captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv errs offlineFlagHint minStackBytes
 
 private def filterMergedNote (merged : ProfileIR) (note? : Option String) : Option String :=
   note?.filter fun msg => totalSelfNs merged.cctNodes == 0 || !msg.contains "captured 0 samples"
@@ -1837,20 +1837,20 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     (cwd : String := "") (env : Array (String × String) := #[])
     (pyLock? : Option Bool := none) (timingScope : Bool := false)
     (unsetEnv : Array String := #[])
-    (offlineFlagHint : String := "--profile <file>") : IO LiveCaptureResult := do
+    (offlineFlagHint : String := "--profile <file>") (minStackBytes : Nat := 0) : IO LiveCaptureResult := do
   let n := max 1 reps
   if n == 1 then
-    return ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv offlineFlagHint
+    return ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv offlineFlagHint minStackBytes
   let tryPyFirst := backend == .python || (backend == .auto && isPythonCommand cmdArgv)
   let mut pyErrs : Array String := #[]
   if tryPyFirst then
-    match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv with
+    match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv minStackBytes with
     | .captured ir0 note0 usedTachyon scoped0 =>
       let mut irs : Array ProfileIR := #[ir0]
       let mut lastNote := note0
       let mut allScoped := scoped0
       for _ in [1:n] do
-        match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env (some usedTachyon) timingScope unsetEnv with
+        match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env (some usedTachyon) timingScope unsetEnv minStackBytes with
         | .captured irK noteK _ scopedK =>
           irs := irs.push irK
           if noteK.isSome then lastNote := noteK
@@ -1872,9 +1872,9 @@ def captureLiveProfileMulti (cmdArgv : Array String)
       pyErrs := pyErrs.push err
   let firstRes ←
     if backend == .auto && tryPyFirst then
-      captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv pyErrs offlineFlagHint
+      captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv pyErrs offlineFlagHint minStackBytes
     else
-      captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv offlineFlagHint
+      captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv offlineFlagHint minStackBytes
   match firstRes with
   | .unavailable r => return .unavailable r
   | .failed e      => return .failed e
@@ -1883,7 +1883,7 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     let mut lastNote := note0
     let mut allScoped := scoped0
     for _ in [1:n] do
-      match ← captureLiveProfile cmdArgv isOwnedFn opt timeoutMs cwd env usedTach? timingScope unsetEnv offlineFlagHint with
+      match ← captureLiveProfile cmdArgv isOwnedFn opt timeoutMs cwd env usedTach? timingScope unsetEnv offlineFlagHint minStackBytes with
       | .captured _ irK noteK _ scopedK =>
         irs := irs.push irK
         if noteK.isSome then lastNote := noteK

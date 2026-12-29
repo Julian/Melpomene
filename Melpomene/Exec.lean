@@ -93,20 +93,22 @@ def buildMelEnvPolicy (env : Array (String × String)) (unsetEnv : Array String)
 
 def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000)
     (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
-    (timingPipe : Bool := false) : IO ExecResult :=
+    (timingPipe : Bool := false) (minStackBytes : Nat := 0) : IO ExecResult :=
   Process.execArgv argv {
-    cwd          := if cwd.isEmpty then none else some ⟨cwd⟩
-    env          := buildMelEnvPolicy env unsetEnv timingPipe
-    timeoutMs    := if timeoutMs == 0 then none else some timeoutMs
-    phaseTiming  := if timingPipe then some { envVar := "MEL_TIMING_FD" } else none
-    preferPCores := true
+    cwd           := if cwd.isEmpty then none else some ⟨cwd⟩
+    env           := buildMelEnvPolicy env unsetEnv timingPipe
+    timeoutMs     := if timeoutMs == 0 then none else some timeoutMs
+    phaseTiming   := if timingPipe then some { envVar := "MEL_TIMING_FD" } else none
+    preferPCores  := true
+    minStackBytes := if minStackBytes == 0 then none else some minStackBytes
   }
 
 /-- Execute `argv` streaming stdout directly to `outPath` (bypassing the 4 MiB pipe capture cap).
     Relative `outPath` resolves against the caller's working directory (not `cwd`). -/
 def execTimedToFile (argv : Array String) (outPath : String)
     (cwd : String := "") (timeoutMs : Nat := 120000)
-    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[]) : IO ExecResult := do
+    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
+    (minStackBytes : Nat := 0) : IO ExecResult := do
   if outPath.isEmpty then
     return {
       status := .spawnFailed 22, timedOut := false, wallNs := 0,
@@ -114,12 +116,13 @@ def execTimedToFile (argv : Array String) (outPath : String)
       stdoutBytes := ByteArray.empty, stderrBytes := "empty output path".toUTF8
     }
   Process.execArgv argv {
-    cwd          := if cwd.isEmpty then none else some ⟨cwd⟩
-    env          := buildMelEnvPolicy env unsetEnv false
-    stdout       := .file ⟨outPath⟩ false
-    timeoutMs    := if timeoutMs == 0 then none else some timeoutMs
-    phaseTiming  := none
-    preferPCores := true
+    cwd           := if cwd.isEmpty then none else some ⟨cwd⟩
+    env           := buildMelEnvPolicy env unsetEnv false
+    stdout        := .file ⟨outPath⟩ false
+    timeoutMs     := if timeoutMs == 0 then none else some timeoutMs
+    phaseTiming   := none
+    preferPCores  := true
+    minStackBytes := if minStackBytes == 0 then none else some minStackBytes
   }
 
 def workerSpawn (argv : Array String) (cwd : String := "")

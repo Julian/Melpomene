@@ -58,6 +58,11 @@ def fmtBytes (b : Nat) : String :=
 def fmtCountShort (n : Nat) : String :=
   fmtMetric1000 n "" "K" "M" "B"
 
+/-- Format a value according to `CompareMetric` (adaptive duration for `wall`/`user`, short count
+    for `instructions`/`cycles`/`minorFaults`). -/
+def fmtMetricVal (m : CompareMetric) (v : Nat) : String :=
+  if m.isDuration then fmtDurationNs v else fmtCountShort v
+
 /-- Signed relative delta in basis points (`0.00%`, `-18.22%`, `+25.00%`), following the standard
     `benchstat`/`criterion` convention where negative = reduction (faster / less memory) and
     positive = increase (slower / more memory). -/
@@ -71,16 +76,20 @@ def fmtDeltaBps (bps : Int) : String :=
 def fmtPeakRssDelta (baseBytes : Nat) (deltaBps : Int) : String :=
   if baseBytes == 0 then "n/a" else fmtDeltaBps deltaBps
 
-/-- Return a directional multiplier (`"1.22x faster"`, `"1.25x slower"`) when `f` is finite,
-    positive, and rounds away from `1.00x`; otherwise `none`. -/
-private def meaningfulFactor? (f : Float) : Option String :=
+/-- Return a directional multiplier (`"1.22x faster"`, `"1.25x slower"`, or `"1.22x fewer"`,
+    `"1.25x more"` for non-duration counts) when `f` is finite, positive, and rounds away from
+    `1.00x`; otherwise `none`. -/
+private def meaningfulFactorWith? (f : Float) (lessWord moreWord : String) : Option String :=
   if f <= 0.0 || f.isNaN || f.isInf then none
   else
-    let isFast := f >= 1.0
-    let mag := min 1.0e9 (if isFast then f else 1.0 / f)
+    let isLess := f >= 1.0
+    let mag := min 1.0e9 (if isLess then f else 1.0 / f)
     let h := (Float.floor (mag * 100.0 + 0.5)).toUInt64.toNat
     if h == 100 then none
-    else some s!"{fmtFixed2 h}x {if isFast then "faster" else "slower"}"
+    else some s!"{fmtFixed2 h}x {if isLess then lessWord else moreWord}"
+
+private def meaningfulFactor? (f : Float) : Option String :=
+  meaningfulFactorWith? f "faster" "slower"
 
 /-- Speedup/slowdown multiplier from ratio `base / cand` (`> 1.0` = faster, `< 1.0` = slower).
     Always prints a human-oriented multiplier (`1.22x faster`, `1.25x slower`, or `1.00x` when
@@ -88,6 +97,14 @@ private def meaningfulFactor? (f : Float) : Option String :=
 def fmtFactor (f : Float) : String :=
   if f <= 0.0 || f.isNaN || f.isInf then "n/a"
   else (meaningfulFactor? f).getD "1.00x"
+
+/-- Metric-aware directional multiplier: `faster`/`slower` for durations (`wall`, `user`),
+    `fewer`/`more` for counts (`instructions`, `cycles`, `minor-faults`). -/
+def fmtFactorForMetric (m : CompareMetric) (f : Float) : String :=
+  if f <= 0.0 || f.isNaN || f.isInf then "n/a"
+  else
+    let (lessW, moreW) := if m.isDuration then ("faster", "slower") else ("fewer", "more")
+    (meaningfulFactorWith? f lessW moreW).getD "1.00x"
 
 /-- Pair a signed time delta with its multiplier (`-18.22%, 1.22x faster` or `-0.20%` when `1.00x`). -/
 def fmtDeltaWithFactor (deltaBps : Int) (factor : Float) : String :=
@@ -111,6 +128,16 @@ def fmtTimeDeltaBps (base : Nat) (deltaBps : Int) (factor : Float) : String :=
 def fmtTimeDeltaWithFactor (base : Nat) (deltaBps : Int) (factor : Float) : String :=
   if base == 0 && (factor <= 0.0 || factor.isNaN || factor.isInf) then "n/a"
   else fmtDeltaWithFactor deltaBps factor
+
+/-- Pair a metric delta with its metric-aware multiplier (`faster`/`slower` for durations,
+    `fewer`/`more` for counts), displaying `"n/a"` when ratio is undefined. -/
+def fmtMetricDeltaWithFactor (m : CompareMetric) (base : Nat) (deltaBps : Int) (factor : Float) : String :=
+  if base == 0 && (factor <= 0.0 || factor.isNaN || factor.isInf) then "n/a"
+  else
+    let (lessW, moreW) := if m.isDuration then ("faster", "slower") else ("fewer", "more")
+    match meaningfulFactorWith? factor lessW moreW with
+    | some fStr => s!"{fmtDeltaBps deltaBps}, {fStr}"
+    | none      => fmtDeltaBps deltaBps
 
 /-- Numerically ascending delta range `[range: -52.38% .. +2.04%]` from `(minFactor, maxFactor)`. -/
 def fmtDeltaRange (minFactor maxFactor : Float) : String :=
@@ -386,6 +413,89 @@ def pCoreJsonFields (basePCore? candPCore? : Option Nat) (pCoreWarn? : Option St
   (match basePCore? with | some bp => [("base_p_core_share_bps", toJson bp)] | none => []) ++
   (match candPCore? with | some cp => [("cand_p_core_share_bps", toJson cp)] | none => []) ++
   (match pCoreWarn? with | some w => [("p_core_warning", Json.str w)] | none => [])
+
+def involCtxSkewWarning? (baseInvol? candInvol? : Option Nat) : Option String :=
+  if hasAsymmetricInvolCtxSwitches baseInvol? candInvol? then
+    match baseInvol?, candInvol? with
+    | some b, some c =>
+      some s!"asymmetric involuntary context switches ({fmtCountShort b} -> {fmtCountShort c}; OS preemption may have affected wall time)"
+    | _, _ => none
+  else none
+
+/-- Single-run OS `wait4` `rusage` summary line (`minor`/`major` page faults and context switches). -/
+def fmtSingleRusageLine? (minF? majF? vol? invol? : Option Nat) : Option String :=
+  match minF?, majF?, vol?, invol? with
+  | some mn, some mj, some v, some iv =>
+    some s!"{fmtCountShort mn} minor faults, {fmtCountShort mj} major | {fmtCountShort v} vol, {fmtCountShort iv} invol ctx switches"
+  | _, _, _, _ => none
+
+/-- Paired hardware counter summary (`inst`, `cyc`, `IPC`) when at least one side-pair is present. -/
+def fmtPairCpuLine? (bInst? cInst? bCyc? cCyc? bIpc? cIpc? : Option Nat) : Option String :=
+  let instPart := match bInst?, cInst? with
+    | some bi, some ci =>
+      let d := if bi > 0 then s!" ({fmtDeltaBps (relDeltaBps bi ci)})" else ""
+      s!"{fmtCountShort bi} -> {fmtCountShort ci} inst{d}"
+    | _, _ => ""
+  let cycPart := match bCyc?, cCyc? with
+    | some bc, some cc =>
+      let d := if bc > 0 then s!" ({fmtDeltaBps (relDeltaBps bc cc)})" else ""
+      s!"{fmtCountShort bc} -> {fmtCountShort cc} cyc{d}"
+    | _, _ => ""
+  let ipcPart := match bIpc?, cIpc? with
+    | some bi, some ci => s!"IPC {fmtFixed2 bi} -> {fmtFixed2 ci}"
+    | _, _ => ""
+  let parts := [instPart, cycPart, ipcPart].filter (!·.isEmpty)
+  if parts.isEmpty then none else some (String.intercalate " | " parts)
+
+/-- Paired OS `wait4` `rusage` summary (`minor`/`major` page faults and context switches). -/
+def fmtPairRusageLine? (bMin? cMin? bMaj? cMaj? bVol? cVol? bInvol? cInvol? : Option Nat) :
+    Option String :=
+  match bMin?, cMin?, bMaj?, cMaj?, bVol?, cVol?, bInvol?, cInvol? with
+  | some bm, some cm, some bmj, some cmj, some bv, some cv, some bi, some ci =>
+    let d := if bm > 0 then s!" ({fmtDeltaBps (relDeltaBps bm cm)})" else ""
+    some s!"{fmtCountShort bm} -> {fmtCountShort cm} minor faults{d}, {fmtCountShort bmj} -> {fmtCountShort cmj} major | ctx sw: {fmtCountShort bv} -> {fmtCountShort cv} vol, {fmtCountShort bi} -> {fmtCountShort ci} invol"
+  | _, _, _, _, _, _, _, _ => none
+
+/-- Shared optional JSON fields for paired CPU, hardware counter, and `wait4` OS telemetry. -/
+def pairTelemetryJsonFields
+    (bUser? cUser? bSys? cSys? : Option Nat)
+    (bInst? cInst? bCyc? cCyc? bIpc? cIpc? : Option Nat)
+    (bMin? cMin? bMaj? cMaj? bVol? cVol? bInvol? cInvol? : Option Nat)
+    (involWarn? : Option String := none) : List (String × Json) :=
+  (match bUser?, cUser? with
+    | some bu, some cu => [("base_user_ns", toJson bu), ("cand_user_ns", toJson cu)]
+    | _, _             => []) ++
+  (match bSys?, cSys? with
+    | some bs, some cs => [("base_sys_ns", toJson bs), ("cand_sys_ns", toJson cs)]
+    | _, _             => []) ++
+  (match bInst?, cInst? with
+    | some bi, some ci =>
+      [("base_instructions", toJson bi), ("cand_instructions", toJson ci),
+       ("instructions_delta_bps", toJson (relDeltaBps bi ci))]
+    | _, _ => []) ++
+  (match bCyc?, cCyc? with
+    | some bc, some cc =>
+      [("base_cycles", toJson bc), ("cand_cycles", toJson cc),
+       ("cycles_delta_bps", toJson (relDeltaBps bc cc))]
+    | _, _ => []) ++
+  (match bIpc?, cIpc? with
+    | some bi, some ci => [("base_ipc_x100", toJson bi), ("cand_ipc_x100", toJson ci)]
+    | _, _             => []) ++
+  (match bMin?, cMin? with
+    | some bm, some cm =>
+      [("base_minor_faults", toJson bm), ("cand_minor_faults", toJson cm),
+       ("minor_faults_delta_bps", toJson (relDeltaBps bm cm))]
+    | _, _ => []) ++
+  (match bMaj?, cMaj? with
+    | some bm, some cm => [("base_major_faults", toJson bm), ("cand_major_faults", toJson cm)]
+    | _, _             => []) ++
+  (match bVol?, cVol? with
+    | some bv, some cv => [("base_vol_ctx_switches", toJson bv), ("cand_vol_ctx_switches", toJson cv)]
+    | _, _             => []) ++
+  (match bInvol?, cInvol? with
+    | some bi, some ci => [("base_invol_ctx_switches", toJson bi), ("cand_invol_ctx_switches", toJson ci)]
+    | _, _             => []) ++
+  (match involWarn? with | some w => [("invol_ctx_warning", Json.str w)] | none => [])
 
 structure SuiteCaseReport where
   id                   : String

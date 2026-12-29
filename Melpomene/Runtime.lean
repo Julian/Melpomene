@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Lake.Toml
 import Melpomene.Exec
 import Melpomene.Config
+import Melpomene.Stats
 import Melpomene.Profile
 import Melpomene.Git
 import Melpomene.Suite
@@ -9,7 +10,7 @@ import Melpomene.Format
 
 namespace Melpomene.Runtime
 
-open Lean Melpomene.Exec Melpomene.Config Melpomene.Profile Melpomene.Git Melpomene.Suite Melpomene.Format
+open Lean Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Git Melpomene.Suite Melpomene.Format
 
 def hasValidExe (argv : Array String) : Bool :=
   !argv.isEmpty && !argv[0]!.isEmpty
@@ -1214,19 +1215,19 @@ def checkTimingModeParity (expected? : Option Bool) (resB resC : ExecResult) :
 def runRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (baseTag candTag : String) (phase : String := "")
     (envB : Array (String × String) := #[]) (envC : Array (String × String) := #[])
-    (timeoutMs : Nat := 120000) :
+    (timeoutMs : Nat := 120000) (minStackBytes : Nat := 0) :
     IO (Except String (ExecResult × ExecResult)) := do
   let flip := (← IO.rand 0 1) == 1
   if flip then
-    let c ← execTimed argvC cwdC timeoutMs envC #[] (timingPipe := true)
+    let c ← execTimed argvC cwdC timeoutMs envC #[] (timingPipe := true) (minStackBytes := minStackBytes)
     if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
-    let b ← execTimed argvB cwdB timeoutMs envB #[] (timingPipe := true)
+    let b ← execTimed argvB cwdB timeoutMs envB #[] (timingPipe := true) (minStackBytes := minStackBytes)
     if !b.succeeded then return .error s!"{baseTag} command failed{phase} {b.errSummary}"
     return .ok (b, c)
   else
-    let b ← execTimed argvB cwdB timeoutMs envB #[] (timingPipe := true)
+    let b ← execTimed argvB cwdB timeoutMs envB #[] (timingPipe := true) (minStackBytes := minStackBytes)
     if !b.succeeded then return .error s!"{baseTag} command failed{phase} {b.errSummary}"
-    let c ← execTimed argvC cwdC timeoutMs envC #[] (timingPipe := true)
+    let c ← execTimed argvC cwdC timeoutMs envC #[] (timingPipe := true) (minStackBytes := minStackBytes)
     if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
     return .ok (b, c)
 
@@ -1352,17 +1353,17 @@ def resolveWorktreeVenvArgv (argv : Array String) (wtCwd anchorDir : String)
   | none        => return argv
 
 def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool)
-    (env : Array (String × String) := #[]) :
+    (env : Array (String × String) := #[]) (minStackBytes : Nat := 0) :
     IO (Except String Unit) := do
   if let some bArgv := buildArgv? then
     let cleanEnv := stripSuiteEnv env
     let baseBuildCwd := if buildAtRoot then pair.baseRoot else pair.baseCwd
     let candBuildCwd := if buildAtRoot then pair.candRoot else pair.candCwd
-    let bRes ← execTimed bArgv baseBuildCwd 300000 cleanEnv scrubSuiteEnvKeys
+    let bRes ← execTimed bArgv baseBuildCwd 300000 cleanEnv scrubSuiteEnvKeys (minStackBytes := minStackBytes)
     if !bRes.succeeded then
       return .error s!"baseline ({pair.baseLabel}) build failed {bRes.errSummary}"
     if candBuildCwd != baseBuildCwd then
-      let cRes ← execTimed bArgv candBuildCwd 300000 cleanEnv scrubSuiteEnvKeys
+      let cRes ← execTimed bArgv candBuildCwd 300000 cleanEnv scrubSuiteEnvKeys (minStackBytes := minStackBytes)
       if !cRes.succeeded then
         return .error s!"candidate ({pair.candLabel}) build failed {cRes.errSummary}"
   return .ok ()
@@ -1388,6 +1389,8 @@ structure CompareCell where
   isSuite        : Bool := false
   filter?        : Option String := none
   timeoutSeconds : Option Nat := none
+  minStackBytes  : Nat := 0
+  metric         : CompareMetric := .wall
   env            : Array (String × String) := #[]
 
 /-- Provision (if deferred) or re-provision a `uv`-managed runtime for a git worktree whenever
@@ -1426,14 +1429,15 @@ def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option St
   | _, _ => return .ok (argv, anchorExe?)
 
 structure ResolvedVerifyGate where
-  name       : String
-  runtime?   : Option String
-  extras?    : Option MatrixExtrasOpt := none
-  effExtras? : Option MatrixExtrasOpt := none
-  command    : String
-  argv       : Array String
-  timeoutMs  : Nat
-  env        : Array (String × String) := #[]
+  name          : String
+  runtime?      : Option String
+  extras?       : Option MatrixExtrasOpt := none
+  effExtras?    : Option MatrixExtrasOpt := none
+  command       : String
+  argv          : Array String
+  timeoutMs     : Nat
+  minStackBytes : Nat := 0
+  env           : Array (String × String) := #[]
 
 structure VerifyOutcome where
   name     : String
@@ -1476,7 +1480,8 @@ private def checkVerifyExePreflight (gateName : String) (argv : Array String)
 /-- Expand and pre-validate `[[verify]]` gates before creating git worktrees. Gates containing
     `{runtime}` expand once per distinct active `(runtime, extras)` pair across `cells`. -/
 def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
-    (anchorDir : String := ".") (checkLocalRelative : Bool := false) :
+    (anchorDir : String := ".") (checkLocalRelative : Bool := false)
+    (cliMinStackMb? : Option Nat := none) :
     IO (Except String (Array ResolvedVerifyGate)) := do
   -- Deduplicate active `(runtime, effectiveExtras)` pairs canonically so a cell with `extras? = none`
   -- and a cell with `extras? = some []` that resolve to the exact same effective `uvSpec` extras run
@@ -1491,6 +1496,7 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
   for v in cfg.verify do
     let vName := v.name.getD v.command
     let timeoutMs := (v.timeoutSeconds.getD 300) * 1000
+    let vStackBytes := cfg.effectiveVerifyMinStackBytes v cliMinStackMb?
     let vEnv := v.env.toArray
     let rawToks := expandRepoRootTokens (splitArgv v.command) cfg.repoRoot
     if rawToks.any (·.contains "{runtime}") then
@@ -1512,14 +1518,14 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
         if let .error e := ← checkVerifyExePreflight gName argv anchorDir checkLocalRelative then return .error e
         gates := gates.push {
           name := gName, runtime? := some rt, extras? := showEx?, effExtras? := effEx?,
-          command := expandedCmd, argv, timeoutMs, env := vEnv
+          command := expandedCmd, argv, timeoutMs, minStackBytes := vStackBytes, env := vEnv
         }
     else
       if let .error e := ← checkVerifyExePreflight vName rawToks anchorDir checkLocalRelative then return .error e
       gates := gates.push {
         name := vName, runtime? := none, extras? := none, effExtras? := none,
         command := v.command.replace "{repo_root}" cfg.repoRoot,
-        argv := rawToks, timeoutMs, env := vEnv
+        argv := rawToks, timeoutMs, minStackBytes := vStackBytes, env := vEnv
       }
   return .ok gates
 
@@ -1542,7 +1548,7 @@ def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : Git
         let m ← mergeWorktreePyEnv userEnv pair.candRoot pair.candCwd
         pure (m.push ("MEL_UV_NATIVE", "0"))
       else pure (userEnv.push ("MEL_UV_NATIVE", "0"))
-    let res ← execTimed argv pair.candCwd g.timeoutMs env scrubSuiteEnvKeys
+    let res ← execTimed argv pair.candCwd g.timeoutMs env scrubSuiteEnvKeys (minStackBytes := g.minStackBytes)
     let err? := if res.succeeded then none else some res.errSummary
     outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, extras? := g.extras?, command := g.command,
                                 passed := res.succeeded, wallNs := res.wallNs, error? := err? }
@@ -1597,7 +1603,7 @@ def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
         let m ← mergeWorktreePyEnv baseEnv effRoot effCwd
         pure (m.push ("MEL_UV_NATIVE", "0"))
       else pure (baseEnv.push ("MEL_UV_NATIVE", "0"))
-    let res ← execTimed argv cwd g.timeoutMs env scrubSuiteEnvKeys
+    let res ← execTimed argv cwd g.timeoutMs env scrubSuiteEnvKeys (minStackBytes := g.minStackBytes)
     let err? := if res.succeeded then none else some res.errSummary
     outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, extras? := g.extras?, command := g.command,
                                 passed := res.succeeded, wallNs := res.wallNs, error? := err? }
@@ -1615,7 +1621,8 @@ def printVerifyOutcomes (outcomes : Array VerifyOutcome) : IO Unit := do
 
 def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
     (inputFlag? runtimeFlag? : Option String) (anchorDir : String := ".") (quiet : Bool := false)
-    (deferUvProvision : Bool := false) (extrasFlag? : Option MatrixExtrasOpt := none) :
+    (deferUvProvision : Bool := false) (extrasFlag? : Option MatrixExtrasOpt := none)
+    (cliMinStackMb? : Option Nat := none) (cliMetric? : Option CompareMetric := none) :
     IO (Except String (Array CompareCell)) := do
   let pts ← match expandBenchmarkMatrix cfg b inputFlag? runtimeFlag? extrasFlag? with
     | .ok xs   => pure xs
@@ -1635,10 +1642,14 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
       let isJit ← detectRuntimeIsJit jitOv (resolvedRt?.orElse fun _ => uvSpec?.map (·.python))
         exeForJit anchorDir
       let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
+      let isSuiteCell := b.suite || argv.any (·.contains "{py_suite}")
       cells := cells.push {
         benchId? := some pt.displayId, runtime? := resolvedRt?, extras? := pt.extras?,
         input? := resolvedInput?, runtimeExe? := resolvedExe?, uvSpec?, argv, isJit,
-        isSuite := b.suite, timeoutSeconds := b.timeoutSeconds, env := pt.env.toArray
+        isSuite := isSuiteCell, timeoutSeconds := b.timeoutSeconds,
+        minStackBytes := cfg.effectiveMinStackBytes (some b) cliMinStackMb?,
+        metric := cfg.effectiveMetric (some b) cliMetric? (isSuite := isSuiteCell),
+        env := pt.env.toArray
       }
     | .error e =>
       let label := (formatCellLabel (some pt.displayId) pt.runtime? pt.extras?).getD pt.displayId

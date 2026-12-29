@@ -254,7 +254,8 @@ def writeCalibrationFile (path : String) (baseActive : Array SuiteCaseSample) : 
 def scrubSuiteEnvKeys : Array String :=
   #["MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER",
     "MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_JIT",
-    "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_ACTIVE_ONLY"]
+    "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_ACTIVE_ONLY",
+    "MEL_SUITE_MIN_STACK_BYTES", "MEL_SUITE_STACK_RAISED"]
 
 /-- Strip Melpomene-managed suite keys from a user/config env array so `[env]` entries cannot
     override `unsetEnv` or Melpomene-injected suite paths. -/
@@ -276,7 +277,8 @@ def buildSuiteRunEnv (baseEnv : Array (String × String)) (outPath : String)
     (if activeOnly then #[("MEL_SUITE_ACTIVE_ONLY", "1")] else #[]) ++
     (if isJit then #[("MEL_SUITE_JIT", "1")] else #[])
   let unsetEnv :=
-    #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE"] ++
+    #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE",
+      "MEL_SUITE_MIN_STACK_BYTES", "MEL_SUITE_STACK_RAISED"] ++
     (if !isJit then #["MEL_SUITE_JIT"] else #[]) ++
     (if calPath?.isNone then #["MEL_SUITE_CALIBRATION"] else #[]) ++
     (if filter?.isNone then #["MEL_SUITE_FILTER"] else #[]) ++
@@ -304,6 +306,21 @@ def appendSuiteArgs (argv extraArgs : Array String) : Array String :=
     stdout hashes for parity; and enforces per-command `SIGALRM` timeouts. -/
 def melPySuiteScript : String :=
   "import functools, gc, hashlib, importlib, importlib.machinery, importlib.util, json, math, os, pathlib, resource, signal, sys, tempfile, time, traceback, types\n" ++
+  "_req_stack = int(os.environ.get('MEL_SUITE_MIN_STACK_BYTES', '0') or '0')\n" ++
+  "if _req_stack > 0 and os.environ.get('MEL_SUITE_STACK_RAISED', '') != '1' and sys.executable:\n" ++
+  "    try:\n" ++
+  "        _soft, _hard = resource.getrlimit(resource.RLIMIT_STACK)\n" ++
+  "        _target = _req_stack if _hard == resource.RLIM_INFINITY else min(_req_stack, _hard)\n" ++
+  "        if _soft != resource.RLIM_INFINITY and _target > _soft:\n" ++
+  "            resource.setrlimit(resource.RLIMIT_STACK, (_target, _hard))\n" ++
+  "            os.environ['MEL_SUITE_STACK_RAISED'] = '1'\n" ++
+  "            _orig = list(getattr(sys, 'orig_argv', []) or [])\n" ++
+  "            _exec_argv = [sys.executable] + (_orig[1:] if len(_orig) > 1 else list(sys.argv))\n" ++
+  "            os.execv(sys.executable, _exec_argv)\n" ++
+  "    except Exception:\n" ++
+  "        pass\n" ++
+  "os.environ.pop('MEL_SUITE_STACK_RAISED', None)\n" ++
+  "os.environ.pop('MEL_SUITE_MIN_STACK_BYTES', None)\n" ++
   "try:\n" ++
   "    import pypyjit as _pypyjit\n" ++
   "except ImportError:\n" ++
@@ -1132,11 +1149,11 @@ def withPySuiteArgv (argv : Array String) (k : Array String → IO α) : IO α :
 def runSuiteOnce (argv : Array String) (cwd : String) (outPath : String)
     (calPath? filter? : Option String) (baseEnv : Array (String × String))
     (tag : String := "") (phase : String := "") (timeoutMs : Nat := 300000)
-    (isJit : Bool := false) :
+    (isJit : Bool := false) (minStackBytes : Nat := 0) :
     IO (Except String (ExecResult × SuiteRunResult)) := do
   try IO.FS.removeFile ⟨outPath⟩ catch _ => pure ()
   let (env, unsetEnv) := buildSuiteRunEnv baseEnv outPath calPath? filter? (isJit := isJit)
-  let res ← execTimed argv cwd timeoutMs env unsetEnv (timingPipe := false)
+  let res ← execTimed argv cwd timeoutMs env unsetEnv (timingPipe := false) (minStackBytes := minStackBytes)
   let pfx := if tag.isEmpty then "" else s!"{tag} "
   if !res.succeeded then
     return .error s!"{pfx}command failed{phase} {res.errSummary}"
@@ -1149,22 +1166,22 @@ def runSuiteRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Array
     (outB outC : String) (calPath? filter? : Option String)
     (baseTag candTag phase : String)
     (envB envC : Array (String × String)) (timeoutMs : Nat := 300000)
-    (isJitB : Bool := false) (isJitC : Bool := false) :
+    (isJitB : Bool := false) (isJitC : Bool := false) (minStackBytes : Nat := 0) :
     IO (Except String (ExecResult × SuiteRunResult × ExecResult × SuiteRunResult)) := do
   let flip := (← IO.rand 0 1) == 1
   if flip then
-    let (eC, sC) ← match ← runSuiteOnce argvC cwdC outC calPath? filter? envC candTag phase timeoutMs isJitC with
+    let (eC, sC) ← match ← runSuiteOnce argvC cwdC outC calPath? filter? envC candTag phase timeoutMs isJitC minStackBytes with
       | .ok x    => pure x
       | .error e => return .error e
-    let (eB, sB) ← match ← runSuiteOnce argvB cwdB outB calPath? filter? envB baseTag phase timeoutMs isJitB with
+    let (eB, sB) ← match ← runSuiteOnce argvB cwdB outB calPath? filter? envB baseTag phase timeoutMs isJitB minStackBytes with
       | .ok x    => pure x
       | .error e => return .error e
     return .ok (eB, sB, eC, sC)
   else
-    let (eB, sB) ← match ← runSuiteOnce argvB cwdB outB calPath? filter? envB baseTag phase timeoutMs isJitB with
+    let (eB, sB) ← match ← runSuiteOnce argvB cwdB outB calPath? filter? envB baseTag phase timeoutMs isJitB minStackBytes with
       | .ok x    => pure x
       | .error e => return .error e
-    let (eC, sC) ← match ← runSuiteOnce argvC cwdC outC calPath? filter? envC candTag phase timeoutMs isJitC with
+    let (eC, sC) ← match ← runSuiteOnce argvC cwdC outC calPath? filter? envC candTag phase timeoutMs isJitC minStackBytes with
       | .ok x    => pure x
       | .error e => return .error e
     return .ok (eB, sB, eC, sC)
@@ -1302,13 +1319,15 @@ private def parseInitCases (doc : Json) (allowEmpty : Bool := false) :
 
 private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : Option String)
     (baseEnv : Array (String × String)) (tag : String) (timeoutMs : Nat) (isJit : Bool := false)
-    (listOnly : Bool := false) (smokeOnly : Bool := false) :
+    (listOnly : Bool := false) (smokeOnly : Bool := false) (minStackBytes : Nat := 0) :
     IO (Except String PendingSuiteWorker) := do
   if argv.isEmpty || argv[0]!.isEmpty then
     return .error s!"{tag}: empty worker command"
   let clean := stripSuiteEnv baseEnv
   let mut setEnv : Array (String × String) := clean.push ("MEL_SUITE_WORKER", "1")
-  let mut unsetEnv : Array String := #["MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_TIMING_FD", "MEL_SUITE_TIMEOUT_S"]
+  let mut unsetEnv : Array String := #["MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_TIMING_FD", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_STACK_RAISED"]
+  if minStackBytes > 0 then setEnv := setEnv.push ("MEL_SUITE_MIN_STACK_BYTES", toString minStackBytes)
+  else unsetEnv := unsetEnv.push "MEL_SUITE_MIN_STACK_BYTES"
   if isJit then setEnv := setEnv.push ("MEL_SUITE_JIT", "1")
   else unsetEnv := unsetEnv.push "MEL_SUITE_JIT"
   if listOnly then setEnv := setEnv.push ("MEL_SUITE_LIST", "1")
@@ -1371,9 +1390,10 @@ private def finishPendingWorker (p : PendingSuiteWorker) (allowEmpty : Bool := f
 
 def SuiteWorker.spawn (argv : Array String) (cwd : String) (filter? : Option String)
     (baseEnv : Array (String × String)) (tag : String) (timeoutMs : Nat := 300000)
-    (isJit : Bool := false) (allowEmpty : Bool := false) (listOnly : Bool := false) :
+    (isJit : Bool := false) (allowEmpty : Bool := false) (listOnly : Bool := false)
+    (minStackBytes : Nat := 0) :
     IO (Except String SuiteWorker) := do
-  match ← spawnPendingWorker argv cwd filter? baseEnv tag timeoutMs isJit listOnly with
+  match ← spawnPendingWorker argv cwd filter? baseEnv tag timeoutMs isJit listOnly false minStackBytes with
   | .error e => return .error e
   | .ok p    => finishPendingWorker p allowEmpty
 
@@ -1540,13 +1560,14 @@ def calibratePairedSuiteWave
     (filter? : Option String) (timeoutMs : Nat) (isJitB : Bool := false)
     (onCaseProgress : Nat → Nat → IO Unit := fun _ _ => pure ())
     (isJitC : Bool := isJitB)
-    (allowSkipIntersection : Bool := false) :
+    (allowSkipIntersection : Bool := false)
+    (minStackBytes : Nat := 0) :
     IO (Except String (Except String SuiteWaveCal)) := do
   let (envB, envC) ← withPairedHashSeed envB0 envC0
-  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB baseTag timeoutMs isJitB with
+  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB baseTag timeoutMs isJitB false false minStackBytes with
     | .ok p    => pure p
     | .error e => return .error e
-  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC candTag timeoutMs isJitC with
+  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC candTag timeoutMs isJitC false false minStackBytes with
     | .ok p    => pure p
     | .error e => pB.abort; return .error e
   let wB ← match ← finishPendingWorker pB with
@@ -1618,14 +1639,15 @@ def runPairedSuiteWave
     (overrideRounds? : Option Nat := none)
     (onCaseProgress : Nat → Nat → IO Unit := fun _ _ => pure ())
     (isJitC : Bool := isJitB)
-    (allowSkipIntersection : Bool := false) :
+    (allowSkipIntersection : Bool := false)
+    (minStackBytes : Nat := 0) :
     IO (Except String (Except String SuiteWaveResult)) := do
   let (envB, envC) ← withPairedHashSeed envB0 envC0
   -- Spawn both workers before reading either init line so module imports run in parallel.
-  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB baseTag timeoutMs isJitB with
+  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB baseTag timeoutMs isJitB false false minStackBytes with
     | .ok p    => pure p
     | .error e => return .error e
-  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC candTag timeoutMs isJitC with
+  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC candTag timeoutMs isJitC false false minStackBytes with
     | .ok p    => pure p
     | .error e =>
       pB.abort
@@ -1803,9 +1825,10 @@ def runPairedSuiteWave
     its monomorphic runner, runs `reps` hot timed rounds per case, and captures timed-only hardware
     instruction/cycle and Apple Silicon P-core deltas. -/
 def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option String)
-    (env : Array (String × String)) (reps : Nat) (timeoutMs : Nat := 300000) (isJit : Bool := false) :
+    (env : Array (String × String)) (reps : Nat) (timeoutMs : Nat := 300000) (isJit : Bool := false)
+    (minStackBytes : Nat := 0) :
     IO (Except String SuiteSingleResult) := do
-  let w ← match ← SuiteWorker.spawn argv cwd filter? env "diagnose" timeoutMs isJit with
+  let w ← match ← SuiteWorker.spawn argv cwd filter? env "diagnose" timeoutMs isJit false false minStackBytes with
     | .ok x    => pure x
     | .error e => return .error e
   let cleanExitRef ← IO.mkRef false
@@ -1893,10 +1916,10 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
 /-- List all matched active and skipped suite cases by running `{py_suite}` worker init in
     zero-execution `MEL_SUITE_LIST=1` mode (never executes benchmark bodies or `gc.freeze()`). -/
 def listSuiteWorkerCases (argv : Array String) (cwd : String) (filter? : Option String)
-    (env : Array (String × String)) (timeoutMs : Nat := 300000) :
+    (env : Array (String × String)) (timeoutMs : Nat := 300000) (minStackBytes : Nat := 0) :
     IO (Except String (Array SuiteWorkerCaseMeta)) := do
   let w ← match ← SuiteWorker.spawn argv cwd filter? env "list" timeoutMs false
-      (allowEmpty := true) (listOnly := true) with
+      (allowEmpty := true) (listOnly := true) (minStackBytes := minStackBytes) with
     | .ok x    => pure x
     | .error e => return .error e
   let cases := w.initCases
@@ -1912,10 +1935,11 @@ structure SuiteSmokeResult where
 /-- Execute every matched `{py_suite}` case once (`iters = 1`, checking `expect`, recording
     `parity`/`extra_info`, and hashing stdout) with zero warmup or timing loops. -/
 def runSuiteSmokeSingle (argv : Array String) (cwd : String) (filter? : Option String)
-    (env : Array (String × String)) (tag : String := "smoke") (timeoutMs : Nat := 300000) :
+    (env : Array (String × String)) (tag : String := "smoke") (timeoutMs : Nat := 300000)
+    (minStackBytes : Nat := 0) :
     IO (Except String SuiteSmokeResult) := do
   let p ← match ← spawnPendingWorker argv cwd filter? env tag timeoutMs false
-      (listOnly := false) (smokeOnly := true) with
+      (listOnly := false) (smokeOnly := true) (minStackBytes := minStackBytes) with
     | .ok x    => pure x
     | .error e => return .error e
   let rawLine ← match ← workerReadLine p.handle p.timeoutMs with
@@ -1953,13 +1977,13 @@ def runSuiteSmokeSingle (argv : Array String) (cwd : String) (filter? : Option S
 def runSuiteSmokePaired (argvB : Array String) (cwdB : String) (envB0 : Array (String × String))
     (tagB : String) (argvC : Array String) (cwdC : String) (envC0 : Array (String × String))
     (tagC : String) (filter? : Option String) (timeoutMs : Nat := 300000)
-    (allowSkipIntersection : Bool := false) :
+    (allowSkipIntersection : Bool := false) (minStackBytes : Nat := 0) :
     IO (Except String (Except String (Array SuiteCaseSample × Array SuiteCaseSample))) := do
   let (envB, envC) ← withPairedHashSeed envB0 envC0
-  let smB ← match ← runSuiteSmokeSingle argvB cwdB filter? envB tagB timeoutMs with
+  let smB ← match ← runSuiteSmokeSingle argvB cwdB filter? envB tagB timeoutMs minStackBytes with
     | .ok x    => pure x
     | .error e => return .error e
-  let smC ← match ← runSuiteSmokeSingle argvC cwdC filter? envC tagC timeoutMs with
+  let smC ← match ← runSuiteSmokeSingle argvC cwdC filter? envC tagC timeoutMs minStackBytes with
     | .ok x    => pure x
     | .error e => return .error e
   if smB.stdoutHash != smC.stdoutHash || smB.stdoutLen != smC.stdoutLen then

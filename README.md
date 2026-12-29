@@ -46,6 +46,7 @@ mel compare --bench suite --base-runtime cpython --cand-runtime cpython-ft -k is
 mel compare --bench macro --runtime pypy --no-verify --save 0002_fast_types
 mel compare --base main --cand HEAD --bench attrib
 mel compare --cmd-base "./old input" --cmd-cand "./new input" --blocks 32
+mel compare --cmd-base "./old input" --cmd-cand "./new input" --metric instructions --min-stack-mb 64
 
 # Manage saved baselines (.melpomene/baselines/) and cached uv virtualenvs (.melpomene/venvs/)
 mel store
@@ -60,7 +61,7 @@ Every subcommand accepts `--json` (`--format json`) for machine-readable output.
 
 Live profiling supports `samply`, Linux `perf`, macOS `xctrace`, and Python (`--profiler python` or auto-detected for Python commands; CPython 3.15 Tachyon `--native --all-threads` with `[READY, DONE]` attach when permitted, falling back to repeatable `[READY, DONE]` `ITIMER_PROF`). Offline profiles support folded stacks, `perf script`, `samply`/Firefox Profiler JSON (`.json`/`.json.gz` with optional `.syms.json` sidecar), and `xctrace show --format json`.
 
-`mel compare` checks stdout and timing-mode parity, persistent asymmetric Apple Silicon E-core skew (`INCONCLUSIVE`, reason `e_core_skew` in `--json`), peak-RSS regressions, and (when perf and parity pass) configured `[[verify]]` gates, exiting `0` (win, equivalent, or inconclusive), `1` (CLI/config/execution error), `3` (`REGRESSION`), `4` (`MEMORY_REGRESSION`), `5` (`PARITY_MISMATCH`), or `6` (`VERIFY_FAILED`). Detached git worktrees isolate `HEAD`/ref commits, safely share compatible `.lake/packages`/`.venv` caches (using APFS/reflink CoW clones with rewritten `.venv/bin/*` shebangs when available) and explicit `share_paths` (disable with `--no-share-caches`), and populate local git submodules hermetically.
+`mel compare` checks stdout and timing-mode parity, persistent asymmetric Apple Silicon E-core skew (`INCONCLUSIVE`, reason `e_core_skew` in `--json`; automatically skipped when `--metric` is ISA/OS-invariant `instructions` or `minor-faults`), peak-RSS regressions, and (when perf and parity pass) configured `[[verify]]` gates, exiting `0` (win, equivalent, or inconclusive), `1` (CLI/config/execution error), `3` (`REGRESSION`), `4` (`MEMORY_REGRESSION`), `5` (`PARITY_MISMATCH`), or `6` (`VERIFY_FAILED`). Across non-`{py_suite}` `diagnose`, `probe`, `compare`, and `store`, Melpomene also records and displays `wait4` OS `rusage` counters (`minor_faults`, `major_faults`, `vol_ctx_switches`, `invol_ctx_switches`, flagging asymmetric involuntary-preemption skew) and hardware CPU counters (`instructions`, `cycles`, `ipc` via Apple Silicon `proc_pid_rusage` or Linux `perf_event_open(2)` when permitted). Detached git worktrees isolate `HEAD`/ref commits, safely share compatible `.lake/packages`/`.venv` caches (using APFS/reflink CoW clones with rewritten `.venv/bin/*` shebangs when available) and explicit `share_paths` (disable with `--no-share-caches`), and populate local git submodules hermetically.
 
 ## Configuration
 
@@ -71,6 +72,7 @@ build_cmd = "cargo build --release"   # auto-detected for Lean, Rust, Go, Make; 
 share_caches = true                   # share matching .lake/packages / .venv into detached worktrees
 share_paths = [".cache/benchmarks"]   # extra relative paths to CoW-clone/share into worktrees
 owned_prefixes = ["my_pkg/", "!my_pkg/benchmarks/"]  # optional ! exclusions
+# min_stack_mb = 64                   # optional raise-only RLIMIT_STACK floor in MiB for benchmarks, {py_suite}, build_cmd, [[verify]], and live profilers (overridable via --min-stack-mb)
 
 # Shared defaults for all uv-managed runtimes (structured, inline, and CLI uv:... specs)
 [uv]
@@ -95,6 +97,7 @@ max_regression_percent = 2.0
 layout_floor_percent = 3.0
 max_memory_regression_pct = 25.0
 blocks = 32
+# metric = "wall"                     # default primary metric for non-suite benchmarks: wall, instructions, cycles, user, or minor-faults (suite benchmarks default to wall)
 
 [[benchmarks]]
 id = "parse"
@@ -104,6 +107,8 @@ scales = ["1000", "2000", "4000", "8000"]
 # jit = true                          # optional explicit JIT override
 # suite = true                        # multi-case suite reporting per-case timings via MEL_SUITE_OUT
 # timeout_seconds = 600               # optional per-benchmark timeout (default: 300s suite, 120s single)
+# min_stack_mb = 64                   # optional per-benchmark RLIMIT_STACK floor in MiB
+# metric = "instructions"             # optional per-benchmark primary metric (non-suite)
 # env = { EXTRA = "1" }               # optional per-benchmark env overrides
 
 # Cartesian-product matrix (runtime x extras x args x env x custom {var} axes, with optional exclude)
@@ -116,6 +121,7 @@ extras  = [[], ["format"]]            # expands to parse[extras=none]@cpython, p
 name = "tests"
 command = "{runtime} -m pytest -q"    # expands once per active runtime
 timeout_seconds = 180
+# min_stack_mb = 64                   # optional per-gate RLIMIT_STACK floor in MiB
 # env = { EXTRA = "1" }               # optional per-gate env overrides
 ```
 

@@ -608,6 +608,39 @@ private def testExec : IO Unit := do
        lockRes.toOption == some "locked_ok" && symLockRes.toOption.isNone && threwAndReleased &&
        flockContentionOk && sharedTryLockOk)
 
+  -- wait4 OS rusage counters (minor/major faults, voluntary/involuntary ctx switches) & raise-only minStackBytes
+  let rRusage ← execTimed #["/bin/echo", "rusage_ok"]
+  let rMissing ← execTimed #["/no/such/binary/mel_rusage_test_999"]
+  let rusageOk :=
+    rRusage.succeeded &&
+    rRusage.usage.minorFaults.isSome && rRusage.usage.minorFaults.getD 0 > 0 &&
+    rRusage.usage.majorFaults.isSome &&
+    rRusage.usage.volCtxSwitches.isSome &&
+    rRusage.usage.involCtxSwitches.isSome &&
+    rMissing.usage.minorFaults.isNone && rMissing.usage.majorFaults.isNone &&
+    rMissing.usage.volCtxSwitches.isNone && rMissing.usage.involCtxSwitches.isNone
+  let stackRaiseOk ←
+    if let some pyBin ← findInPath "python3" then
+      let probePy := "import resource; s, h = resource.getrlimit(resource.RLIMIT_STACK); print(s, h)"
+      let parseLimits (out : String) : Option (Int × Int) :=
+        match out.trimAscii.toString.splitOn " " with
+        | [s, h] => match s.toInt?, h.toInt? with | some sn, some hn => some (sn, hn) | _, _ => none
+        | _      => none
+      let rDef0 ← execTimed #[pyBin, "-c", probePy] "" 5000
+      let reqBytes : Nat := 32 * 1024 * 1024
+      let rRaised ← execTimed #[pyBin, "-c", probePy] "" 5000 #[] #[] false reqBytes
+      let rDef1 ← execTimed #[pyBin, "-c", probePy] "" 5000
+      match parseLimits rDef0.stdout, parseLimits rRaised.stdout, parseLimits rDef1.stdout with
+      | some (s0, h0), some (sR, _), some (s1, _) =>
+        let reqI : Int := (reqBytes : Int)
+        let target := if h0 < 0 then reqI else min reqI h0
+        let raisedOk := sR < 0 || (if s0 < 0 then false else sR >= max s0 target)
+        pure (rDef0.succeeded && rRaised.succeeded && rDef1.succeeded && raisedOk && s1 == s0)
+      | _, _, _ => pure false
+    else pure true
+  check "execTimed populates wait4 rusage counters (and none on spawnFailed) and raises child RLIMIT_STACK without mutating parent"
+    (rusageOk && stackRaiseOk)
+
 private def testConfig : IO Unit := do
   let sample :=
     "owned_prefixes = [\"app::\"]\n" ++
@@ -1077,6 +1110,58 @@ private def testConfig : IO Unit := do
     if (← parseTomlString t).isOk then badMatRejected := false
   check "[uv] defaults (inheritance + all_extras=false + no_project override), orthogonal applyExtrasOverride, compound exclude under --runtime/--extra, and [matrix]/[benchmarks.matrix] validation work cleanly"
     (matParsedOk && compoundAndClearOk && bigMatRejected && applyExtrasOk && allExtrasFalsePreservesOk && badMatRejected)
+
+  -- min_stack_mb (top-level, [[benchmarks]], [[verify]]) and metric ([objectives], [[benchmarks]])
+  let stackMetricOk ← match ← parseTomlString (
+    "min_stack_mb = 32\n" ++
+    "[objectives]\nmetric = \"instructions\"\n" ++
+    "[[benchmarks]]\nid = \"a\"\ncommand = \"echo a\"\n" ++
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"echo b\"\nmin_stack_mb = 64\nmetric = \"minor-faults\"\n" ++
+    "[[benchmarks]]\nid = \"s\"\ncommand = \"echo s\"\nsuite = true\n" ++
+    "[[benchmarks]]\nid = \"ps\"\ncommand = \"python3 {py_suite} bench.py\"\n" ++
+    "[[verify]]\nname = \"v\"\ncommand = \"true\"\nmin_stack_mb = 48\n"
+  ) with
+    | .ok cfg =>
+      let bA := cfg.benchmarks[0]?
+      let bB := cfg.benchmarks[1]?
+      let bS := cfg.benchmarks[2]?
+      let bPs := cfg.benchmarks[3]?
+      let v0 := cfg.verify[0]?
+      pure (
+        cfg.minStackMb == some 32 && cfg.metric == .instructions &&
+        cfg.effectiveMinStackBytes bA none == 32 * 1024 * 1024 &&
+        cfg.effectiveMinStackBytes bB none == 64 * 1024 * 1024 &&
+        cfg.effectiveMinStackBytes bB (some 16) == 16 * 1024 * 1024 &&
+        cfg.effectiveMetric bA none == .instructions &&
+        cfg.effectiveMetric bB none == .minorFaults &&
+        cfg.effectiveMetric bB (some .cycles) == .cycles &&
+        -- Suite benchmarks default to `.wall` rather than inheriting `[objectives] metric`,
+        -- while explicit CLI `--metric` on a suite propagates so compare fails closed!
+        cfg.effectiveMetric bS none == .wall &&
+        cfg.effectiveMetric bPs none == .wall &&
+        cfg.effectiveMetric bS (some .instructions) == .instructions &&
+        cfg.effectiveMetric none none (isSuite := true) == .wall &&
+        cfg.effectiveMetric none (some .instructions) (isSuite := true) == .instructions &&
+        (v0.bind (·.minStackMb)) == some 48 &&
+        (v0.map (cfg.effectiveVerifyMinStackBytes · none)) == some (48 * 1024 * 1024) &&
+        (v0.map (cfg.effectiveVerifyMinStackBytes · (some 16))) == some (16 * 1024 * 1024))
+    | .error _ => pure false
+  let badStackMetricTomls := [
+    "min_stack_mb = 0\n",
+    "min_stack_mb = \"64\"\n",
+    "[objectives]\nmetric = \"bogus\"\n",
+    "[objectives]\nmetric = 42\n",
+    "[[benchmarks]]\nid = \"a\"\ncommand = \"echo a\"\nmin_stack_mb = 0\n",
+    "[[benchmarks]]\nid = \"a\"\ncommand = \"echo a\"\nmetric = \"unknown\"\n",
+    "[[benchmarks]]\nid = \"s\"\ncommand = \"echo s\"\nsuite = true\nmetric = \"instructions\"\n",
+    "[[benchmarks]]\nid = \"ps\"\ncommand = \"python3 {py_suite} b.py\"\nmetric = \"instructions\"\n",
+    "[[verify]]\ncommand = \"true\"\nmin_stack_mb = 0\n"
+  ]
+  let mut badStackMetricRejected := true
+  for t in badStackMetricTomls do
+    if (← parseTomlString t).isOk then badStackMetricRejected := false
+  check "Config parses min_stack_mb and CompareMetric with CLI > bench > top-level precedence and rejects invalid values or suite+non-wall metric"
+    (stackMetricOk && badStackMetricRejected)
 
 /-- Exact closed-form upper-tail CDF for Student-t with `df = 3`:
     `P(T_3 >= t) = 0.5 - ((t/√3)/(1 + t²/3) + atan(t/√3)) / π`. -/
@@ -1585,6 +1670,52 @@ private def testStats : IO Unit := do
     Float.abs (rollups[0]!.geoMeanFactor - 2.0) < 1.0e-9 &&
     rollups[0]!.minFactor == 1.0 && rollups[0]!.maxFactor == 4.0 &&
     rollups[1]!.group == "b" && rollups[1]!.count == 1 && rollups[1]!.geoMeanFactor == 0.5)
+
+  -- CompareMetric parsing, metric-aware E-core gate, and asymmetric involuntary ctx switch warning
+  let metricOk :=
+    CompareMetric.parse? "wall" == some .wall &&
+    CompareMetric.parse? "time" == some .wall &&
+    CompareMetric.parse? "instructions" == some .instructions &&
+    CompareMetric.parse? "inst" == some .instructions &&
+    CompareMetric.parse? "cycles" == some .cycles &&
+    CompareMetric.parse? "cyc" == some .cycles &&
+    CompareMetric.parse? "user" == some .user &&
+    CompareMetric.parse? "user-cpu" == some .user &&
+    CompareMetric.parse? "minor-faults" == some .minorFaults &&
+    CompareMetric.parse? "minor_faults" == some .minorFaults &&
+    CompareMetric.parse? "reclaims" == some .minorFaults &&
+    CompareMetric.parse? "bogus" == none &&
+    CompareMetric.wall.isDuration && CompareMetric.user.isDuration &&
+    !CompareMetric.instructions.isDuration && !CompareMetric.cycles.isDuration && !CompareMetric.minorFaults.isDuration &&
+    CompareMetric.wall.isECoreSensitive && CompareMetric.cycles.isECoreSensitive && CompareMetric.user.isECoreSensitive &&
+    !CompareMetric.instructions.isECoreSensitive && !CompareMetric.minorFaults.isECoreSensitive &&
+    -- E-core skew gates wall/cycles/user wins but preserves ISA/OS-invariant instructions & minor-faults
+    applyECoreGateForMetric .wall .dominantWin (some 7000) (some 10000) == .inconclusive "e_core_skew" &&
+    applyECoreGateForMetric .cycles .dominantWin (some 7000) (some 10000) == .inconclusive "e_core_skew" &&
+    applyECoreGateForMetric .user .dominantWin (some 7000) (some 10000) == .inconclusive "e_core_skew" &&
+    applyECoreGateForMetric .instructions .dominantWin (some 7000) (some 10000) == .dominantWin &&
+    applyECoreGateForMetric .minorFaults .dominantWin (some 7000) (some 10000) == .dominantWin &&
+    applyECoreGateForMetric .instructions .regression (some 10000) (some 7000) == .regression &&
+    -- Asymmetric involuntary context-switch boundary checks (peak >= 50 and ratio >= 3x)
+    !hasAsymmetricInvolCtxSwitches (some 49) (some 0) &&
+    hasAsymmetricInvolCtxSwitches (some 50) (some 0) &&
+    hasAsymmetricInvolCtxSwitches (some 0) (some 50) &&
+    !hasAsymmetricInvolCtxSwitches (some 100) (some 100) &&
+    !hasAsymmetricInvolCtxSwitches (some 100) (some 299) &&
+    hasAsymmetricInvolCtxSwitches (some 100) (some 300) &&
+    hasAsymmetricInvolCtxSwitches (some 12) (some 185) &&
+    hasAsymmetricInvolCtxSwitches (some 185) (some 12) &&
+    !hasAsymmetricInvolCtxSwitches none (some 200) &&
+    (Melpomene.Format.involCtxSkewWarning? (some 12) (some 185)).isSome &&
+    (Melpomene.Format.involCtxSkewWarning? (some 100) (some 120)).isNone &&
+    (Melpomene.Format.involCtxSkewWarning? none (some 200)).isNone &&
+    Melpomene.Format.fmtFactorForMetric .wall 2.0 == "2.00x faster" &&
+    Melpomene.Format.fmtFactorForMetric .instructions 2.0 == "2.00x fewer" &&
+    Melpomene.Format.fmtFactorForMetric .minorFaults 0.5 == "2.00x more" &&
+    Melpomene.Format.fmtMetricVal .instructions 1500000 == "1.50M" &&
+    Melpomene.Format.fmtMetricVal .user 2500000 == "2.50 ms" &&
+    (Melpomene.Format.fmtSingleRusageLine? (some 420) (some 0) (some 15) (some 2)) == some "420 minor faults, 0 major | 15 vol, 2 invol ctx switches"
+  check "CompareMetric parsing, metric-aware E-core gating, asymmetric invol-ctx-switch detection, and metric-aware formatting work cleanly" metricOk
 
 private def testProfile : IO Unit := do
   let folded := "main;app::parse;libc::malloc 60\nmain;app::parse;libc::memcpy 20\nmain;runtime_gc 20\n"
@@ -3063,10 +3194,10 @@ private def testSuite : IO Unit := do
     !hasEffectiveFilterTerms "!" && !hasEffectiveFilterTerms " , ! , + , " &&
     !defaultSymbolIsOwned "case" (some "/tmp/xyz/mel_py_suite.py") &&
     defaultSymbolIsOwned "validate" (some "/tmp/xyz/validator.py") &&
-    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1"), ("MEL_SUITE_SMOKE", "1"), ("MEL_SUITE_ACTIVE_ONLY", "1")] "/tmp/o.json" none none
+    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1"), ("MEL_SUITE_SMOKE", "1"), ("MEL_SUITE_ACTIVE_ONLY", "1"), ("MEL_SUITE_MIN_STACK_BYTES", "1"), ("MEL_SUITE_STACK_RAISED", "1")] "/tmp/o.json" none none
      let (eAct, uAct) := buildSuiteRunEnv #[("KEEP", "1")] "/tmp/o.json" (some "/tmp/c.json") none (activeOnly := true) (isJit := true)
      e == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json")] &&
-     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER", "MEL_SUITE_ACTIVE_ONLY"] &&
+     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_MIN_STACK_BYTES", "MEL_SUITE_STACK_RAISED", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER", "MEL_SUITE_ACTIVE_ONLY"] &&
      eAct == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json"), ("MEL_SUITE_CALIBRATION", "/tmp/c.json"), ("MEL_SUITE_ACTIVE_ONLY", "1"), ("MEL_SUITE_JIT", "1")] &&
      !uAct.contains "MEL_SUITE_ACTIVE_ONLY" && !uAct.contains "MEL_SUITE_JIT"))
   check "Suite.deriveCaseGroup extracts bracket or :: prefix and falls back to full id" (
@@ -3951,6 +4082,31 @@ private def testStoreAndWorkflow : IO Unit := do
         r.warnings.any (fun w : String => w.contains "command differs") &&
         r.warnings.any (fun w : String => w.contains "timing mode differs")
       | .error _ => false
+    -- Extended telemetry round-trip (instructions/cycles/user/sys/faults/ctx), legacy v1 parse, & invol-ctx skew warning
+    let snapTelA : SavedBaseline := {
+      snapSingle with
+      userNs? := some 400000, sysNs? := some 50000,
+      instructions? := some 5000000, cycles? := some 2500000, ipcX100? := some 200,
+      minorFaults? := some 350, majorFaults? := some 0,
+      volCtxSwitches? := some 12, involCtxSwitches? := some 8
+    }
+    let snapTelB : SavedBaseline := {
+      snapTelA with
+      name := "0004_tel_b", instructions? := some 4000000, cycles? := some 2000000,
+      minorFaults? := some 300, involCtxSwitches? := some 180
+    }
+    let legacyV1Json := "{\"schema_version\":1,\"name\":\"legacy\",\"created_epoch_s\":1,\"os\":\"Linux\",\"arch\":\"x86_64\",\"suite_mode\":false,\"wall_ns\":1000,\"peak_mem_bytes\":2048}"
+    let telStoreOk :=
+      (parseSavedBaseline snapTelA.toJsonObj.pretty).toOption == some snapTelA &&
+      (match parseSavedBaseline legacyV1Json with
+       | .ok sb => sb.name == "legacy" && sb.instructions?.isNone && sb.minorFaults?.isNone && sb.involCtxSwitches?.isNone
+       | .error _ => false) &&
+      (match diffBaselines snapTelA snapTelB none with
+       | .ok r => r.warnings.any (fun w : String => w.contains "involuntary context switches")
+       | .error _ => false) &&
+      (match diffBaselines snapTelA { snapTelA with name := "0005_sym", involCtxSwitches? := some 12 } none with
+       | .ok r => !(r.warnings.any (fun w : String => w.contains "involuntary context switches"))
+       | .error _ => false)
     let diffMixedFail := !(diffBaselines snapA snapSingle none).isOk
     let diffSingleFiltFail := !(diffBaselines snapSingle snapSingle (some "foo")).isOk
     let delOk ← deleteBaseline anchor "0003_single"
@@ -3996,7 +4152,7 @@ private def testStoreAndWorkflow : IO Unit := do
       emptyList.toOption == some #[] && s1.isOk && !sDup.isOk && sOv.isOk && s2.isOk && s3.isOk &&
       loadedA.toOption == some snapA &&
       (match listed with | .ok arr => arr.map SavedBaseline.name == #["0001_base", "0002_fast", "0003_single"] | _ => false) &&
-      diffOk && diffFiltOk && idWarningsOk && singleIqrWarnOk && diffMixedFail && diffSingleFiltFail && delOk.isOk && !delMissing.isOk &&
+      diffOk && diffFiltOk && idWarningsOk && singleIqrWarnOk && telStoreOk && diffMixedFail && diffSingleFiltFail && delOk.isOk && !delMissing.isOk &&
       dupIdBad && zeroItBad && negWallBad && badBool && renamedFail && listSkipsCorruptOk &&
       dangPreFail && dangSaveFail && dangLoadFail && dangDelFail && symDirSaveFail && symDirListFail &&
       preSepArgv == #["env", "--", "python3", "{py_suite}", "bench.py", "--", "--scale", "3"] &&
@@ -5711,6 +5867,269 @@ private def testOutputConventions : IO Unit := do
       (cmpTxtOk && cmpJsonOk && cmpRegOk && cmpMemOk && suiteEarlyOk && suiteDriftOk &&
        probeSuiteOk && dpOk && diagProfOk && scOk && listJsonOk && mcOk && storeOk)
 
+    -- 8. End-to-end telemetry (rusage/PMU), --min-stack-mb (incl. {py_suite}, verify, scale, & offline conflicts),
+    --    --metric (minor-faults, instructions, user, steady-state scope, mixed --all & --all -k), and saved baselines
+    let pyCheckStack :=
+      "import resource; s, h = resource.getrlimit(resource.RLIMIT_STACK); " ++
+      "assert s == resource.RLIM_INFINITY or s >= (32*1024*1024 if h == resource.RLIM_INFINITY else min(32*1024*1024, h))"
+    let rDiagTel ← execTimed #[melBin, "diagnose", "--json", "--reps", "1", "--profiler", "none", "--min-stack-mb", "32",
+      "--cmd", s!"{pyBin} -c \"{pyCheckStack}\""] "" 15000
+    let rDiagTelTxt ← execTimed #[melBin, "diagnose", "--reps", "1", "--profiler", "none",
+      "--cmd", s!"{pyBin} -c \"print('ok')\""] "" 15000
+    let rDiagBadStack ← execTimed #[melBin, "diagnose", "--min-stack-mb", "0", "--cmd", "/bin/echo ok"] "" 10000
+    let rCmpBadStack ← execTimed #[melBin, "compare", "--min-stack-mb", "0", "--cmd-base", "/bin/echo ok", "--cmd-cand", "/bin/echo ok"] "" 10000
+    let rPrbBadStack ← execTimed #[melBin, "probe", "--min-stack-mb", "0", "--cmd-base", "/bin/echo ok", "--cmd-cand", "/bin/echo ok"] "" 10000
+    let rScaleBadStack ← execTimed #[melBin, "diagnose", "--scales", "10,20,40", "--min-stack-mb", "0", "--cmd", "/bin/echo {input}"] "" 10000
+    let rScaleStack ← execTimed #[melBin, "diagnose", "--scales", "10,20,40", "--reps", "1", "--min-stack-mb", "32", "--json",
+      "--cmd", s!"{pyBin} -c \"{pyCheckStack}; print(\{input})\""] "" 15000
+    let profTmp := (dir / "tel_prof.folded").toString
+    IO.FS.writeFile ⟨profTmp⟩ "app::main;app::work 100\n"
+    let rDiagOffStackBad ← execTimed #[melBin, "diagnose", "--profile", profTmp, "--min-stack-mb", "32"] "" 10000
+    let rDiagProfCmdStackOk ← execTimed #[melBin, "diagnose", "--profile", profTmp, "--reps", "1", "--min-stack-mb", "32",
+      "--cmd", s!"{pyBin} -c \"{pyCheckStack}\""] "" 15000
+    let diagTelOk :=
+      rDiagTel.succeeded && rDiagTelTxt.succeeded && rDiagTelTxt.stdout.contains "OS:" &&
+      rDiagBadStack.exitCode == 1 && rCmpBadStack.exitCode == 1 && rPrbBadStack.exitCode == 1 &&
+      rScaleBadStack.exitCode == 1 && rScaleStack.succeeded &&
+      rDiagOffStackBad.exitCode == 1 && rDiagProfCmdStackOk.succeeded &&
+      match Lean.Json.parse rDiagTel.stdout with
+      | .ok j =>
+        (j.getObjValAs? Nat "minor_faults").toOption.isSome &&
+        (j.getObjValAs? Nat "major_faults").toOption.isSome &&
+        (j.getObjValAs? Nat "vol_ctx_switches").toOption.isSome &&
+        (j.getObjValAs? Nat "invol_ctx_switches").toOption.isSome
+      | .error _ => false
+    let rProbeTel ← execTimed #[melBin, "probe", "--json", "--reps", "1", "--profiler", "none", "--min-stack-mb", "32",
+      "--cmd-base", s!"{pyBin} -c \"print('ok')\"",
+      "--cmd-cand", s!"{pyBin} -c \"print('ok')\""] "" 15000
+    let rProbeTelTxt ← execTimed #[melBin, "probe", "--reps", "1", "--profiler", "none",
+      "--cmd-base", s!"{pyBin} -c \"print('ok')\"",
+      "--cmd-cand", s!"{pyBin} -c \"print('ok')\""] "" 15000
+    let probeTelOk :=
+      rProbeTel.succeeded && rProbeTelTxt.succeeded && rProbeTelTxt.stdout.contains "OS (median):" &&
+      match Lean.Json.parse rProbeTel.stdout with
+      | .ok j =>
+        (j.getObjValAs? Nat "base_user_ns").toOption.isSome &&
+        (j.getObjValAs? Nat "cand_user_ns").toOption.isSome &&
+        (j.getObjValAs? Nat "base_minor_faults").toOption.isSome &&
+        (j.getObjValAs? Nat "cand_minor_faults").toOption.isSome &&
+        (j.getObjValAs? Nat "base_invol_ctx_switches").toOption.isSome &&
+        (j.getObjValAs? Nat "cand_invol_ctx_switches").toOption.isSome
+      | .error _ => false
+    -- `--metric minor-faults`: base touches 32 MiB freshly allocated pages (with alternating +64-page
+    -- jitter so lag-1 autocorrelation clamps to 0.0 deterministically), cand touches tiny buffer
+    let mfScript := (dir / "mf_bench.py").toString
+    let mfTog := (dir / "mf_tog.txt").toString
+    IO.FS.writeFile ⟨mfScript⟩ (
+      "import os, sys\n" ++
+      "pages = int(sys.argv[1])\n" ++
+      "tog = sys.argv[2]\n" ++
+      "extra = 0\n" ++
+      "if tog != '-':\n" ++
+      "    n = int(open(tog).read().strip()) if os.path.exists(tog) else 0\n" ++
+      "    open(tog, 'w').write(str(n + 1))\n" ++
+      "    extra = 64 if n % 2 == 0 else 0\n" ++
+      "tot = pages + extra\n" ++
+      "b = bytearray(tot * 16384)\n" ++
+      "b[::16384] = bytes(tot)\n" ++
+      "print('ok')\n")
+    let mfBaseCmd := s!"{pyBin} {mfScript} 2048 {mfTog}"
+    let mfCandCmd := s!"{pyBin} {mfScript} 1 -"
+    let rCmpMfJson ← execTimed #[melBin, "compare", "--json", "--blocks", "16", "--min-win-blocks", "8",
+      "--layout-floor", "0", "--metric", "minor-faults",
+      "--cmd-base", mfBaseCmd, "--cmd-cand", mfCandCmd] "" 30000
+    let rCmpMfTxt ← execTimed #[melBin, "compare", "--blocks", "16", "--min-win-blocks", "8",
+      "--layout-floor", "0", "--metric", "minor-faults",
+      "--cmd-base", mfBaseCmd, "--cmd-cand", mfCandCmd] "" 30000
+    let cmpMfOk :=
+      rCmpMfJson.succeeded && rCmpMfTxt.succeeded &&
+      rCmpMfTxt.stdout.contains "Minor faults (mean):" && rCmpMfTxt.stdout.contains "fewer" &&
+      rCmpMfTxt.stdout.contains "OS (median):" &&
+      match Lean.Json.parse rCmpMfJson.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "metric").toOption == some "minor-faults" &&
+        (j.getObjValAs? String "verdict").toOption == some "DOMINANT_WIN" &&
+        (j.getObjValAs? Nat "base_metric_mean").toOption.getD 0 > (j.getObjValAs? Nat "cand_metric_mean").toOption.getD 0 &&
+        (j.getObjValAs? Nat "base_minor_faults").toOption.isSome &&
+        (j.getObjValAs? Nat "cand_minor_faults").toOption.isSome
+      | .error _ => false
+    -- `--metric instructions`: full win verification when host exposes PMU counters, or fail-closed exit 1 otherwise
+    let pmuProbe ← execTimed #[pyBin, "-c", "sum(range(50000))"] "" 10000
+    let instScript := (dir / "inst_bench.py").toString
+    let instTog := (dir / "inst_tog.txt").toString
+    IO.FS.writeFile ⟨instScript⟩ (
+      "import os, sys\n" ++
+      "iters = int(sys.argv[1])\n" ++
+      "tog = sys.argv[2]\n" ++
+      "extra = 0\n" ++
+      "if tog != '-':\n" ++
+      "    n = int(open(tog).read().strip()) if os.path.exists(tog) else 0\n" ++
+      "    open(tog, 'w').write(str(n + 1))\n" ++
+      "    extra = 20000 if n % 2 == 0 else 0\n" ++
+      "sum(range(iters + extra))\n" ++
+      "print('ok')\n")
+    let instBaseCmd := s!"{pyBin} {instScript} 250000 {instTog}"
+    let instCandCmd := s!"{pyBin} {instScript} 10000 -"
+    let rCmpInstJson ← execTimed #[melBin, "compare", "--json", "--blocks", "16", "--min-win-blocks", "8",
+      "--layout-floor", "0", "--metric", "instructions",
+      "--cmd-base", instBaseCmd, "--cmd-cand", instCandCmd] "" 30000
+    let rCmpInstTxt ← execTimed #[melBin, "compare", "--blocks", "16", "--min-win-blocks", "8",
+      "--layout-floor", "0", "--metric", "instructions",
+      "--cmd-base", instBaseCmd, "--cmd-cand", instCandCmd] "" 30000
+    let cmpInstOk :=
+      if pmuProbe.usage.instructions.isSome then
+        rCmpInstJson.succeeded && rCmpInstTxt.succeeded &&
+        rCmpInstTxt.stdout.contains "Instructions (mean):" && rCmpInstTxt.stdout.contains "fewer" &&
+        rCmpInstTxt.stdout.contains "CPU (mean):" &&
+        match Lean.Json.parse rCmpInstJson.stdout with
+        | .ok j =>
+          (j.getObjValAs? String "metric").toOption == some "instructions" &&
+          (j.getObjValAs? String "verdict").toOption == some "DOMINANT_WIN" &&
+          (j.getObjValAs? Nat "base_instructions").toOption.getD 0 > (j.getObjValAs? Nat "cand_instructions").toOption.getD 0 &&
+          (j.getObjValAs? Nat "base_metric_mean").toOption == (j.getObjValAs? Nat "base_instructions").toOption
+        | .error _ => false
+      else
+        rCmpInstJson.exitCode == 1
+    -- Suite benchmark + non-wall metric fails closed with exit 1
+    let rSuiteMetricBad ← execTimed #[melBin, "compare", "--suite", "--metric", "instructions",
+      "--cmd-base", "/bin/echo ok", "--cmd-cand", "/bin/echo ok"] "" 10000
+    -- Store show/diff display extended CPU & OS telemetry + invol_ctx_warning
+    let snapTel1 : SavedBaseline := {
+      name := "0010_tel1", createdEpochS := 4000, os := "Darwin", arch := "arm64",
+      suiteMode := false, wallNs := 10000000, peakMemBytes := 10485760,
+      instructions? := some 20000000, cycles? := some 10000000, ipcX100? := some 200,
+      minorFaults? := some 500, majorFaults? := some 0, volCtxSwitches? := some 20, involCtxSwitches? := some 5
+    }
+    let snapTel2 : SavedBaseline := {
+      name := "0011_tel2", createdEpochS := 4100, os := "Darwin", arch := "arm64",
+      suiteMode := false, wallNs := 8000000, peakMemBytes := 10485760,
+      instructions? := some 15000000, cycles? := some 8000000, ipcX100? := some 187,
+      minorFaults? := some 400, majorFaults? := some 0, volCtxSwitches? := some 18, involCtxSwitches? := some 150
+    }
+    let _ ← saveBaseline dir.toString snapTel1 true
+    let _ ← saveBaseline dir.toString snapTel2 true
+    let rShowTel ← execTimed #[melBin, "store", "show", "0010_tel1", "--config", cfgStore] "" 10000
+    let rDiffTel ← execTimed #[melBin, "store", "diff", "0010_tel1", "0011_tel2", "--config", cfgStore] "" 10000
+    let rDiffTelJson ← execTimed #[melBin, "store", "diff", "0010_tel1", "0011_tel2", "--json", "--config", cfgStore] "" 10000
+    let storeTelOk :=
+      rShowTel.succeeded && rShowTel.stdout.contains "CPU:" && rShowTel.stdout.contains "OS:" &&
+      rDiffTel.succeeded && rDiffTel.stdout.contains "CPU:" && rDiffTel.stdout.contains "OS:" &&
+      rDiffTel.stdout.contains "involuntary context switches" &&
+      rDiffTelJson.succeeded &&
+      match Lean.Json.parse rDiffTelJson.stdout with
+      | .ok j =>
+        (j.getObjValAs? Nat "base_instructions").toOption == some 20000000 &&
+        (j.getObjValAs? Nat "cand_instructions").toOption == some 15000000 &&
+        (j.getObjValAs? Nat "base_minor_faults").toOption == some 500 &&
+        (j.getObjValAs? Nat "cand_invol_ctx_switches").toOption == some 150
+      | .error _ => false
+    if !diagTelOk then IO.eprintln s!"  tel fail diag:\n{rDiagTel.stdout}\n{rDiagTel.stderr}\n{rDiagTelTxt.stdout}"
+    if !probeTelOk then IO.eprintln s!"  tel fail probe:\n{rProbeTel.stdout}\n{rProbeTel.stderr}\n{rProbeTelTxt.stdout}"
+    if !cmpMfOk then IO.eprintln s!"  tel fail cmpMf:\n{rCmpMfJson.stdout}\n{rCmpMfJson.stderr}\n{rCmpMfTxt.stdout}"
+    if !cmpInstOk then IO.eprintln s!"  tel fail cmpInst:\n{rCmpInstJson.stdout}\n{rCmpInstJson.stderr}\n{rCmpInstTxt.stdout}"
+    if !storeTelOk then IO.eprintln s!"  tel fail storeTel:\n{rShowTel.stdout}\n{rDiffTel.stdout}\n{rDiffTelJson.stdout}"
+    -- Additional end-to-end checks:
+    -- (a) --metric user (incl. fast zero-userNs command) & steady-state whole-process metric_scope note
+    let rCmpUser ← execTimed #[melBin, "compare", "--json", "--blocks", "4", "--min-win-blocks", "4",
+      "--metric", "user", "--cmd-base", "/bin/echo ok", "--cmd-cand", "/bin/echo ok"] "" 15000
+    let steadyMfScript := (dir / "steady_mf.py").toString
+    IO.FS.writeFile ⟨steadyMfScript⟩ (
+      "import os\n" ++
+      "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
+      "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
+      "if fd >= 0: os.write(fd, b'DONE\\n')\n" ++
+      "print('ok')\n")
+    let rCmpSteadyMfJson ← execTimed #[melBin, "compare", "--json", "--blocks", "4", "--min-win-blocks", "4",
+      "--metric", "minor-faults",
+      "--cmd-base", s!"{pyBin} {steadyMfScript}", "--cmd-cand", s!"{pyBin} {steadyMfScript}"] "" 15000
+    let rCmpSteadyMfTxt ← execTimed #[melBin, "compare", "--blocks", "4", "--min-win-blocks", "4",
+      "--metric", "minor-faults",
+      "--cmd-base", s!"{pyBin} {steadyMfScript}", "--cmd-cand", s!"{pyBin} {steadyMfScript}"] "" 15000
+    let userAndScopeOk :=
+      rCmpUser.succeeded && rCmpSteadyMfJson.succeeded && rCmpSteadyMfTxt.succeeded &&
+      rCmpSteadyMfTxt.stdout.contains "not scoped to READY..DONE" &&
+      (match Lean.Json.parse rCmpUser.stdout with
+       | .ok j => (j.getObjValAs? String "metric").toOption == some "user"
+       | .error _ => false) &&
+      (match Lean.Json.parse rCmpSteadyMfJson.stdout with
+       | .ok j =>
+         (j.getObjValAs? String "timing_mode").toOption == some "steady_state" &&
+         (j.getObjValAs? String "metric_scope").toOption == some "whole_process"
+       | .error _ => false)
+    -- (b) {py_suite} with --min-stack-mb (diagnose --smoke, diagnose --reps 1, compare, probe, plus `-- <args>`),
+    --     mixed [objectives] metric = "minor-faults" with --all (Metric column), --all -k, ad-hoc --suite,
+    --     [[verify]] min_stack_mb, and --save persisting telemetry + non-wall metric!
+    let mixRepo := dir / "mix_tel_repo"
+    IO.FS.createDirAll mixRepo
+    let _ ← execTimed #["git", "init", "-q"] mixRepo.toString 10000
+    let _ ← execTimed #["git", "config", "user.email", "t@example.com"] mixRepo.toString 5000
+    let _ ← execTimed #["git", "config", "user.name", "Test"] mixRepo.toString 5000
+    let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] mixRepo.toString 5000
+    let pySuiteStackFile := (mixRepo / "suite_stack.py").toString
+    IO.FS.writeFile ⟨pySuiteStackFile⟩ (
+      "import resource\n" ++
+      "def bench_stack(b):\n" ++
+      "    def chk():\n" ++
+      "        s, h = resource.getrlimit(resource.RLIMIT_STACK)\n" ++
+      "        req = 32 * 1024 * 1024\n" ++
+      "        assert s == resource.RLIM_INFINITY or s >= (req if h == resource.RLIM_INFINITY else min(req, h)), (s, h)\n" ++
+      "        return len(b.args)\n" ++
+      "    b.case('stack_ok', chk, expect=len(b.args), iters=2, warmup=1)\n")
+    let mixCfg := (mixRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨mixCfg⟩ (
+      "build_cmd = false\n" ++
+      "min_stack_mb = 32\n" ++
+      "[objectives]\n" ++
+      "metric = \"minor-faults\"\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"single_b\"\n" ++
+      s!"command = \"{pyBin} -c 'print(1)'\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"suite_b\"\n" ++
+      s!"command = \"{pyBin} \{py_suite} {pySuiteStackFile}\"\n" ++
+      "[[verify]]\n" ++
+      "name = \"v_stack\"\n" ++
+      s!"command = \"{pyBin} -c \\\"{pyCheckStack}\\\"\"\n" ++
+      "min_stack_mb = 32\n")
+    let _ ← execTimed #["git", "add", "."] mixRepo.toString 5000
+    let _ ← execTimed #["git", "commit", "-q", "-m", "init"] mixRepo.toString 5000
+    let rPySmokeStack ← execTimed #[melBin, "diagnose", "--config", mixCfg, "--bench", "suite_b", "--smoke", "--min-stack-mb", "32", "--", "--flag", "x"] "" 15000
+    let rPyDiagStack ← execTimed #[melBin, "diagnose", "--config", mixCfg, "--bench", "suite_b", "--reps", "1", "--profiler", "none", "--min-stack-mb", "32", "--", "--flag", "x"] "" 15000
+    let rPyPrbStack ← execTimed #[melBin, "probe", "--config", mixCfg, "--bench", "suite_b", "--reps", "1", "--profiler", "none", "--min-stack-mb", "32", "--", "--flag", "x"] "" 15000
+    let rMixAll ← execTimed #[melBin, "compare", "--config", mixCfg, "--all", "--blocks", "4", "--min-win-blocks", "4"] "" 30000
+    let rMixFilterSingle ← execTimed #[melBin, "compare", "--config", mixCfg, "--all", "-k", "single_b", "--metric", "minor-faults", "--blocks", "4", "--min-win-blocks", "4"] "" 20000
+    let rMixAdHocSuite ← execTimed #[melBin, "compare", "--config", mixCfg, "--suite", "--blocks", "4", "--min-win-blocks", "4",
+      "--cmd-base", s!"{pyBin} \{py_suite} {pySuiteStackFile}",
+      "--cmd-cand", s!"{pyBin} \{py_suite} {pySuiteStackFile}"] "" 20000
+    -- Diagnose --save & Compare --metric minor-faults --save persist real telemetry + metric!
+    let rDiagSaveTel ← execTimed #[melBin, "diagnose", "--config", mixCfg, "--bench", "single_b", "--reps", "1", "--profiler", "none", "--save", "0001_diag_tel", "--json"] "" 15000
+    let rCmpSaveTel ← execTimed #[melBin, "compare", "--config", mixCfg, "--blocks", "16", "--min-win-blocks", "8",
+      "--layout-floor", "0", "--metric", "minor-faults", "--save", "0002_cmp_mf", "--json",
+      "--cmd-base", mfBaseCmd, "--cmd-cand", mfCandCmd] "" 30000
+    let rShowSavedMf ← execTimed #[melBin, "store", "show", "0002_cmp_mf", "--config", mixCfg] "" 10000
+    let savedRealTelOk :=
+      rDiagSaveTel.succeeded && rCmpSaveTel.succeeded && rShowSavedMf.succeeded &&
+      rShowSavedMf.stdout.contains "[metric: minor-faults]" &&
+      rShowSavedMf.stdout.contains "OS:" &&
+      (match ← loadBaseline mixRepo.toString "0001_diag_tel" with
+       | .ok sb => sb.minorFaults?.isSome && sb.userNs?.isSome && sb.involCtxSwitches?.isSome
+       | .error _ => false) &&
+      (match ← loadBaseline mixRepo.toString "0002_cmp_mf" with
+       | .ok sb => sb.metric? == some "minor-faults" && sb.minorFaults?.isSome && sb.userNs?.isSome
+       | .error _ => false)
+    let mixSuiteStackOk :=
+      rPySmokeStack.succeeded && rPyDiagStack.succeeded && rPyPrbStack.succeeded &&
+      rMixAll.succeeded && rMixAll.stdout.contains "Metric" && rMixAll.stdout.contains "minor-faults" &&
+      rMixAll.stdout.contains "Verify [v_stack]: PASS" &&
+      rMixFilterSingle.succeeded && rMixAdHocSuite.succeeded && savedRealTelOk
+    if !userAndScopeOk then IO.eprintln s!"  tel fail user/scope:\n{rCmpUser.stdout}\n{rCmpSteadyMfJson.stdout}\n{rCmpSteadyMfTxt.stdout}"
+    if !mixSuiteStackOk then IO.eprintln s!"  tel fail mix/stack: smoke={rPySmokeStack.exitCode} diag={rPyDiagStack.exitCode} prb={rPyPrbStack.exitCode} all={rMixAll.exitCode} filt={rMixFilterSingle.exitCode} adhoc={rMixAdHocSuite.exitCode} save={savedRealTelOk}\n{rMixAll.stdout}\n{rMixAll.stderr}\n{rPySmokeStack.stderr}\n{rShowSavedMf.stdout}"
+    check "CLI end-to-end telemetry: wait4 rusage, --min-stack-mb (incl. {py_suite}, verify, scale), --metric (minor-faults/instructions/user/steady-state/mixed --all), and saved baseline telemetry"
+      (diagTelOk && probeTelOk && cmpMfOk && cmpInstOk && rSuiteMetricBad.exitCode == 1 && storeTelOk &&
+       userAndScopeOk && mixSuiteStackOk)
+
 /-- Comprehensive tests for the simplified 4-verb CLI (`diagnose`, `probe`, `compare`, `store`):
     removed-subcommand rejections, `mel --help` subcommand list, `diagnose --scale`/`--scales`
     modes & conflict matrix, `probe --profile-base`/`--profile-cand` modes & conflict matrix,
@@ -6100,6 +6519,7 @@ private def testCliSimplification : IO Unit := do
       ("--harness-from", ["probe", "--profile-base", fA, "--profile-cand", fB, "--harness-from", "cand"]),
       ("--reps", ["probe", "--profile-base", fA, "--profile-cand", fB, "--reps", "1"]),
       ("--profiler", ["probe", "--profile-base", fA, "--profile-cand", fB, "--profiler", "none"]),
+      ("--min-stack-mb", ["probe", "--profile-base", fA, "--profile-cand", fB, "--min-stack-mb", "32"]),
       ("--suite", ["probe", "--profile-base", fA, "--profile-cand", fB, "--suite"]),
       ("-k", ["probe", "--profile-base", fA, "--profile-cand", fB, "-k", "foo"]),
       ("--list", ["probe", "--profile-base", fA, "--profile-cand", fB, "--list"]),
