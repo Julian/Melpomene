@@ -269,8 +269,7 @@ def writeCalibrationFile (path : String) (baseActive : Array SuiteCaseSample) : 
 def scrubSuiteEnvKeys : Array String :=
   #["MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER",
     "MEL_SUITE_WORKER", "MEL_SUITE_JIT",
-    "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_ACTIVE_ONLY",
-    "MEL_SUITE_MIN_STACK_BYTES", "MEL_SUITE_STACK_RAISED"]
+    "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_ACTIVE_ONLY"]
 
 /-- Strip Melpomene-managed suite keys from a user/config env array so `[env]` entries cannot
     override `unsetEnv` or Melpomene-injected suite paths. -/
@@ -292,8 +291,7 @@ def buildSuiteRunEnv (baseEnv : Array (String × String)) (outPath : String)
     (if activeOnly then #[("MEL_SUITE_ACTIVE_ONLY", "1")] else #[]) ++
     (if isJit then #[("MEL_SUITE_JIT", "1")] else #[])
   let unsetEnv :=
-    #["MEL_SUITE_WORKER", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE",
-      "MEL_SUITE_MIN_STACK_BYTES", "MEL_SUITE_STACK_RAISED"] ++
+    #["MEL_SUITE_WORKER", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE"] ++
     (if !isJit then #["MEL_SUITE_JIT"] else #[]) ++
     (if calPath?.isNone then #["MEL_SUITE_CALIBRATION"] else #[]) ++
     (if filter?.isNone then #["MEL_SUITE_FILTER"] else #[]) ++
@@ -321,21 +319,6 @@ def appendSuiteArgs (argv extraArgs : Array String) : Array String :=
     stdout hashes for parity (timeouts are enforced on the parent side). -/
 def melPySuiteScript : String :=
   "import functools, gc, hashlib, importlib, importlib.machinery, importlib.util, json, math, os, pathlib, resource, sys, tempfile, time, traceback, types\n" ++
-  "_req_stack = int(os.environ.get('MEL_SUITE_MIN_STACK_BYTES', '0') or '0')\n" ++
-  "if _req_stack > 0 and os.environ.get('MEL_SUITE_STACK_RAISED', '') != '1' and sys.executable:\n" ++
-  "    try:\n" ++
-  "        _soft, _hard = resource.getrlimit(resource.RLIMIT_STACK)\n" ++
-  "        _target = _req_stack if _hard == resource.RLIM_INFINITY else min(_req_stack, _hard)\n" ++
-  "        if _soft != resource.RLIM_INFINITY and _target > _soft:\n" ++
-  "            resource.setrlimit(resource.RLIMIT_STACK, (_target, _hard))\n" ++
-  "            os.environ['MEL_SUITE_STACK_RAISED'] = '1'\n" ++
-  "            _orig = list(getattr(sys, 'orig_argv', []) or [])\n" ++
-  "            _exec_argv = [sys.executable] + (_orig[1:] if len(_orig) > 1 else list(sys.argv))\n" ++
-  "            os.execv(sys.executable, _exec_argv)\n" ++
-  "    except Exception:\n" ++
-  "        pass\n" ++
-  "os.environ.pop('MEL_SUITE_STACK_RAISED', None)\n" ++
-  "os.environ.pop('MEL_SUITE_MIN_STACK_BYTES', None)\n" ++
   "try:\n" ++
   "    import pypyjit as _pypyjit\n" ++
   "except ImportError:\n" ++
@@ -1321,9 +1304,7 @@ private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : O
     return .error s!"{tag}: empty worker command"
   let clean := stripSuiteEnv baseEnv
   let mut setEnv : Array (String × String) := clean.push ("MEL_SUITE_WORKER", "1")
-  let mut unsetEnv : Array String := #["MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_TIMING_FD", "MEL_SUITE_STACK_RAISED"]
-  if minStackBytes > 0 then setEnv := setEnv.push ("MEL_SUITE_MIN_STACK_BYTES", toString minStackBytes)
-  else unsetEnv := unsetEnv.push "MEL_SUITE_MIN_STACK_BYTES"
+  let mut unsetEnv : Array String := #["MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_TIMING_FD"]
   if isJit then setEnv := setEnv.push ("MEL_SUITE_JIT", "1")
   else unsetEnv := unsetEnv.push "MEL_SUITE_JIT"
   if listOnly then setEnv := setEnv.push ("MEL_SUITE_LIST", "1")
@@ -1333,7 +1314,7 @@ private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : O
   match filter? with
   | some f => setEnv := setEnv.push ("MEL_SUITE_FILTER", f)
   | none   => unsetEnv := unsetEnv.push "MEL_SUITE_FILTER"
-  match ← workerSpawn argv cwd setEnv unsetEnv with
+  match ← workerSpawn argv cwd setEnv unsetEnv minStackBytes with
   | .error e => return .error s!"{tag} worker spawn failed: {e}"
   | .ok handle => return .ok { handle, tag, timeoutMs }
 

@@ -3484,10 +3484,10 @@ private def testSuite : IO Unit := do
     !hasEffectiveFilterTerms "!" && !hasEffectiveFilterTerms " , ! , + , " &&
     !defaultSymbolIsOwned "case" (some "/tmp/xyz/mel_py_suite.py") &&
     defaultSymbolIsOwned "validate" (some "/tmp/xyz/validator.py") &&
-    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1"), ("MEL_SUITE_SMOKE", "1"), ("MEL_SUITE_ACTIVE_ONLY", "1"), ("MEL_SUITE_MIN_STACK_BYTES", "1"), ("MEL_SUITE_STACK_RAISED", "1")] "/tmp/o.json" none none
+    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1"), ("MEL_SUITE_SMOKE", "1"), ("MEL_SUITE_ACTIVE_ONLY", "1")] "/tmp/o.json" none none
      let (eAct, uAct) := buildSuiteRunEnv #[("KEEP", "1")] "/tmp/o.json" (some "/tmp/c.json") none (activeOnly := true) (isJit := true)
      e == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json")] &&
-     u == #["MEL_SUITE_WORKER", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_MIN_STACK_BYTES", "MEL_SUITE_STACK_RAISED", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER", "MEL_SUITE_ACTIVE_ONLY"] &&
+     u == #["MEL_SUITE_WORKER", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER", "MEL_SUITE_ACTIVE_ONLY"] &&
      eAct == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json"), ("MEL_SUITE_CALIBRATION", "/tmp/c.json"), ("MEL_SUITE_ACTIVE_ONLY", "1"), ("MEL_SUITE_JIT", "1")] &&
      !uAct.contains "MEL_SUITE_ACTIVE_ONLY" && !uAct.contains "MEL_SUITE_JIT"))
   check "Suite.deriveCaseGroup extracts bracket or :: prefix and falls back to full id" (

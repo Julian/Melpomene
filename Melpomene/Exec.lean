@@ -146,12 +146,14 @@ def execTimedToFile (argv : Array String) (outPath : String)
   }
 
 def workerSpawn (argv : Array String) (cwd : String := "")
-    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[]) :
+    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
+    (minStackBytes : Nat := 0) :
     IO (Except String WorkerHandle) :=
   Process.Worker.spawn argv {
-    cwd          := if cwd.isEmpty then none else some ⟨cwd⟩
-    env          := buildMelEnvPolicy env unsetEnv false
-    preferPCores := true
+    cwd           := if cwd.isEmpty then none else some ⟨cwd⟩
+    env           := buildMelEnvPolicy env unsetEnv false
+    preferPCores  := true
+    minStackBytes := if minStackBytes == 0 then none else some minStackBytes
   }
 
 def workerPid (w : WorkerHandle) : IO UInt32 :=
