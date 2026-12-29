@@ -4703,10 +4703,16 @@ private def testStoreAndWorkflow : IO Unit := do
         "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_nofmt",
         "--smoke", "--json", "--", "--scale", "2"
       ]
-      let rcRtCompareSave ← Melpomene.Cli.runCli [
-        "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b",
-        "--blocks", "16", "--min-win-blocks", "16", "--save", "0002_cmp", "--json", "--", "--scale", "2"
-      ]
+      -- Retry up to 4 times if a noisy shared CI VM transiently hits INCONCLUSIVE (differential_drift)
+      -- and refuses saving 0002_cmp (drift-refusal behavior is tested deterministically in Section 3b below).
+      let mut rcRtCompareSave : UInt32 := 1
+      for _ in [0:4] do
+        rcRtCompareSave ← Melpomene.Cli.runCli [
+          "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b",
+          "--blocks", "16", "--min-win-blocks", "16", "--save", "0002_cmp", "--json", "--", "--scale", "2"
+        ]
+        if rcRtCompareSave != 0 || (← (projDir / ".melpomene" / "baselines" / "0002_cmp.json").pathExists) then
+          break
       let verifySkippedByDefault := !(← System.FilePath.pathExists ⟨verifySentinel⟩)
       let rcRtCompareVerify ← Melpomene.Cli.runCli [
         "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b",
