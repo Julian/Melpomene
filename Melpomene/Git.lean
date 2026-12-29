@@ -163,6 +163,28 @@ private def tryCowCloneDir (src dst : System.FilePath) : IO Bool := do
   | none => pure ()
   return false
 
+/-- Validate that `wtProject` resolves inside `wtRoot` and that `src` is neither `/` nor an
+    ancestor of `wtProject` (preventing symlink/copy cycles), returning `IO.FS.realPath src`. -/
+private def checkShareContainment (wtRoot wtProject : String) (src : System.FilePath) :
+    IO (Option System.FilePath) := do
+  let srcReal ← try IO.FS.realPath src catch _ => return none
+  let wtRootReal ← try IO.FS.realPath ⟨wtRoot⟩ catch _ => return none
+  let wtReal ← try IO.FS.realPath ⟨wtProject⟩ catch _ => return none
+  if !isPathContained wtRootReal wtReal then return none
+  if srcReal.toString == "/" || isPathContained srcReal wtReal then return none
+  return some srcReal
+
+/-- Create a fallback symlink `dst -> srcReal` when CoW cloning was unavailable, guarding against
+    leftover directories at `dst` and returning `relLink` for safe `finally` unlinking. -/
+private def createFallbackSymlink (wtRoot : String) (srcReal dst : System.FilePath)
+    (relLink : String) : IO (Option String) := do
+  if (← lstatType? dst).isSome then return none
+  let r ← execTimed #["ln", "-s", "--", srcReal.toString, dst.toString] "" 5000
+  if r.succeeded then return some relLink
+  if (← lstatType? dst) == some .symlink then
+    let _ ← unlinkSymlinkSafeInDir wtRoot relLink
+  return none
+
 /-- Share `<liveProject>/.lake/packages` into `<wtProject>/.lake/packages` when `lake-manifest.json`,
     `lean-toolchain`, and `lakefile.{lean,toml}` match identically. Prefers a Copy-on-Write clone
     for full write isolation; falls back to a symlink (returned as a `wtRoot`-relative path for
@@ -173,13 +195,7 @@ private def linkLakePackagesIfCompatible (wtRoot liveProject wtProject relPrefix
   let wtLake := System.FilePath.mk wtProject / ".lake"
   let wtPkgs := wtLake / "packages"
   if !(← repoPkgs.isDir) then return none
-  let wtRootReal ← try IO.FS.realPath ⟨wtRoot⟩ catch _ => return none
-  let repoPkgsReal ← try IO.FS.realPath repoPkgs catch _ => return none
-  let wtReal ← try IO.FS.realPath ⟨wtProject⟩ catch _ => return none
-  if !isPathContained wtRootReal wtReal then return none
-  -- Reject if `wtProject` is inside `repoPkgs` (e.g. `TMPDIR` inside `.lake/packages`), avoiding cycles.
-  if repoPkgsReal.toString == "/" || isPathContained repoPkgsReal wtReal then
-    return none
+  let some repoPkgsReal ← checkShareContainment wtRoot wtProject repoPkgs | return none
   -- Never follow a tracked `.lake` symlink or overwrite an existing/dangling `packages` entry.
   match ← lstatType? wtLake with
   | none | some .dir => pure ()
@@ -188,31 +204,19 @@ private def linkLakePackagesIfCompatible (wtRoot liveProject wtProject relPrefix
   let mfA := System.FilePath.mk liveProject / "lake-manifest.json"
   let mfB := System.FilePath.mk wtProject / "lake-manifest.json"
   if !(← mfA.pathExists) || !(← optFilesEqual mfA mfB) then return none
-  if !(← optFilesEqual (System.FilePath.mk liveProject / "lean-toolchain")
-                       (System.FilePath.mk wtProject / "lean-toolchain")) then return none
-  if !(← optFilesEqual (System.FilePath.mk liveProject / "lakefile.lean")
-                       (System.FilePath.mk wtProject / "lakefile.lean")) then return none
-  if !(← optFilesEqual (System.FilePath.mk liveProject / "lakefile.toml")
-                       (System.FilePath.mk wtProject / "lakefile.toml")) then return none
+  for fn in ["lean-toolchain", "lakefile.lean", "lakefile.toml"] do
+    if !(← optFilesEqual (System.FilePath.mk liveProject / fn) (System.FilePath.mk wtProject / fn)) then
+      return none
   try
     if (← lstatType? wtLake).isNone then
       IO.FS.createDir wtLake
     if ← tryCowCloneDir repoPkgsReal wtPkgs then
       return none
-    -- Do not fall back to `ln -s` if a failed CoW attempt left `wtPkgs` behind (otherwise POSIX
-    -- `ln -s` would nest a symlink inside the leftover directory).
-    if (← lstatType? wtPkgs).isSome then
-      return none
-    let r ← execTimed #["ln", "-s", "--", repoPkgsReal.toString, wtPkgs.toString] "" 5000
-    if r.succeeded then
-      return some (joinRel relPrefix ".lake/packages")
-    if (← lstatType? wtPkgs) == some .symlink then
-      let _ ← unlinkSymlinkSafeInDir wtRoot (joinRel relPrefix ".lake/packages")
-    return none
+    return ← createFallbackSymlink wtRoot repoPkgsReal wtPkgs (joinRel relPrefix ".lake/packages")
   catch _ =>
     return none
 
-private def pythonManifestNames : List String := [
+def pythonManifestNames : List String := [
   "pyproject.toml", "uv.lock", "uv.toml", "requirements.txt", "setup.py", "setup.cfg",
   "poetry.lock", "pdm.lock", "Pipfile.lock", ".python-version"
 ]
@@ -324,19 +328,16 @@ def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) :
 
 /-- Copy or CoW-clone a regular file into `dst` so worktree writes cannot mutate the live file. -/
 private def tryCloneOrCopyFile (srcReal dst : System.FilePath) : IO Bool := do
-  if System.Platform.isOSX then
-    let r1 ← execTimed #["/bin/cp", "-c", "-p", "--", srcReal.toString, dst.toString] "" 15000
-    if r1.succeeded then return true
+  let attempts :=
+    if System.Platform.isOSX then
+      [#["/bin/cp", "-c", "-p", "--", srcReal.toString, dst.toString],
+       #["/bin/cp", "-p", "--", srcReal.toString, dst.toString]]
+    else
+      [#["cp", "--reflink=auto", "-p", "--", srcReal.toString, dst.toString],
+       #["cp", "-p", "--", srcReal.toString, dst.toString]]
+  for argv in attempts do
+    if (← execTimed argv "" 15000).succeeded then return true
     if (← lstatType? dst).isSome then try IO.FS.removeFile dst catch _ => pure ()
-    let r2 ← execTimed #["/bin/cp", "-p", "--", srcReal.toString, dst.toString] "" 15000
-    if r2.succeeded then return true
-  else
-    let r1 ← execTimed #["cp", "--reflink=auto", "-p", "--", srcReal.toString, dst.toString] "" 15000
-    if r1.succeeded then return true
-    if (← lstatType? dst).isSome then try IO.FS.removeFile dst catch _ => pure ()
-    let r2 ← execTimed #["cp", "-p", "--", srcReal.toString, dst.toString] "" 15000
-    if r2.succeeded then return true
-  if (← lstatType? dst).isSome then try IO.FS.removeFile dst catch _ => pure ()
   return false
 
 /-- Share `<liveProject>/.venv` into `<wtProject>/.venv` when Python manifests/lockfiles match
@@ -348,26 +349,14 @@ private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix :
   let repoVenv := System.FilePath.mk liveProject / ".venv"
   let wtVenv := System.FilePath.mk wtProject / ".venv"
   if !(← repoVenv.isDir) then return none
-  let wtRootReal ← try IO.FS.realPath ⟨wtRoot⟩ catch _ => return none
-  let repoVenvReal ← try IO.FS.realPath repoVenv catch _ => return none
-  let wtReal ← try IO.FS.realPath ⟨wtProject⟩ catch _ => return none
-  if !isPathContained wtRootReal wtReal then return none
-  if repoVenvReal.toString == "/" || isPathContained repoVenvReal wtReal then
-    return none
+  let some repoVenvReal ← checkShareContainment wtRoot wtProject repoVenv | return none
   if (← lstatType? wtVenv).isSome then return none
   if !(← pythonManifestsMatch liveProject wtProject (requireAny := true)) then return none
   try
     if ← tryCowCloneDir repoVenvReal wtVenv then
       rewriteClonedVenvShebangs repoVenv repoVenvReal wtVenv
       return none
-    if (← lstatType? wtVenv).isSome then
-      return none
-    let r ← execTimed #["ln", "-s", "--", repoVenvReal.toString, wtVenv.toString] "" 5000
-    if r.succeeded then
-      return some (joinRel relPrefix ".venv")
-    if (← lstatType? wtVenv) == some .symlink then
-      let _ ← unlinkSymlinkSafeInDir wtRoot (joinRel relPrefix ".venv")
-    return none
+    return ← createFallbackSymlink wtRoot repoVenvReal wtVenv (joinRel relPrefix ".venv")
   catch _ =>
     return none
 
@@ -384,11 +373,7 @@ private def shareExtraPathIfPresent (wtRoot liveProject wtProject relPrefix relP
   if segs.any (fun s => s.isEmpty || s == "." || s == ".." || s == ".git" || s.contains '\\') then return none
   let src := System.FilePath.mk liveProject / norm
   if (← lstatType? src).isNone then return none
-  let srcReal ← try IO.FS.realPath src catch _ => return none
-  let wtRootReal ← try IO.FS.realPath ⟨wtRoot⟩ catch _ => return none
-  let wtReal ← try IO.FS.realPath ⟨wtProject⟩ catch _ => return none
-  if !isPathContained wtRootReal wtReal then return none
-  if srcReal.toString == "/" || isPathContained srcReal wtReal then return none
+  let some srcReal ← checkShareContainment wtRoot wtProject src | return none
   -- Walk intermediate parent segments without following symlinks and create missing directories.
   let parentSegs := segs.dropLast
   let mut cur : System.FilePath := ⟨wtProject⟩
@@ -404,24 +389,13 @@ private def shareExtraPathIfPresent (wtRoot liveProject wtProject relPrefix relP
   try
     match ← lstatType? srcReal with
     | some .dir =>
-      if ← tryCowCloneDir srcReal dst then
-        return none
-      if (← lstatType? dst).isSome then
-        return none
+      if ← tryCowCloneDir srcReal dst then return none
     | some .file =>
-      if ← tryCloneOrCopyFile srcReal dst then
-        return none
-      if (← lstatType? dst).isSome then
-        return none
+      if ← tryCloneOrCopyFile srcReal dst then return none
     | _ =>
       -- Never copy or symlink FIFOs, sockets, or device nodes into temp worktrees.
       return none
-    let r ← execTimed #["ln", "-s", "--", srcReal.toString, dst.toString] "" 5000
-    if r.succeeded then
-      return some (joinRel relPrefix norm)
-    if (← lstatType? dst) == some .symlink then
-      let _ ← unlinkSymlinkSafeInDir wtRoot (joinRel relPrefix norm)
-    return none
+    return ← createFallbackSymlink wtRoot srcReal dst (joinRel relPrefix norm)
   catch _ =>
     return none
 
@@ -746,22 +720,18 @@ def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                 if let .error e := ← populateSubmodulesRec 8 gitCommon gitDir repoRoot wtPath sha tmpIdxPath then
                   return .error e
             if shareCaches then
-              if let some relLink ← linkLakePackagesIfCompatible wtPath repoRoot wtPath "" then
-                createdLinksRef.modify (·.push (wtPath, relLink))
-              if let some relVenv ← linkPythonVenvIfCompatible wtPath repoRoot wtPath "" then
-                createdLinksRef.modify (·.push (wtPath, relVenv))
-              for sp in sharePaths do
-                if let some spLink ← shareExtraPathIfPresent wtPath repoRoot wtPath "" sp then
-                  createdLinksRef.modify (·.push (wtPath, spLink))
+              let shareInto (liveDir wtDir pfx : String) : IO Unit := do
+                if let some relLink ← linkLakePackagesIfCompatible wtPath liveDir wtDir pfx then
+                  createdLinksRef.modify (·.push (wtPath, relLink))
+                if let some relVenv ← linkPythonVenvIfCompatible wtPath liveDir wtDir pfx then
+                  createdLinksRef.modify (·.push (wtPath, relVenv))
+                for sp in sharePaths do
+                  if let some spLink ← shareExtraPathIfPresent wtPath liveDir wtDir pfx sp then
+                    createdLinksRef.modify (·.push (wtPath, spLink))
+              shareInto repoRoot wtPath ""
               let wtSub := joinSubdir wtPath relPrefix
               if wtSub != wtPath && (← verifyContainedDir wtPath relPrefix) then
-                if let some subLink ← linkLakePackagesIfCompatible wtPath liveCwd wtSub relPrefix then
-                  createdLinksRef.modify (·.push (wtPath, subLink))
-                if let some subVenv ← linkPythonVenvIfCompatible wtPath liveCwd wtSub relPrefix then
-                  createdLinksRef.modify (·.push (wtPath, subVenv))
-                for sp in sharePaths do
-                  if let some spSubLink ← shareExtraPathIfPresent wtPath liveCwd wtSub relPrefix sp then
-                    createdLinksRef.modify (·.push (wtPath, spSubLink))
+                shareInto liveCwd wtSub relPrefix
             return .ok wtPath
           let baseRoot ← match baseSha? with
             | none => pure repoRoot

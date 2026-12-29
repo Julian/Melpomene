@@ -1949,42 +1949,8 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     (unsetEnv : Array String := #[])
     (offlineFlagHint : String := "--profile <file>") (minStackBytes : Nat := 0) : IO LiveCaptureResult := do
   let n := max 1 reps
-  if n == 1 then
-    return ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv offlineFlagHint minStackBytes
-  let tryPyFirst := backend == .python || (backend == .auto && isPythonCommand cmdArgv)
-  let mut pyErrs : Array String := #[]
-  if tryPyFirst then
-    match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env pyLock? timingScope unsetEnv minStackBytes with
-    | .captured ir0 note0 usedTachyon scoped0 =>
-      let mut irs : Array ProfileIR := #[ir0]
-      let mut lastNote := note0
-      let mut allScoped := scoped0
-      for _ in [1:n] do
-        match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env (some usedTachyon) timingScope unsetEnv minStackBytes with
-        | .captured irK noteK _ scopedK =>
-          irs := irs.push irK
-          if noteK.isSome then lastNote := noteK
-          allScoped := allScoped && scopedK
-        | .targetFailed err =>
-          return .failed err
-        | .unavailable err =>
-          if backend == .auto then
-            return .captured .python (scaleProfileIR (mergeProfileIRs irs) irs.size)
-              (some s!"stopped after {irs.size}/{n} captures: {err}") (some usedTachyon) allScoped
-          return .failed err
-      let merged := scaleProfileIR (mergeProfileIRs irs) irs.size
-      return .captured .python merged (filterMergedNote merged lastNote) (some usedTachyon) allScoped
-    | .targetFailed err =>
-      return .failed err
-    | .unavailable err =>
-      if pyLock? == some true then return .unavailable err
-      if backend == .python then return .failed err
-      pyErrs := pyErrs.push err
-  let firstRes ←
-    if backend == .auto && tryPyFirst then
-      captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv pyErrs offlineFlagHint minStackBytes
-    else
-      captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv offlineFlagHint minStackBytes
+  let firstRes ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env pyLock? timingScope unsetEnv offlineFlagHint minStackBytes
+  if n == 1 then return firstRes
   match firstRes with
   | .unavailable r => return .unavailable r
   | .failed e      => return .failed e
@@ -1993,7 +1959,16 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     let mut lastNote := note0
     let mut allScoped := scoped0
     for _ in [1:n] do
-      match ← captureLiveProfile cmdArgv isOwnedFn opt timeoutMs cwd env usedTach? timingScope unsetEnv offlineFlagHint minStackBytes with
+      let nextRes : LiveCaptureResult ←
+        if opt == .python then
+          match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env usedTach? timingScope unsetEnv minStackBytes with
+          | .captured irK noteK uT scopedK => pure (.captured .python irK noteK (some uT) scopedK)
+          | .targetFailed err              => pure (.failed err)
+          | .unavailable err               =>
+            pure (if backend == .auto then .unavailable err else .failed err)
+        else
+          captureLiveProfile cmdArgv isOwnedFn opt timeoutMs cwd env usedTach? timingScope unsetEnv offlineFlagHint minStackBytes
+      match nextRes with
       | .captured _ irK noteK _ scopedK =>
         irs := irs.push irK
         if noteK.isSome then lastNote := noteK

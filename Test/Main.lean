@@ -55,8 +55,8 @@ private def testExec : IO Unit := do
   -- Token-safe splitArgv & {input} expansion
   let rawToks := splitArgv "./bin --lit '{input}' --ok"
   check "splitArgv preserves literal {input} without stripping" (rawToks == #["./bin", "--lit", "{input}", "--ok"])
-  let argv := expandArgv "./bin --file {input} --ok" "path with spaces.json"
-  check "expandArgv preserves spaces in {input}" (argv == #["./bin", "--file", "path with spaces.json", "--ok"])
+  let argv := (splitArgv "./bin --file {input} --ok").map (expandBracedPlaceholders · [("input", "path with spaces.json")])
+  check "expandBracedPlaceholders preserves spaces in {input}" (argv == #["./bin", "--file", "path with spaces.json", "--ok"])
 
   -- errSummary falls back to stdout when stderr is empty and keeps both when both are non-empty
   let rStdoutFail ← execTimed #["/bin/sh", "-c", "echo build_err_on_stdout; exit 1"]
@@ -704,7 +704,6 @@ private def testConfig : IO Unit := do
     let b? := cfg.benchmarks.head?
     check "parseTomlString parses [runtimes], [env], runtimes, jit, and [[verify]] (with {runtime}, timeout_seconds, env)" (
       cfg.runtimeAliases == [("cpython", ".nox/py315/bin/python"), ("pypy", ".nox/pypy/bin/python")] &&
-      cfg.lookupRuntimeAlias "pypy" == some ".nox/pypy/bin/python" &&
       cfg.env == [("GLOBAL_FLAG", "1")] &&
       b?.map (·.runtimes) == some ["cpython", "pypy"] &&
       b?.bind (·.jit) == some true &&
@@ -764,21 +763,14 @@ private def testConfig : IO Unit := do
     | .ok _    => badAllRejected := false
   check "parseTomlString rejects unknown keys and malformed/duplicate benchmarks, objectives, runtimes, jit, and [[verify]] configs" badAllRejected
 
-  -- runtimeLooksLikeJit & BenchmarkSpec.isJitFor
-  let bAuto : BenchmarkSpec := { id := "a", command := "{runtime} bench.py" }
-  let bForceTrue : BenchmarkSpec := { id := "t", command := "{runtime} bench.py", jit := some true }
-  let bForceFalse : BenchmarkSpec := { id := "f", command := "{runtime} bench.py", jit := some false }
-  let bDirectPyPy : BenchmarkSpec := { id := "p", command := "/opt/pypy/bin/pypy3 bench.py" }
-  check "runtimeLooksLikeJit and BenchmarkSpec.isJitFor classify JIT runtimes (trimmed, versioned) and respect overrides" (
+  -- runtimeLooksLikeJit
+  check "runtimeLooksLikeJit classifies JIT runtimes (trimmed, versioned)" (
     runtimeLooksLikeJit " pypy3.12 " && runtimeLooksLikeJit "/opt/bin/pypy3" &&
     runtimeLooksLikeJit "graalpy" && runtimeLooksLikeJit "node" && runtimeLooksLikeJit "nodejs" &&
     runtimeLooksLikeJit "node20" && runtimeLooksLikeJit "java" && runtimeLooksLikeJit "java21" &&
     runtimeLooksLikeJit "luajit" && runtimeLooksLikeJit "julia-1.11" && runtimeLooksLikeJit "rpylean" &&
     !runtimeLooksLikeJit "javac" && !runtimeLooksLikeJit "python3" && !runtimeLooksLikeJit ".venv/bin/python" &&
-    !runtimeLooksLikeJit "cpython3.15" && !runtimeLooksLikeJit "./bench" &&
-    bAuto.isJitFor (some " pypy3 ") && !bAuto.isJitFor (some "python3.15") &&
-    bForceTrue.isJitFor (some "python3.15") && !bForceFalse.isJitFor (some "pypy3") &&
-    bDirectPyPy.isJitFor none && !bAuto.isJitFor none)
+    !runtimeLooksLikeJit "cpython3.15" && !runtimeLooksLikeJit "./bench")
 
   -- uv runtime auto-provisioning syntax: inline `uv:<python>` (rejecting bracketed `[extras]`) and `[runtimes.<name>]` tables
   let uvInlineOk :=
@@ -812,7 +804,7 @@ private def testConfig : IO Unit := do
     "jit = true\n"
   let uvParsedOk ← match ← parseTomlString uvToml with
     | .ok c =>
-      pure (c.lookupRuntimeAlias "plain" == some "python3" &&
+      pure ((c.runtimeAliases.find? (·.1 == "plain") |>.map Prod.snd) == some "python3" &&
             c.lookupUvRuntime "inline_py" == some { python := "3.15" } &&
             c.lookupUvRuntime "cp_all" == some {
               python := "3.15+gil", pythonPreference := some "only-system",
@@ -863,7 +855,7 @@ private def testConfig : IO Unit := do
       match ← c.expandPlaceholders "/repo" "test.toml" envFn with
       | .ok c2 =>
         pure (c2.lookupUvRuntime "a" == some { python := "3.15+gil", extras := ["default_ex"] } &&
-              c2.lookupRuntimeAlias "a" == none &&
+              !c2.runtimeAliases.any (·.1 == "a") &&
               c2.lookupUvRuntime "b" == some { python := "3.15", extras := ["default_ex"] } &&
               c2.lookupUvRuntime "d" == some { python := "3.15", pythonPreference := some "only-system", extras := ["fmt"], groups := ["test"] })
       | .error _ => pure false
@@ -1235,16 +1227,16 @@ private def testConfig : IO Unit := do
         match cfg.benchmarks with
         | [b1, bSh, bNoInp] =>
           let bBuild := Melpomene.Runtime.resolveBuildArgv cfg false
-          let rB1 ← Melpomene.Runtime.resolveTemplateArgvIO b1.command b1.scales none true none false cfg.runtimeAliases cfg.repoRoot cfg.vars
-          let rSh ← Melpomene.Runtime.resolveTemplateArgvIO bSh.command [] none true none false cfg.runtimeAliases cfg.repoRoot cfg.vars
-          let rNoInp ← Melpomene.Runtime.resolveTemplateArgvIO bNoInp.command [] none true none false cfg.runtimeAliases cfg.repoRoot cfg.vars
+          let rB1 ← Melpomene.Runtime.resolveTemplateArgvWithUvIO b1.command b1.scales none true none false cfg.runtimeAliases [] cfg.repoRoot (vars := cfg.vars)
+          let rSh ← Melpomene.Runtime.resolveTemplateArgvWithUvIO bSh.command [] none true none false cfg.runtimeAliases [] cfg.repoRoot (vars := cfg.vars)
+          let rNoInp ← Melpomene.Runtime.resolveTemplateArgvWithUvIO bNoInp.command [] none true none false cfg.runtimeAliases [] cfg.repoRoot (vars := cfg.vars)
           let rVer ← Melpomene.Runtime.expandVerifyGates cfg #[] "." false none
           let vCmdOk := match rVer with
             | .ok #[g0] => g0.argv == #["/bin/echo", "/my repo/my data/sub"] &&
                            g0.command == "/bin/echo /my repo/my data/sub"
             | _ => false
           pure (cfg.uvDefaults.pythonPreference == some "only-system" &&
-                cfg.lookupRuntimeAlias "mybin" == some "/my repo/my data/bin/tool" &&
+                (cfg.runtimeAliases.find? (·.1 == "mybin") |>.map Prod.snd) == some "/my repo/my data/bin/tool" &&
                 cfg.env == [("EXPORTED", "/my repo/my data/sub/env")] &&
                 bBuild.toOption == some (some #["/bin/echo", "/my repo/my data/sub"]) &&
                 rB1.toOption.map (·.1) == some #["/bin/echo", "/my repo/my data/sub/s1", "{input}/{runtime}/{repo_root}/{z_base}/${OTHER}"] &&
@@ -3249,13 +3241,13 @@ private def testGit : IO Unit := do
       let _ ← execTimed #["/bin/chmod", "0644", s!"{subDir}/ro.txt"]
 
 private def testCli : IO Unit := do
-  -- resolveRuntimeExe & detectRuntimeIsJit: aliases, PEP 405 venv preservation, symlink/pyvenv.cfg JIT detection
-  let relRes ← Melpomene.Cli.resolveRuntimeExe ".venv/bin/python"
-  let badAbs ← Melpomene.Cli.resolveRuntimeExe "/nonexistent_mel_py_999"
-  let emptyRt ← Melpomene.Cli.resolveRuntimeExe "   "
-  let missingRt ← Melpomene.Cli.resolveRuntimeExe "no_such_mel_rt_999"
-  check "resolveRuntimeExe preserves relative paths and rejects empty/missing/non-executable runtimes" (
-    relRes.toOption == some ".venv/bin/python" &&
+  -- resolveRuntimeExeWithUv & detectRuntimeIsJit: aliases, PEP 405 venv preservation, symlink/pyvenv.cfg JIT detection
+  let relRes ← resolveRuntimeExeWithUv ".venv/bin/python"
+  let badAbs ← resolveRuntimeExeWithUv "/nonexistent_mel_py_999"
+  let emptyRt ← resolveRuntimeExeWithUv "   "
+  let missingRt ← resolveRuntimeExeWithUv "no_such_mel_rt_999"
+  check "resolveRuntimeExeWithUv preserves relative paths and rejects empty/missing/non-executable runtimes" (
+    relRes.toOption.map Prod.fst == some ".venv/bin/python" &&
     badAbs.toOption.isNone && emptyRt.toOption.isNone && missingRt.toOption.isNone)
 
   IO.FS.withTempDir fun rawDir => do
@@ -3284,15 +3276,15 @@ private def testCli : IO Unit := do
     let _ ← execTimed #["/bin/chmod", "+x", (d / "target" / "app").toString]
 
     let aliases := [("myrt", "nox_pypy/bin/python"), ("app", "target/app")]
-    let venvResolved ← Melpomene.Cli.resolveRuntimeExe "myrt" aliases
-    let appResolved ← Melpomene.Cli.resolveRuntimeExe "app" aliases
+    let venvResolved ← resolveRuntimeExeWithUv "myrt" aliases
+    let appResolved ← resolveRuntimeExeWithUv "app" aliases
     -- Symlinked PyPy venv (including `/./` in path), copied PyPy venv, CPython venv with misleading home/label, and bare PATH cmd
-    let symJit ← Melpomene.Cli.detectRuntimeIsJit none (some "myrt") (some "nox_pypy/bin/./python") d.toString
-    let copyJit ← Melpomene.Cli.detectRuntimeIsJit none (some "x") (some "copy_pypy/bin/python") d.toString
-    let cpyJit ← Melpomene.Cli.detectRuntimeIsJit none (some "pypy") (some "cpy_venv/bin/python") d.toString
-    let overrideFalse ← Melpomene.Cli.detectRuntimeIsJit (some false) (some "myrt") venvResolved.toOption d.toString
-    let overrideTrue ← Melpomene.Cli.detectRuntimeIsJit (some true) (some "x") (some "cpy_venv/bin/python") d.toString
-    let barePyJit ← Melpomene.Cli.detectRuntimeIsJit none none (some "python3") d.toString
+    let symJit ← detectRuntimeIsJit none (some "myrt") (some "nox_pypy/bin/./python") d.toString
+    let copyJit ← detectRuntimeIsJit none (some "x") (some "copy_pypy/bin/python") d.toString
+    let cpyJit ← detectRuntimeIsJit none (some "pypy") (some "cpy_venv/bin/python") d.toString
+    let overrideFalse ← detectRuntimeIsJit (some false) (some "myrt") (venvResolved.toOption.map Prod.fst) d.toString
+    let overrideTrue ← detectRuntimeIsJit (some true) (some "x") (some "cpy_venv/bin/python") d.toString
+    let barePyJit ← detectRuntimeIsJit none none (some "python3") d.toString
     -- pythonWorktreeEnv preserves user PYTHONPATH after worktree dirs and honors explicit empty PYTHONPATH
     let pyEnvExtra ← pythonWorktreeEnv d.toString d.toString (some "/extra/lib")
     let pyEnvEmpty ← pythonWorktreeEnv d.toString d.toString (some "")
@@ -3318,8 +3310,8 @@ private def testCli : IO Unit := do
     IO.FS.createDirAll wtDriftSub
     let noxSubDrifted ← Melpomene.Runtime.resolveWorktreeVenvArgv #["../.nox/b/bin/python", "-V"]
       wtDriftSub.toString anchorSub.toString true wtDrift.toString anchorDir.toString
-    check "resolveRuntimeExe, detectRuntimeIsJit, pythonWorktreeEnv, and resolveWorktreeVenvArgv lockfile gating (root & subdir) work"
-      (venvResolved.toOption == some "nox_pypy/bin/python" && appResolved.toOption == some "target/app" &&
+    check "resolveRuntimeExeWithUv, detectRuntimeIsJit, pythonWorktreeEnv, and resolveWorktreeVenvArgv lockfile gating (root & subdir) work"
+      (venvResolved.toOption.map Prod.fst == some "nox_pypy/bin/python" && appResolved.toOption.map Prod.fst == some "target/app" &&
        symJit && copyJit && !cpyJit && !overrideFalse && overrideTrue && !barePyJit &&
        pyEnvExtra.any (fun (k, v) => k == "PYTHONPATH" && v.endsWith ":/extra/lib") &&
        pyEnvEmpty.any (fun (k, v) => k == "PYTHONPATH" && v == d.toString) &&
@@ -3327,8 +3319,8 @@ private def testCli : IO Unit := do
        noxDrifted[0]! == ".nox/b/bin/python" &&
        noxSubDrifted[0]! == "../.nox/b/bin/python")
   if (← findInPath "python3").isSome then
-    let cpyRes ← Melpomene.Cli.resolveRuntimeExe "cpython"
-    check "resolveRuntimeExe maps bare 'cpython' alias to python3/python" cpyRes.toOption.isSome
+    let cpyRes ← resolveRuntimeExeWithUv "cpython"
+    check "resolveRuntimeExeWithUv maps bare 'cpython' alias to python3/python" cpyRes.toOption.isSome
 
     -- End-to-end mixed-language (Cargo.toml + pyproject.toml) detached-worktree verify isolation,
     -- {runtime} expansion in [[verify]], trimmed --runtime, VERIFY_FAILED exit 6, and --no-verify
@@ -3495,7 +3487,7 @@ private def testSuite : IO Unit := do
     (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1"), ("MEL_SUITE_SMOKE", "1"), ("MEL_SUITE_ACTIVE_ONLY", "1"), ("MEL_SUITE_MIN_STACK_BYTES", "1"), ("MEL_SUITE_STACK_RAISED", "1")] "/tmp/o.json" none none
      let (eAct, uAct) := buildSuiteRunEnv #[("KEEP", "1")] "/tmp/o.json" (some "/tmp/c.json") none (activeOnly := true) (isJit := true)
      e == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json")] &&
-     u == #["MEL_SUITE_WORKER", "MEL_SUITE_TIMEOUT_S", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_MIN_STACK_BYTES", "MEL_SUITE_STACK_RAISED", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER", "MEL_SUITE_ACTIVE_ONLY"] &&
+     u == #["MEL_SUITE_WORKER", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_MIN_STACK_BYTES", "MEL_SUITE_STACK_RAISED", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER", "MEL_SUITE_ACTIVE_ONLY"] &&
      eAct == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json"), ("MEL_SUITE_CALIBRATION", "/tmp/c.json"), ("MEL_SUITE_ACTIVE_ONLY", "1"), ("MEL_SUITE_JIT", "1")] &&
      !uAct.contains "MEL_SUITE_ACTIVE_ONLY" && !uAct.contains "MEL_SUITE_JIT"))
   check "Suite.deriveCaseGroup extracts bracket or :: prefix and falls back to full id" (
@@ -3519,9 +3511,10 @@ private def testSuite : IO Unit := do
     fmtDeltaBps 0 == "0.00%" && fmtDeltaBps (-1822) == "-18.22%" && fmtDeltaBps 2500 == "+25.00%" &&
     fmtFactor 1.5 == "1.50x faster" && fmtFactor 0.5 == "2.00x slower" &&
     fmtFactor 1.0001 == "1.00x" && fmtFactor 0.9999 == "1.00x" && fmtFactor 0.0 == "n/a" &&
-    fmtDeltaWithFactor (-1822) 1.2228 == "-18.22%, 1.22x faster" &&
-    fmtDeltaWithFactor 2500 0.80 == "+25.00%, 1.25x slower" &&
-    fmtDeltaWithFactor (-20) 1.002 == "-0.20%" &&
+    fmtTimeDeltaWithFactor 1000 (-1822) 1.2228 == "-18.22%, 1.22x faster" &&
+    fmtTimeDeltaWithFactor 1000 2500 0.80 == "+25.00%, 1.25x slower" &&
+    fmtTimeDeltaWithFactor 1000 (-20) 1.002 == "-0.20%" &&
+    fmtTimeDeltaWithFactor 0 0 0.0 == "n/a" &&
     fmtDeltaParenFactor (-1822) 1.2228 == "-18.22% (1.22x faster)" &&
     fmtDeltaRange 0.80 2.00 == "[range: -50.00% .. +25.00%]" &&
     fmtAmdahlSummary (.bound (mkRat 3 2)) (.bound (mkRat 3 2)) false == "max speedup <= 1.50x" &&
@@ -3766,13 +3759,13 @@ private def testSuite : IO Unit := do
   let cfgShareDotDot ← parseTomlString "share_paths = [\"../escape\"]\n"
   let cfgShareGit ← parseTomlString "share_paths = [\"sub/.git\"]\n"
   let cfgShareNul ← parseTomlString "share_paths = [\"foo\\u0000bar\"]\n"
-  let expNested ← expandEnvAndRepoRoot "${MEL_UNSET_999:-{repo_root}/.cache/bench}" "/my/repo"
-  let expDeepNested ← expandEnvAndRepoRoot "${MEL_UNSET_A:-${MEL_UNSET_B:-{repo_root}/deep}}" "/my repo/path"
-  let expHome ← expandEnvAndRepoRoot "${HOME:-fallback}" "/my/repo"
+  let expNested ← expandEnvAndVars "${MEL_UNSET_999:-{repo_root}/.cache/bench}" "/my/repo"
+  let expDeepNested ← expandEnvAndVars "${MEL_UNSET_A:-${MEL_UNSET_B:-{repo_root}/deep}}" "/my repo/path"
+  let expHome ← expandEnvAndVars "${HOME:-fallback}" "/my/repo"
   -- Live env var values containing `{repo_root}` or `${OTHER}` must NOT be re-expanded!
-  let expNoReexpand ← expandEnvAndRepoRoot "{repo_root}/${LIVE_VAL}/end" "/my/repo" 16
+  let expNoReexpand ← expandEnvAndVars "{repo_root}/${LIVE_VAL}/end" "/my/repo" [] 16
     (lookupEnv := fun k => pure (if k == "LIVE_VAL" then some "{repo_root}/${OTHER}" else none))
-  let spArgv ← Melpomene.Runtime.resolveTemplateArgvIO "python3 {repo_root}/bench.py" [] none false none false [] "/my repo/with spaces"
+  let spArgv ← Melpomene.Runtime.resolveTemplateArgvWithUvIO "python3 {repo_root}/bench.py" [] none false none false [] [] "/my repo/with spaces"
   check "Config parses suite, timeout_seconds, share_paths (rejecting abs/../.git/NUL), expands nested ${ENV:-default} without re-expanding live env values, and preserves spaces in {repo_root} argv tokens" (
     (match cfgSuiteOk with
      | .ok c =>
@@ -3787,7 +3780,7 @@ private def testSuite : IO Unit := do
     !expHome.isEmpty && expHome != "fallback" &&
     expNoReexpand == "/my/repo/{repo_root}/${OTHER}/end" &&
     (match spArgv with
-     | .ok (a, _, _) => a == #["python3", "/my repo/with spaces/bench.py"]
+     | .ok (a, _, _, _) => a == #["python3", "/my repo/with spaces/bench.py"]
      | .error _ => false))
 
   -- parseSuiteJson valid + canonical JSON parity typing + fail-closed error paths
@@ -3803,7 +3796,7 @@ private def testSuite : IO Unit := do
   let parsedOk := match parsedGood, parsedStrBool with
     | .ok sr, .ok sr2 =>
       sr.cases.size == 3 &&
-      sr.cases[0]!.group == "grp" && sr.cases[0]!.nsPerIter == 500 &&
+      sr.cases[0]!.group == "grp" && sr.cases[0]!.totalNs == 2000 && sr.cases[0]!.iters == 4 &&
       sr.cases[0]!.parity == some "true" &&
       sr2.cases[0]!.parity == some "\"true\"" &&
       sr.cases[0]!.parity != sr2.cases[0]!.parity &&
@@ -4440,7 +4433,7 @@ private def testStoreAndWorkflow : IO Unit := do
 
   IO.FS.withTempDir fun tmpDir => do
     let anchor := (← IO.FS.realPath tmpDir).toString
-    let emptyList ← listBaselines anchor
+    let emptyList ← listBaselinesWithDiagnostics anchor
     let snapA : SavedBaseline := {
       name := "0001_base", createdEpochS := 1000, gitSha? := some "abcdef123456", gitDirty? := some false,
       os := "Darwin", arch := "arm64", benchmarkId? := some "suite", runtime? := some "cpython",
@@ -4475,7 +4468,7 @@ private def testStoreAndWorkflow : IO Unit := do
     let s2 ← saveBaseline anchor snapB false
     let s3 ← saveBaseline anchor snapSingle false
     let loadedA ← loadBaseline anchor "0001_base"
-    let listed ← listBaselines anchor
+    let listed ← listBaselinesWithDiagnostics anchor
     let diffOk := match diffBaselines snapA snapB none with
       | .ok r =>
         r.cases.size == 3 && r.geoCount == 2 && r.onlyInBase == #["g2[only_a]"] && r.onlyInCand == #["g2[only_b]"] &&
@@ -4574,15 +4567,15 @@ private def testStoreAndWorkflow : IO Unit := do
     let badBool := !(parseSavedBaseline "{\"schema_version\":1,\"name\":\"x\",\"created_epoch_s\":1,\"suite_mode\":\"yes\"}").isOk
     IO.FS.writeFile (baselinesDir anchor / "renamed_bad.json") (snapA.toJsonObj.pretty ++ "\n")
     let renamedFail := !(← loadBaseline anchor "renamed_bad").isOk
-    let listedWithRenamed ← listBaselines anchor
+    let listedWithRenamed ← listBaselinesWithDiagnostics anchor
     IO.FS.removeFile (baselinesDir anchor / "renamed_bad.json")
-    -- Corrupt JSON file in .melpomene/baselines/ is skipped with a warning by listBaselines (never aborts listing)
+    -- Corrupt JSON file in .melpomene/baselines/ is skipped with a warning by listBaselinesWithDiagnostics (never aborts listing)
     let corruptPath := baselinesDir anchor / "zz_corrupt.json"
     IO.FS.writeFile corruptPath "{not valid json\n"
     let listedWithCorrupt ← listBaselinesWithDiagnostics anchor
     IO.FS.removeFile corruptPath
     let listSkipsCorruptOk :=
-      (match listedWithRenamed with | .ok arr => arr.map SavedBaseline.name == #["0001_base", "0002_fast"] | .error _ => false) &&
+      (match listedWithRenamed with | .ok (arr, skipped) => arr.map SavedBaseline.name == #["0001_base", "0002_fast"] && skipped == #["renamed_bad.json"] | .error _ => false) &&
       (match listedWithCorrupt with
        | .ok (arr, skipped) => arr.map SavedBaseline.name == #["0001_base", "0002_fast"] && skipped == #["zz_corrupt.json"]
        | .error _ => false)
@@ -4600,14 +4593,14 @@ private def testStoreAndWorkflow : IO Unit := do
     IO.FS.createDirAll symTarget
     let _ ← execTimed #["ln", "-s", "--", symTarget.toString, (symAnchor / ".melpomene").toString] "" 5000
     let symDirSaveFail := !(← saveBaseline symAnchor.toString snapSingle true).isOk
-    let symDirListFail := !(← listBaselines symAnchor.toString).isOk
+    let symDirListFail := !(← listBaselinesWithDiagnostics symAnchor.toString).isOk
     -- appendSuiteArgs ignores `--` appearing BEFORE `{py_suite}` (e.g. `env -- python3 {py_suite} bench.py`)
     let preSepArgv := appendSuiteArgs #["env", "--", "python3", "{py_suite}", "bench.py"] #["--scale", "3"]
     let postSepArgv := appendSuiteArgs #["python3", "{py_suite}", "bench.py", "--", "--a", "1"] #["--b", "2"]
-    check "Store CRUD, skipped reason round-trip, symlink/dangling-symlink guards, strict JSON validation, corrupt-file skip in listBaselines, sorting, suite/single diffBaselines, appendSuiteArgs pre/post-sep, and delete work cleanly" (
-      emptyList.toOption == some #[] && s1.isOk && !sDup.isOk && sOv.isOk && s2.isOk && s3.isOk &&
+    check "Store CRUD, skipped reason round-trip, symlink/dangling-symlink guards, strict JSON validation, corrupt-file skip in listBaselinesWithDiagnostics, sorting, suite/single diffBaselines, appendSuiteArgs pre/post-sep, and delete work cleanly" (
+      emptyList.toOption == some (#[], #[]) && s1.isOk && !sDup.isOk && sOv.isOk && s2.isOk && s3.isOk &&
       loadedA.toOption == some snapA &&
-      (match listed with | .ok arr => arr.map SavedBaseline.name == #["0001_base", "0002_fast", "0003_single"] | _ => false) &&
+      (match listed with | .ok (arr, skipped) => arr.map SavedBaseline.name == #["0001_base", "0002_fast", "0003_single"] && skipped.isEmpty | _ => false) &&
       diffOk && diffFiltOk && idWarningsOk && singleIqrWarnOk && telStoreOk && diffMixedFail && diffSingleFiltFail && delOk.isOk && !delMissing.isOk &&
       dupIdBad && zeroItBad && negWallBad && badBool && renamedFail && listSkipsCorruptOk &&
       dangPreFail && dangSaveFail && dangLoadFail && dangDelFail && symDirSaveFail && symDirListFail &&
@@ -5133,11 +5126,11 @@ private def testCliUvLive : IO Unit := do
     runUvGit #["tag", "v2"]
     IO.FS.writeFile (uvRepo / "mypkg" / "__init__.py") "VAL = 2\n"
     IO.FS.writeFile (uvRepo / "mypkg" / "wt_only.py") "X = 99\n"
-    let kA ← computeUvVenvKey "r" { python := pyBin, extras := ["a,b"] } uvRepo.toString "uv 1"
-    let kB ← computeUvVenvKey "r" { python := pyBin, extras := ["a", "b"] } uvRepo.toString "uv 1"
-    let kUv1 ← computeUvVenvKey "r" { python := pyBin } uvRepo.toString "uv 1"
+    let kA ← computeUvVenvKey { python := pyBin, extras := ["a,b"] } uvRepo.toString "uv 1"
+    let kB ← computeUvVenvKey { python := pyBin, extras := ["a", "b"] } uvRepo.toString "uv 1"
+    let kUv1 ← computeUvVenvKey { python := pyBin } uvRepo.toString "uv 1"
     IO.FS.writeFile (uvRepo / "uv.toml") "offline = true\n# changed\n"
-    let kUv2 ← computeUvVenvKey "r" { python := pyBin } uvRepo.toString "uv 1"
+    let kUv2 ← computeUvVenvKey { python := pyBin } uvRepo.toString "uv 1"
     IO.FS.writeFile (uvRepo / "uv.toml") "offline = true\n"
     let keySensOk := kA != kB && kUv1 != kUv2
     -- 1) compare v1 vs WORKTREE: verifies non-editable install, strict isolation (wt_only doesn't leak into v1)
@@ -5236,8 +5229,8 @@ private def testCliUvLive : IO Unit := do
       "compare", "--config", matUvCfg, "--runtime", "py[]", "--blocks", "4", "--min-win-blocks", "4"
     ]
     -- 7) Per-side PYTHONPATH isolation & key deduplication
-    let kDedup1 ← computeUvVenvKey "py" { python := pyBin, extras := ["b", "a"] } uvRepo.toString "uv 1"
-    let kDedup2 ← computeUvVenvKey "other_alias" { python := pyBin, extras := ["a", "b"] } uvRepo.toString "uv 1"
+    let kDedup1 ← computeUvVenvKey { python := pyBin, extras := ["b", "a"] } uvRepo.toString "uv 1"
+    let kDedup2 ← computeUvVenvKey { python := pyBin, extras := ["a", "b"] } uvRepo.toString "uv 1"
     let dedupKeyOk := kDedup1 == kDedup2
     let isoPyPathCfg := (uvRepo / "iso_pypath.toml").toString
     let isoCheckScript := (uvRepo / "check_side_pypath.py").toString

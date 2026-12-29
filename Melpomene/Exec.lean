@@ -18,6 +18,26 @@ Preserves Melpomene-specific policies:
 def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
   try return some (← p.symlinkMetadata).type catch _ => return none
 
+/-- Ensure `d` exists as a real directory (refusing symlinks and regular files), handling
+    concurrent `mkdir` `EEXIST` races safely. When `createIfMissing = false`, succeeds when `d`
+    does not exist yet while still rejecting non-directory entries. -/
+def ensureDirRaceSafe (d : System.FilePath) (createIfMissing : Bool := true)
+    (nonDirErr : String := s!"refusing to use '{d}': not a real directory") :
+    IO (Except String Unit) := do
+  match ← lstatType? d with
+  | none =>
+    if !createIfMissing then return .ok ()
+    try
+      IO.FS.createDir d
+      return .ok ()
+    catch e =>
+      match ← lstatType? d with
+      | some .dir => return .ok ()
+      | some _    => return .error nonDirErr
+      | none      => return .error s!"failed to create '{d}': {e}"
+  | some .dir => return .ok ()
+  | some _    => return .error nonDirErr
+
 def isExecutable (path : String) : IO Bool :=
   Process.FS.isExecutable ⟨path⟩
 
@@ -150,11 +170,6 @@ def workerClose (w : WorkerHandle) (graceMs : Nat := 2000) : IO (Int × String) 
 /-- Split a command string into argv tokens, respecting single/double quotes and backslash escapes. -/
 def splitArgv (template : String) : Array String :=
   Process.Argv.split template
-
-/-- Split a command template into argv tokens and substitute `{input}` within each token so
-    spaces inside `inputVal` never split into extra arguments. -/
-def expandArgv (template : String) (inputVal : String := "") : Array String :=
-  (splitArgv template).map (fun tok => tok.replace "{input}" inputVal)
 
 def findInPath (cmd : String) : IO (Option String) :=
   return (← Process.Env.findInPath cmd).map System.FilePath.toString

@@ -88,43 +88,32 @@ private def meaningfulFactorWith? (f : Float) (lessWord moreWord : String) : Opt
     if h == 100 then none
     else some s!"{fmtFixed2 h}x {if isLess then lessWord else moreWord}"
 
-private def meaningfulFactor? (f : Float) : Option String :=
-  meaningfulFactorWith? f "faster" "slower"
-
-/-- Speedup/slowdown multiplier from ratio `base / cand` (`> 1.0` = faster, `< 1.0` = slower).
-    Always prints a human-oriented multiplier (`1.22x faster`, `1.25x slower`, or `1.00x` when
-    within rounding of unity; never nested `0.80x (1.25x slower)`). -/
-def fmtFactor (f : Float) : String :=
-  if f <= 0.0 || f.isNaN || f.isInf then "n/a"
-  else (meaningfulFactor? f).getD "1.00x"
+private def meaningfulFactorForMetric? (m : CompareMetric) (f : Float) : Option String :=
+  let (lessW, moreW) := if m.isDuration then ("faster", "slower") else ("fewer", "more")
+  meaningfulFactorWith? f lessW moreW
 
 /-- Metric-aware directional multiplier: `faster`/`slower` for durations (`wall`, `user`),
     `fewer`/`more` for counts (`instructions`, `cycles`, `minor-faults`). -/
 def fmtFactorForMetric (m : CompareMetric) (f : Float) : String :=
   if f <= 0.0 || f.isNaN || f.isInf then "n/a"
-  else
-    let (lessW, moreW) := if m.isDuration then ("faster", "slower") else ("fewer", "more")
-    (meaningfulFactorWith? f lessW moreW).getD "1.00x"
+  else (meaningfulFactorForMetric? m f).getD "1.00x"
 
-/-- Pair a signed time delta with its multiplier (`-18.22%, 1.22x faster` or `-0.20%` when `1.00x`). -/
-def fmtDeltaWithFactor (deltaBps : Int) (factor : Float) : String :=
-  match meaningfulFactor? factor with
-  | some fStr => s!"{fmtDeltaBps deltaBps}, {fStr}"
-  | none      => fmtDeltaBps deltaBps
-
-/-- Pair a signed time delta with a parenthesized multiplier (`-18.22% (1.22x faster)` or `-0.20%`). -/
-def fmtDeltaParenFactor (deltaBps : Int) (factor : Float) : String :=
-  match meaningfulFactor? factor with
-  | some fStr => s!"{fmtDeltaBps deltaBps} ({fStr})"
-  | none      => fmtDeltaBps deltaBps
+/-- Speedup/slowdown multiplier from ratio `base / cand` (`> 1.0` = faster, `< 1.0` = slower).
+    Always prints a human-oriented multiplier (`1.22x faster`, `1.25x slower`, or `1.00x` when
+    within rounding of unity; never nested `0.80x (1.25x slower)`). -/
+def fmtFactor (f : Float) : String :=
+  fmtFactorForMetric .wall f
 
 /-- Pair a signed metric delta with a metric-aware parenthesized multiplier
     (`-18.22% (1.22x faster)` / `-18.22% (1.22x fewer)`, or `-0.20%` when `1.00x`). -/
 def fmtMetricDeltaParenFactor (m : CompareMetric) (deltaBps : Int) (factor : Float) : String :=
-  let (lessW, moreW) := if m.isDuration then ("faster", "slower") else ("fewer", "more")
-  match meaningfulFactorWith? factor lessW moreW with
+  match meaningfulFactorForMetric? m factor with
   | some fStr => s!"{fmtDeltaBps deltaBps} ({fStr})"
   | none      => fmtDeltaBps deltaBps
+
+/-- Pair a signed time delta with a parenthesized multiplier (`-18.22% (1.22x faster)` or `-0.20%`). -/
+def fmtDeltaParenFactor (deltaBps : Int) (factor : Float) : String :=
+  fmtMetricDeltaParenFactor .wall deltaBps factor
 
 /-- Relative timing delta, displaying `"n/a"` when timing ratio is undefined (`base == 0` with no
     positive `factor` from sub-ns per-iter totals). -/
@@ -132,20 +121,17 @@ def fmtTimeDeltaBps (base : Nat) (deltaBps : Int) (factor : Float) : String :=
   if base == 0 && (factor <= 0.0 || factor.isNaN || factor.isInf) then "n/a"
   else fmtDeltaBps deltaBps
 
-/-- Pair a timing delta with its multiplier, displaying `"n/a"` when timing ratio is undefined. -/
-def fmtTimeDeltaWithFactor (base : Nat) (deltaBps : Int) (factor : Float) : String :=
-  if base == 0 && (factor <= 0.0 || factor.isNaN || factor.isInf) then "n/a"
-  else fmtDeltaWithFactor deltaBps factor
-
 /-- Pair a metric delta with its metric-aware multiplier (`faster`/`slower` for durations,
     `fewer`/`more` for counts), displaying `"n/a"` when ratio is undefined. -/
 def fmtMetricDeltaWithFactor (m : CompareMetric) (base : Nat) (deltaBps : Int) (factor : Float) : String :=
   if base == 0 && (factor <= 0.0 || factor.isNaN || factor.isInf) then "n/a"
-  else
-    let (lessW, moreW) := if m.isDuration then ("faster", "slower") else ("fewer", "more")
-    match meaningfulFactorWith? factor lessW moreW with
+  else match meaningfulFactorForMetric? m factor with
     | some fStr => s!"{fmtDeltaBps deltaBps}, {fStr}"
     | none      => fmtDeltaBps deltaBps
+
+/-- Pair a timing delta with its multiplier, displaying `"n/a"` when timing ratio is undefined. -/
+def fmtTimeDeltaWithFactor (base : Nat) (deltaBps : Int) (factor : Float) : String :=
+  fmtMetricDeltaWithFactor .wall base deltaBps factor
 
 /-- Numerically ascending delta range `[range: -52.38% .. +2.04%]` from `(minFactor, maxFactor)`. -/
 def fmtDeltaRange (minFactor maxFactor : Float) : String :=
@@ -683,22 +669,29 @@ def printHighlightBucket (title : String) (items : Array α) (render : α → St
   if items.size > cap then
     IO.println s!"    ... and {items.size - cap} more"
 
+private def printMetricGroupRollups (entries : Array (SuiteGroupSummary × CompareMetric))
+    (showMetric : Bool := false) : IO Unit := do
+  if entries.isEmpty then return
+  IO.println "  By group:"
+  let lbls := entries.map fun (g, met) =>
+    let gName := if g.group.length <= 28 then g.group else (g.group.take 25).toString ++ "..."
+    let metPart := if showMetric then s!", {met.asStr}" else ""
+    s!"{gName} (n={g.count}{metPart}):"
+  let vals := entries.map fun (g, met) =>
+    fmtMetricDeltaParenFactor met (factorToDeltaBps g.geoMeanFactor) g.geoMeanFactor
+  let lblW := colWidth 0 lbls
+  let valW := colWidth 0 vals
+  for i in [0:entries.size] do
+    let g := entries[i]!.1
+    let bounds := if g.count <= 1 then "" else s!"  {fmtDeltaRange g.minFactor g.maxFactor}"
+    let valStr := if bounds.isEmpty then vals[i]! else padRight vals[i]! valW
+    IO.println s!"    {padRight lbls[i]! lblW} {valStr}{bounds}"
+
 /-- Aligned per-group geometric-mean rollups (printed when a suite has > 1 group). Truncates only
     the group name so `(n=...)` and `:` are always preserved. -/
 def printGroupRollups (groups : Array SuiteGroupSummary) : IO Unit := do
   if groups.size <= 1 then return
-  IO.println "  By group:"
-  let lbls := groups.map fun g =>
-    let gName := if g.group.length <= 28 then g.group else (g.group.take 25).toString ++ "..."
-    s!"{gName} (n={g.count}):"
-  let vals := groups.map fun g => fmtDeltaParenFactor (factorToDeltaBps g.geoMeanFactor) g.geoMeanFactor
-  let lblW := colWidth 0 lbls
-  let valW := colWidth 0 vals
-  for i in [0:groups.size] do
-    let g := groups[i]!
-    let bounds := if g.count <= 1 then "" else s!"  {fmtDeltaRange g.minFactor g.maxFactor}"
-    let valStr := if bounds.isEmpty then vals[i]! else padRight vals[i]! valW
-    IO.println s!"    {padRight lbls[i]! lblW} {valStr}{bounds}"
+  printMetricGroupRollups (groups.map (·, .wall)) false
 
 structure CaseTableRow where
   id       : String
@@ -762,7 +755,7 @@ def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) :=
   else
     if let some aggDelta := s.aggDeltaBps? then
       let aggFac := s.aggFactor?.getD 0.0
-      let facPart := (s.aggFactor?.bind meaningfulFactor?).getD ""
+      let facPart := (s.aggFactor?.bind (meaningfulFactorForMetric? .wall)).getD ""
       let ciPart := match aggCi? with
         | some (lo, hi) => s!"95% CI [{fmtDeltaBps lo}, {fmtDeltaBps hi}]"
         | none          => ""
@@ -1045,20 +1038,7 @@ def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := fa
       rollups.groups.any (fun g => g.metric != rollups.groups[0]!.metric)
     let showMetricOnGroup :=
       multiGroupMetrics || (rollups.overall?.isNone && rollups.groups.any (·.metric != .wall))
-    IO.println "  By group:"
-    let lbls := rollups.groups.map fun g =>
-      let gName := if g.group.length <= 28 then g.group else (g.group.take 25).toString ++ "..."
-      let metPart := if showMetricOnGroup then s!", {g.metric.asStr}" else ""
-      s!"{gName} (n={g.summary.count}{metPart}):"
-    let vals := rollups.groups.map fun g =>
-      fmtMetricDeltaParenFactor g.metric (factorToDeltaBps g.summary.geoMeanFactor) g.summary.geoMeanFactor
-    let lblW := colWidth 0 lbls
-    let valW := colWidth 0 vals
-    for i in [0:rollups.groups.size] do
-      let g := rollups.groups[i]!
-      let bounds := if g.summary.count <= 1 then "" else s!"  {fmtDeltaRange g.summary.minFactor g.summary.maxFactor}"
-      let valStr := if bounds.isEmpty then vals[i]! else padRight vals[i]! valW
-      IO.println s!"    {padRight lbls[i]! lblW} {valStr}{bounds}"
+    printMetricGroupRollups (rollups.groups.map fun g => (g.summary, g.metric)) showMetricOnGroup
   if let some (met, cnt, gm, lo, hi) := rollups.overall? then
     let metSuffix := if met != .wall then s!", {met.asStr}" else ""
     let bounds := if cnt > 1 then s!" {fmtDeltaRange lo hi}" else ""

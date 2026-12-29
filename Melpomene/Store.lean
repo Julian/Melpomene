@@ -206,10 +206,16 @@ def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
   Json.mkObj (base ++ opt)
 
 private def jsonField? (j : Json) (k : String) : Option Json :=
-  match j.getObjVal? k with | .ok v => some v | .error _ => none
+  (j.getObjVal? k).toOption
 
 private def jsonStr? (j : Json) (k : String) : Option String :=
   match jsonField? j k with | some (Json.str s) => some s | _ => none
+
+private def jsonOptScalarStr? (j : Json) (k : String) : Option String :=
+  match jsonField? j k with
+  | none | some Json.null => none
+  | some (Json.str s)     => some s
+  | some other            => some other.compress
 
 private def jsonOptStrStrict (j : Json) (k : String) : Except String (Option String) :=
   match jsonField? j k with
@@ -238,18 +244,6 @@ private def jsonOptNatStrict (j : Json) (k : String) : Except String (Option Nat
     if i >= 0 then return some i.toNat
     else throw s!"baseline JSON field '{k}' must be a non-negative integer"
 
-private def jsonOptStrArrStrict (j : Json) (k : String) : Except String (Array String) := do
-  match jsonField? j k with
-  | none | some Json.null => return #[]
-  | some (Json.arr xs) =>
-    let mut out : Array String := Array.mkEmpty xs.size
-    for x in xs do
-      match x with
-      | Json.str s => out := out.push s
-      | _          => throw s!"baseline JSON field '{k}' elements must be strings"
-    return out
-  | some _ => throw s!"baseline JSON field '{k}' must be an array of strings"
-
 private def jsonOptStrArrOptionStrict (j : Json) (k : String) : Except String (Option (Array String)) := do
   match jsonField? j k with
   | none | some Json.null => return none
@@ -262,6 +256,9 @@ private def jsonOptStrArrOptionStrict (j : Json) (k : String) : Except String (O
     return some out
   | some _ => throw s!"baseline JSON field '{k}' must be an array of strings"
 
+private def jsonOptStrArrStrict (j : Json) (k : String) : Except String (Array String) := do
+  return (← jsonOptStrArrOptionStrict j k).getD #[]
+
 private def parseSavedCase (j : Json) : Except String SavedCaseStat := do
   let some id := jsonStr? j "id" | throw "saved case missing string 'id'"
   if id.trimAscii.toString.isEmpty then throw "saved case 'id' must be non-empty"
@@ -269,14 +266,8 @@ private def parseSavedCase (j : Json) : Except String SavedCaseStat := do
   let iters := (← jsonOptNatStrict j "iters").getD 1
   if iters == 0 then throw s!"saved case '{id}' has invalid 'iters' = 0"
   let some perIterNs := ← jsonOptNatStrict j "per_iter_ns" | throw s!"saved case '{id}' missing integer 'per_iter_ns'"
-  let parity? : Option String := match jsonField? j "parity" with
-    | none | some Json.null => none
-    | some (Json.str s)     => some s
-    | some other            => some other.compress
-  let extraInfo? : Option String := match jsonField? j "extra_info" with
-    | none | some Json.null => none
-    | some (Json.str s)     => some s
-    | some other            => some other.compress
+  let parity? := jsonOptScalarStr? j "parity"
+  let extraInfo? := jsonOptScalarStr? j "extra_info"
   return {
     id, group, iters, perIterNs,
     medianPerIterNs? := ← jsonOptNatStrict j "median_per_iter_ns",
@@ -364,20 +355,8 @@ private def ensureStoreDirsSafe (anchor : String) (createIfMissing : Bool) :
   let base := if anchor.isEmpty then System.FilePath.mk "." else System.FilePath.mk anchor
   let melDir := base / ".melpomene"
   let bDir := melDir / "baselines"
-  let ensureOne (d : System.FilePath) : IO (Except String Unit) := do
-    match ← lstatType? d with
-    | none =>
-      if !createIfMissing then return .ok ()
-      try
-        IO.FS.createDir d
-        return .ok ()
-      catch e =>
-        match ← lstatType? d with
-        | some .dir => return .ok ()
-        | some _    => return .error s!"refusing to access store: '{d}' is not a real directory"
-        | none      => return .error s!"failed to create '{d}': {e}"
-    | some .dir => return .ok ()
-    | some _    => return .error s!"refusing to access store: '{d}' is not a real directory"
+  let ensureOne (d : System.FilePath) : IO (Except String Unit) :=
+    ensureDirRaceSafe d createIfMissing s!"refusing to access store: '{d}' is not a real directory"
   if let .error e := ← ensureOne melDir then return .error e
   if let .error e := ← ensureOne bDir then return .error e
   return .ok bDir
@@ -477,9 +456,6 @@ def listBaselinesWithDiagnostics (anchor : String) :
     return .ok (sorted, skippedCorrupt.qsort (· < ·))
   catch e =>
     return .error s!"failed to list baselines in '{dir}': {e}"
-
-def listBaselines (anchor : String) : IO (Except String (Array SavedBaseline)) := do
-  return (← listBaselinesWithDiagnostics anchor).map Prod.fst
 
 def deleteBaseline (anchor name : String) : IO (Except String Unit) := do
   let p ← match baselinePath anchor name with
