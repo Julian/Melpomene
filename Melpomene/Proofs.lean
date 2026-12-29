@@ -1945,12 +1945,6 @@ private theorem rat_lt_floor_add_one (q : Rat) : q < (q.floor : Rat) + 1 := by
   · have hLt := Int.lt_ediv_add_one_mul_self q.num (by omega : (0 : Int) < (q.den : Int))
     omega
 
-private theorem rat_floor_intCast (k : Int) : ((k : Rat)).floor = k := by
-  unfold Rat.floor
-  have hD : ((k : Rat)).den = 1 := rfl
-  have hN : ((k : Rat)).num = k := rfl
-  simp [hD, hN]
-
 private theorem rat_floor_mono {a b : Rat} (h : a ≤ b) : a.floor ≤ b.floor := by
   by_cases hLe : a.floor ≤ b.floor
   · exact hLe

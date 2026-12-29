@@ -964,8 +964,8 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
           ", wall ceiling n/a: multi-threaded CPU > wall"
         else ""
       IO.println s!"  Top Owned Hotspots{srcTag} (external={fmtFixed2 extBps}%{wallOmitNote}):"
-      if attr.ownedCosts.isEmpty && extPaths.isEmpty then
-        IO.println "    (no samples)"
+      if attr.ownedCosts.isEmpty then
+        IO.println (if extPaths.isEmpty then "    (no samples)" else "    (none)")
       for (sid, cost) in attr.ownedCosts.extract 0 10 do
         let onCpu := amdahlCeiling attr.totalCost cost
         let wallC := wallCeilFor attr.totalCost cost
@@ -2344,10 +2344,12 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
     let suiteDriftFlag := dec0.driftBlocked || suiteUntest? == some "differential_drift"
     let suiteInsuffDf := (if m == 1 then dec0.dfEff.isNone else suiteUntest? == some "insufficient_df_eff")
     let earlyWinStop := m >= 2 && earlyDec?.isSome && dec0.verdict == .dominantWin && dec0.blocksUsed < uMax
+    let aggBaseMeanNs := if aggBaseSum > 0 then max 1 (meanNat aggBaseNs) else 0
     let suiteSummary : SuiteSummaryDisplay := {
       activeCount := m, geoCount := gmPairs.size, skippedCases := skippedTriples,
       overallGeoFactor := overallGeo?, minFactor := minFac?, maxFactor := maxFac?,
-      groups, cases := caseReports, aggDeltaBps? := some dec0.deltaBps, aggFactor?, earlyWinStop
+      groups, cases := caseReports, aggBaseNs := aggBaseMeanNs,
+      aggDeltaBps? := some dec0.deltaBps, aggFactor?, earlyWinStop
     }
     let reasonOpt : Option String := verdictReason? verdict
     let ciJsonFields : List (String × Json) := match aggCi? with
@@ -2379,7 +2381,8 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       (match reasonOpt with | some r => [("reason", Json.str r)] | none => [])
     return .ok {
       verdict, blocksUsed := dec0.blocksUsed, looksEvaluated := dec0.looksEvaluated,
-      deltaBps := dec0.deltaBps, factor := aggFactor?.getD 0.0, layoutFloorBps := floorBps, deltaCi? := aggCi?,
+      deltaBps := dec0.deltaBps, factor := aggFactor?.getD 0.0, layoutFloorBps := floorBps,
+      baseMeanNs := aggBaseMeanNs, deltaCi? := aggCi?,
       candPCoreBps? := candPCore?, candMinCasePCore?,
       driftBlocked := suiteDriftFlag, insufficientDf := suiteInsuffDf,
       basePeakMemBytes := medBMem, candPeakMemBytes := medCMem,

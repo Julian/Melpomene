@@ -5518,11 +5518,14 @@ private def testOutputConventions : IO Unit := do
     -- 4. diagnose offline `--profile` (omits repeated `wall n/a: no wall-time measurement`) &
     --    `diagnose --scales` text/JSON using deterministic busy-wait + steady-state READY/DONE
     let rDiagProf ← execTimed #[melBin, "diagnose", "--owned-prefix", "app::", "--profile", fA] "" 10000
+    let rDiagExtOnly ← execTimed #[melBin, "diagnose", "--owned-prefix", "other::", "--profile", fA] "" 10000
     let rDiagEmpty ← execTimed #[melBin, "diagnose", "--owned-prefix", "app::", "--profile", fEmpty] "" 10000
     let diagProfOk :=
       rDiagProf.succeeded &&
       rDiagProf.stdout.contains "app::work: 100.00% (max on-CPU speedup unbounded)" &&
       !rDiagProf.stdout.contains "wall n/a: no wall-time measurement" &&
+      rDiagExtOnly.succeeded &&
+      rDiagExtOnly.stdout.contains "Top Owned Hotspots (external=100.00%):\n    (none)\n  Top External Call Paths" &&
       rDiagEmpty.succeeded &&
       rDiagEmpty.stdout.contains "(no samples)"
     let scScript := (dir / "sc.py").toString

@@ -783,7 +783,7 @@ def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO 
           | _, _             => ""
         IO.println s!"  Suite geomean (n={rep.geoCount}): {fmtDeltaParenFactor (factorToDeltaBps gm) gm}{rangeS}"
       printGroupRollups rep.groups
-      let shifts := (rep.cases.filter fun c => c.baseNs > 0 && c.candNs > 0 && c.deltaBps.natAbs >= 300).qsort
+      let shifts := (rep.cases.filter fun c => c.baseNs > 0 && c.deltaBps.natAbs >= 300).qsort
         (fun a b => a.deltaBps.natAbs > b.deltaBps.natAbs)
       printHighlightBucket s!"Largest shifts (top {min 10 shifts.size} of {shifts.size} >=3%):" shifts fun c =>
         s!"    {c.id}: {fmtDurationNs c.baseNs} -> {fmtDurationNs c.candNs}/iter ({fmtTimeDeltaWithFactor c.baseNs c.deltaBps c.factor})"

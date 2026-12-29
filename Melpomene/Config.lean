@@ -355,7 +355,7 @@ def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
               let displayId :=
                 if tags.isEmpty then b.id
                 else s!"{b.id}[{String.intercalate "," tags.toList}]"
-              let mut inputOv? := inputFlag?
+              let mut inputOv? := if ignoreInputAxis then none else inputFlag?
               let mut substs : Array (String × String) := #[]
               for (k, v) in vars do
                 if k == "input" then inputOv? := some v

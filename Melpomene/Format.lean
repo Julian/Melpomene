@@ -422,6 +422,7 @@ structure SuiteSummaryDisplay where
   maxFactor        : Option Float
   groups           : Array SuiteGroupSummary
   cases            : Array SuiteCaseReport
+  aggBaseNs        : Nat := 0
   aggDeltaBps?     : Option Int := none
   aggFactor?       : Option Float := none
   earlyWinStop     : Bool := false
@@ -592,13 +593,14 @@ def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) :=
       IO.println s!"  Diagnostics: rho={rhoStr}, df={dfStr}"
   else
     if let some aggDelta := s.aggDeltaBps? then
+      let aggFac := s.aggFactor?.getD 0.0
       let facPart := (s.aggFactor?.bind meaningfulFactor?).getD ""
       let ciPart := match aggCi? with
         | some (lo, hi) => s!"95% CI [{fmtDeltaBps lo}, {fmtDeltaBps hi}]"
         | none          => ""
       let parenParts := [facPart, ciPart].filter (!·.isEmpty)
       let paren := if parenParts.isEmpty then "" else s!" ({String.intercalate "; " parenParts})"
-      IO.println s!"  Suite aggregate (n={s.activeCount}, tested): {fmtDeltaBps aggDelta}{paren}"
+      IO.println s!"  Suite aggregate (n={s.activeCount}, tested): {fmtTimeDeltaBps s.aggBaseNs aggDelta aggFac}{paren}"
     if let some gm := s.overallGeoFactor then
       let gCount := if s.geoCount > 0 then s.geoCount else s.activeCount
       let bounds := match s.minFactor, s.maxFactor with

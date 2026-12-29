@@ -109,7 +109,7 @@ scales = ["1000", "2000", "4000", "8000"]
 # Cartesian-product matrix (runtime x extras x args x env x custom {var} axes, with optional exclude)
 [benchmarks.matrix]
 runtime = ["cpython", "cpython-ft", "pypy"]
-extras  = [[], ["format"]]            # expands to parse@cpython, parse[extras=format]@cpython, ...
+extras  = [[], ["format"]]            # expands to parse[extras=none]@cpython, parse[extras=format]@cpython, ...
 # exclude = [{ runtime = "pypy", extras = ["format"] }]
 
 [[verify]]

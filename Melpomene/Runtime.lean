@@ -1108,14 +1108,6 @@ def resolveRuntimeInTokensWithUv (rawTokens : Array String) (runtimeName? : Opti
       return .error s!"an extras flag (--extra/--all-extras/--no-extras) was specified but {label} command does not contain '\{runtime}'"
     return .ok (rawTokens, none, none, none)
 
-def resolveRuntimeInTokens (rawTokens : Array String) (runtimeName? : Option String)
-    (explicitRuntime : Bool) (aliases : List (String × String) := [])
-    (label : String := "benchmark") :
-    IO (Except String (Array String × Option String × Option String)) := do
-  match ← resolveRuntimeInTokensWithUv rawTokens runtimeName? explicitRuntime aliases [] "." "." false label with
-  | .ok (toks, rt?, exe?, _) => return .ok (toks, rt?, exe?)
-  | .error e                 => return .error e
-
 def expandRepoRootTokens (toks : Array String) (repoRoot : String) : Array String :=
   if repoRoot.isEmpty then toks else toks.map (·.replace "{repo_root}" repoRoot)
 
@@ -1308,9 +1300,6 @@ def ensureUvProjectPythonPath (uvSpec? : Option UvRuntimeSpec) (rootDir cwdDir :
     let merged ← mergeWorktreePyEnv env effRoot effCwd
     return merged.push ("MEL_UV_NATIVE", "0")
   | none => return env.push ("MEL_UV_NATIVE", "0")
-
-def isUvManagedVenvExe (exe : String) : Bool :=
-  (exe.splitOn "/.melpomene/venvs/").length > 1 || exe.startsWith ".melpomene/venvs/"
 
 def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
     (gitMeta? : Option (GitRefPair × Option String))
@@ -1655,7 +1644,7 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
         isSuite := b.suite, timeoutSeconds := b.timeoutSeconds, env := pt.env.toArray
       }
     | .error e =>
-      let label := match pt.runtime? with | some rt => s!"{pt.displayId}@{rt}" | none => pt.displayId
+      let label := (formatCellLabel (some pt.displayId) pt.runtime? pt.extras?).getD pt.displayId
       return .error s!"benchmark '{label}': {e}"
   return .ok cells
 
