@@ -1,12 +1,13 @@
 import Lean
 import Init.Data.Rat.Lemmas
 import Melpomene.Stats
-import Melpomene.Profile
+import Melpomene.ProfileTiming
+import Melpomene.ProfileCore
 import Melpomene.Scaling
 
 namespace Melpomene.Proofs
 
-open Melpomene.Stats Melpomene.Profile Melpomene.Scaling
+open Melpomene.Stats Melpomene.ProfileTiming Melpomene.Profile Melpomene.Scaling
 
 /-!
 # Core Formal Guarantees & Compile-Time Axiom Attestation
@@ -3156,6 +3157,384 @@ theorem globMatch_self (s : String) (h : '*' ∉ s.toList) :
   · rfl
   · exact globMatchChars_self s.toList h
 
+private theorem string_drop_toString_toList (s : String) (n : Nat) :
+    (s.drop n).toString.toList = s.toList.drop n :=
+  String.toList_copy_drop
+
+private theorem string_startsWith_drop_prefix (a b : String) :
+    (a ++ b).startsWith a = true := by
+  rw [String.startsWith_string_iff, String.toList_append]
+  exact ⟨b.toList, rfl⟩
+
+private theorem string_startsWith_false_of_head_ne {a b : String} {c1 c2 : Char}
+    (ha : a.toList.head? = some c1) (hb : b.toList.head? = some c2) (hne : c1 ≠ c2) :
+    b.startsWith a = false := by
+  rw [String.startsWith_string_eq_false_iff]
+  rintro ⟨r, hr⟩
+  cases hA : a.toList with
+  | nil => simp [hA] at ha
+  | cons x xs =>
+    cases hB : b.toList with
+    | nil => simp [hB] at hb
+    | cons y ys =>
+      simp only [hA, List.head?_cons, Option.some.injEq] at ha
+      simp only [hB, List.head?_cons, Option.some.injEq] at hb
+      rw [hA, hB] at hr
+      exact hne (ha.symm.trans ((List.cons.inj hr).1.trans hb))
+
+private theorem colon_mem_of_contains_colons {s : String} (h : s.contains "::" = true) :
+    ':' ∈ s.toList := by
+  rcases String.contains_string_iff.mp h with ⟨l, r, hEq⟩
+  rw [← hEq]
+  simp
+
+/-- `symMatchesPrefix` is a backwards-compatible superset of `String.startsWith`. -/
+theorem symMatchesPrefix_startsWith (pfx sym : String) (h : sym.startsWith pfx = true) :
+    symMatchesPrefix pfx sym = true := by
+  unfold symMatchesPrefix
+  simp [h]
+
+/-- For prefixes without `"::"`, `symMatchesPrefix` coincides identically with `String.startsWith`. -/
+theorem symMatchesPrefix_no_colons (pfx sym : String) (h : pfx.contains "::" = false) :
+    symMatchesPrefix pfx sym = sym.startsWith pfx := by
+  unfold symMatchesPrefix
+  cases hS : sym.startsWith pfx <;> simp [h]
+
+/-- Rust inherent and trait-impl symbols `<crate::Type>::...` match `"crate::"` when the prefix
+    contains `"::"` and does not start with `'<'`, `'&'`, `'*'`, or `'['`. -/
+theorem symMatchesPrefix_rust_impl (pfx rest : String)
+    (hCol : pfx.contains "::" = true)
+    (hLt : pfx.startsWith "<" = false)
+    (hAmp : pfx.startsWith "&" = false)
+    (hStar : pfx.startsWith "*" = false)
+    (hBrk : pfx.startsWith "[" = false) :
+    symMatchesPrefix pfx ("<" ++ pfx ++ rest) = true := by
+  have hPfxNe : pfx.toList ≠ [] := by
+    intro hEmpty
+    have hMem := colon_mem_of_contains_colons hCol
+    simp [hEmpty] at hMem
+  obtain ⟨c, cs, hPfxCons⟩ := List.exists_cons_of_ne_nil hPfxNe
+  have hNotAmp : c ≠ '&' := by
+    intro hc
+    rw [String.startsWith_string_eq_false_iff] at hAmp
+    exact hAmp ⟨cs, by simp [hPfxCons, hc]⟩
+  have hNotStar : c ≠ '*' := by
+    intro hc
+    rw [String.startsWith_string_eq_false_iff] at hStar
+    exact hStar ⟨cs, by simp [hPfxCons, hc]⟩
+  have hNotBrk : c ≠ '[' := by
+    intro hc
+    rw [String.startsWith_string_eq_false_iff] at hBrk
+    exact hBrk ⟨cs, by simp [hPfxCons, hc]⟩
+  unfold symMatchesPrefix stripRustReceiverPrefix?
+  by_cases hDir : ("<" ++ pfx ++ rest).startsWith pfx = true
+  · simp [hDir]
+  · have hStartsLt : ("<" ++ pfx ++ rest).startsWith "<" = true := by
+      rw [String.startsWith_string_iff]
+      simp [String.toList_append]
+    have hDrop1 : (("<" ++ pfx ++ rest).drop 1).toString = pfx ++ rest := by
+      apply String.toList_inj.mp
+      rw [string_drop_toString_toList]
+      simp [String.toList_append]
+    have hHeadPR : (pfx ++ rest).toList.head? = some c := by
+      simp [String.toList_append, hPfxCons]
+    have hNoMut : (pfx ++ rest).startsWith "&mut " = false :=
+      string_startsWith_false_of_head_ne (c1 := '&') (c2 := c) rfl hHeadPR hNotAmp.symm
+    have hNoAmp : (pfx ++ rest).startsWith "&" = false :=
+      string_startsWith_false_of_head_ne (c1 := '&') (c2 := c) rfl hHeadPR hNotAmp.symm
+    have hNoConst : (pfx ++ rest).startsWith "*const " = false :=
+      string_startsWith_false_of_head_ne (c1 := '*') (c2 := c) rfl hHeadPR hNotStar.symm
+    have hNoPtrMut : (pfx ++ rest).startsWith "*mut " = false :=
+      string_startsWith_false_of_head_ne (c1 := '*') (c2 := c) rfl hHeadPR hNotStar.symm
+    have hNoBrk : (pfx ++ rest).startsWith "[" = false :=
+      string_startsWith_false_of_head_ne (c1 := '[') (c2 := c) rfl hHeadPR hNotBrk.symm
+    simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
+               hDrop1, hNoMut, hNoAmp, hNoConst, hNoPtrMut, hNoBrk, Bool.false_eq_true]
+    exact string_startsWith_drop_prefix pfx rest
+
+/-- Rust shared-reference trait-impl symbols `<&crate::Type as Trait>::...` match `"crate::"`
+    when the prefix contains `"::"` and does not start with `'<'` or `"mut "`. -/
+theorem symMatchesPrefix_rust_ref_impl (pfx rest : String)
+    (hCol : pfx.contains "::" = true)
+    (hLt : pfx.startsWith "<" = false)
+    (hMut : pfx.startsWith "mut " = false) :
+    symMatchesPrefix pfx ("<&" ++ pfx ++ rest) = true := by
+  unfold symMatchesPrefix stripRustReceiverPrefix?
+  by_cases hDir : ("<&" ++ pfx ++ rest).startsWith pfx = true
+  · simp [hDir]
+  · have hStartsLt : ("<&" ++ pfx ++ rest).startsWith "<" = true := by
+      rw [String.startsWith_string_iff]
+      simp [String.toList_append]
+    have hDrop1 : (("<&" ++ pfx ++ rest).drop 1).toString = "&" ++ pfx ++ rest := by
+      apply String.toList_inj.mp
+      rw [string_drop_toString_toList]
+      simp [String.toList_append]
+    have hStartsAmp : ("&" ++ pfx ++ rest).startsWith "&" = true := by
+      rw [String.startsWith_string_iff]
+      simp [String.toList_append]
+    have hDropAmp : (("&" ++ pfx ++ rest).drop 1).toString = pfx ++ rest := by
+      apply String.toList_inj.mp
+      rw [string_drop_toString_toList]
+      simp [String.toList_append]
+    have hNoMut : ("&" ++ pfx ++ rest).startsWith "&mut " = false := by
+      rw [String.startsWith_string_eq_false_iff]
+      intro hPre
+      have hPfxPre : "mut ".toList <+: pfx.toList ++ rest.toList := by
+        simpa [String.toList_append] using hPre
+      have hMutFalse : ¬"mut ".toList <+: pfx.toList :=
+        String.startsWith_string_eq_false_iff.mp hMut
+      have hColonMem : ':' ∈ pfx.toList := colon_mem_of_contains_colons hCol
+      have hNotPrefixOfMut : ∀ t, pfx.toList ++ t ≠ "mut ".toList := by
+        intro t hEq
+        have hInMut : ':' ∈ "mut ".toList := by
+          rw [← hEq]
+          exact List.mem_append_left t hColonMem
+        simp at hInMut
+      rcases hPfxPre with ⟨r, hr⟩
+      by_cases hLen : "mut ".toList.length ≤ pfx.toList.length
+      · have hTake := congrArg (List.take "mut ".toList.length) hr
+        rw [List.take_left, List.take_append_of_le_length hLen] at hTake
+        exact hMutFalse ⟨pfx.toList.drop "mut ".toList.length, by
+          have hSplit := List.take_append_drop "mut ".toList.length pfx.toList
+          rw [← hTake] at hSplit
+          exact hSplit⟩
+      · have hLen' : pfx.toList.length ≤ "mut ".toList.length := by omega
+        have hTake := congrArg (List.take pfx.toList.length) hr
+        rw [List.take_append_of_le_length hLen', List.take_left] at hTake
+        exact hNotPrefixOfMut ("mut ".toList.drop pfx.toList.length) (by
+          have hSplit := List.take_append_drop pfx.toList.length "mut ".toList
+          rw [hTake] at hSplit
+          exact hSplit)
+    simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
+               hDrop1, hNoMut, hStartsAmp, hDropAmp, Bool.false_eq_true]
+    exact string_startsWith_drop_prefix pfx rest
+
+/-- Rust mutable-reference trait-impl symbols `<&mut crate::Type as Trait>::...` match `"crate::"`
+    when the prefix contains `"::"` and does not start with `'<'`. -/
+theorem symMatchesPrefix_rust_mut_ref_impl (pfx rest : String)
+    (hCol : pfx.contains "::" = true)
+    (hLt : pfx.startsWith "<" = false) :
+    symMatchesPrefix pfx ("<&mut " ++ pfx ++ rest) = true := by
+  unfold symMatchesPrefix stripRustReceiverPrefix?
+  by_cases hDir : ("<&mut " ++ pfx ++ rest).startsWith pfx = true
+  · simp [hDir]
+  · have hStartsLt : ("<&mut " ++ pfx ++ rest).startsWith "<" = true := by
+      rw [String.startsWith_string_iff]
+      simp [String.toList_append]
+    have hDrop1 : (("<&mut " ++ pfx ++ rest).drop 1).toString = "&mut " ++ pfx ++ rest := by
+      apply String.toList_inj.mp
+      rw [string_drop_toString_toList]
+      simp [String.toList_append]
+    have hStartsMut : ("&mut " ++ pfx ++ rest).startsWith "&mut " = true := by
+      rw [String.startsWith_string_iff]
+      simp [String.toList_append]
+    have hDrop5 : (("&mut " ++ pfx ++ rest).drop 5).toString = pfx ++ rest := by
+      apply String.toList_inj.mp
+      rw [string_drop_toString_toList]
+      simp [String.toList_append]
+    simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
+               hDrop1, hStartsMut, hDrop5]
+    exact string_startsWith_drop_prefix pfx rest
+
+/-- Rust raw-pointer inherent/trait-impl symbols `<*const crate::T>::...` and `<*mut crate::T>::...`
+    match `"crate::"` when the prefix contains `"::"` and does not start with `'<'`. -/
+theorem symMatchesPrefix_rust_ptr_impl (pfx rest : String)
+    (hCol : pfx.contains "::" = true)
+    (hLt : pfx.startsWith "<" = false) :
+    symMatchesPrefix pfx ("<*const " ++ pfx ++ rest) = true ∧
+    symMatchesPrefix pfx ("<*mut " ++ pfx ++ rest) = true := by
+  constructor
+  · unfold symMatchesPrefix stripRustReceiverPrefix?
+    by_cases hDir : ("<*const " ++ pfx ++ rest).startsWith pfx = true
+    · simp [hDir]
+    · have hStartsLt : ("<*const " ++ pfx ++ rest).startsWith "<" = true := by
+        rw [String.startsWith_string_iff]; simp [String.toList_append]
+      have hDrop1 : (("<*const " ++ pfx ++ rest).drop 1).toString = "*const " ++ pfx ++ rest := by
+        apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+      have hNoMut : ("*const " ++ pfx ++ rest).startsWith "&mut " = false :=
+        string_startsWith_false_of_head_ne (c1 := '&') (c2 := '*') rfl (by simp [String.toList_append]) (by decide)
+      have hNoAmp : ("*const " ++ pfx ++ rest).startsWith "&" = false :=
+        string_startsWith_false_of_head_ne (c1 := '&') (c2 := '*') rfl (by simp [String.toList_append]) (by decide)
+      have hStartsConst : ("*const " ++ pfx ++ rest).startsWith "*const " = true := by
+        rw [String.startsWith_string_iff]; simp [String.toList_append]
+      have hDrop7 : (("*const " ++ pfx ++ rest).drop 7).toString = pfx ++ rest := by
+        apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+      simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
+                 hDrop1, hNoMut, hNoAmp, hStartsConst, hDrop7, Bool.false_eq_true]
+      exact string_startsWith_drop_prefix pfx rest
+  · unfold symMatchesPrefix stripRustReceiverPrefix?
+    by_cases hDir : ("<*mut " ++ pfx ++ rest).startsWith pfx = true
+    · simp [hDir]
+    · have hStartsLt : ("<*mut " ++ pfx ++ rest).startsWith "<" = true := by
+        rw [String.startsWith_string_iff]; simp [String.toList_append]
+      have hDrop1 : (("<*mut " ++ pfx ++ rest).drop 1).toString = "*mut " ++ pfx ++ rest := by
+        apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+      have hNoMut : ("*mut " ++ pfx ++ rest).startsWith "&mut " = false :=
+        string_startsWith_false_of_head_ne (c1 := '&') (c2 := '*') rfl (by simp [String.toList_append]) (by decide)
+      have hNoAmp : ("*mut " ++ pfx ++ rest).startsWith "&" = false :=
+        string_startsWith_false_of_head_ne (c1 := '&') (c2 := '*') rfl (by simp [String.toList_append]) (by decide)
+      have hNoConst : ("*mut " ++ pfx ++ rest).startsWith "*const " = false := by
+        rw [String.startsWith_string_eq_false_iff]
+        rintro ⟨r, hr⟩
+        simp [String.toList_append] at hr
+      have hStartsPtrMut : ("*mut " ++ pfx ++ rest).startsWith "*mut " = true := by
+        rw [String.startsWith_string_iff]; simp [String.toList_append]
+      have hDrop5 : (("*mut " ++ pfx ++ rest).drop 5).toString = pfx ++ rest := by
+        apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+      simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
+                 hDrop1, hNoMut, hNoAmp, hNoConst, hStartsPtrMut, hDrop5, Bool.false_eq_true]
+      exact string_startsWith_drop_prefix pfx rest
+
+/-- Rust slice inherent/trait-impl symbols `<[crate::T]>::...` match `"crate::"` when the prefix
+    contains `"::"` and does not start with `'<'`. -/
+theorem symMatchesPrefix_rust_slice_impl (pfx rest : String)
+    (hCol : pfx.contains "::" = true)
+    (hLt : pfx.startsWith "<" = false) :
+    symMatchesPrefix pfx ("<[" ++ pfx ++ rest) = true := by
+  unfold symMatchesPrefix stripRustReceiverPrefix?
+  by_cases hDir : ("<[" ++ pfx ++ rest).startsWith pfx = true
+  · simp [hDir]
+  · have hStartsLt : ("<[" ++ pfx ++ rest).startsWith "<" = true := by
+      rw [String.startsWith_string_iff]; simp [String.toList_append]
+    have hDrop1 : (("<[" ++ pfx ++ rest).drop 1).toString = "[" ++ pfx ++ rest := by
+      apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+    have hNoMut : ("[" ++ pfx ++ rest).startsWith "&mut " = false :=
+      string_startsWith_false_of_head_ne (c1 := '&') (c2 := '[') rfl (by simp [String.toList_append]) (by decide)
+    have hNoAmp : ("[" ++ pfx ++ rest).startsWith "&" = false :=
+      string_startsWith_false_of_head_ne (c1 := '&') (c2 := '[') rfl (by simp [String.toList_append]) (by decide)
+    have hNoConst : ("[" ++ pfx ++ rest).startsWith "*const " = false :=
+      string_startsWith_false_of_head_ne (c1 := '*') (c2 := '[') rfl (by simp [String.toList_append]) (by decide)
+    have hNoPtrMut : ("[" ++ pfx ++ rest).startsWith "*mut " = false :=
+      string_startsWith_false_of_head_ne (c1 := '*') (c2 := '[') rfl (by simp [String.toList_append]) (by decide)
+    have hStartsBrk : ("[" ++ pfx ++ rest).startsWith "[" = true := by
+      rw [String.startsWith_string_iff]; simp [String.toList_append]
+    have hDropBrk : (("[" ++ pfx ++ rest).drop 1).toString = pfx ++ rest := by
+      apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+    simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
+               hDrop1, hNoMut, hNoAmp, hNoConst, hNoPtrMut, hStartsBrk, hDropBrk, Bool.false_eq_true]
+    exact string_startsWith_drop_prefix pfx rest
+
+/-- Angle-bracketed external types (e.g. `<alloc::vec::Vec<roche_core::Foo>>::retain`) never
+    match `pfx` when the outer self-type `body` starts neither with `'&'`, `'*'`, `'['`, nor `pfx`. -/
+theorem symMatchesPrefix_rust_external_angle_false (pfx body : String)
+    (hCol : pfx.contains "::" = true)
+    (hLt : pfx.startsWith "<" = false)
+    (hNoAmp : body.startsWith "&" = false)
+    (hNoStar : body.startsWith "*" = false)
+    (hNoBrk : body.startsWith "[" = false)
+    (hNoPfx : body.startsWith pfx = false) :
+    symMatchesPrefix pfx ("<" ++ body) = false := by
+  have hPfxNe : pfx.toList ≠ [] := by
+    intro hEmpty
+    have hMem := colon_mem_of_contains_colons hCol
+    simp [hEmpty] at hMem
+  obtain ⟨c, cs, hPfxCons⟩ := List.exists_cons_of_ne_nil hPfxNe
+  have hNotLt : c ≠ '<' := by
+    intro hc
+    rw [String.startsWith_string_eq_false_iff] at hLt
+    exact hLt ⟨cs, by simp [hPfxCons, hc]⟩
+  have hDirFalse : ("<" ++ body).startsWith pfx = false :=
+    string_startsWith_false_of_head_ne (c1 := c) (c2 := '<')
+      (by simp [hPfxCons]) (by simp [String.toList_append]) hNotLt
+  have hStartsLt : ("<" ++ body).startsWith "<" = true := by
+    rw [String.startsWith_string_iff]; simp [String.toList_append]
+  have hDrop1 : (("<" ++ body).drop 1).toString = body := by
+    apply String.toList_inj.mp
+    rw [string_drop_toString_toList]
+    simp [String.toList_append]
+  have hNoMut : body.startsWith "&mut " = false := by
+    rw [String.startsWith_string_eq_false_iff] at hNoAmp ⊢
+    intro ⟨r, hr⟩
+    exact hNoAmp ⟨"mut ".toList ++ r, by simpa [List.cons_append] using hr⟩
+  have hNoConst : body.startsWith "*const " = false := by
+    rw [String.startsWith_string_eq_false_iff] at hNoStar ⊢
+    intro ⟨r, hr⟩
+    exact hNoStar ⟨"const ".toList ++ r, by simpa [List.cons_append] using hr⟩
+  have hNoPtrMut : body.startsWith "*mut " = false := by
+    rw [String.startsWith_string_eq_false_iff] at hNoStar ⊢
+    intro ⟨r, hr⟩
+    exact hNoStar ⟨"mut ".toList ++ r, by simpa [List.cons_append] using hr⟩
+  unfold symMatchesPrefix stripRustReceiverPrefix?
+  simp only [hDirFalse, Bool.false_eq_true, ↓reduceIte, hCol, hLt, Bool.not_false,
+             hStartsLt, Bool.not_true, Bool.and_self, hDrop1,
+             hNoMut, hNoAmp, hNoConst, hNoPtrMut, hNoBrk, hNoPfx]
+
+/-- Generic type arguments inside an external container (`<alloc::vec::Vec<roche_core::...>>`)
+    never match `"roche_core::"`. -/
+theorem symMatchesPrefix_rust_external_vec_false (rest : String) :
+    symMatchesPrefix "roche_core::" ("<alloc::vec::Vec<" ++ rest) = false := by
+  have hSplit : "<alloc::vec::Vec<" ++ rest = "<" ++ ("alloc::vec::Vec<" ++ rest) := by
+    apply String.toList_inj.mp
+    simp [String.toList_append]
+  rw [hSplit]
+  apply symMatchesPrefix_rust_external_angle_false
+  · exact String.contains_string_iff.mpr ⟨"roche_core".toList, [], by decide⟩
+  · exact string_startsWith_false_of_head_ne (c1 := '<') (c2 := 'r') rfl rfl (by decide)
+  · exact string_startsWith_false_of_head_ne (c1 := '&') (c2 := 'a') rfl
+      (by simp [String.toList_append]) (by decide)
+  · exact string_startsWith_false_of_head_ne (c1 := '*') (c2 := 'a') rfl
+      (by simp [String.toList_append]) (by decide)
+  · exact string_startsWith_false_of_head_ne (c1 := '[') (c2 := 'a') rfl
+      (by simp [String.toList_append]) (by decide)
+  · exact string_startsWith_false_of_head_ne (c1 := 'r') (c2 := 'a') rfl
+      (by simp [String.toList_append]) (by decide)
+
+/-- `symMatchesOwnedPrefix` is a backwards-compatible superset of `String.startsWith`. -/
+theorem symMatchesOwnedPrefix_startsWith (pfx sym : String) (h : sym.startsWith pfx = true) :
+    symMatchesOwnedPrefix pfx sym = true := by
+  unfold symMatchesOwnedPrefix
+  simp [symMatchesPrefix_startsWith pfx sym h]
+
+/-- `symMatchesOwnedPrefix` extends `symMatchesPrefix` without losing any receiver matches. -/
+theorem symMatchesOwnedPrefix_of_symMatchesPrefix (pfx sym : String)
+    (h : symMatchesPrefix pfx sym = true) :
+    symMatchesOwnedPrefix pfx sym = true := by
+  unfold symMatchesOwnedPrefix
+  simp [h]
+
+/-- Depth-1 Rust trait impls on external types (`<alloc::vec::Vec<u8> as crate::Trait>::...`)
+    match `"crate::"` under `symMatchesOwnedPrefix`, while nested depth-2 `" as "` clauses inside
+    generic arguments (`<foo::Bar<baz::A as roche_core::T>>::...`) do NOT match. -/
+theorem symMatchesOwnedPrefix_trait_impl (pfx rest : String)
+    (hCol : pfx.contains "::" = true)
+    (hLt : pfx.startsWith "<" = false) :
+    symMatchesOwnedPrefix pfx ("<alloc::vec::Vec<u8> as " ++ pfx ++ rest) = true ∧
+    symMatchesOwnedPrefix "roche_core::" ("<foo::Bar<baz::A as roche_core::T>>::" ++ rest) = false := by
+  constructor
+  · unfold symMatchesOwnedPrefix
+    by_cases hP : symMatchesPrefix pfx ("<alloc::vec::Vec<u8> as " ++ pfx ++ rest) = true
+    · simp [hP]
+    · have hTrait : rustTopLevelTraitAfterAs? ("<alloc::vec::Vec<u8> as " ++ pfx ++ rest) = some (pfx ++ rest) := by
+        unfold rustTopLevelTraitAfterAs?
+        rw [String.toList_append, String.toList_append]
+        change some (String.ofList (pfx.toList ++ rest.toList)) = some (pfx ++ rest)
+        rw [← String.toList_append, String.ofList_toList]
+      simp only [hP, ↓reduceIte, hCol, hLt, Bool.not_false, Bool.and_self, hTrait]
+      exact string_startsWith_drop_prefix pfx rest
+  · have hPfxFalse : symMatchesPrefix "roche_core::" ("<foo::Bar<baz::A as roche_core::T>>::" ++ rest) = false := by
+      have hSplit : "<foo::Bar<baz::A as roche_core::T>>::" ++ rest =
+          "<" ++ ("foo::Bar<baz::A as roche_core::T>>::" ++ rest) := by
+        apply String.toList_inj.mp; simp [String.toList_append]
+      rw [hSplit]
+      apply symMatchesPrefix_rust_external_angle_false
+      · exact String.contains_string_iff.mpr ⟨"roche_core".toList, [], by decide⟩
+      · exact string_startsWith_false_of_head_ne (c1 := '<') (c2 := 'r') rfl rfl (by decide)
+      · exact string_startsWith_false_of_head_ne (c1 := '&') (c2 := 'f') rfl
+          (by simp [String.toList_append]) (by decide)
+      · exact string_startsWith_false_of_head_ne (c1 := '*') (c2 := 'f') rfl
+          (by simp [String.toList_append]) (by decide)
+      · exact string_startsWith_false_of_head_ne (c1 := '[') (c2 := 'f') rfl
+          (by simp [String.toList_append]) (by decide)
+      · exact string_startsWith_false_of_head_ne (c1 := 'r') (c2 := 'f') rfl
+          (by simp [String.toList_append]) (by decide)
+    have hNoTrait : rustTopLevelTraitAfterAs? ("<foo::Bar<baz::A as roche_core::T>>::" ++ rest) = none := by
+      unfold rustTopLevelTraitAfterAs?
+      rw [String.toList_append]
+      rfl
+    unfold symMatchesOwnedPrefix
+    simp only [hPfxFalse, Bool.false_eq_true, ↓reduceIte, hNoTrait]
+    split <;> rfl
+
 /-! ### 3. Unconditional Scaling Classifier Additive-Offset Invariance (`T(N) + c₀`) -/
 
 private theorem weightsForN_pos : ∀ (ns : List Rat) (w : Rat), w ∈ weightsForN ns → 0 < w := by
@@ -3321,7 +3700,553 @@ theorem classifyScaling_offset_invariant (points : List (Nat × Rat)) (c0 : Rat)
                wCenterRat_shift_invariant _ _ c0 hWLen hSwPos,
                wCenterRat_shift_invariant _ _ c0 hW1Len hSw1Pos]
 
-/-! ### 4. Compile-Time Axiom Audit (Zero `sorryAx`) -/
+/-! ### 4. Steady-State Profiling Window Algebra (Generic End-to-End Proofs over `ClosedInterval α`) -/
+
+/-- Minimal total-order axioms needed for generic closed-interval normalization proofs over `α`
+    (instantiated once for `Nat` and once for `Int`). -/
+class ClosedOrder (α : Type) [LE α] [Max α] : Prop where
+  le_refl      : ∀ a : α, a ≤ a
+  le_trans     : ∀ {a b c : α}, a ≤ b → b ≤ c → a ≤ c
+  le_total     : ∀ a b : α, a ≤ b ∨ b ≤ a
+  le_max_left  : ∀ a b : α, a ≤ max a b
+  le_max_right : ∀ a b : α, b ≤ max a b
+  max_le       : ∀ {a b c : α}, a ≤ c → b ≤ c → max a b ≤ c
+  le_max_elim  : ∀ {a b c : α}, c ≤ max a b → c ≤ a ∨ c ≤ b
+
+instance : ClosedOrder Nat where
+  le_refl      := Nat.le_refl
+  le_trans     := Nat.le_trans
+  le_total     := Nat.le_total
+  le_max_left  := Nat.le_max_left
+  le_max_right := Nat.le_max_right
+  max_le       := fun h1 h2 => by omega
+  le_max_elim  := fun h => by omega
+
+instance : ClosedOrder Int where
+  le_refl      := Int.le_refl
+  le_trans     := Int.le_trans
+  le_total     := Int.le_total
+  le_max_left  := Int.le_max_left
+  le_max_right := Int.le_max_right
+  max_le       := fun h1 h2 => by omega
+  le_max_elim  := fun h => by omega
+
+private theorem mergeSortedClosedAux_spec {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α] :
+    ∀ (rest : List (ClosedInterval α)) (cur : ClosedInterval α),
+      cur.startVal ≤ cur.endVal →
+      (∀ w ∈ rest, w.startVal ≤ w.endVal) →
+      (∀ w ∈ rest, cur.startVal ≤ w.startVal) →
+      List.Pairwise (fun a b => a.startVal ≤ b.startVal) rest →
+      let out := mergeSortedClosedAux cur rest
+      (∀ w ∈ out, w.startVal ≤ w.endVal) ∧
+      (∀ w ∈ out, cur.startVal ≤ w.startVal) ∧
+      List.Pairwise (fun a b => ¬(b.startVal ≤ a.endVal)) out := by
+  intro rest
+  induction rest with
+  | nil =>
+    intro cur hCur _ _ _
+    simp [mergeSortedClosedAux, hCur, ClosedOrder.le_refl]
+  | cons w rest ih =>
+    intro cur hCur hValid hHeadLe hSorted
+    have hwValid : w.startVal ≤ w.endVal := hValid w List.mem_cons_self
+    have hwGeCur : cur.startVal ≤ w.startVal := hHeadLe w List.mem_cons_self
+    have hRestValid : ∀ u ∈ rest, u.startVal ≤ u.endVal :=
+      fun u hu => hValid u (List.mem_cons_of_mem w hu)
+    have hRestHeadLeCur : ∀ u ∈ rest, cur.startVal ≤ u.startVal :=
+      fun u hu => hHeadLe u (List.mem_cons_of_mem w hu)
+    rcases List.pairwise_cons.mp hSorted with ⟨hWLeRest, hRestSorted⟩
+    simp only [mergeSortedClosedAux]
+    split
+    · let cur' : ClosedInterval α := { startVal := cur.startVal, endVal := max cur.endVal w.endVal }
+      have hCur' : cur'.startVal ≤ cur'.endVal :=
+        ClosedOrder.le_trans hCur (ClosedOrder.le_max_left cur.endVal w.endVal)
+      exact ih cur' hCur' hRestValid hRestHeadLeCur hRestSorted
+    · rename_i hDisj
+      rcases ih w hwValid hRestValid hWLeRest hRestSorted with ⟨hOutValid, hOutGeW, hOutPw⟩
+      refine ⟨?_, ?_, ?_⟩
+      · intro u hu
+        rcases List.mem_cons.mp hu with rfl | huTail
+        · exact hCur
+        · exact hOutValid u huTail
+      · intro u hu
+        rcases List.mem_cons.mp hu with rfl | huTail
+        · exact ClosedOrder.le_refl _
+        · exact ClosedOrder.le_trans hwGeCur (hOutGeW u huTail)
+      · exact List.pairwise_cons.mpr
+          ⟨fun u hu hLe => hDisj (ClosedOrder.le_trans (hOutGeW u hu) hLe), hOutPw⟩
+
+private theorem mergeSortedClosedAux_endVal_le {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (cap : α) :
+    ∀ (rest : List (ClosedInterval α)) (cur : ClosedInterval α),
+      cur.endVal ≤ cap →
+      (∀ w ∈ rest, w.endVal ≤ cap) →
+      ∀ w ∈ mergeSortedClosedAux cur rest, w.endVal ≤ cap := by
+  intro rest
+  induction rest with
+  | nil =>
+    intro cur hCur _ w hw
+    simp only [mergeSortedClosedAux, List.mem_singleton] at hw
+    subst hw; exact hCur
+  | cons u rest ih =>
+    intro cur hCur hRest w hw
+    have huCap : u.endVal ≤ cap := hRest u List.mem_cons_self
+    have hRestCap : ∀ x ∈ rest, x.endVal ≤ cap := fun x hx => hRest x (List.mem_cons_of_mem u hx)
+    simp only [mergeSortedClosedAux] at hw
+    split at hw
+    · exact ih { startVal := cur.startVal, endVal := max cur.endVal u.endVal }
+        (ClosedOrder.max_le hCur huCap) hRestCap w hw
+    · rcases List.mem_cons.mp hw with rfl | hwTail
+      · exact hCur
+      · exact ih u huCap hRestCap w hwTail
+
+private theorem mergeSortedClosedAux_any {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (t : α) :
+    ∀ (rest : List (ClosedInterval α)) (cur : ClosedInterval α),
+      cur.startVal ≤ cur.endVal →
+      (∀ w ∈ rest, w.startVal ≤ w.endVal) →
+      (∀ w ∈ rest, cur.startVal ≤ w.startVal) →
+      List.Pairwise (fun a b => a.startVal ≤ b.startVal) rest →
+      inClosedList t (mergeSortedClosedAux cur rest) =
+      ((decide (cur.startVal ≤ t) && decide (t ≤ cur.endVal)) || inClosedList t rest) := by
+  intro rest
+  induction rest with
+  | nil =>
+    intro cur _ _ _ _
+    simp [mergeSortedClosedAux, inClosedList]
+  | cons w rest ih =>
+    intro cur hCur hValid hHeadLe hSorted
+    have hwValid : w.startVal ≤ w.endVal := hValid w List.mem_cons_self
+    have hwGeCur : cur.startVal ≤ w.startVal := hHeadLe w List.mem_cons_self
+    have hRestValid : ∀ u ∈ rest, u.startVal ≤ u.endVal :=
+      fun u hu => hValid u (List.mem_cons_of_mem w hu)
+    have hRestHeadLeCur : ∀ u ∈ rest, cur.startVal ≤ u.startVal :=
+      fun u hu => hHeadLe u (List.mem_cons_of_mem w hu)
+    rcases List.pairwise_cons.mp hSorted with ⟨hWLeRest, hRestSorted⟩
+    simp only [mergeSortedClosedAux, inClosedList, List.any_cons]
+    split
+    · rename_i hOv
+      let cur' : ClosedInterval α := { startVal := cur.startVal, endVal := max cur.endVal w.endVal }
+      have hCur' : cur'.startVal ≤ cur'.endVal :=
+        ClosedOrder.le_trans hCur (ClosedOrder.le_max_left cur.endVal w.endVal)
+      have hIh := ih cur' hCur' hRestValid hRestHeadLeCur hRestSorted
+      unfold inClosedList at hIh
+      rw [hIh, ← Bool.or_assoc]
+      congr 1
+      apply Bool.eq_iff_iff.mpr
+      simp only [cur', Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+      constructor
+      · rintro ⟨hSt, hMax⟩
+        cases ClosedOrder.le_total t cur.endVal with
+        | inl hLe => exact Or.inl ⟨hSt, hLe⟩
+        | inr hGe =>
+          cases ClosedOrder.le_max_elim hMax with
+          | inl hLeCur => exact Or.inl ⟨hSt, hLeCur⟩
+          | inr hLeW   => exact Or.inr ⟨ClosedOrder.le_trans hOv hGe, hLeW⟩
+      · rintro (⟨h1, h2⟩ | ⟨h1, h2⟩)
+        · exact ⟨h1, ClosedOrder.le_trans h2 (ClosedOrder.le_max_left cur.endVal w.endVal)⟩
+        · exact ⟨ClosedOrder.le_trans hwGeCur h1, ClosedOrder.le_trans h2 (ClosedOrder.le_max_right cur.endVal w.endVal)⟩
+    · simp only [List.any_cons]
+      have hIh := ih w hwValid hRestValid hWLeRest hRestSorted
+      unfold inClosedList at hIh
+      rw [hIh]
+
+private theorem mergeSortedClosed_spec {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (xs : List (ClosedInterval α))
+    (hValid : ∀ w ∈ xs, w.startVal ≤ w.endVal)
+    (hSorted : List.Pairwise (fun a b => a.startVal ≤ b.startVal) xs) :
+    (∀ w ∈ mergeSortedClosed xs, w.startVal ≤ w.endVal) ∧
+    List.Pairwise (fun a b => ¬(b.startVal ≤ a.endVal)) (mergeSortedClosed xs) := by
+  cases xs with
+  | nil => simp [mergeSortedClosed]
+  | cons w rest =>
+    rcases List.pairwise_cons.mp hSorted with ⟨hWLeRest, hRestSorted⟩
+    have hwValid : w.startVal ≤ w.endVal := hValid w List.mem_cons_self
+    have hRestValid : ∀ u ∈ rest, u.startVal ≤ u.endVal :=
+      fun u hu => hValid u (List.mem_cons_of_mem w hu)
+    rcases mergeSortedClosedAux_spec rest w hwValid hRestValid hWLeRest hRestSorted with
+      ⟨hV, _, hPw⟩
+    exact ⟨hV, hPw⟩
+
+private theorem mergeSortedClosed_mem_iff {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (xs : List (ClosedInterval α))
+    (hValid : ∀ w ∈ xs, w.startVal ≤ w.endVal)
+    (hSorted : List.Pairwise (fun a b => a.startVal ≤ b.startVal) xs) (t : α) :
+    inClosedList t (mergeSortedClosed xs) = inClosedList t xs := by
+  cases xs with
+  | nil => rfl
+  | cons w rest =>
+    rcases List.pairwise_cons.mp hSorted with ⟨hWLeRest, hRestSorted⟩
+    have hwValid : w.startVal ≤ w.endVal := hValid w List.mem_cons_self
+    have hRestValid : ∀ u ∈ rest, u.startVal ≤ u.endVal :=
+      fun u hu => hValid u (List.mem_cons_of_mem w hu)
+    simp only [mergeSortedClosed, inClosedList, List.any_cons]
+    exact mergeSortedClosedAux_any t rest w hwValid hRestValid hWLeRest hRestSorted
+
+private theorem mergeSort_closed_props {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (ws : List (ClosedInterval α)) :
+    let valid := ws.filter fun w => decide (w.startVal ≤ w.endVal)
+    let sorted := valid.mergeSort fun a b => decide (a.startVal ≤ b.startVal)
+    (∀ w ∈ sorted, w.startVal ≤ w.endVal) ∧
+    List.Pairwise (fun a b => a.startVal ≤ b.startVal) sorted ∧
+    sorted.Perm valid := by
+  intro valid sorted
+  have hPerm : sorted.Perm valid := List.mergeSort_perm valid _
+  have hTrans : ∀ (a b c : ClosedInterval α),
+      decide (a.startVal ≤ b.startVal) = true →
+      decide (b.startVal ≤ c.startVal) = true →
+      decide (a.startVal ≤ c.startVal) = true :=
+    fun _ _ _ h1 h2 => decide_eq_true (ClosedOrder.le_trans (of_decide_eq_true h1) (of_decide_eq_true h2))
+  have hTotal : ∀ (a b : ClosedInterval α),
+      (decide (a.startVal ≤ b.startVal) || decide (b.startVal ≤ a.startVal)) = true := by
+    intro a b
+    cases ClosedOrder.le_total a.startVal b.startVal with
+    | inl h => simp [h]
+    | inr h => simp [h]
+  have hPwBool := List.pairwise_mergeSort hTrans hTotal valid
+  have hPw : List.Pairwise (fun a b => a.startVal ≤ b.startVal) sorted :=
+    hPwBool.imp fun h => of_decide_eq_true h
+  have hValid : ∀ w ∈ sorted, w.startVal ≤ w.endVal := by
+    intro w hw
+    have hwF : w ∈ valid := hPerm.mem_iff.mp hw
+    exact of_decide_eq_true (List.mem_filter.mp hwF).2
+  exact ⟨hValid, hPw, hPerm⟩
+
+/-- End-to-end validity and strict disjointness for `normalizeClosedList`: every output interval
+    satisfies `startVal ≤ endVal`, and all ordered pairs are strictly separated (`¬(b.startVal ≤ a.endVal)`). -/
+theorem normalizeClosedList_valid_and_disjoint {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (ws : List (ClosedInterval α)) :
+    (∀ w ∈ normalizeClosedList ws, w.startVal ≤ w.endVal) ∧
+    List.Pairwise (fun a b => ¬(b.startVal ≤ a.endVal)) (normalizeClosedList ws) := by
+  unfold normalizeClosedList
+  rcases mergeSort_closed_props ws with ⟨hValid, hPw, _⟩
+  exact mergeSortedClosed_spec _ hValid hPw
+
+/-- No timestamp `t` belongs to two distinct intervals produced by `normalizeClosedList`. -/
+theorem normalizeClosedList_disjoint_at_most_one {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (ws : List (ClosedInterval α)) (t : α) (i j : Nat)
+    (hi : i < (normalizeClosedList ws).length)
+    (hj : j < (normalizeClosedList ws).length) (hij : i < j) :
+    ¬((normalizeClosedList ws)[i].startVal ≤ t ∧ t ≤ (normalizeClosedList ws)[i].endVal ∧
+      (normalizeClosedList ws)[j].startVal ≤ t ∧ t ≤ (normalizeClosedList ws)[j].endVal) := by
+  intro ⟨_, hTi, hSj, _⟩
+  have hPw := (normalizeClosedList_valid_and_disjoint ws).2
+  have hGap := List.pairwise_iff_getElem.mp hPw i j hi hj hij
+  exact hGap (ClosedOrder.le_trans hSj hTi)
+
+/-- End-to-end membership preservation for `normalizeClosedList`: normalization loses zero
+    in-window samples and admits zero out-of-window samples (while dropping inverted intervals). -/
+theorem inClosedList_normalizeClosedList {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (ws : List (ClosedInterval α)) (t : α) :
+    inClosedList t (normalizeClosedList ws) =
+    ws.any (fun w => decide (w.startVal ≤ w.endVal) && decide (w.startVal ≤ t) && decide (t ≤ w.endVal)) := by
+  unfold normalizeClosedList
+  rcases mergeSort_closed_props ws with ⟨hValid, hPw, hPerm⟩
+  rw [mergeSortedClosed_mem_iff _ hValid hPw t]
+  apply Bool.eq_iff_iff.mpr
+  simp only [inClosedList, List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · rintro ⟨w, hwS, h1, h2⟩
+    have hwF := List.mem_filter.mp (hPerm.mem_iff.mp hwS)
+    exact ⟨w, hwF.1, ⟨of_decide_eq_true hwF.2, h1⟩, h2⟩
+  · rintro ⟨w, hw, ⟨hV, h1⟩, h2⟩
+    have hwS : w ∈ (ws.filter fun u => decide (u.startVal ≤ u.endVal)).mergeSort
+        (fun a b => decide (a.startVal ≤ b.startVal)) :=
+      hPerm.mem_iff.mpr (List.mem_filter.mpr ⟨hw, decide_eq_true hV⟩)
+    exact ⟨w, hwS, h1, h2⟩
+
+private theorem mergeSortedClosed_endVal_le {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (cap : α) (xs : List (ClosedInterval α)) (hCap : ∀ w ∈ xs, w.endVal ≤ cap) :
+    ∀ w ∈ mergeSortedClosed xs, w.endVal ≤ cap := by
+  cases xs with
+  | nil => intro w hw; simp [mergeSortedClosed] at hw
+  | cons u rest =>
+    simp only [mergeSortedClosed]
+    exact mergeSortedClosedAux_endVal_le cap rest u (hCap u List.mem_cons_self)
+      (fun x hx => hCap x (List.mem_cons_of_mem u hx))
+
+/-- Upper-bound preservation for `normalizeClosedList`. -/
+theorem normalizeClosedList_endVal_le {α : Type} [LE α] [DecidableLE α] [Max α] [ClosedOrder α]
+    (ws : List (ClosedInterval α)) (cap : α)
+    (hCap : ∀ w ∈ ws, w.startVal ≤ w.endVal → w.endVal ≤ cap) :
+    ∀ w ∈ normalizeClosedList ws, w.endVal ≤ cap := by
+  unfold normalizeClosedList
+  rcases mergeSort_closed_props ws with ⟨_, _, hPerm⟩
+  apply mergeSortedClosed_endVal_le cap
+  intro w hw
+  have hwF := List.mem_filter.mp (hPerm.mem_iff.mp hw)
+  exact hCap w hwF.1 (of_decide_eq_true hwF.2)
+
+/-- End-to-end validity and strict disjointness (`w1.endNs < w2.startNs`) for `normalizeOffsetWindows`,
+    proving multi-window `xctrace show` never double-counts overlapping or adjacent windows. -/
+theorem normalizeOffsetWindows_valid_and_disjoint (ws : Array OffsetWindow) :
+    (∀ w ∈ (normalizeOffsetWindows ws).toList, w.startNs ≤ w.endNs) ∧
+    List.Pairwise (fun a b => a.endNs < b.startNs) (normalizeOffsetWindows ws).toList := by
+  have hSpec := normalizeClosedList_valid_and_disjoint (ws.map OffsetWindow.toClosed).toList
+  have hToList : (normalizeOffsetWindows ws).toList =
+      (normalizeClosedList (ws.map OffsetWindow.toClosed).toList).map OffsetWindow.ofClosed := by
+    simp [normalizeOffsetWindows, normalizeClosed]
+  rw [hToList]
+  constructor
+  · intro w hw
+    rcases List.mem_map.mp hw with ⟨c, hc, rfl⟩
+    exact hSpec.1 c hc
+  · rw [List.pairwise_map]
+    exact hSpec.2.imp fun {a b} h => Nat.lt_of_not_le h
+
+/-- No relative timestamp can lie in two distinct windows produced by `normalizeOffsetWindows`. -/
+theorem normalizeOffsetWindows_disjoint_at_most_one (ws : Array OffsetWindow) (t : Nat) (i j : Nat)
+    (hi : i < (normalizeOffsetWindows ws).size)
+    (hj : j < (normalizeOffsetWindows ws).size) (hij : i < j) :
+    ¬((normalizeOffsetWindows ws)[i].startNs ≤ t ∧ t ≤ (normalizeOffsetWindows ws)[i].endNs ∧
+      (normalizeOffsetWindows ws)[j].startNs ≤ t ∧ t ≤ (normalizeOffsetWindows ws)[j].endNs) := by
+  have hPw := (normalizeOffsetWindows_valid_and_disjoint ws).2
+  have hGap := List.pairwise_iff_getElem.mp hPw i j (by simpa using hi) (by simpa using hj) hij
+  simp only [Array.getElem_toList] at hGap
+  omega
+
+/-- End-to-end membership preservation for `inOffsetWindows` under `normalizeOffsetWindows`. -/
+theorem inOffsetWindows_normalizeOffsetWindows (ws : Array OffsetWindow) (t : Nat) :
+    inOffsetWindows t (normalizeOffsetWindows ws) =
+    ws.any (fun w => decide (w.startNs ≤ w.endNs) && decide (w.startNs ≤ t) && decide (t ≤ w.endNs)) := by
+  unfold inOffsetWindows normalizeOffsetWindows normalizeClosed
+  rw [← Array.any_toList, ← Array.any_toList]
+  have hMem := inClosedList_normalizeClosedList (ws.toList.map OffsetWindow.toClosed) t
+  unfold inClosedList at hMem
+  simp only [Array.toList_map, List.any_map, Function.comp_def,
+             OffsetWindow.toClosed, OffsetWindow.ofClosed] at hMem ⊢
+  exact hMem
+
+/-- End-to-end validity and strict disjointness (`w1.2 < w2.1`) for `normalizeEpochWindows`. -/
+theorem normalizeEpochWindows_valid_and_disjoint (ws : Array (Int × Int)) :
+    (∀ w ∈ (normalizeEpochWindows ws).toList, w.1 ≤ w.2) ∧
+    List.Pairwise (fun a b => a.2 < b.1) (normalizeEpochWindows ws).toList := by
+  have hSpec := normalizeClosedList_valid_and_disjoint (ws.map fun (s, e) => ClosedInterval.mk s e).toList
+  have hToList : (normalizeEpochWindows ws).toList =
+      (normalizeClosedList (ws.map fun (s, e) => ClosedInterval.mk s e).toList).map fun w => (w.startVal, w.endVal) := by
+    simp [normalizeEpochWindows, normalizeClosed]
+  rw [hToList]
+  constructor
+  · intro w hw
+    rcases List.mem_map.mp hw with ⟨c, hc, rfl⟩
+    exact hSpec.1 c hc
+  · rw [List.pairwise_map]
+    exact hSpec.2.imp fun {a b} h => by omega
+
+/-- End-to-end membership preservation for `inEpochWindows` under `normalizeEpochWindows`. -/
+theorem inEpochWindows_normalizeEpochWindows (ws : Array (Int × Int)) (t : Int) :
+    inEpochWindows t (normalizeEpochWindows ws) =
+    ws.any (fun (s, e) => decide (s ≤ e) && decide (s ≤ t) && decide (t ≤ e)) := by
+  unfold inEpochWindows normalizeEpochWindows normalizeClosed
+  rw [← Array.any_toList, ← Array.any_toList]
+  have hMem := inClosedList_normalizeClosedList (ws.toList.map fun (s, e) => ClosedInterval.mk s e) t
+  unfold inClosedList at hMem
+  simp only [Array.toList_map, List.any_map, Function.comp_def] at hMem ⊢
+  exact hMem
+
+/-- End-to-end validity and strict disjointness for `epochWindowsToOffsetWindows`. -/
+theorem epochWindowsToOffsetWindows_valid_and_disjoint (origin : Int) (ws : Array (Int × Int))
+    (cap? : Option Nat) :
+    (∀ w ∈ (epochWindowsToOffsetWindows origin ws cap?).toList, w.startNs ≤ w.endNs) ∧
+    List.Pairwise (fun a b => a.endNs < b.startNs) (epochWindowsToOffsetWindows origin ws cap?).toList :=
+  normalizeOffsetWindows_valid_and_disjoint _
+
+/-- When `maxDurationNs? = some cap`, every window produced by `epochWindowsToOffsetWindows`
+    respects `w.endNs ≤ cap`. -/
+theorem epochWindowsToOffsetWindows_cap_sound (origin : Int) (ws : Array (Int × Int)) (cap : Nat) :
+    ∀ w ∈ (epochWindowsToOffsetWindows origin ws (some cap)).toList, w.endNs ≤ cap := by
+  unfold epochWindowsToOffsetWindows normalizeOffsetWindows normalizeClosed
+  intro w hw
+  simp only [Array.toList_map, List.mem_map] at hw
+  rcases hw with ⟨c, hc, rfl⟩
+  refine normalizeClosedList_endVal_le _ cap ?_ c hc
+  intro u hu _
+  simp only [List.mem_map, Array.toList_filterMap, List.mem_filterMap] at hu
+  rcases hu with ⟨ow, ⟨⟨s, e⟩, _, hMap⟩, rfl⟩
+  dsimp only at hMap
+  by_cases hSkip : (decide (s > e) || decide (e < origin)) = true
+  · simp only [hSkip, ↓reduceIte] at hMap; cases hMap
+  · simp only [hSkip, Bool.false_eq_true, ↓reduceIte] at hMap
+    by_cases hLoHi : (if s ≤ origin then 0 else (s - origin).toNat) ≤ min (e - origin).toNat cap
+    · simp only [hLoHi, ↓reduceIte, Option.some.injEq] at hMap
+      subst hMap
+      show min (e - origin).toNat cap ≤ cap
+      omega
+    · simp only [hLoHi, ↓reduceIte] at hMap; cases hMap
+
+/-- Exact end-to-end membership correspondence for `epochWindowsToOffsetWindows` (including
+    straddling-origin clamping at `off = 0` and optional `maxDurationNs?` capping). -/
+theorem inOffsetWindows_epochWindowsToOffsetWindows (origin : Int) (ws : Array (Int × Int))
+    (cap? : Option Nat) (off : Nat) :
+    inOffsetWindows off (epochWindowsToOffsetWindows origin ws cap?) =
+    ((cap?.all fun cap => decide (off ≤ cap)) &&
+     ws.any (fun (s, e) => decide (s ≤ e) && decide (s ≤ origin + (off : Int)) && decide (origin + (off : Int) ≤ e))) := by
+  unfold epochWindowsToOffsetWindows
+  rw [inOffsetWindows_normalizeOffsetWindows]
+  rw [← Array.any_toList, ← Array.any_toList, Array.toList_filterMap]
+  apply Bool.eq_iff_iff.mpr
+  rw [Bool.and_eq_true, List.any_eq_true, List.any_eq_true]
+  cases cap? with
+  | none =>
+    simp only [Option.all_none, true_and]
+    constructor
+    · intro hL
+      rcases hL with ⟨w, hwMem, hPred⟩
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hPred
+      rcases hPred with ⟨⟨_, hLo⟩, hHi⟩
+      rcases List.mem_filterMap.mp hwMem with ⟨⟨s, e⟩, hMem, hMap⟩
+      dsimp only at hMap
+      by_cases hSkip : (decide (s > e) || decide (e < origin)) = true
+      · simp only [hSkip, ↓reduceIte] at hMap; cases hMap
+      · simp only [hSkip, Bool.false_eq_true, ↓reduceIte] at hMap
+        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hSkip
+        by_cases hLoHi : (if s ≤ origin then 0 else (s - origin).toNat) ≤ (e - origin).toNat
+        · simp only [hLoHi, ↓reduceIte, Option.some.injEq] at hMap
+          subst hMap
+          refine ⟨(s, e), hMem, ?_⟩
+          simp only [Bool.and_eq_true, decide_eq_true_eq]
+          simp only at hLo hHi
+          refine ⟨⟨by omega, ?_⟩, by omega⟩
+          split at hLo <;> omega
+        · simp only [hLoHi, ↓reduceIte] at hMap; cases hMap
+    · intro hR
+      rcases hR with ⟨⟨s, e⟩, hMem, hPred⟩
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hPred
+      rcases hPred with ⟨⟨hSE, hSOff⟩, hOffE⟩
+      have hNotSkip : (decide (s > e) || decide (e < origin)) = false := by
+        simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+      have hLoOff : (if s ≤ origin then 0 else (s - origin).toNat) ≤ off := by split <;> omega
+      have hOffHi : off ≤ (e - origin).toNat := by omega
+      have hLoHi : (if s ≤ origin then 0 else (s - origin).toNat) ≤ (e - origin).toNat :=
+        Nat.le_trans hLoOff hOffHi
+      refine ⟨{ startNs := if s ≤ origin then 0 else (s - origin).toNat, endNs := (e - origin).toNat },
+              List.mem_filterMap.mpr ⟨(s, e), hMem, ?_⟩, ?_⟩
+      · dsimp only
+        simp only [hNotSkip, Bool.false_eq_true, ↓reduceIte, hLoHi]
+      · simp only [Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨⟨hLoHi, hLoOff⟩, hOffHi⟩
+  | some cap =>
+    simp only [Option.all_some, decide_eq_true_eq]
+    constructor
+    · intro hL
+      rcases hL with ⟨w, hwMem, hPred⟩
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hPred
+      rcases hPred with ⟨⟨_, hLo⟩, hHi⟩
+      rcases List.mem_filterMap.mp hwMem with ⟨⟨s, e⟩, hMem, hMap⟩
+      dsimp only at hMap
+      by_cases hSkip : (decide (s > e) || decide (e < origin)) = true
+      · simp only [hSkip, ↓reduceIte] at hMap; cases hMap
+      · simp only [hSkip, Bool.false_eq_true, ↓reduceIte] at hMap
+        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hSkip
+        by_cases hLoHi : (if s ≤ origin then 0 else (s - origin).toNat) ≤ min (e - origin).toNat cap
+        · simp only [hLoHi, ↓reduceIte, Option.some.injEq] at hMap
+          subst hMap
+          simp only at hLo hHi
+          refine ⟨by omega, (s, e), hMem, ?_⟩
+          simp only [Bool.and_eq_true, decide_eq_true_eq]
+          refine ⟨⟨by omega, ?_⟩, by omega⟩
+          split at hLo <;> omega
+        · simp only [hLoHi, ↓reduceIte] at hMap; cases hMap
+    · intro hR
+      rcases hR with ⟨hOffCap, ⟨s, e⟩, hMem, hPred⟩
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hPred
+      rcases hPred with ⟨⟨hSE, hSOff⟩, hOffE⟩
+      have hNotSkip : (decide (s > e) || decide (e < origin)) = false := by
+        simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+      have hLoOff : (if s ≤ origin then 0 else (s - origin).toNat) ≤ off := by split <;> omega
+      have hOffHi : off ≤ min (e - origin).toNat cap := by omega
+      have hLoHi : (if s ≤ origin then 0 else (s - origin).toNat) ≤ min (e - origin).toNat cap :=
+        Nat.le_trans hLoOff hOffHi
+      refine ⟨{ startNs := if s ≤ origin then 0 else (s - origin).toNat, endNs := min (e - origin).toNat cap },
+              List.mem_filterMap.mpr ⟨(s, e), hMem, ?_⟩, ?_⟩
+      · dsimp only
+        simp only [hNotSkip, Bool.false_eq_true, ↓reduceIte, hLoHi]
+      · simp only [Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨⟨hLoHi, hLoOff⟩, hOffHi⟩
+
+/-- Raw timing lines exceeding the 64-byte protocol cap are always rejected. -/
+theorem parseRawTimingLine_rejects_over64 (bs : ByteArray) (h : bs.size > 64) :
+    parseRawTimingLine? bs = none := by
+  unfold parseRawTimingLine?
+  simp [h]
+
+/-- Raw timing lines containing any embedded NUL (`0x00`) byte are always rejected. -/
+theorem parseRawTimingLine_rejects_nul (bs : ByteArray) (h : bs.data.any (· == 0) = true) :
+    parseRawTimingLine? bs = none := by
+  unfold parseRawTimingLine?
+  rw [h]
+  simp
+
+/-- O(1) bounded-memory invariant for `TimingLineState.feedByte`: feeding any arbitrary byte
+    preserves `buf.size ≤ 64`. -/
+theorem timingLineState_feedByte_bounded (st : TimingLineState) (b : UInt8)
+    (h : st.buf.size ≤ 64) :
+    (st.feedByte b).1.buf.size ≤ 64 := by
+  unfold TimingLineState.feedByte
+  split
+  · exact Nat.zero_le 64
+  · split
+    · exact Nat.zero_le 64
+    · split
+      · exact h
+      · split
+        · exact Nat.zero_le 64
+        · rename_i hNotGe
+          simp only [ByteArray.size_push]
+          omega
+
+/-- Once an embedded NUL byte is observed on a line (`st.hasNul = true`), `feedByte` never emits
+    a token on `\n` and keeps `hasNul = true` across all non-`\n` bytes. -/
+theorem timingLineState_feedByte_nul_suppresses (st : TimingLineState) (b : UInt8)
+    (hNul : st.hasNul = true) :
+    (st.feedByte b).2 = none ∧ (b ≠ 0x0a → (st.feedByte b).1.hasNul = true) := by
+  unfold TimingLineState.feedByte
+  by_cases hNl : b == 0x0a
+  · simp [hNl, hNul]
+    exact beq_iff_eq.mp hNl
+  · simp only [hNl, Bool.false_eq_true, ↓reduceIte]
+    split
+    · exact ⟨rfl, fun _ => rfl⟩
+    · simp [hNul]
+
+/-- Once a line exceeds the 64-byte cap (`st.overflow = true`), `feedByte` never emits a token
+    on `\n` and keeps `overflow = true` across all non-`\n` bytes. -/
+theorem timingLineState_feedByte_overflow_suppresses (st : TimingLineState) (b : UInt8)
+    (hOver : st.overflow = true) :
+    (st.feedByte b).2 = none ∧ (b ≠ 0x0a → (st.feedByte b).1.overflow = true) := by
+  unfold TimingLineState.feedByte
+  by_cases hNl : b == 0x0a
+  · simp [hNl, hOver]
+    exact beq_iff_eq.mp hNl
+  · simp only [hNl, Bool.false_eq_true, ↓reduceIte]
+    split
+    · exact ⟨rfl, fun _ => hOver⟩
+    · simp [hOver]
+
+/-- `driftCorrectEpoch` never diverges from the monotonic spawn projection by more than 50 ms
+    (`50_000_000` ns), regardless of arbitrarily large NTP wall-clock jumps. -/
+theorem driftCorrectEpoch_within_bound (spawnMono : Nat) (spawnEpoch : Int)
+    (obsMono : Nat) (obsEpoch : Int) :
+    let monoDelta : Int := if obsMono >= spawnMono then Int.ofNat (obsMono - spawnMono) else 0
+    (driftCorrectEpoch spawnMono spawnEpoch obsMono obsEpoch - (spawnEpoch + monoDelta)).natAbs ≤ 50_000_000 := by
+  dsimp only
+  unfold driftCorrectEpoch
+  dsimp only
+  simp only [Int.ofNat_eq_natCast]
+  split <;> split <;> omega
+
+/-- `closeTimingWindow` never produces an inverted window on either UTC epoch or monotonic clocks,
+    and preserves the exact monotonic span under backward NTP wall-clock steps. -/
+theorem closeTimingWindow_valid (sE : Int) (sM : Nat) (eE : Int) (eM : Nat) :
+    (closeTimingWindow sE sM eE eM).startEpochNs ≤ (closeTimingWindow sE sM eE eM).endEpochNs ∧
+    (closeTimingWindow sE sM eE eM).startMonoNs ≤ (closeTimingWindow sE sM eE eM).endMonoNs ∧
+    (eE < sE → sM ≤ eM →
+      (closeTimingWindow sE sM eE eM).endEpochNs - (closeTimingWindow sE sM eE eM).startEpochNs =
+      Int.ofNat (eM - sM)) := by
+  unfold closeTimingWindow
+  dsimp only
+  split <;> simp only [Int.ofNat_eq_natCast] <;> refine ⟨by omega, by omega, fun _ _ => by omega⟩
+
+/-! ### 5. Compile-Time Axiom Audit (Zero `sorryAx`) -/
 
 open Lean Elab Command in
 run_cmd do
@@ -3438,7 +4363,38 @@ run_cmd do
     ``globMatchChars_self,
     ``globMatch_star_all,
     ``globMatch_self,
-    ``classifyScaling_offset_invariant
+    ``symMatchesPrefix_startsWith,
+    ``symMatchesPrefix_no_colons,
+    ``symMatchesPrefix_rust_impl,
+    ``symMatchesPrefix_rust_ref_impl,
+    ``symMatchesPrefix_rust_mut_ref_impl,
+    ``symMatchesPrefix_rust_ptr_impl,
+    ``symMatchesPrefix_rust_slice_impl,
+    ``symMatchesPrefix_rust_external_angle_false,
+    ``symMatchesPrefix_rust_external_vec_false,
+    ``symMatchesOwnedPrefix_startsWith,
+    ``symMatchesOwnedPrefix_of_symMatchesPrefix,
+    ``symMatchesOwnedPrefix_trait_impl,
+    ``classifyScaling_offset_invariant,
+    ``normalizeClosedList_valid_and_disjoint,
+    ``normalizeClosedList_disjoint_at_most_one,
+    ``inClosedList_normalizeClosedList,
+    ``normalizeClosedList_endVal_le,
+    ``normalizeOffsetWindows_valid_and_disjoint,
+    ``normalizeOffsetWindows_disjoint_at_most_one,
+    ``inOffsetWindows_normalizeOffsetWindows,
+    ``normalizeEpochWindows_valid_and_disjoint,
+    ``inEpochWindows_normalizeEpochWindows,
+    ``epochWindowsToOffsetWindows_valid_and_disjoint,
+    ``epochWindowsToOffsetWindows_cap_sound,
+    ``inOffsetWindows_epochWindowsToOffsetWindows,
+    ``parseRawTimingLine_rejects_over64,
+    ``parseRawTimingLine_rejects_nul,
+    ``timingLineState_feedByte_bounded,
+    ``timingLineState_feedByte_nul_suppresses,
+    ``timingLineState_feedByte_overflow_suppresses,
+    ``driftCorrectEpoch_within_bound,
+    ``closeTimingWindow_valid
   ]
   let env ← getEnv
   for thm in attested do

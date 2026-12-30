@@ -37,13 +37,16 @@ instance : ParseableType OutputFormat where
     | _      => none
 
 instance : ParseableType ProfilerOpt where
-  name := "auto|samply|perf|xctrace|python|none"
+  name := "auto|samply|perf|xctrace|python|jvm|jfr|asprof|none"
   parse?
     | "auto"    => some .auto
     | "samply"  => some .samply
     | "perf"    => some .perf
     | "xctrace" => some .xctrace
     | "python"  => some .python
+    | "jvm"     => some .jvm
+    | "jfr"     => some .jfr
+    | "asprof"  => some .asprof
     | "none"    => some .none
     | _         => Option.none
 
@@ -1008,8 +1011,13 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
         for hp in (pathsByOwner.getD sid #[]).extract 0 2 do
           let pPct := if attr.totalCost == 0 then 0 else divRound (hp.costNs * 10000) attr.totalCost
           IO.println s!"      path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames (some sid)}"
-      if attr.ownedCosts.isEmpty && !extPaths.isEmpty then
-        IO.println "  Top External Call Paths (check owned_prefixes if unexpected):"
+      if !extPaths.isEmpty && (attr.ownedCosts.isEmpty || (attr.totalCost > 0 && attr.externalCost * 5 >= attr.totalCost)) then
+        let extHeader :=
+          if attr.ownedCosts.isEmpty then
+            "  Top External Call Paths (check owned_prefixes if unexpected):"
+          else
+            s!"  Top External Call Paths (external={fmtFixed2 extBps}%):"
+        IO.println extHeader
         for hp in extPaths.extract 0 3 do
           let pPct := if attr.totalCost == 0 then 0 else divRound (hp.costNs * 10000) attr.totalCost
           IO.println s!"    path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames none}"
@@ -3992,9 +4000,11 @@ private def resolveOptRealDir (d : String) : IO (Option String) := do
   try return some (← IO.FS.realPath ⟨d⟩).toString catch _ => return some d
 
 /-- Capture paired live profiles on baseline and candidate with a locked backend/sub-backend,
-    retrying both sides symmetrically under portable `ITIMER_PROF` when Tachyon succeeds on
-    baseline but is unavailable on candidate, and computing the normalized owned-code McKenney diff. -/
-private def capturePairedProbeProfiles
+    retrying both sides symmetrically under the sub-backend's portable fallback (e.g.
+    `python/tachyon -> python/itimer`, `jvm/asprof -> jvm/jfr`) when allowed and the primary
+    sub-backend succeeds on baseline but is unavailable on candidate, and computing the normalized
+    owned-code McKenney diff. -/
+def capturePairedProbeProfiles
     (profilerOpt : ProfilerOpt) (profReps timeoutMs minStackBytes : Nat)
     (baseTag candTag : String)
     (argvB : Array String) (cwdB : String) (envB : Array (String × String)) (unsetB : Array String)
@@ -4021,49 +4031,56 @@ private def capturePairedProbeProfiles
     let notes := [nB.map (s!"baseline: " ++ ·), nC.map (s!"candidate: " ++ ·), steadyNote?].filterMap id
     let noteOut? := if !notes.isEmpty then some (String.intercalate "; " notes) else none
     (pUsed.asStr, noteOut?, some (diffOwnedProfiles irB irC rootB? rootC? extraRootsB extraRootsC))
-  let capB (opt : ProfilerOpt) (lock? : Option Bool) :=
+  let degradeOrFail (msg : String) :
+      Except String (String × Option String × Option (Array McKenneyEntry × Int)) :=
+    if profilerOpt == .auto then .ok ("none", some msg, none)
+    else .error msg
+  let bothPy := isPythonCommand argvB && isPythonCommand argvC
+  let bothJava := isJavaCommand argvB && isJavaCommand argvC
+  let allowLangAuto := profilerOpt != .auto || bothPy || bothJava
+  let failOnUnavail := profilerOpt != .auto
+  let capB (opt : ProfilerOpt) (lock? : Option ProfilerSubBackend) :=
     captureLiveProfileMulti argvB isOwnedB opt profReps timeoutMs cwdB envB lock? timingScope unsetB
-      (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes) (stdinFile? := stdinFileB?)
-  let capC (opt : ProfilerOpt) (lock? : Option Bool) :=
+      (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes)
+      (stdinFile? := stdinFileB?) (allowLangAuto := allowLangAuto) (failOnUnavailable := failOnUnavail)
+  let capC (opt : ProfilerOpt) (lock? : Option ProfilerSubBackend) :=
     captureLiveProfileMulti argvC isOwnedC opt profReps timeoutMs cwdC envC lock? timingScope unsetC
-      (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes) (stdinFile? := stdinFileC?)
+      (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes)
+      (stdinFile? := stdinFileC?) (allowLangAuto := allowLangAuto) (failOnUnavailable := failOnUnavail)
   match ← capB profilerOpt none with
   | .unavailable reason => return .ok ("none", some reason, none)
   | .failed err         => return .error s!"{baseTag} profile capture failed: {err}"
-  | .captured pB irB nB pyLock? scopedB =>
-    match ← capC pB pyLock? with
+  | .captured pB irB nB subB? scopedB =>
+    let allowFallback := profilerOpt == .auto || profilerOpt == .python || profilerOpt == .jvm
+    let candOpt := if allowFallback then (subB?.map ProfilerSubBackend.lockOpt).getD pB else pB
+    match ← capC candOpt subB? with
     | .captured _ irC nC _ scopedC => return .ok (mkDiff pB irB irC nB nC scopedB scopedC)
-    | .unavailable reason =>
-      if (profilerOpt == .auto || profilerOpt == .python) && pB == .python && pyLock? == some true then
-        match ← capB .python (some false) with
-        | .captured _ irB2 nB2 _ scopedB2 =>
-          match ← capC .python (some false) with
-          | .captured _ irC2 nC2 _ scopedC2 => return .ok (mkDiff .python irB2 irC2 nB2 nC2 scopedB2 scopedC2)
-          | .unavailable r2 =>
-            if profilerOpt == .python then
-              return .error s!"{candTag} profile unavailable after ITIMER_PROF fallback: {r2}"
-            else return .ok ("none", some s!"{candTag} profile unavailable: {r2}", none)
-          | .failed e2 =>
-            if profilerOpt == .python then
-              return .error s!"{candTag} profile capture failed (python): {e2}"
-            else return .ok ("none", some s!"{candTag} profile capture skipped (python): {e2}", none)
-        | .unavailable r1 =>
-          if profilerOpt == .python then
-            return .error s!"{baseTag} profile unavailable after ITIMER_PROF fallback: {r1}"
-          else return .ok ("none", some s!"{candTag} profile unavailable: {reason}", none)
-        | .failed e1 =>
-          if profilerOpt == .python then
-            return .error s!"{baseTag} profile capture failed (python): {e1}"
-          else return .ok ("none", some s!"{candTag} profile unavailable: {reason}", none)
-      else if profilerOpt == .python then
-        return .error s!"{candTag} profile unavailable: {reason}"
-      else
-        return .ok ("none", some s!"{candTag} profile unavailable: {reason}", none)
     | .failed err =>
-      if profilerOpt == .auto then
-        return .ok ("none", some s!"{candTag} profile capture skipped ({pB.asStr}): {err}", none)
-      else
-        return .error s!"{candTag} profile capture failed: {err}"
+      return .error s!"{candTag} profile capture failed: {err}"
+    | .unavailable reason =>
+      let fb? :=
+        if allowFallback then
+          (subB?.bind ProfilerSubBackend.fallback?).filter fun fb =>
+            (fb.lockOpt != .python || isPythonCommand argvC) &&
+            (fb.lockOpt != .jvm || isJavaCommand argvC)
+        else none
+      match fb? with
+      | some fb =>
+        match ← capB fb.profilerOpt (some fb) with
+        | .captured pB2 irB2 nB2 _ scopedB2 =>
+          match ← capC fb.profilerOpt (some fb) with
+          | .captured _ irC2 nC2 _ scopedC2 =>
+            return .ok (mkDiff pB2 irB2 irC2 nB2 nC2 scopedB2 scopedC2)
+          | .unavailable r2 =>
+            return degradeOrFail s!"{candTag} profile unavailable after {fb.asStr} fallback: {r2}"
+          | .failed e2 =>
+            return .error s!"{candTag} profile capture failed ({fb.asStr}): {e2}"
+        | .unavailable r1 =>
+          return degradeOrFail s!"{baseTag} profile unavailable after {fb.asStr} fallback: {r1}"
+        | .failed e1 =>
+          return .error s!"{baseTag} profile capture failed ({fb.asStr}): {e1}"
+      | none =>
+        return degradeOrFail s!"{candTag} profile unavailable: {reason}"
 
 private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt : ProfilerOpt)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
@@ -4374,6 +4391,9 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       jsonFields := fields, renderText
     }
 
+private def multiCellProfileDisabledNote : String :=
+  "live profiling skipped in multi-cell probe (pass --profiler auto|samply|perf|xctrace|python|jvm|jfr|asprof to enable, or probe a single cell)"
+
 private def runProbe (p : Parsed) : IO UInt32 := do
   let jsonMode := isJsonMode p
   let suiteArgs ← getSuitePassArgs
@@ -4477,8 +4497,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     if isMultiCell then
       let effProfiler := explicitProfiler?.getD .none
       let multiProfileNote? : Option String :=
-        if explicitProfiler?.isNone then
-          some "live profiling skipped in multi-cell probe (pass --profiler auto|samply|perf|xctrace|python to enable, or probe a single cell)"
+        if explicitProfiler?.isNone then some multiCellProfileDisabledNote
         else none
       let res : Except String (Array ProbeOutcome) ← withCaffeinate do
         let mut outcomes : Array ProbeOutcome := Array.mkEmpty activePairs.size
@@ -4556,8 +4575,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     if isMultiCell then
       let effProfiler := explicitProfiler?.getD .none
       let multiProfileNote? : Option String :=
-        if explicitProfiler?.isNone then
-          some "live profiling skipped in multi-cell probe (pass --profiler auto|samply|perf|xctrace|python to enable, or probe a single cell)"
+        if explicitProfiler?.isNone then some multiCellProfileDisabledNote
         else none
       let mut outcomes : Array ProbeOutcome := Array.mkEmpty activeCells.size
       for cell in activeCells do
@@ -4720,9 +4738,9 @@ private def diagnoseCmd : Cmd := `[Cli|
     overwrite;               "Replace an existing saved baseline when combined with --save."
     reps : Nat;              "Timing repetitions (default: warmup + 3; pass 1 for single-shot)."
     "min-stack-mb" : Nat;    "Minimum child stack size in MiB (RLIMIT_STACK, clamped to rlim_max)."
-    profile : String;        "Offline profile file (.folded, .json, .json.gz, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
+    profile : String;        "Offline profile file (.folded, .json, .json.gz, .jfr, JFR JSON, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
     syms : String;           "Explicit .syms.json sidecar for a Firefox Profiler JSON profile."
-    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, or none)."
+    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, jvm, jfr, asprof, or none)."
     "owned-prefix" : String; "Comma-separated symbol/file ownership patterns (prefix, * globs, and ! exclusions)."
     v, verbose;              "Print all suite cases and skip reasons without truncation."
     format : OutputFormat;   "Output format (text or json)."
@@ -4811,11 +4829,11 @@ private def probeCmd : Cmd := `[Cli|
     "no-warm-worktrees";     "Disable warm reusable worktrees even if warm_worktrees = true in melpomene.toml."
     "cmd-base" : String;     "Explicit baseline command (bypasses git-ref mode)."
     "cmd-cand" : String;     "Explicit candidate command (bypasses git-ref mode)."
-    "profile-base" : String; "Offline baseline profile file (.folded, .json, .json.gz, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
-    "profile-cand" : String; "Offline candidate profile file (.folded, .json, .json.gz, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
+    "profile-base" : String; "Offline baseline profile file (.folded, .json, .json.gz, .jfr, JFR JSON, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
+    "profile-cand" : String; "Offline candidate profile file (.folded, .json, .json.gz, .jfr, JFR JSON, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
     reps : Nat;              "Paired timing repetitions after warmup (default: 3)."
     "min-stack-mb" : Nat;    "Minimum child stack size in MiB (RLIMIT_STACK, clamped to rlim_max)."
-    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, or none)."
+    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, jvm, jfr, asprof, or none)."
     "owned-prefix" : String; "Comma-separated symbol/file ownership patterns (prefix, * globs, and ! exclusions)."
     v, verbose;              "Print all suite cases and skip reasons without truncation."
     format : OutputFormat;   "Output format (text or json)."

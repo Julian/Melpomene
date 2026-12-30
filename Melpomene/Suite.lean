@@ -1777,17 +1777,20 @@ def runSuiteSmokePaired (argvB : Array String) (cwdB : String) (envB0 : Array (S
       return .ok (.ok (actOut, skippedCases))
 
 /-- Choose a safe measured round count `R` for deterministic JSONL replay live profiling so one
-    worker launch packs ~500 ms of steady-state work (amortizing fixture startup without exploding
-    wall time on slow/cold-cache fixtures). -/
+    worker launch packs enough steady-state samples per case (~100 ms/case, floored at 1 s and
+    capped at 2 s total) while keeping cold-cache fixtures smoothly bounded (1–5 rounds, ~100 ms). -/
 def chooseReplayMeasureRounds (cycleNsPerCase : Array Nat) (allCold : Bool := false) : Nat :=
   let cycleSum := cycleNsPerCase.foldl (· + ·) 0
-  if allCold && cycleSum >= 50_000_000 then 1
-  else if cycleSum == 0 then 10
-  else max 1 (min 200 (500_000_000 / cycleSum))
+  if cycleSum == 0 then 10
+  else if allCold then
+    max 1 (min 5 (100_000_000 / cycleSum))
+  else
+    let targetNs := min 2_000_000_000 (max 1_000_000_000 (cycleNsPerCase.size * 100_000_000))
+    max 1 (min 200 (targetNs / cycleSum))
 
 /-- Build a deterministic JSONL stdin replay script (`init`, all warmup runs, optional `gc`,
     contiguous measured rounds, `quit`) for live profiling any Worker Protocol v1 binary under
-    `samply`, `perf`, `xctrace`, or `python`. -/
+    `samply`, `perf`, `xctrace`, `python`, `jvm`, `jfr`, or `asprof`. -/
 def buildProfileReplayScript (cases : Array SuiteProfileCase) (filter? : Option String)
     (isJit hasGc : Bool) (seed measureRounds : Nat) : String := Id.run do
   let mut lines : Array String := #[]
