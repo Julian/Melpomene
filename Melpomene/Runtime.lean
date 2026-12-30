@@ -1497,28 +1497,128 @@ def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Ar
     if !hasValidExe bArgv then throw s!"invalid empty build_cmd '{bCmd}'"
     return some bArgv
 
+/-- A resolved, deduplicated build invocation for git-ref pairs or `diagnose --build`. -/
+structure BuildTask where
+  argv          : Array String
+  env           : Array (String × String) := #[]
+  timeoutMs     : Nat := 300000
+  minStackBytes : Nat := 0
+  buildAtRoot   : Bool := false
+  deriving Repr, BEq, Inhabited
+
 structure CompareCell where
-  benchId?       : Option String
-  benchGroup?    : Option String := none
-  runtime?       : Option String
-  extras?        : Option MatrixExtrasOpt := none
-  input?         : Option String := none
-  runtimeExe?    : Option String
-  uvSpec?        : Option UvRuntimeSpec := none
-  argv           : Array String
-  isJit          : Bool
-  explicitJit?   : Option Bool := none
-  suite          : Bool := false
-  seedEnv        : Array String := #[]
-  filter?        : Option String := none
-  timeoutSeconds : Option Nat := none
-  minStackBytes  : Nat := 0
-  blocks?        : Option Nat := none
-  metric         : CompareMetric := .wall
-  env            : Array (String × String) := #[]
+  benchId?        : Option String
+  benchGroup?     : Option String := none
+  runtime?        : Option String
+  extras?         : Option MatrixExtrasOpt := none
+  input?          : Option String := none
+  runtimeExe?     : Option String
+  uvSpec?         : Option UvRuntimeSpec := none
+  argv            : Array String
+  isJit           : Bool
+  explicitJit?    : Option Bool := none
+  suite           : Bool := false
+  seedEnv         : Array String := #[]
+  filter?         : Option String := none
+  timeoutSeconds  : Option Nat := none
+  minStackBytes   : Nat := 0
+  blocks?         : Option Nat := none
+  metric          : CompareMetric := .wall
+  buildCmd?       : Option String := none
+  buildTimeoutMs  : Nat := 300000
+  buildEnv        : Array (String × String) := #[]
+  sharePaths      : List String := []
+  ownedPrefixes?  : Option (List String) := none
+  layoutFloorBps? : Option Nat := none
+  env             : Array (String × String) := #[]
 
 def CompareCell.isSuite (c : CompareCell) : Bool :=
   c.suite
+
+/-- Canonicalize an environment array by keeping the last value per key and sorting by key,
+    so build-task deduplication is invariant to key ordering and redundant overrides. -/
+private def canonicalizeEnv (env : Array (String × String)) : Array (String × String) := Id.run do
+  let mut dedup : Array (String × String) := Array.mkEmpty env.size
+  for (k, v) in env do
+    match dedup.findIdx? (·.1 == k) with
+    | some idx => dedup := dedup.set! idx (k, v)
+    | none     => dedup := dedup.push (k, v)
+  return dedup.qsort fun a b => a.1 < b.1
+
+/-- Resolve a single local or per-benchmark `BuildTask` (used by `diagnose --build`).
+    Per-benchmark `env` is merged only when the benchmark declares its own `build_cmd`;
+    inherited top-level `build_cmd` receives only top-level `[env]`. -/
+def resolveBuildTaskFor (cfg : Config) (bench? : Option BenchmarkSpec)
+    (noBuild buildAtRoot : Bool) (cliStackMb? : Option Nat := none) :
+    Except String (Option BuildTask) := do
+  if noBuild then return none
+  match cfg.effectiveBuildCmd bench? with
+  | none => return none
+  | some bCmd =>
+    let bArgv := expandCommandTokens (splitArgv bCmd) cfg.repoRoot cfg.vars
+    if !hasValidExe bArgv then throw s!"invalid empty build_cmd '{bCmd}'"
+    let rawEnv := match bench? with
+      | some b => if b.buildCmd?.isSome then (cfg.env ++ b.env).toArray else cfg.env.toArray
+      | none   => cfg.env.toArray
+    return some {
+      argv := bArgv,
+      env := canonicalizeEnv rawEnv,
+      timeoutMs := cfg.effectiveBuildTimeoutMs bench?,
+      minStackBytes := cfg.effectiveMinStackBytes bench? cliStackMb?,
+      buildAtRoot
+    }
+
+/-- Resolve and deduplicate build tasks across `cells` so identical `(argv, canonicalEnv, buildAtRoot)`
+    builds run only once per worktree even across multi-cell matrices or `--all`. -/
+def resolveBuildTasks (cfg : Config) (cells : Array CompareCell)
+    (noBuild buildAtRoot : Bool) (cliStackMb? : Option Nat := none) :
+    Except String (Array BuildTask) := do
+  if noBuild then return #[]
+  let mut tasks : Array BuildTask := #[]
+  let baseStack := cfg.effectiveMinStackBytes none cliStackMb?
+  for cell in cells do
+    match cell.buildCmd? with
+    | none => pure ()
+    | some bCmd =>
+      let bArgv := expandCommandTokens (splitArgv bCmd) cfg.repoRoot cfg.vars
+      if !hasValidExe bArgv then throw s!"invalid empty build_cmd '{bCmd}'"
+      let bEnv := canonicalizeEnv (if cell.buildEnv.isEmpty then cfg.env.toArray else cell.buildEnv)
+      let bStack := if cell.minStackBytes == 0 then baseStack else cell.minStackBytes
+      let bTimeout := cell.buildTimeoutMs
+      match tasks.findIdx? (fun t => t.argv == bArgv && t.env == bEnv && t.buildAtRoot == buildAtRoot) with
+      | some idx =>
+        let prev := tasks[idx]!
+        tasks := tasks.set! idx {
+          prev with
+          timeoutMs := max prev.timeoutMs bTimeout,
+          minStackBytes := max prev.minStackBytes bStack
+        }
+      | none =>
+        tasks := tasks.push {
+          argv := bArgv, env := bEnv, timeoutMs := bTimeout,
+          minStackBytes := bStack, buildAtRoot
+        }
+  return tasks
+
+/-- Execute deduplicated build tasks sequentially across baseline and candidate worktrees. -/
+def buildGitPairTasks (tasks : Array BuildTask) (pair : GitRefPair) : IO (Except String Unit) := do
+  for t in tasks do
+    if let .error e := ← buildGitPair (some t.argv) pair t.buildAtRoot t.env t.minStackBytes t.timeoutMs then
+      return .error e
+  return .ok ()
+
+/-- Execute a single local build task in `cwd` (used by `diagnose --build`), expanding
+    `{harness_root}` to `harnessRoot` (defaulting to canonical `cwd` when empty). -/
+def runLocalBuildTask (task : BuildTask) (cwd : String) (harnessRoot : String := "") :
+    IO (Except String Unit) := do
+  let cleanEnv := stripBuildAndVerifySuiteEnv task.env
+  let rawHarness := if !harnessRoot.isEmpty then harnessRoot else if cwd.isEmpty then "." else cwd
+  let effHarness ← try pure (← IO.FS.realPath ⟨rawHarness⟩).toString catch _ => pure rawHarness
+  let (bArgv, env) := expandHarnessRootArgvEnv task.argv cleanEnv effHarness
+  let res ← execTimed bArgv cwd task.timeoutMs env scrubBuildAndVerifySuiteEnvKeys (minStackBytes := task.minStackBytes)
+  if !res.succeeded then
+    return .error s!"build failed {res.errSummary}"
+  return .ok ()
 
 /-- Provision (if deferred) or re-provision a `uv`-managed runtime for a git worktree whenever
     that worktree's Python manifests differ from `anchorDir` (checking `wtRoot`/`liveRoot` when
@@ -1550,6 +1650,7 @@ def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option St
 
 structure ResolvedVerifyGate where
   name          : String
+  benchmarks    : List String := []
   runtime?      : Option String
   runtimeExe?   : Option String := none
   extras?       : Option MatrixExtrasOpt := none
@@ -1600,26 +1701,38 @@ def checkExePreflight (label : String) (argv : Array String)
       return .error s!"{label}: relative executable '{exe}' not found under '{anchorDir}'"
   return .ok ()
 
-/-- Expand and pre-validate `[[verify]]` gates before creating git worktrees. Gates containing
-    `{runtime}` (in `command` or `env`) expand once per distinct active `(runtime, extras)` pair
-    across `cells`. -/
+/-- Expand and pre-validate `[[verify]]` gates before creating git worktrees. Gates with
+    non-empty `benchmarks` only apply when at least one active cell belongs to one of those
+    benchmark IDs. Gates containing `{runtime}` (in `command` or `env`) expand once per distinct
+    active `(runtime, extras)` pair across matching cells. -/
 def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     (anchorDir : String := ".") (checkLocalRelative : Bool := false)
     (cliMinStackMb? : Option Nat := none) :
     IO (Except String (Array ResolvedVerifyGate)) := do
-  -- Deduplicate active `(runtime, effectiveExtras)` pairs canonically so a cell with `extras? = none`
-  -- and a cell with `extras? = some []` that resolve to the exact same effective `uvSpec` extras run
-  -- each `[[verify]]` gate only once, with order-independent names, JSON metadata, and deferred keys.
-  let mut activeRts : Array (String × Option MatrixExtrasOpt × String) := #[]
-  for cell in cells do
-    if let (some rt, some exe) := (cell.runtime?, cell.runtimeExe?) then
-      let effEx? := uvEffectiveExtras? cell.uvSpec?
-      if !activeRts.any (fun (r, e?, _) => r == rt && e? == effEx?) then
-        activeRts := activeRts.push (rt, effEx?, exe)
+  let cellMatchesVerify (v : VerifySpec) (c : CompareCell) : Bool :=
+    v.benchmarks.isEmpty ||
+    match c.benchGroup? with
+    | some bid => v.benchmarks.contains bid
+    | none     => false
+  let collectActiveRts (matchingCells : Array CompareCell) :
+      Array (String × Option MatrixExtrasOpt × String) := Id.run do
+    -- Deduplicate active `(runtime, effectiveExtras)` pairs canonically so a cell with `extras? = none`
+    -- and a cell with `extras? = some []` that resolve to the exact same effective `uvSpec` extras run
+    -- each `[[verify]]` gate only once, with order-independent names, JSON metadata, and deferred keys.
+    let mut out : Array (String × Option MatrixExtrasOpt × String) := #[]
+    for cell in matchingCells do
+      if let (some rt, some exe) := (cell.runtime?, cell.runtimeExe?) then
+        let effEx? := uvEffectiveExtras? cell.uvSpec?
+        if !out.any (fun (r, e?, _) => r == rt && e? == effEx?) then
+          out := out.push (rt, effEx?, exe)
+    return out
   let baseBindings : List (String × String) :=
     (if cfg.repoRoot.isEmpty then [] else [("repo_root", cfg.repoRoot)]) ++ cfg.vars
   let mut gates : Array ResolvedVerifyGate := Array.mkEmpty cfg.verify.length
   for v in cfg.verify do
+    let matchingCells := cells.filter (cellMatchesVerify v)
+    if !v.benchmarks.isEmpty && matchingCells.isEmpty then
+      continue
     let vName := v.name.getD v.command
     let timeoutMs := (v.timeoutSeconds.getD 300) * 1000
     let vStackBytes := cfg.effectiveVerifyMinStackBytes v cliMinStackMb?
@@ -1628,6 +1741,7 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     let cmdHasRt := rawToks.any (containsPlaceholder · "runtime")
     let hasRtPlaceholder := cmdHasRt || v.env.any (fun (_, val) => containsPlaceholder val "runtime")
     if hasRtPlaceholder then
+      let activeRts := collectActiveRts matchingCells
       if activeRts.isEmpty then
         return .error s!"[[verify]] entry '{vName}' contains '\{runtime}' but no active runtime is configured for this comparison"
       for (rt, effEx?, exe) in activeRts do
@@ -1650,7 +1764,8 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
         let gEnv := vEnv.map fun (k, val) => (k, expandBracedPlaceholders val [("runtime", exe)])
         if let .error e := ← checkExePreflight s!"verify gate '{gName}'" argv anchorDir checkLocalRelative then return .error e
         gates := gates.push {
-          name := gName, runtime? := some rt, runtimeExe? := some exe, extras? := showEx?, effExtras? := effEx?,
+          name := gName, benchmarks := v.benchmarks, runtime? := some rt, runtimeExe? := some exe,
+          extras? := showEx?, effExtras? := effEx?,
           command := expandedCmd, argv, timeoutMs, minStackBytes := vStackBytes, env := gEnv
         }
     else
@@ -1658,7 +1773,8 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
       let expandedCmd := expandBracedPlaceholders v.command baseBindings
       if let .error e := ← checkExePreflight s!"verify gate '{vName}'" argv anchorDir checkLocalRelative then return .error e
       gates := gates.push {
-        name := vName, runtime? := none, runtimeExe? := none, extras? := none, effExtras? := none,
+        name := vName, benchmarks := v.benchmarks, runtime? := none, runtimeExe? := none,
+        extras? := none, effExtras? := none,
         command := expandedCmd, argv, timeoutMs, minStackBytes := vStackBytes, env := vEnv
       }
   return .ok gates
@@ -1784,6 +1900,12 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
         minStackBytes := cfg.effectiveMinStackBytes (some b) cliMinStackMb?,
         blocks? := b.blocks,
         metric := cfg.effectiveMetric (some b) cliMetric? (isSuite := b.suite),
+        buildCmd? := cfg.effectiveBuildCmd (some b),
+        buildTimeoutMs := cfg.effectiveBuildTimeoutMs (some b),
+        buildEnv := if b.buildCmd?.isSome then (cfg.env ++ b.env).toArray else cfg.env.toArray,
+        sharePaths := b.sharePaths,
+        ownedPrefixes? := b.ownedPrefixes?,
+        layoutFloorBps? := b.layoutFloorBps?,
         env := pt.env.toArray
       }
     | .error e =>
@@ -1797,18 +1919,6 @@ structure CachedUvVenv where
   ready     : Bool
   sizeBytes : Nat := 0
   deriving Repr, BEq
-
-private partial def dirSizeBytesNoFollow (p : System.FilePath) : IO Nat := do
-  match ← lstatType? p with
-  | some .file =>
-    try return (← p.symlinkMetadata).byteSize.toNat catch _ => return 0
-  | some .dir =>
-    let entries ← try p.readDir catch _ => return 0
-    let mut tot : Nat := 0
-    for e in entries do
-      tot := tot + (← dirSizeBytesNoFollow e.path)
-    return tot
-  | _ => return 0
 
 private def resolveUvVenvsDirSafe (anchorDir : String) : IO (Except String (Option System.FilePath)) := do
   let anchorBase : System.FilePath := if anchorDir.isEmpty then ⟨"."⟩ else ⟨anchorDir⟩

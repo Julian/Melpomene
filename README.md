@@ -19,11 +19,11 @@ lake build MelpomeneProofs  # verifies formal proofs
 # Measure wall/CPU/off-CPU breakdown, owned-code hotspots, hot call paths, and input scaling
 mel diagnose --cmd "./my-app input.txt"
 mel diagnose --bench attrib
+mel diagnose --bench suite --build --smoke -k is_valid -- --max-docs 5
 mel diagnose --bench suite -k "is_valid+openapi,!zuora" --owned-prefix "my_pkg/,!my_pkg/benchmarks/"
 mel diagnose --bench suite --list -k is_valid
-mel diagnose --bench suite --smoke -k is_valid -- --max-docs 5
 mel diagnose --bench suite --runtime cpython --extra format --save 0001_baseline
-mel diagnose --profile profile.json.gz --owned-prefix "my_crate::"
+mel diagnose --profile profile.json.gz --owned-prefix "my_crate::"  # pure offline profile; add --bench <id> [-k ...] to time + attribute with that benchmark's owned_prefixes
 # Classify runtime scaling across >= 3 input sizes (single command or multi-case suite: flat_or_noise, sublinear [O(log N)/O(√N)], linear, n_log_n, quadratic_mixed, superlinear, exponential)
 mel diagnose --bench attrib --scale
 mel diagnose --bench suite --scale -k "inbox"
@@ -53,7 +53,7 @@ mel compare --base main --cand HEAD --bench attrib
 mel compare --cmd-base "./old input" --cmd-cand "./new input" --blocks 32
 mel compare --cmd-base "./old input" --cmd-cand "./new input" --metric instructions --min-stack-mb 64
 
-# Manage saved baselines (.melpomene/baselines/) and cached uv virtualenvs (.melpomene/venvs/)
+# Manage saved baselines (.melpomene/baselines/), cached uv virtualenvs (.melpomene/venvs/), and warm worktrees (.melpomene/worktrees/)
 mel store
 mel store show 0001_baseline
 mel store diff 0001_baseline 0002_fast_types -v
@@ -66,17 +66,18 @@ Every subcommand accepts `--json` (`--format json`) for machine-readable output.
 
 Live profiling supports `samply`, Linux `perf`, macOS `xctrace`, and Python (`--profiler python` or auto-detected for Python commands; CPython 3.15 Tachyon `--native --all-threads` with `[READY, DONE]` attach when permitted, falling back to repeatable `[READY, DONE]` `ITIMER_PROF`). Offline profiles support folded stacks, `perf script`, `samply`/Firefox Profiler JSON (`.json`/`.json.gz` with optional `.syms.json` sidecar), and `xctrace show --format json`.
 
-`mel compare` checks stdout and timing-mode parity, persistent asymmetric Apple Silicon E-core skew (`INCONCLUSIVE`, reason `e_core_skew` in `--json`; automatically skipped when `--metric` is ISA/OS-invariant `instructions` or `minor-faults`), peak-RSS regressions, and (when perf and parity pass) configured `[[verify]]` gates, exiting `0` (win, equivalent, or inconclusive), `1` (CLI/config/execution error), `3` (`REGRESSION`), `4` (`MEMORY_REGRESSION`), `5` (`PARITY_MISMATCH`), or `6` (`VERIFY_FAILED`). Across non-suite `diagnose`, `probe`, `compare`, and `store`, Melpomene also records and displays `wait4` OS `rusage` counters (`minor_faults`, `major_faults`, `vol_ctx_switches`, `invol_ctx_switches`, flagging asymmetric involuntary-preemption skew) and hardware CPU counters (`instructions`, `cycles`, `ipc` via Apple Silicon `proc_pid_rusage` or Linux `perf_event_open(2)` when permitted). When `--metric instructions` or `cycles` appears far below total user CPU time (indicating forked child processes excluded from macOS task-scoped PMU counters), `compare` emits a `pmu_warning` recommending `--metric user`, `wall`, or `minor-faults`. In local runtime-pair `compare` and `probe`, Melpomene warns on stderr when non-`uv` baseline and candidate executables resolve to the same file or byte-identical binaries. Multi-cell `compare` and `probe` (`--all`, `-k`, or multi-point `[benchmarks.matrix]`) print aligned summary tables with homogeneous-metric per-group and overall geometric-mean rollups (and matching JSON fields); multi-cell `probe` defaults to `--profiler none` (with an explanatory note; pass `--profiler auto|...` to opt in). Detached git worktrees isolate `HEAD`/ref commits, safely share compatible `.lake/packages`/`.venv` caches (using APFS/reflink CoW clones with rewritten `.venv/bin/*` shebangs when available) and explicit `share_paths` (disable with `--no-share-caches`), and populate local git submodules hermetically.
+`mel compare` checks stdout and timing-mode parity, persistent asymmetric Apple Silicon E-core skew (`INCONCLUSIVE`, reason `e_core_skew` in `--json`; automatically skipped when `--metric` is ISA/OS-invariant `instructions` or `minor-faults`), peak-RSS regressions, and (when perf and parity pass) configured `[[verify]]` gates, exiting `0` (win, equivalent, or inconclusive), `1` (CLI/config/execution error), `3` (`REGRESSION`), `4` (`MEMORY_REGRESSION`), `5` (`PARITY_MISMATCH`), or `6` (`VERIFY_FAILED`). Across non-suite `diagnose`, `probe`, `compare`, and `store`, Melpomene also records and displays `wait4` OS `rusage` counters (`minor_faults`, `major_faults`, `vol_ctx_switches`, `invol_ctx_switches`, flagging asymmetric involuntary-preemption skew) and hardware CPU counters (`instructions`, `cycles`, `ipc` via Apple Silicon `proc_pid_rusage` or Linux `perf_event_open(2)` when permitted). When `--metric instructions` or `cycles` appears far below total user CPU time (indicating forked child processes excluded from macOS task-scoped PMU counters), `compare` emits a `pmu_warning` recommending `--metric user`, `wall`, or `minor-faults`. In local runtime-pair `compare` and `probe`, Melpomene warns on stderr when non-`uv` baseline and candidate executables resolve to the same file or byte-identical binaries. Multi-cell `compare` and `probe` (`--all`, `-k`, or multi-point `[benchmarks.matrix]`) print aligned summary tables with homogeneous-metric per-group and overall geometric-mean rollups (and matching JSON fields); multi-cell `probe` defaults to `--profiler none` (with an explanatory note; pass `--profiler auto|...` to opt in). Detached git worktrees isolate `HEAD`/ref commits, safely share compatible `.lake/packages`/`.venv` caches (using APFS/reflink CoW clones with rewritten `.venv/bin/*` shebangs when available) and explicit `share_paths` (disable with `--no-share-caches`), and populate local git submodules hermetically. Set `warm_worktrees = true` (or pass `--warm-worktrees` / `--no-warm-worktrees`) to persist locked reusable worktree slots under `.melpomene/worktrees/` so gitignored incremental build artifacts (`target/`, `build/`, `.lake/build/`) survive across `probe`/`compare` runs (inspect or prune with `mel store cache [--clean]`).
 
 ## Configuration
 
 `mel` works zero-config with `--cmd` / `--cmd-base` / `--cmd-cand`, or reads `melpomene.toml` (override with `--config <path>`):
 
 ```toml
-build_cmd = "cargo build --release"   # auto-detected for Lean, Rust, Go, Make; set false to disable
-# build_timeout_seconds = 900         # optional build_cmd timeout in seconds (default: 300)
+build_cmd = "cargo build --release"   # auto-detected for Lean, Rust, Go, Make; set false to disable (also overridable per [[benchmarks]])
+# build_timeout_seconds = 900         # optional build_cmd timeout in seconds (default: 300; also overridable per [[benchmarks]])
 share_caches = true                   # share matching .lake/packages / .venv into detached worktrees
-share_paths = [".cache/benchmarks"]   # extra relative paths to CoW-clone/share into worktrees
+# warm_worktrees = true               # reuse locked .melpomene/worktrees/{base,cand} slots across runs to preserve incremental build artifacts
+share_paths = [".cache/benchmarks"]   # extra relative paths to CoW-clone/share into worktrees (merged with per-benchmark share_paths)
 owned_prefixes = ["my_pkg/", "!my_pkg/benchmarks/"]  # prefixes or * globs with optional ! exclusions (e.g. "pypy_g_*", "!pypy_g_ll_*")
 # min_stack_mb = 64                   # optional raise-only RLIMIT_STACK floor in MiB for benchmarks, build_cmd, [[verify]], and live profilers (overridable via --min-stack-mb)
 
@@ -120,7 +121,12 @@ scales = ["1000", "2000", "4000", "8000"]
 # min_stack_mb = 64                   # optional per-benchmark RLIMIT_STACK floor in MiB
 # blocks = 8                          # optional per-benchmark block budget (explicit override of [objectives].blocks and JIT 32-block floor; CLI --blocks / --min-win-blocks also honor explicit overrides with a note when < 32 on JIT)
 # metric = "instructions"             # optional per-benchmark primary metric (non-suite)
-# env = { EXTRA = "1" }               # optional per-benchmark env overrides
+# build_cmd = "cargo build --release" # optional per-benchmark build command (or false to disable)
+# build_timeout_seconds = 600         # optional per-benchmark build timeout in seconds
+# share_paths = ["web/dist"]          # optional per-benchmark worktree share_paths (merged with top-level)
+# owned_prefixes = ["my_crate::"]     # optional per-benchmark ownership patterns (overrides top-level; [] clears)
+# layout_floor_percent = 0.0          # optional per-benchmark layout floor override (e.g. 0.0 for JIT stacks, 3.0 for AOT)
+# env = { EXTRA = "1" }               # optional per-benchmark env overrides (also passed to per-benchmark build_cmd)
 
 # Cartesian-product matrix (runtime x extras x args x env x custom {var} axes, with optional exclude)
 [benchmarks.matrix]
@@ -130,6 +136,7 @@ extras  = [[], ["format"]]            # expands to parse[extras=none]@cpython, p
 
 [[verify]]
 name = "tests"
+# benchmarks = ["parse"]              # optional: only run this gate when one of these benchmark IDs is active
 command = "{runtime} -m pytest -q"    # expands once per active runtime
 timeout_seconds = 180
 # min_stack_mb = 64                   # optional per-gate RLIMIT_STACK floor in MiB

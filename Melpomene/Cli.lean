@@ -208,9 +208,9 @@ private def materializeGitSide (cfg : Config) (pair : GitRefPair) (cell : Compar
     `--harness-from` (materializing non-`WORKTREE` refs via `withGitRefPair` when requested, while
     keeping the common `WORKTREE` listing fast without creating worktrees). -/
 private def listSuiteCellsInRef (cmdName : String) (cfg : Config) (anchorDir : String) (shareCaches : Bool)
-    (buildArgv? : Option (Array String)) (buildAtRoot : Bool) (baseRef candRef : String)
+    (noBuild buildAtRoot : Bool) (baseRef candRef : String)
     (explicitBase : Bool) (harnessFrom? : Option HarnessFrom) (cells : Array CompareCell)
-    (jsonMode : Bool) (buildStackBytes : Nat := 0) : IO UInt32 := do
+    (jsonMode : Bool) (cliStackMb? : Option Nat := none) (warmWorktrees : Bool := false) : IO UInt32 := do
   let suiteCells := cells.filter (·.isSuite)
   if suiteCells.isEmpty then
     IO.eprintln "error: --list requires a suite benchmark (suite = true or --suite)"
@@ -246,8 +246,14 @@ private def listSuiteCellsInRef (cmdName : String) (cfg : Config) (anchorDir : S
       | .ok cs   => listed := listed.push (lbl, cs)
     printListedSuites cmdName jsonMode listed
     return 0
-  match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) (sharePaths := cfg.sharePaths) fun pair => do
-    if let .error e := ← buildGitPair buildArgv? pair buildAtRoot cfg.env.toArray buildStackBytes cfg.effectiveBuildTimeoutMs then
+  let listedCells := uniqueCells.map Prod.snd
+  let buildTasks ← match resolveBuildTasks cfg listedCells noBuild buildAtRoot cliStackMb? with
+    | .ok ts   => pure ts
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+  let effSharePaths := cfg.effectiveSharePaths (listedCells.toList.map (·.sharePaths))
+  match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches)
+      (sharePaths := effSharePaths) (warmWorktrees := warmWorktrees) fun pair => do
+    if let .error e := ← buildGitPairTasks buildTasks pair then
       return .error e
     let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.mkEmpty uniqueCells.size
     for ((bid, rt?, _), cell) in uniqueCells do
@@ -265,10 +271,18 @@ private def listSuiteCellsInRef (cmdName : String) (cfg : Config) (anchorDir : S
   | .ok rc   => return rc
   | .error e => IO.eprintln s!"error: {e}"; return 1
 
-private def parseOwnedPrefixes (p : Parsed) (cfg : Config) : List String :=
+private def parseOwnedPrefixes (p : Parsed) (cfg : Config)
+    (benchOwned? : Option (List String) := none) : List String :=
   match p.flag? "owned-prefix" |>.map (·.as! String) with
   | some s => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
-  | none   => cfg.ownedPrefixes
+  | none   => match benchOwned? with
+    | some ps => ps
+    | none    => cfg.ownedPrefixes
+
+private def resolveWarmWorktreesFlag (p : Parsed) (cfg : Config) : Except String Bool := do
+  if p.hasFlag "warm-worktrees" && p.hasFlag "no-warm-worktrees" then
+    throw "--warm-worktrees and --no-warm-worktrees cannot be combined"
+  return (cfg.warmWorktrees || p.hasFlag "warm-worktrees") && !p.hasFlag "no-warm-worktrees"
 
 private structure ResolvedBlockParams where
   uMax           : Nat
@@ -371,10 +385,11 @@ private def parseExplicitCmdPair (p : Parsed) (hasCompareFlags : Bool := false) 
     p.hasFlag "base-runtime" || p.hasFlag "cand-runtime" ||
     hasAnySharedExtrasFlag p || hasSideExtrasFlag p ||
     p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build" ||
-    p.hasFlag "no-share-caches" || p.hasFlag "harness-from" || allMode || noVerify || forceVerify
+    p.hasFlag "no-share-caches" || p.hasFlag "warm-worktrees" || p.hasFlag "no-warm-worktrees" ||
+    p.hasFlag "harness-from" || allMode || noVerify || forceVerify
   if hasGitFlags then
-    let flagList := if hasCompareFlags then "--base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --all, --cmd, --input, --no-build, --no-share-caches, --harness-from, --verify, --no-verify"
-                    else "--base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --all, --cmd, --input, --no-build, --no-share-caches, --harness-from"
+    let flagList := if hasCompareFlags then "--base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --all, --cmd, --input, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --harness-from, --verify, --no-verify"
+                    else "--base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --all, --cmd, --input, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --harness-from"
     throw s!"--cmd-base/--cmd-cand cannot be combined with git-ref/runtime flags ({flagList})"
   let (some cmdB, some cmdC) := (cmdB?, cmdC?)
     | throw "--cmd-base and --cmd-cand must be provided together"
@@ -397,9 +412,10 @@ private def parseOfflineProfilePair (p : Parsed) (suiteArgs : Array String) :
     p.hasFlag "suite" || p.hasFlag "filter" || p.hasFlag "list" || p.hasFlag "harness-from" ||
     p.hasFlag "cmd" || p.hasFlag "cmd-base" || p.hasFlag "cmd-cand" || p.hasFlag "input" ||
     p.hasFlag "no-build" || p.hasFlag "no-share-caches" ||
+    p.hasFlag "warm-worktrees" || p.hasFlag "no-warm-worktrees" ||
     p.hasFlag "reps" || p.hasFlag "profiler" || p.hasFlag "min-stack-mb" || p.hasFlag "verbose"
   if hasConflict then
-    throw "--profile-base/--profile-cand cannot be combined with execution, git-ref, runtime, suite, or timing flags (--all, --base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --suite, --filter, --list, --harness-from, --cmd, --cmd-base, --cmd-cand, --input, --no-build, --no-share-caches, --reps, --profiler, --min-stack-mb, --verbose)"
+    throw "--profile-base/--profile-cand cannot be combined with execution, git-ref, runtime, suite, or timing flags (--all, --base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --suite, --filter, --list, --harness-from, --cmd, --cmd-base, --cmd-cand, --input, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --reps, --profiler, --min-stack-mb, --verbose)"
   if !suiteArgs.isEmpty then
     throw "extra arguments after '--' cannot be combined with --profile-base/--profile-cand"
   let (some pA, some pB) := (pA?, pB?)
@@ -425,12 +441,13 @@ private def parseRuntimePairFlags (p : Parsed) :
   let hasPairRt := b?.isSome || c?.isSome
   if p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "harness-from" ||
      p.hasFlag "no-build" || p.hasFlag "no-share-caches" ||
+     p.hasFlag "warm-worktrees" || p.hasFlag "no-warm-worktrees" ||
      (hasPairRt && p.hasFlag "runtime") then
     let conflicts :=
       if hasPairRt then
-        "--runtime, --base, --cand, --harness-from, --no-build, --no-share-caches"
+        "--runtime, --base, --cand, --harness-from, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees"
       else
-        "--base, --cand, --harness-from, --no-build, --no-share-caches"
+        "--base, --cand, --harness-from, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees"
     let subj := if hasPairRt then "--base-runtime/--cand-runtime" else "--base-extra/--cand-extra"
     throw s!"{subj} cannot be combined with {conflicts}"
   let (baseRt, candRt) ←
@@ -1186,6 +1203,36 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
     printSkippedCases skippedTriples verbose
   return 0
 
+/-- Run the effective `build_cmd` locally for `diagnose --build` (including `--scale --build`).
+    Falls back to repo-root language detection when invoked zero-config from a subdirectory,
+    expands `{harness_root}` canonically, and fails closed when no `build_cmd` is configured. -/
+private def runDiagnoseLocalBuild (p : Parsed) (cfg : Config) (bench? : Option BenchmarkSpec)
+    (anchor : String) (cliStackMb? : Option Nat) : IO (Except String Unit) := do
+  let (effCfg, effCwd) ←
+    if bench?.isNone && cfg.buildCmd.isNone then
+      let (_, cfgPath?, fallbackRepoRoot?) ←
+        resolveConfigAnchorAndPath (p.flag? "config" |>.map (·.as! String))
+      match cfgPath?, fallbackRepoRoot? with
+      | none, some repoRoot =>
+        match ← loadConfig none repoRoot with
+        | .ok rootCfg =>
+          if rootCfg.buildCmd.isSome then pure (rootCfg, repoRoot)
+          else pure (cfg, if anchor != "." then anchor else "")
+        | .error e => return .error e
+      | _, _ => pure (cfg, if anchor != "." then anchor else "")
+    else
+      pure (cfg, if anchor != "." then anchor else "")
+  let buildTask? ← match resolveBuildTaskFor effCfg bench? false false cliStackMb? with
+    | .ok t    => pure t
+    | .error e => return .error e
+  let some task := buildTask?
+    | return .error "--build requested, but no build_cmd is configured (or build_cmd = false)"
+  let harnessBase :=
+    if !effCfg.repoRoot.isEmpty then effCfg.repoRoot
+    else if !effCwd.isEmpty then effCwd
+    else anchor
+  runLocalBuildTask task effCwd harnessBase
+
 private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat)
     (suiteArgs : Array String := #[]) : IO UInt32 := do
   let jsonMode := isJsonMode p
@@ -1280,6 +1327,9 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     let t := scaleExtraArgs.trimAscii.toString
     if t.isEmpty then #[] else splitArgv t
   let scaleHarnessRoot := if cfg.repoRoot.isEmpty then scaleAnchor else cfg.repoRoot
+  if p.hasFlag "build" then
+    if let .error e := ← runDiagnoseLocalBuild p cfg bOpt? scaleAnchor cliStackMb? then
+      IO.eprintln s!"error: {e}"; return 1
   let buildScaleArgv (s : String) : IO (Array String) := do
     let expanded := (rawTemplateToks.map (expandBracedPlaceholders · (baseBindings ++ [("input", s)]))) ++ extraToks
     let (expandedH, _) := expandHarnessRootArgvEnv expanded #[] scaleHarnessRoot
@@ -1455,11 +1505,17 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let filter? ← match parseFilterFlag p with
     | .ok f    => pure f
     | .error e => IO.eprintln s!"error: {e}"; return 1
-  if profilePath?.isSome && (suiteFlag || filter?.isSome || listMode || smokeMode || saveName?.isSome || extrasFlag?.isSome) then
+  if profilePath?.isSome && (suiteFlag || (filter?.isSome && benchFlag?.isNone) || listMode || smokeMode || saveName?.isSome || extrasFlag?.isSome) then
     IO.eprintln "error: --suite, --filter, --list, --smoke, --save, and --extra/--all-extras/--no-extras cannot be combined with --profile"
+    return 1
+  if profilePath?.isSome && !suiteArgs.isEmpty then
+    IO.eprintln "error: extra arguments after '--' cannot be combined with --profile"
     return 1
   if profilePath?.isSome && cliStackMb?.isSome && cmdFlag?.isNone && benchFlag?.isNone then
     IO.eprintln "error: --min-stack-mb cannot be combined with offline --profile (requires --cmd or --bench)"
+    return 1
+  if p.hasFlag "build" && profilePath?.isSome && cmdFlag?.isNone && benchFlag?.isNone then
+    IO.eprintln "error: --build cannot be combined with offline --profile (requires --cmd or --bench)"
     return 1
   if listMode && (smokeMode || saveName?.isSome) then
     IO.eprintln "error: --list cannot be combined with --smoke or --save"
@@ -1480,15 +1536,13 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       IO.eprintln s!"error: {e}"; return 1
   let resolveDiagVenv (a : Array String) (useAnchor : Bool) : IO (Array String) :=
     resolveAnchorVenvArgv a diagAnchor useAnchor
-  let (cmdArgv0, diagBenchId?, diagRuntime?, diagExtras?, diagInput?, diagUvSpec?, diagEnvRaw, diagIsSuite, diagSeedEnv, diagIsJit, diagExplicitJit?, diagTimeoutMs, diagStackBytes) ← match cmdFlag? with
+  let (cmdArgvRaw, diagBenchSpec?, diagBenchId?, diagRuntime?, diagRtExe?, diagExtras?, diagInput?, diagUvSpec?, diagEnvRaw, diagIsSuite, diagSeedEnv, diagBenchJit?, diagTimeoutMs, diagStackBytes, diagUseAnchor, diagOwnedPrefixes?) ← match cmdFlag? with
     | some c =>
       match ← resolveTemplateArgvWithUvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome
           cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot diagAnchor diagAnchor jsonMode false cfg.uvDefaults [] "" extrasFlag? cfg.vars with
       | .ok (a, rt?, exe?, uvSpec?) =>
-        let a' ← resolveDiagVenv a false
         let isSuite := suiteFlag
-        let (explicitJit?, isJ) ← detectUvRuntimeIsJit none uvSpec? rt? exe? a' diagAnchor
-        pure (a', none, rt?, extrasFlag?, inputFlag?, uvSpec?, cfg.env.toArray, isSuite, (#[] : Array String), isJ, explicitJit?, if isSuite then 300000 else 120000, cfg.effectiveMinStackBytes none cliStackMb?)
+        pure (a, (none : Option BenchmarkSpec), none, rt?, exe?, extrasFlag?, inputFlag?, uvSpec?, cfg.env.toArray, isSuite, (#[] : Array String), (none : Option Bool), if isSuite then 300000 else 120000, cfg.effectiveMinStackBytes none cliStackMb?, false, (none : Option (List String)))
       | .error e        => IO.eprintln s!"error: {e}"; return 1
     | none =>
       let benchOpt? ← match benchFlag? with
@@ -1508,7 +1562,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         if extrasFlag?.isSome then
           IO.eprintln "error: --extra/--all-extras/--no-extras requires --cmd or a benchmark with '{runtime}'"
           return 1
-        pure (#[], none, none, none, none, none, cfg.env.toArray, false, (#[] : Array String), false, none, 120000, 0)
+        pure (#[], none, none, none, none, none, none, none, cfg.env.toArray, false, (#[] : Array String), none, 120000, 0, false, none)
       | some b =>
         let pt ← match expandBenchmarkMatrix cfg b inputFlag? runtimeFlag? extrasFlag? with
           | .ok pts  => pickFirstMatrixPoint b pts jsonMode runtimeFlag? inputFlag? extrasFlag?
@@ -1516,25 +1570,40 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         match ← resolveTemplateArgvWithUvIO b.command b.scales pt.inputOverride? true pt.runtime? runtimeFlag?.isSome
             cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot diagAnchor diagAnchor jsonMode false cfg.uvDefaults pt.varSubsts pt.extraArgs pt.extras? cfg.vars with
         | .ok (a, rt?, exe?, uvSpec?) =>
-          let a' ← resolveDiagVenv a true
           let isSuite := b.suite || suiteFlag
-          let (explicitJit?, isJ) ← detectUvRuntimeIsJit b.jit uvSpec? rt? exe? a' diagAnchor
           let defSec := if isSuite then 300 else 120
           let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
-          pure (a', some pt.displayId, rt?, pt.extras?, resolvedInput?, uvSpec?, (cfg.env ++ pt.env).toArray, isSuite, b.seedEnv.toArray, isJ, explicitJit?, (b.timeoutSeconds.getD defSec) * 1000, cfg.effectiveMinStackBytes (some b) cliStackMb?)
+          pure (a, some b, some pt.displayId, rt?, exe?, pt.extras?, resolvedInput?, uvSpec?, (cfg.env ++ pt.env).toArray, isSuite, b.seedEnv.toArray, b.jit, (b.timeoutSeconds.getD defSec) * 1000, cfg.effectiveMinStackBytes (some b) cliStackMb?, true, b.ownedPrefixes?)
         | .error e        => IO.eprintln s!"error: {e}"; return 1
+  if !suiteArgs.isEmpty && !diagIsSuite then
+    IO.eprintln "error: extra arguments after '--' require a suite benchmark (suite = true or --suite)"
+    return 1
+  if filter?.isSome && !diagIsSuite then
+    IO.eprintln "error: --filter requires a suite benchmark (suite = true or --suite)"
+    return 1
+  if !hasValidExe cmdArgvRaw && profilePath?.isNone then
+    IO.eprintln s!"error: diagnose requires --cmd <command>, --profile <file>, or a [[benchmarks]] entry in {cfgLabelFor p}"
+    return 1
+  if listMode && !diagIsSuite then
+    IO.eprintln "error: --list requires a suite benchmark (suite = true or --suite)"
+    return 1
+  if smokeMode && !diagIsSuite then
+    IO.eprintln "error: --smoke requires a suite benchmark (suite = true or --suite)"
+    return 1
+  if p.hasFlag "build" && hasValidExe cmdArgvRaw then
+    if let .error e := ← runDiagnoseLocalBuild p cfg diagBenchSpec? diagAnchor cliStackMb? then
+      IO.eprintln s!"error: {e}"; return 1
+  let cmdArgv0 ← if hasValidExe cmdArgvRaw then resolveDiagVenv cmdArgvRaw diagUseAnchor else pure cmdArgvRaw
+  let (diagExplicitJit?, diagIsJit) ←
+    if hasValidExe cmdArgv0 then
+      detectUvRuntimeIsJit diagBenchJit? diagUvSpec? diagRuntime? diagRtExe? cmdArgv0 diagAnchor
+    else pure (none, false)
   let diagHarnessRoot := if cfg.repoRoot.isEmpty then diagAnchor else cfg.repoRoot
   let (cmdArgvH, diagEnv0) := expandHarnessRootArgvEnv cmdArgv0 diagEnvRaw diagHarnessRoot
   let (diagSavedEx?, diagSavedAllEx?) := savedExtrasFields diagUvSpec? diagExtras?
   let diagRuntimeSpec? := diagUvSpec?.map UvRuntimeSpec.summary
   let diagCmdMeta? := if diagBenchId?.isNone then cmdFlag? else none
-  if !suiteArgs.isEmpty && !diagIsSuite then
-    IO.eprintln "error: extra arguments after '--' require a suite benchmark (suite = true or --suite)"
-    return 1
   let cmdArgv := if diagIsSuite then cmdArgvH ++ suiteArgs else cmdArgvH
-  if filter?.isSome && !diagIsSuite then
-    IO.eprintln "error: --filter requires a suite benchmark (suite = true or --suite)"
-    return 1
   let diagCwd := if diagBenchId?.isSome && diagAnchor != "." then diagAnchor else ""
   let diagEnv ← ensureUvProjectPythonPath diagUvSpec? cfg.repoRoot (if diagCwd.isEmpty then diagAnchor else diagCwd) diagEnv0 cmdArgv
   let diagSeedKeys := diagSeedEnv
@@ -1546,25 +1615,16 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let ownedRoots : List String :=
     (repoRoot?.toList ++ diagCwdReal?.toList ++ cwdReal?.toList).foldl
       (fun acc r => if acc.contains r then acc else acc ++ [r]) []
-  let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg) ownedRoots
-  if !hasValidExe cmdArgv && profilePath?.isNone then
-    IO.eprintln s!"error: diagnose requires --cmd <command>, --profile <file>, or a [[benchmarks]] entry in {cfgLabelFor p}"
-    return 1
+  let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg diagOwnedPrefixes?) ownedRoots
   let diagLbl : String :=
     (formatCellLabel diagBenchId? diagRuntime? diagExtras?).getD "suite"
   if listMode then
-    if !diagIsSuite then
-      IO.eprintln "error: --list requires a suite benchmark (suite = true or --suite)"
-      return 1
     match ← listSuiteWorkerCases cmdArgv diagCwd filter? diagEnv diagTimeoutMs diagStackBytes diagSeedKeys with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok cs =>
       printListedSuiteCases "diagnose" jsonMode diagLbl cs
       return 0
   if smokeMode then
-    if !diagIsSuite then
-      IO.eprintln "error: --smoke requires a suite benchmark (suite = true or --suite)"
-      return 1
     match ← runSuiteSmokeSingle cmdArgv diagCwd filter? diagEnv diagLbl diagTimeoutMs diagStackBytes diagSeedKeys with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok sm   => printSmokeSingleResult jsonMode diagLbl sm.suite; return 0
@@ -1596,23 +1656,29 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       let mut profilerUsed : String := "none"
       let mut profileNote? : Option String := none
       let mut profileSteadyScoped : Bool := false
-      if profilerOpt != .none then
-        let replayPath := (tmpDir / "diag_replay.jsonl").toString
-        let measRounds := chooseReplayMeasureRounds (sr.profileCases.map (·.estCycleNs)) (sr.profileCases.all (·.cold))
-        let script := buildProfileReplayScript sr.profileCases filter? sr.effIsJit sr.hasGc sr.seed measRounds
-        IO.FS.writeFile ⟨replayPath⟩ script
-        let (profEnv, profUnset) ← buildWorkerEnv diagEnv sr.seed diagSeedKeys filter? sr.effIsJit "bench" (keepTimingFd := sr.hasTimingFd)
-        let capRes ← captureLiveProfileMulti cmdArgv isOwned profilerOpt 1 diagTimeoutMs diagCwd profEnv none sr.hasTimingFd profUnset (minStackBytes := diagStackBytes) (stdinFile? := some replayPath)
-        match capRes with
-        | .captured backend ir note? _ steadyScoped =>
-          prof? := some ir; profilerUsed := backend.asStr; profileSteadyScoped := steadyScoped
-          let steadyNote? :=
-            if steadyScoped then some "live profile scoped to suite window [READY, DONE]"
-            else some "live profile captures whole-process suite execution"
-          let notes := [note?, steadyNote?].filterMap id
-          if !notes.isEmpty then profileNote? := some (String.intercalate "; " notes)
-        | .unavailable reason => profileNote? := some reason
-        | .failed err         => IO.eprintln s!"error: {err}"; return 1
+      match profilePath? with
+      | some fp =>
+        match ← loadProfileFile fp isOwned symsPath? with
+        | .ok ir   => prof? := some ir; profilerUsed := "file"
+        | .error e => IO.eprintln s!"error: {e}"; return 1
+      | none =>
+        if profilerOpt != .none then
+          let replayPath := (tmpDir / "diag_replay.jsonl").toString
+          let measRounds := chooseReplayMeasureRounds (sr.profileCases.map (·.estCycleNs)) (sr.profileCases.all (·.cold))
+          let script := buildProfileReplayScript sr.profileCases filter? sr.effIsJit sr.hasGc sr.seed measRounds
+          IO.FS.writeFile ⟨replayPath⟩ script
+          let (profEnv, profUnset) ← buildWorkerEnv diagEnv sr.seed diagSeedKeys filter? sr.effIsJit "bench" (keepTimingFd := sr.hasTimingFd)
+          let capRes ← captureLiveProfileMulti cmdArgv isOwned profilerOpt 1 diagTimeoutMs diagCwd profEnv none sr.hasTimingFd profUnset (minStackBytes := diagStackBytes) (stdinFile? := some replayPath)
+          match capRes with
+          | .captured backend ir note? _ steadyScoped =>
+            prof? := some ir; profilerUsed := backend.asStr; profileSteadyScoped := steadyScoped
+            let steadyNote? :=
+              if steadyScoped then some "live profile scoped to suite window [READY, DONE]"
+              else some "live profile captures whole-process suite execution"
+            let notes := [note?, steadyNote?].filterMap id
+            if !notes.isEmpty then profileNote? := some (String.intercalate "; " notes)
+          | .unavailable reason => profileNote? := some reason
+          | .failed err         => IO.eprintln s!"error: {err}"; return 1
       let mut caseSummaries : Array (String × String × Nat × Nat × Nat × Option DiagnosticsEntries) := Array.mkEmpty refActive.size
       let mut savedCases : Array SavedCaseStat := Array.mkEmpty refActive.size
       for idx in [0:refActive.size] do
@@ -1988,7 +2054,10 @@ private def resolveSingleCmdGitTarget (p : Parsed) (cfg : Config) (cmdStr : Stri
       input? := inputFlag?, runtimeExe? := resolvedExe?, uvSpec?,
       argv, isJit, explicitJit?, suite := suiteFlag,
       minStackBytes := cfg.effectiveMinStackBytes none cliMinStackMb?,
-      metric := cfg.effectiveMetric none cliMetric? (isSuite := suiteFlag)
+      metric := cfg.effectiveMetric none cliMetric? (isSuite := suiteFlag),
+      buildCmd? := cfg.buildCmd,
+      buildTimeoutMs := cfg.effectiveBuildTimeoutMs none,
+      buildEnv := cfg.env.toArray
     }
 
 private structure PairTelemetryAcc where
@@ -2208,12 +2277,14 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     (minStackBytes : Nat := 0)
     (metric : CompareMetric := .wall)
     (uMaxExplicit : Bool := false) (minWinExplicit : Bool := false)
-    (benchGroup? : Option String := none) :
+    (benchGroup? : Option String := none)
+    (cellLayoutFloorBps? : Option Nat := none) :
     IO (Except String CompareOutcome) := do
   let (uMax, minWin, jitBlocksNote?, jitJsonFields) :=
     resolveJitComparePlan uMax0 minWin0 isJit uMaxExplicit minWinExplicit batchK
   let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
-  let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.layoutFloorBps
+  let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD
+    (cellLayoutFloorBps?.getD cfg.layoutFloorBps)
   let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras?
   let (headerPrefix, baseTag, candTag) := makePairTags "Compare" gitMeta? runtime? isJit runtimePair? extras?
   let cellLabel := (formatCellLabel (gitMeta?.bind Prod.snd <|> runtimePair?.bind RuntimePairMeta.benchId?) runtime? extras?).getD headerPrefix
@@ -2414,11 +2485,13 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
     (uMaxExplicit : Bool := false) (minWinExplicit : Bool := false)
     (benchGroup? : Option String := none)
     (explicitJitB? : Option Bool := none) (explicitJitC? : Option Bool := explicitJitB?)
-    (seedEnvKeys : Array String := #[]) :
+    (seedEnvKeys : Array String := #[])
+    (cellLayoutFloorBps? : Option Nat := none) :
     IO (Except String CompareOutcome) := do
   let isJit0 := isJitB || isJitC
   let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
-  let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.layoutFloorBps
+  let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD
+    (cellLayoutFloorBps?.getD cfg.layoutFloorBps)
   let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras?
   let (hp0, bt0, ct0) := makePairTags "Compare" gitMeta? runtime? isJit0 runtimePair? extras?
   let cellLabel := (formatCellLabel (gitMeta?.bind Prod.snd <|> runtimePair?.bind RuntimePairMeta.benchId?) runtime? extras?).getD hp0
@@ -2810,6 +2883,8 @@ private structure ResolvedRuntimePair where
   minStackBytes        : Nat := 0
   blocks?              : Option Nat := none
   metric               : CompareMetric := .wall
+  ownedPrefixes?       : Option (List String) := none
+  layoutFloorBps?      : Option Nat := none
 
 private def ResolvedRuntimePair.isSuite (rp : ResolvedRuntimePair) : Bool :=
   rp.suite
@@ -2913,7 +2988,9 @@ private def resolveRuntimePairPoint (cfg : Config) (anchorDir : String) (quiet :
     timeoutMs := (timeoutSec?.getD defSec) * 1000,
     minStackBytes := cfg.effectiveMinStackBytes benchSpec? cliMinStackMb?,
     blocks? := benchSpec?.bind (·.blocks),
-    metric := cfg.effectiveMetric benchSpec? cliMetric? (isSuite := isSuite)
+    metric := cfg.effectiveMetric benchSpec? cliMetric? (isSuite := isSuite),
+    ownedPrefixes? := benchSpec?.bind (·.ownedPrefixes?),
+    layoutFloorBps? := benchSpec?.bind (·.layoutFloorBps?)
   }
 
 private def maybeWarnIdenticalRuntimePair (pairs : Array ResolvedRuntimePair) : IO Unit := do
@@ -3225,6 +3302,12 @@ private def runSmokeCellItems (items : Array α) (prepare : α → IO (Except St
     IO.println <| (Json.mkObj fields).pretty
   return .ok (if anyMismatch then Verdict.parityMismatch.exitCode else 0)
 
+private def sharedOutcomeFloorBps (outcomes : Array CompareOutcome) (fallback : Nat) : Nat :=
+  match outcomes[0]? with
+  | none => fallback
+  | some first =>
+    if outcomes.all (·.layoutFloorBps == first.layoutFloorBps) then first.layoutFloorBps else 0
+
 private def emitMultiCellCompareOutcomes (outcomes : Array CompareOutcome)
     (perfVerdict suiteVerdict : Verdict) (verifyOutcomes : Array VerifyOutcome)
     (batchK : PosNat) (floorBps : Nat) (gitOrRtFields : List (String × Json))
@@ -3392,6 +3475,9 @@ private def runCompare (p : Parsed) : IO UInt32 := do
   if p.hasFlag "verify" && p.hasFlag "no-verify" then
     IO.eprintln "error: --verify and --no-verify cannot be combined"
     return 1
+  if p.hasFlag "warm-worktrees" && p.hasFlag "no-warm-worktrees" then
+    IO.eprintln "error: --warm-worktrees and --no-warm-worktrees cannot be combined"
+    return 1
   if listMode && (smokeMode || saveName?.isSome) then
     IO.eprintln "error: --list cannot be combined with --smoke or --save"
     return 1
@@ -3531,10 +3617,10 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       }
       if rp.isSuite then
         runPairedSuiteCompare rp.cfg p bp.uMax bp.minWin rp.argvB rp.cwd rp.argvC rp.cwd
-          none batchK none rp.isJitB rp.envB rp.filter? rp.timeoutMs rtPair rp.isJitC (some rp.envC) none rp.minStackBytes bp.uMaxExplicit bp.minWinExplicit rp.benchGroup? rp.explicitJitB? rp.explicitJitC? rp.seedEnv
+          none batchK none rp.isJitB rp.envB rp.filter? rp.timeoutMs rtPair rp.isJitC (some rp.envC) none rp.minStackBytes bp.uMaxExplicit bp.minWinExplicit rp.benchGroup? rp.explicitJitB? rp.explicitJitC? rp.seedEnv rp.layoutFloorBps?
       else
         runPairedCompare rp.cfg p bp.uMax bp.minWin rp.argvB rp.cwd rp.argvC rp.cwd
-          none batchK none (rp.isJitB || rp.isJitC) rp.envB rp.timeoutMs rtPair (some rp.envC) none rp.minStackBytes rp.metric bp.uMaxExplicit bp.minWinExplicit rp.benchGroup?
+          none batchK none (rp.isJitB || rp.isJitC) rp.envB rp.timeoutMs rtPair (some rp.envC) none rp.minStackBytes rp.metric bp.uMaxExplicit bp.minWinExplicit rp.benchGroup? rp.layoutFloorBps?
     let collectCandUvPyPath (ps : Array ResolvedRuntimePair) : Array (String × Option MatrixExtrasOpt) := Id.run do
       let mut out : Array (String × Option MatrixExtrasOpt) := #[]
       for rp in ps do
@@ -3568,7 +3654,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
           baseExtras? := rpf.baseExtras?, candExtras? := rpf.candExtras?
         }
         return ← emitMultiCellCompareOutcomes outcomes perfVerdict suiteVerdict verifyOutcomes
-          batchK floorBps (makeGitJsonFields none none topRtPair) jsonMode verbose
+          batchK (sharedOutcomeFloorBps outcomes floorBps) (makeGitJsonFields none none topRtPair) jsonMode verbose
     else
       let some rp := activePairs[0]? | do IO.eprintln "error: no benchmark cell to compare"; return 1
       let res ← withCaffeinate <| runPairCell rp PosNat.one
@@ -3611,13 +3697,13 @@ private def runCompare (p : Parsed) : IO UInt32 := do
   let baseRef := (p.flag? "base" |>.map (·.as! String)).getD "HEAD"
   let candRef := (p.flag? "cand" |>.map (·.as! String)).getD worktreeRef
   let shareCaches := cfg.shareCaches && !p.hasFlag "no-share-caches"
-  let runVerify := !p.hasFlag "no-verify" && !cfg.verify.isEmpty
-  let buildArgv? ← match resolveBuildArgv cfg (p.hasFlag "no-build") with
-    | .ok a    => pure a
+  let warmWorktrees ← match resolveWarmWorktreesFlag p cfg with
+    | .ok w    => pure w
     | .error e => IO.eprintln s!"error: {e}"; return 1
+  let runVerify := !p.hasFlag "no-verify" && !cfg.verify.isEmpty
 
-  -- Expand all benchmark × runtime cells and `[[verify]]` gates up front so config or missing-tool
-  -- errors fail closed before git worktree creation.
+  -- Expand all benchmark × runtime cells, build tasks, and `[[verify]]` gates up front so config
+  -- or missing-tool errors fail closed before git worktree creation.
   let (isMultiCell, cells) ←
     match ← resolveGitCells p cfg anchorDir cfgLabel
         s!"compare requires --cmd-base/--cmd-cand, --cmd <cmd>, or a [[benchmarks]] entry in {cfgLabel}"
@@ -3629,7 +3715,6 @@ private def runCompare (p : Parsed) : IO UInt32 := do
     IO.eprintln "error: --save requires a single benchmark × runtime cell (pass --runtime <rt> / --extra ... / --no-extras)"
     return 1
 
-  let buildStackBytes := cfg.effectiveMinStackBytes none cliStackMb?
   if !listMode && !smokeMode && !(allMode && filter?.isSome) then
     for cell in cells do
       let lbl? := formatCellLabel cell.benchId? cell.runtime? cell.extras?
@@ -3637,15 +3722,21 @@ private def runCompare (p : Parsed) : IO UInt32 := do
         IO.eprintln s!"error: {e}"; return 1
 
   if listMode then
-    return ← listSuiteCellsInRef "compare" cfg anchorDir shareCaches buildArgv? buildAtRoot
-      baseRef candRef (p.hasFlag "base") harnessFrom? cells jsonMode buildStackBytes
+    return ← listSuiteCellsInRef "compare" cfg anchorDir shareCaches (p.hasFlag "no-build") buildAtRoot
+      baseRef candRef (p.hasFlag "base") harnessFrom? cells jsonMode cliStackMb? warmWorktrees
+
+  let buildTasks ← match resolveBuildTasks cfg cells (p.hasFlag "no-build") buildAtRoot cliStackMb? with
+    | .ok ts   => pure ts
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+  let effSharePaths := cfg.effectiveSharePaths (cells.toList.map (·.sharePaths))
 
   if smokeMode then
     if cells.any (fun c => !c.isSuite) then
       IO.eprintln "error: --smoke requires a suite benchmark (suite = true or --suite)"
       return 1
-    match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) (sharePaths := cfg.sharePaths) fun pair => do
-      if let .error e := ← buildGitPair buildArgv? pair buildAtRoot cfg.env.toArray buildStackBytes cfg.effectiveBuildTimeoutMs then
+    match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches)
+        (sharePaths := effSharePaths) (warmWorktrees := warmWorktrees) fun pair => do
+      if let .error e := ← buildGitPairTasks buildTasks pair then
         return .error e
       let prepGitCell (cell : CompareCell) : IO (Except String SmokeCellTask) := do
         let m ← match ← materializeGitCell cfg pair cell anchorDir shareCaches jsonMode harnessFrom? with
@@ -3668,15 +3759,20 @@ private def runCompare (p : Parsed) : IO UInt32 := do
     | .ok rc   => return rc
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
-  let verifyGates ←
-    if runVerify then
-      match ← expandVerifyGates cfg cells anchorDir (buildArgv?.isNone && candRef == worktreeRef) cliStackMb? with
+  -- When `--all -k` has suite benchmarks, defer `[[verify]]` expansion until after
+  -- `narrowGitSuiteCells` so dropped stacks never fail preflight and surviving runtime-less
+  -- stacks still fail closed on applicable `{runtime}` verify gates.
+  let deferVerifyUntilNarrowed := allMode && filter?.isSome && cells.any (·.isSuite)
+  let verifyGatesPre ←
+    if runVerify && !deferVerifyUntilNarrowed then
+      match ← expandVerifyGates cfg cells anchorDir (buildTasks.isEmpty && candRef == worktreeRef) cliStackMb? with
       | .ok gs   => pure gs
       | .error e => IO.eprintln s!"error: {e}"; return 1
     else pure #[]
 
-  match ← withCaffeinate <| withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) (sharePaths := cfg.sharePaths) fun pair => do
-    if let .error e := ← buildGitPair buildArgv? pair buildAtRoot cfg.env.toArray buildStackBytes cfg.effectiveBuildTimeoutMs then
+  match ← withCaffeinate <| withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches)
+      (sharePaths := effSharePaths) (warmWorktrees := warmWorktrees) fun pair => do
+    if let .error e := ← buildGitPairTasks buildTasks pair then
       return .error e
     let activeCells ← match ← narrowGitSuiteCells cfg pair anchorDir cfgLabel shareCaches jsonMode allMode filter? harnessFrom? cells with
       | .ok cs   => pure cs
@@ -3685,8 +3781,13 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       let lbl? := formatCellLabel cell.benchId? cell.runtime? cell.extras?
       if let .error e := validateCompareCellConfig p cfg cell.blocks? cell.isSuite cell.metric lbl? then
         return .error e
-    let activeRtKeys : Array (String × Option MatrixExtrasOpt) := activeCells.filterMap fun c =>
-      c.runtime?.map fun rt => (rt, uvEffectiveExtras? c.uvSpec?)
+    let verifyGates ←
+      if runVerify && deferVerifyUntilNarrowed then
+        match ← expandVerifyGates cfg activeCells anchorDir (buildTasks.isEmpty && candRef == worktreeRef) cliStackMb? with
+        | .ok gs   => pure gs
+        | .error e => return .error e
+      else pure verifyGatesPre
+    let activeBenchIds : Array String := activeCells.filterMap (·.benchGroup?)
     let uvCandOverridesRef ← IO.mkRef (#[] : Array ((String × Option MatrixExtrasOpt) × String × String))
     let runCell (cell : CompareCell) (batchK : PosNat) : IO (Except String CompareOutcome) := do
       let lbl? := formatCellLabel cell.benchId? cell.runtime? cell.extras?
@@ -3704,16 +3805,21 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       if cell.isSuite then
         let tMs := (cell.timeoutSeconds.getD 300) * 1000
         runPairedSuiteCompare cfg p bp.uMax bp.minWin m.argvB pair.baseCwd m.argvC pair.candCwd
-          (some (pair, cell.benchId?)) batchK cell.runtime? m.isJitB m.envB cell.filter? tMs none m.isJitC (some m.envC) cell.extras? cell.minStackBytes bp.uMaxExplicit bp.minWinExplicit cell.benchGroup? cell.explicitJit? cell.explicitJit? cell.seedEnv
+          (some (pair, cell.benchId?)) batchK cell.runtime? m.isJitB m.envB cell.filter? tMs none m.isJitC (some m.envC) cell.extras? cell.minStackBytes bp.uMaxExplicit bp.minWinExplicit cell.benchGroup? cell.explicitJit? cell.explicitJit? cell.seedEnv cell.layoutFloorBps?
       else
         let tMs := (cell.timeoutSeconds.getD 120) * 1000
         runPairedCompare cfg p bp.uMax bp.minWin m.argvB pair.baseCwd m.argvC pair.candCwd
-          (some (pair, cell.benchId?)) batchK cell.runtime? (m.isJitB || m.isJitC) m.envB tMs none (some m.envC) cell.extras? cell.minStackBytes cell.metric bp.uMaxExplicit bp.minWinExplicit cell.benchGroup?
+          (some (pair, cell.benchId?)) batchK cell.runtime? (m.isJitB || m.isJitC) m.envB tMs none (some m.envC) cell.extras? cell.minStackBytes cell.metric bp.uMaxExplicit bp.minWinExplicit cell.benchGroup? cell.layoutFloorBps?
     let resolveActiveVerifyGates : IO (Except String (Array ResolvedVerifyGate)) := do
       let kept := verifyGates.filter fun g =>
-        match g.runtime? with
-        | none    => true
-        | some rt => activeRtKeys.contains (rt, g.effExtras?)
+        let benchOk := g.benchmarks.isEmpty || g.benchmarks.any (activeBenchIds.contains ·)
+        let rtOk := match g.runtime? with
+          | none    => true
+          | some rt =>
+            activeCells.any fun c =>
+              c.runtime? == some rt && uvEffectiveExtras? c.uvSpec? == g.effExtras? &&
+              (g.benchmarks.isEmpty || match c.benchGroup? with | some bid => g.benchmarks.contains bid | none => false)
+        benchOk && rtOk
       let mut overrides ← uvCandOverridesRef.get
       for g in kept do
         if let some rt := g.runtime? then
@@ -3758,7 +3864,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
         else pure (#[], none)
       let suiteVerdict := applyVerifyGate perfVerdict failedGate?
       let rc ← emitMultiCellCompareOutcomes outcomes perfVerdict suiteVerdict verifyOutcomes
-        batchK floorBps (makeGitJsonFields (some (pair, none))) jsonMode verbose
+        batchK (sharedOutcomeFloorBps outcomes floorBps) (makeGitJsonFields (some (pair, none))) jsonMode verbose
       return .ok rc
     else
       let some cell := activeCells[0]? | return .error "no benchmark cell to compare"
@@ -3968,12 +4074,13 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     (extraEnvC? : Option (Array (String × String)) := none)
     (extras? : Option MatrixExtrasOpt := none)
     (minStackBytes : Nat := 0)
-    (benchGroup? : Option String := none) :
+    (benchGroup? : Option String := none)
+    (benchOwnedPrefixes? : Option (List String) := none) :
     IO (Except String ProbeOutcome) := do
   let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras?
   let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta? runtime? isJit runtimePair? extras?
   let cellLabel := (formatCellLabel (gitMeta?.bind Prod.snd <|> runtimePair?.bind RuntimePairMeta.benchId?) runtime? extras?).getD headerPrefix
-  let ownedPrefixes := parseOwnedPrefixes p cfg
+  let ownedPrefixes := parseOwnedPrefixes p cfg benchOwnedPrefixes?
   let cwdReal? ← resolveCwdReal?
   let cwdBReal? ← resolveOptRealDir cwdB
   let cwdCReal? ← resolveOptRealDir cwdC
@@ -4101,13 +4208,14 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
     (minStackBytes : Nat := 0)
     (benchGroup? : Option String := none)
     (explicitJitB? : Option Bool := none) (explicitJitC? : Option Bool := explicitJitB?)
-    (seedEnvKeys : Array String := #[]) :
+    (seedEnvKeys : Array String := #[])
+    (benchOwnedPrefixes? : Option (List String) := none) :
     IO (Except String ProbeOutcome) := do
   let isJit := isJitB || isJitC
   let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras?
   let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta? runtime? isJit runtimePair? extras?
   let cellLabel := (formatCellLabel (gitMeta?.bind Prod.snd <|> runtimePair?.bind RuntimePairMeta.benchId?) runtime? extras?).getD headerPrefix
-  let ownedPrefixes := parseOwnedPrefixes p cfg
+  let ownedPrefixes := parseOwnedPrefixes p cfg benchOwnedPrefixes?
   let cwdReal? ← resolveCwdReal?
   let cwdBReal? ← resolveOptRealDir cwdB
   let cwdCReal? ← resolveOptRealDir cwdC
@@ -4305,6 +4413,9 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   if reps == 0 then
     IO.eprintln "error: --reps must be at least 1"
     return 1
+  if p.hasFlag "warm-worktrees" && p.hasFlag "no-warm-worktrees" then
+    IO.eprintln "error: --warm-worktrees and --no-warm-worktrees cannot be combined"
+    return 1
   let explicitProfiler? := p.flag? "profiler" |>.map (·.as! ProfilerOpt)
   let cliStackMb? ← match parseMinStackMbFlag p with
     | .ok x    => pure x
@@ -4359,10 +4470,10 @@ private def runProbe (p : Parsed) : IO UInt32 := do
       }
       if rp.isSuite then
         runPairedSuiteProbe rp.cfg p reps effProfiler rp.argvB rp.cwd rp.argvC rp.cwd
-          none none rp.envB rp.filter? rp.timeoutMs rp.isJitB none rtPair rp.isJitC (some rp.envC) none rp.minStackBytes rp.benchGroup? rp.explicitJitB? rp.explicitJitC? rp.seedEnv
+          none none rp.envB rp.filter? rp.timeoutMs rp.isJitB none rtPair rp.isJitC (some rp.envC) none rp.minStackBytes rp.benchGroup? rp.explicitJitB? rp.explicitJitC? rp.seedEnv rp.ownedPrefixes?
       else
         runPairedProbe rp.cfg p reps effProfiler rp.argvB rp.cwd rp.argvC rp.cwd
-          none none rp.envB rp.timeoutMs rtPair (rp.isJitB || rp.isJitC) (some rp.envC) none rp.minStackBytes rp.benchGroup?
+          none none rp.envB rp.timeoutMs rtPair (rp.isJitB || rp.isJitC) (some rp.envC) none rp.minStackBytes rp.benchGroup? rp.ownedPrefixes?
     if isMultiCell then
       let effProfiler := explicitProfiler?.getD .none
       let multiProfileNote? : Option String :=
@@ -4403,10 +4514,9 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   let baseRef := (p.flag? "base" |>.map (·.as! String)).getD "HEAD"
   let candRef := (p.flag? "cand" |>.map (·.as! String)).getD worktreeRef
   let shareCaches := cfg.shareCaches && !p.hasFlag "no-share-caches"
-  let buildArgv? ← match resolveBuildArgv cfg (p.hasFlag "no-build") with
-    | .ok a    => pure a
+  let warmWorktrees ← match resolveWarmWorktreesFlag p cfg with
+    | .ok w    => pure w
     | .error e => IO.eprintln s!"error: {e}"; return 1
-  let buildStackBytes := cfg.effectiveMinStackBytes none cliStackMb?
 
   let (isMultiCell, cells) ←
     match ← resolveGitCells p cfg anchorDir cfgLabel
@@ -4416,11 +4526,17 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     | .error e => IO.eprintln s!"error: {e}"; return 1
 
   if listMode then
-    return ← listSuiteCellsInRef "probe" cfg anchorDir shareCaches buildArgv? buildAtRoot
-      baseRef candRef (p.hasFlag "base") harnessFrom? cells jsonMode buildStackBytes
+    return ← listSuiteCellsInRef "probe" cfg anchorDir shareCaches (p.hasFlag "no-build") buildAtRoot
+      baseRef candRef (p.hasFlag "base") harnessFrom? cells jsonMode cliStackMb? warmWorktrees
 
-  let runGitProbe := withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches) (sharePaths := cfg.sharePaths) fun pair => do
-    if let .error e := ← buildGitPair buildArgv? pair buildAtRoot cfg.env.toArray buildStackBytes cfg.effectiveBuildTimeoutMs then
+  let buildTasks ← match resolveBuildTasks cfg cells (p.hasFlag "no-build") buildAtRoot cliStackMb? with
+    | .ok ts   => pure ts
+    | .error e => IO.eprintln s!"error: {e}"; return 1
+  let effSharePaths := cfg.effectiveSharePaths (cells.toList.map (·.sharePaths))
+
+  let runGitProbe := withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches)
+      (sharePaths := effSharePaths) (warmWorktrees := warmWorktrees) fun pair => do
+    if let .error e := ← buildGitPairTasks buildTasks pair then
       return .error e
     let activeCells ← match ← narrowGitSuiteCells cfg pair anchorDir cfgLabel shareCaches jsonMode allMode filter? harnessFrom? cells with
       | .ok cs   => pure cs
@@ -4432,11 +4548,11 @@ private def runProbe (p : Parsed) : IO UInt32 := do
       if cell.isSuite then
         let tMs := (cell.timeoutSeconds.getD 300) * 1000
         runPairedSuiteProbe cfg p reps effProfiler m.argvB pair.baseCwd m.argvC pair.candCwd
-          (some (pair, cell.benchId?)) cell.runtime? m.envB cell.filter? tMs m.isJitB harnessFrom? none m.isJitC (some m.envC) cell.extras? cell.minStackBytes cell.benchGroup? cell.explicitJit? cell.explicitJit? cell.seedEnv
+          (some (pair, cell.benchId?)) cell.runtime? m.envB cell.filter? tMs m.isJitB harnessFrom? none m.isJitC (some m.envC) cell.extras? cell.minStackBytes cell.benchGroup? cell.explicitJit? cell.explicitJit? cell.seedEnv cell.ownedPrefixes?
       else
         let tMs := (cell.timeoutSeconds.getD 120) * 1000
         runPairedProbe cfg p reps effProfiler m.argvB pair.baseCwd m.argvC pair.candCwd
-          (some (pair, cell.benchId?)) cell.runtime? m.envB tMs none (m.isJitB || m.isJitC) (some m.envC) cell.extras? cell.minStackBytes cell.benchGroup?
+          (some (pair, cell.benchId?)) cell.runtime? m.envB tMs none (m.isJitB || m.isJitC) (some m.envC) cell.extras? cell.minStackBytes cell.benchGroup? cell.ownedPrefixes?
     if isMultiCell then
       let effProfiler := explicitProfiler?.getD .none
       let multiProfileNote? : Option String :=
@@ -4466,41 +4582,67 @@ private def runStoreCache (p : Parsed) : IO UInt32 := do
   if let .error e := ← checkExplicitConfigExists p then IO.eprintln s!"error: {e}"; return 1
   let anchor ← cfgAnchorForIO p
   if p.hasFlag "clean" then
-    match ← cleanUvVenvCache anchor with
-    | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok (removed, freedBytes) =>
-      if isJsonMode p then
-        IO.println <| (Json.mkObj [
-          ("command", Json.str "store"), ("action", Json.str "cache_clean"),
-          ("removed", toJson removed), ("freed_bytes", toJson freedBytes)
-        ]).pretty
-      else
-        IO.println s!"Cleaned {removed} cached uv {plural removed "virtualenv" "virtualenvs"} (freed {fmtBytes freedBytes})."
-      return 0
+    let ((removed, freedBytes), wtRemoved, wtFreedBytes) ←
+      match ← cleanWarmWorktreeCacheAfter anchor (cleanUvVenvCache anchor) with
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+      | .ok x    => pure x
+    if isJsonMode p then
+      IO.println <| (Json.mkObj [
+        ("command", Json.str "store"), ("action", Json.str "cache_clean"),
+        ("removed", toJson removed), ("freed_bytes", toJson freedBytes),
+        ("worktrees_removed", toJson wtRemoved), ("worktrees_freed_bytes", toJson wtFreedBytes)
+      ]).pretty
+    else
+      IO.println s!"Cleaned {removed} cached uv {plural removed "virtualenv" "virtualenvs"} (freed {fmtBytes freedBytes})."
+      if wtRemoved > 0 then
+        IO.println s!"Cleaned {wtRemoved} warm {plural wtRemoved "worktree" "worktrees"} (freed {fmtBytes wtFreedBytes})."
+    return 0
   else
-    match ← listUvVenvCache anchor with
-    | .error e => IO.eprintln s!"error: {e}"; return 1
-    | .ok venvs =>
-      let totalBytes := venvs.foldl (fun acc v => acc + v.sizeBytes) 0
-      if isJsonMode p then
-        let arr := venvs.map fun v => Json.mkObj [
-          ("name", Json.str v.name), ("path", Json.str v.path),
-          ("ready", Json.bool v.ready), ("size_bytes", toJson v.sizeBytes)
+    let venvs ← match ← listUvVenvCache anchor with
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+      | .ok xs   => pure xs
+    let worktrees ← match ← listWarmWorktreeCache anchor with
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+      | .ok xs   => pure xs
+    let totalBytes := venvs.foldl (fun acc v => acc + v.sizeBytes) 0
+    let wtTotalBytes := worktrees.foldl (fun acc w => acc + w.sizeBytes) 0
+    if isJsonMode p then
+      let arr := venvs.map fun v => Json.mkObj [
+        ("name", Json.str v.name), ("path", Json.str v.path),
+        ("ready", Json.bool v.ready), ("size_bytes", toJson v.sizeBytes)
+      ]
+      let wtArr := worktrees.map fun w =>
+        let base : List (String × Json) := [
+          ("name", Json.str w.name), ("path", Json.str w.path),
+          ("ready", Json.bool w.ready), ("size_bytes", toJson w.sizeBytes)
         ]
-        IO.println <| (Json.mkObj [
-          ("command", Json.str "store"), ("action", Json.str "cache_list"),
-          ("count", toJson venvs.size), ("total_bytes", toJson totalBytes),
-          ("venvs", Json.arr arr)
-        ]).pretty
+        let shaField := match w.headSha? with
+          | some sha => [("head_sha", Json.str sha)]
+          | none     => []
+        Json.mkObj (base ++ shaField)
+      IO.println <| (Json.mkObj [
+        ("command", Json.str "store"), ("action", Json.str "cache_list"),
+        ("count", toJson venvs.size), ("total_bytes", toJson totalBytes),
+        ("venvs", Json.arr arr),
+        ("worktree_count", toJson worktrees.size), ("worktree_bytes", toJson wtTotalBytes),
+        ("worktrees", Json.arr wtArr)
+      ]).pretty
+    else
+      if venvs.isEmpty then
+        IO.println "No cached uv virtualenvs in .melpomene/venvs/."
       else
-        if venvs.isEmpty then
-          IO.println "No cached uv virtualenvs in .melpomene/venvs/."
-        else
-          IO.println s!"Cached uv virtualenvs ({venvs.size}, total {fmtBytes totalBytes}):"
-          for v in venvs do
-            let st := if v.ready then "ready" else "incomplete"
-            IO.println s!"  {v.name} ({fmtBytes v.sizeBytes}, {st})"
-      return 0
+        IO.println s!"Cached uv virtualenvs ({venvs.size}, total {fmtBytes totalBytes}):"
+        for v in venvs do
+          let st := if v.ready then "ready" else "incomplete"
+          IO.println s!"  {v.name} ({fmtBytes v.sizeBytes}, {st})"
+      if !worktrees.isEmpty then
+        IO.println s!"Warm worktrees ({worktrees.size}, total {fmtBytes wtTotalBytes}):"
+        for w in worktrees do
+          let st := match w.headSha? with
+            | some sha => s!"ready @ {sha.take 7}"
+            | none     => "stale"
+          IO.println s!"  {w.name} ({fmtBytes w.sizeBytes}, {st})"
+    return 0
 
 private def runStoreList (p : Parsed) : IO UInt32 := do
   if let .error e := ← checkExplicitConfigExists p then IO.eprintln s!"error: {e}"; return 1
@@ -4567,6 +4709,7 @@ private def diagnoseCmd : Cmd := `[Cli|
     "all-extras";            "Install all optional project extras for uv runtimes."
     "no-extras";             "Install no optional project extras (clears [uv] default extras)."
     input : String;          "Value to substitute for {input} in benchmark command."
+    build;                   "Run the effective build_cmd before diagnosing."
     scale;                   "Classify empirical runtime scaling across input sizes (uses benchmark scales or --scales)."
     scales : String;         "Comma-separated natural-number input sizes (at least 3); implies --scale."
     suite;                   "Treat command as a multi-case suite speaking Worker Protocol v1."
@@ -4617,7 +4760,9 @@ private def compareCmd : Cmd := `[Cli|
     cmd : String;                "Benchmark command to run in both git refs (overrides melpomene.toml)."
     input : String;              "Value to substitute for {input} in benchmark command."
     "no-build";                  "Skip build_cmd in git-ref comparison mode."
-    "no-share-caches";           "Disable sharing/cloning .lake/packages and .venv into temp worktrees."
+    "no-share-caches";           "Disable sharing/cloning .lake/packages, .venv, and share_paths into worktrees."
+    "warm-worktrees";            "Persist and reuse git worktree slots in .melpomene/worktrees/ for faster incremental builds."
+    "no-warm-worktrees";         "Disable warm reusable worktrees even if warm_worktrees = true in melpomene.toml."
     verify;                      "Run [[verify]] gates even in local runtime/extras A/B mode."
     "no-verify";                 "Skip [[verify]] post-compare gates."
     "cmd-base" : String;         "Explicit baseline command (bypasses git-ref mode)."
@@ -4661,7 +4806,9 @@ private def probeCmd : Cmd := `[Cli|
     cmd : String;            "Benchmark command to run in both git refs (overrides melpomene.toml)."
     input : String;          "Value to substitute for {input} in benchmark command."
     "no-build";              "Skip build_cmd in git-ref mode."
-    "no-share-caches";       "Disable sharing/cloning .lake/packages and .venv into temp worktrees."
+    "no-share-caches";       "Disable sharing/cloning .lake/packages, .venv, and share_paths into worktrees."
+    "warm-worktrees";        "Persist and reuse git worktree slots in .melpomene/worktrees/ for faster incremental builds."
+    "no-warm-worktrees";     "Disable warm reusable worktrees even if warm_worktrees = true in melpomene.toml."
     "cmd-base" : String;     "Explicit baseline command (bypasses git-ref mode)."
     "cmd-cand" : String;     "Explicit candidate command (bypasses git-ref mode)."
     "profile-base" : String; "Offline baseline profile file (.folded, .json, .json.gz, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
@@ -4724,9 +4871,9 @@ private def storeDeleteCmd : Cmd := `[Cli|
 
 private def storeCacheCmd : Cmd := `[Cli|
   cache VIA runStoreCache;
-  "Inspect or clean (--clean) cached uv virtualenvs in .melpomene/venvs/."
+  "Inspect or clean (--clean) cached uv virtualenvs and warm worktrees in .melpomene/."
   FLAGS:
-    clean;                 "Remove all cached uv virtualenvs."
+    clean;                 "Remove all cached uv virtualenvs and warm worktrees."
     format : OutputFormat; "Output format (text or json)."
     json;                  "Shorthand for --format json."
     config : String;       "Path to melpomene.toml."
@@ -4734,7 +4881,7 @@ private def storeCacheCmd : Cmd := `[Cli|
 
 private def storeCmd : Cmd := `[Cli|
   store VIA runStoreList;
-  "Inspect saved baselines in .melpomene/baselines/ (default: list) and manage cached uv virtualenvs."
+  "Inspect saved baselines in .melpomene/baselines/ (default: list) and manage cached uv virtualenvs and warm worktrees."
   FLAGS:
     format : OutputFormat; "Output format (text or json)."
     json;                  "Shorthand for --format json."

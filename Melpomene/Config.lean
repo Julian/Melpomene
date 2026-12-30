@@ -160,24 +160,30 @@ structure ExpandedBenchPoint where
   deriving Repr, BEq, Inhabited
 
 structure BenchmarkSpec where
-  id             : String
-  command        : String
-  scales         : List String := []
-  runtimes       : List String := []
-  matrix?        : Option MatrixSpec := none
-  jit            : Option Bool := none
-  suite          : Bool := false
-  seedEnv        : List String := []
-  timeoutSeconds : Option Nat := none
-  minStackMb     : Option Nat := none
-  blocks         : Option Nat := none
-  metric         : Option CompareMetric := none
-  env            : List (String × String) := []
+  id                  : String
+  command             : String
+  scales              : List String := []
+  runtimes            : List String := []
+  matrix?             : Option MatrixSpec := none
+  jit                 : Option Bool := none
+  suite               : Bool := false
+  seedEnv             : List String := []
+  timeoutSeconds      : Option Nat := none
+  minStackMb          : Option Nat := none
+  blocks              : Option Nat := none
+  metric              : Option CompareMetric := none
+  buildCmd?           : Option (Option String) := none
+  buildTimeoutSeconds : Option Nat := none
+  sharePaths          : List String := []
+  ownedPrefixes?      : Option (List String) := none
+  layoutFloorBps?     : Option Nat := none
+  env                 : List (String × String) := []
   deriving Repr, BEq
 
 structure VerifySpec where
   name           : Option String := none
   command        : String
+  benchmarks     : List String := []
   timeoutSeconds : Option Nat := none
   minStackMb     : Option Nat := none
   env            : List (String × String) := []
@@ -201,32 +207,55 @@ def runtimeLooksLikeJit (rt : String) : Bool :=
   base.startsWith "rpylean"
 
 structure Config where
-  language       : String := "unknown"
-  repoRoot       : String := ""
+  language            : String := "unknown"
+  repoRoot            : String := ""
   buildCmd            : Option String := none
   buildTimeoutSeconds : Option Nat := none
   shareCaches         : Bool := true
-  sharePaths     : List String := []
-  ownedPrefixes  : List String := []
-  uvDefaults     : UvDefaults := {}
-  vars           : List (String × String) := []
-  matrix?        : Option MatrixSpec := none
-  runtimeAliases : List (String × String) := []
-  uvRuntimes     : List (String × UvRuntimeSpec) := []
-  env            : List (String × String) := []
-  benchmarks     : List BenchmarkSpec := []
-  verify         : List VerifySpec := []
-  minStackMb     : Option Nat := none
-  metric         : CompareMetric := .wall
-  ropeBps        : Nat := 100
-  regBps         : Nat := 200
-  layoutFloorBps : Nat := 0
-  maxMemRegBps   : Nat := 2500
-  blocks         : Nat := 32
+  warmWorktrees       : Bool := false
+  sharePaths          : List String := []
+  ownedPrefixes       : List String := []
+  uvDefaults          : UvDefaults := {}
+  vars                : List (String × String) := []
+  matrix?             : Option MatrixSpec := none
+  runtimeAliases      : List (String × String) := []
+  uvRuntimes          : List (String × UvRuntimeSpec) := []
+  env                 : List (String × String) := []
+  benchmarks          : List BenchmarkSpec := []
+  verify              : List VerifySpec := []
+  minStackMb          : Option Nat := none
+  metric              : CompareMetric := .wall
+  ropeBps             : Nat := 100
+  regBps              : Nat := 200
+  layoutFloorBps      : Nat := 0
+  maxMemRegBps        : Nat := 2500
+  blocks              : Nat := 32
   deriving Repr, BEq
 
-def Config.effectiveBuildTimeoutMs (cfg : Config) : Nat :=
-  (cfg.buildTimeoutSeconds.getD 300) * 1000
+def Config.effectiveBuildCmd (cfg : Config) (bench? : Option BenchmarkSpec := none) : Option String :=
+  match bench?.bind (·.buildCmd?) with
+  | some ov => ov
+  | none    => cfg.buildCmd
+
+def Config.effectiveBuildTimeoutMs (cfg : Config) (bench? : Option BenchmarkSpec := none) : Nat :=
+  let secs? := (bench?.bind (·.buildTimeoutSeconds)).orElse fun _ => cfg.buildTimeoutSeconds
+  (secs?.getD 300) * 1000
+
+def Config.effectiveLayoutFloorBps (cfg : Config) (bench? : Option BenchmarkSpec := none)
+    (cliFloorBps? : Option Nat := none) : Nat :=
+  (cliFloorBps?.orElse (fun _ => bench?.bind (·.layoutFloorBps?))).getD cfg.layoutFloorBps
+
+def Config.effectiveOwnedPrefixes (cfg : Config) (bench? : Option BenchmarkSpec := none) : List String :=
+  (bench?.bind (·.ownedPrefixes?)).getD cfg.ownedPrefixes
+
+def Config.effectiveSharePaths (cfg : Config) (extraLists : List (List String) := []) : List String := Id.run do
+  let mut out : Array String := #[]
+  for p in cfg.sharePaths do
+    if !out.contains p then out := out.push p
+  for xs in extraLists do
+    for p in xs do
+      if !out.contains p then out := out.push p
+  return out.toList
 
 def Config.effectiveMinStackBytes (cfg : Config) (bench? : Option BenchmarkSpec := none)
     (cliMb? : Option Nat := none) : Nat :=
@@ -1014,8 +1043,8 @@ private def validateSharePaths (fileName : String) (paths : List String) :
     Except String (List String) := do
   let mut out : Array String := Array.mkEmpty paths.length
   for raw in paths do
-    if raw.contains '\x00' then
-      throw s!"{fileName}: 'share_paths' entry cannot contain NUL"
+    if raw.contains '\x00' || raw.contains '\n' || raw.contains '\r' then
+      throw s!"{fileName}: 'share_paths' entry cannot contain NUL or newline characters"
     let norm := (raw.dropEndWhile (· == '/')).toString
     if norm.isEmpty || norm.startsWith "/" || norm.startsWith "\\" then
       throw s!"{fileName}: 'share_paths' entry '{raw}' must be a relative path"
@@ -1325,7 +1354,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     return .error (String.intercalate "; " msgs)
   | .ok t =>
     if let .error e := checkAllowedKeys fileName "top-level config" t
-        ["build_cmd", "build_timeout_seconds", "share_caches", "share_paths", "owned_prefixes", "min_stack_mb", "vars", "uv", "matrix", "runtimes", "env", "objectives", "benchmarks", "verify"] then
+        ["build_cmd", "build_timeout_seconds", "share_caches", "warm_worktrees", "share_paths", "owned_prefixes", "min_stack_mb", "vars", "uv", "matrix", "runtimes", "env", "objectives", "benchmarks", "verify"] then
       return .error e
     let buildCmd ← match tblGet t "build_cmd" with
       | none                   => pure defaultBuild
@@ -1342,6 +1371,10 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       | none                => pure true
       | some (.boolean _ b) => pure b
       | some _              => return .error s!"{fileName}: 'share_caches' must be a boolean"
+    let warmWorktrees ← match tblGet t "warm_worktrees" with
+      | none                => pure false
+      | some (.boolean _ b) => pure b
+      | some _              => return .error s!"{fileName}: 'warm_worktrees' must be a boolean"
     let sharePaths ← match tblGet t "share_paths" with
       | none   => pure ([] : List String)
       | some v =>
@@ -1430,7 +1463,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
-            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "seed_env", "timeout_seconds", "min_stack_mb", "blocks", "metric", "env"] then
+            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "seed_env", "timeout_seconds", "min_stack_mb", "blocks", "metric", "build_cmd", "build_timeout_seconds", "share_paths", "owned_prefixes", "layout_floor_percent", "env"] then
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
@@ -1542,13 +1575,48 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             | .error e => return .error e
         if suite && bMetric.isSome && bMetric != some .wall then
           return .error s!"{fileName}: [[benchmarks]] entry '{id}' is a suite benchmark and cannot set non-wall metric '{(bMetric.getD .wall).asStr}' (suite benchmarks only support 'wall')"
+        let bBuildCmd? ← match tblGet bt "build_cmd" with
+          | none                    => pure none
+          | some (.string _ s)      => pure (some (if s.trimAscii.toString.isEmpty then none else some s))
+          | some (.boolean _ false) => pure (some none)
+          | some _                  => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'build_cmd' must be a string or false"
+        let bBuildTimeoutSeconds ← match tblGet bt "build_timeout_seconds" with
+          | none   => pure none
+          | some v =>
+            match parsePosNatField fileName s!"benchmarks.{id}.build_timeout_seconds" v with
+            | .ok n    => pure (some n)
+            | .error e => return .error e
+        let bSharePaths ← match tblGet bt "share_paths" with
+          | none   => pure ([] : List String)
+          | some v =>
+            match parseStrListStrict fileName s!"benchmarks.{id}.share_paths" v >>= validateSharePaths fileName with
+            | .ok xs   => pure xs
+            | .error e => return .error e
+        let bOwnedPrefixes? ← match tblGet bt "owned_prefixes" with
+          | none   => pure none
+          | some v =>
+            match parseStrListStrict fileName s!"benchmarks.{id}.owned_prefixes" v with
+            | .ok xs   => pure (some xs)
+            | .error e => return .error e
+        let bLayoutFloorBps? ← match tblGet bt "layout_floor_percent" with
+          | none   => pure none
+          | some v =>
+            match asBps? v with
+            | some bps => pure (some bps)
+            | none     => return .error s!"{fileName}: 'benchmarks.{id}.layout_floor_percent' must be a non-negative number"
         let bEnv ← match tblGet bt "env" with
           | none => pure ([] : List (String × String))
           | some ev =>
             match parseStringTable fileName s!"benchmarks.{id}.env" ev (allowEmptyVal := true) (isEnv := true) with
             | .ok xs   => pure xs
             | .error e => return .error e
-        benches := benches.push { id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, seedEnv, timeoutSeconds, minStackMb := bMinStackMb, blocks := bBlocks, metric := bMetric, env := bEnv }
+        benches := benches.push {
+          id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, seedEnv,
+          timeoutSeconds, minStackMb := bMinStackMb, blocks := bBlocks, metric := bMetric,
+          buildCmd? := bBuildCmd?, buildTimeoutSeconds := bBuildTimeoutSeconds,
+          sharePaths := bSharePaths, ownedPrefixes? := bOwnedPrefixes?,
+          layoutFloorBps? := bLayoutFloorBps?, env := bEnv
+        }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     let mut verifies : Array VerifySpec := #[]
     match tblGet t "verify" with
@@ -1558,7 +1626,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some vt := asTable? vv
           | return .error s!"{fileName}: each [[verify]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[verify]]" vt
-            ["name", "command", "timeout_seconds", "min_stack_mb", "env"] then
+            ["name", "command", "benchmarks", "timeout_seconds", "min_stack_mb", "env"] then
           return .error e
         let some vcmd := tblGet vt "command" >>= asStr?
           | return .error s!"{fileName}: [[verify]] entry missing string 'command'"
@@ -1570,6 +1638,21 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           | none => pure none
           | some (.string _ s) => pure (if s.trimAscii.toString.isEmpty then none else some s.trimAscii.toString)
           | some _ => return .error s!"{fileName}: [[verify]] entry 'name' must be a string"
+        let vBenchmarks ← match tblGet vt "benchmarks" with
+          | none => pure ([] : List String)
+          | some bv =>
+            let xs ← match parseStrListStrict fileName s!"verify.{vname.getD vcmd}.benchmarks" bv with
+              | .ok xs   => pure xs
+              | .error e => return .error e
+            if xs.isEmpty then
+              return .error s!"{fileName}: 'verify.{vname.getD vcmd}.benchmarks' must be a non-empty array of benchmark ids"
+            let mut dedup : Array String := Array.mkEmpty xs.length
+            let avail := String.intercalate ", " (benches.toList.map (·.id))
+            for bid in xs do
+              if !benches.any (·.id == bid) then
+                return .error s!"{fileName}: [[verify]] entry '{vname.getD vcmd}' references unknown benchmark '{bid}' (available: {if avail.isEmpty then "none" else avail})"
+              if !dedup.contains bid then dedup := dedup.push bid
+            pure dedup.toList
         let timeoutSeconds ← match tblGet vt "timeout_seconds" with
           | none => pure none
           | some tv =>
@@ -1588,13 +1671,14 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             match parseStringTable fileName s!"verify.{vname.getD vcmd}.env" ev (allowEmptyVal := true) (isEnv := true) with
             | .ok xs   => pure xs
             | .error e => return .error e
-        verifies := verifies.push { name := vname, command := vcmd, timeoutSeconds, minStackMb := vMinStackMb, env := vEnv }
+        verifies := verifies.push { name := vname, command := vcmd, benchmarks := vBenchmarks, timeoutSeconds, minStackMb := vMinStackMb, env := vEnv }
     | some _ => return .error s!"{fileName}: 'verify' must be an array of tables"
     return .ok {
       language := defaultLang
       buildCmd
       buildTimeoutSeconds
       shareCaches
+      warmWorktrees
       sharePaths
       ownedPrefixes := owned
       vars := topVars

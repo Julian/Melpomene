@@ -55,6 +55,27 @@ def chmodTreeNoFollow (root : String) : IO Bool :=
 def supportsCowClone (srcDir : String) (dstParent : String) : IO Bool :=
   Process.FS.supportsCowClone ⟨srcDir⟩ ⟨dstParent⟩
 
+private def dirSizeBytesNoFollowRec : Nat → System.FilePath → IO Nat
+  | 0, _ => return 0
+  | fuel + 1, p => do
+    match ← p.symlinkMetadata.toBaseIO with
+    | .error _ => return 0
+    | .ok md =>
+      match md.type with
+      | .file => return md.byteSize.toNat
+      | .dir =>
+        let entries ← try p.readDir catch _ => return 0
+        let mut tot : Nat := 0
+        for e in entries do
+          tot := tot + (← dirSizeBytesNoFollowRec fuel e.path)
+        return tot
+      | _ => return 0
+
+/-- Compute total regular-file bytes under `p` without following symlinks (single `lstat` per entry,
+    depth-bounded to 128 levels). -/
+def dirSizeBytesNoFollow (p : System.FilePath) : IO Nat :=
+  dirSizeBytesNoFollowRec 128 p
+
 abbrev PidRusage         := Process.ResourceUsage
 abbrev AtomicWriteResult := Process.FS.AtomicWriteResult
 abbrev FileLockGuard     := Process.Lock.Guard

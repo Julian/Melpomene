@@ -12,6 +12,17 @@ import Melpomene.Cli
 
 open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git Melpomene.Suite Melpomene.Format Melpomene.Store Melpomene.Runtime
 
+/-- Dynamic-linker env vars set by `lake test` (`DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` pointing
+    at Lean's bundled `libLLVM` / `libuv`) that must be stripped when invoking external toolchains
+    (`rustc`, `go`, `node`, or `mel` subprocesses) so Lean's shared libs never hijack them. -/
+private def extToolchainUnset : Array String := #[
+  "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LD_LIBRARY_PATH"
+]
+
+private def execClean (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000)
+    (env : Array (String × String) := #[]) : IO ExecResult :=
+  execTimed argv cwd timeoutMs env extToolchainUnset
+
 private def check (label : String) (cond : Bool) : IO Unit := do
   if !cond then throw <| IO.userError s!"FAILED: {label}"
   IO.println s!"[PASS] {label}"
@@ -8985,13 +8996,13 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         "}\n")
 
       -- 5a. Git-ref compare --harness-from cand (2 cases, changed diagnostics does NOT trigger PARITY_MISMATCH) + probe --harness-from base (1 case)
-      let rNodeCmpJson ← execTimed #[melBin, "compare", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
+      let rNodeCmpJson ← execClean #[melBin, "compare", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
         "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 40000
-      let rNodeCmpTxt ← execTimed #[melBin, "compare", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
+      let rNodeCmpTxt ← execClean #[melBin, "compare", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
         "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4"] "" 40000
-      let rNodePrbJson ← execTimed #[melBin, "probe", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
+      let rNodePrbJson ← execClean #[melBin, "probe", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
         "--harness-from", "cand", "--reps", "1", "--profiler", "none", "--json"] "" 35000
-      let rNodePrbBase ← execTimed #[melBin, "probe", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
+      let rNodePrbBase ← execClean #[melBin, "probe", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
         "--harness-from", "base", "--reps", "1", "--profiler", "none", "--json"] "" 35000
       let nodeCmpJsonOk := rNodeCmpJson.succeeded && match Lean.Json.parse rNodeCmpJson.stdout with
         | .ok j =>
@@ -9016,12 +9027,21 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
 
       -- 5b. diagnose (JSON + text inline diagnostics), store save/show/diff (diagnostics_diff without warnings),
       --     reordered cases across base/cand, and extra_info STILL triggers exit 5
-      let rNodeDiagTxt ← execTimed #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none"] "" 25000
-      let rNodeSaveA ← execTimed #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none",
-        "--save", "node_cand", "--json"] "" 25000
+      let rNodeDiagTxt ← execClean #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none"] "" 25000
+      let saveNodeBaseline (name : String) : IO ExecResult := do
+        let mut last ← execClean #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none",
+          "--save", name, "--json"] "" 25000
+        for _ in [0:2] do
+          let savedOk := last.succeeded && match Lean.Json.parse last.stdout with
+            | .ok j => (j.getObjValAs? Bool "baseline_saved").toOption == some true
+            | .error _ => false
+          if savedOk || !last.stderr.contains "E-core contaminated" then break
+          last ← execClean #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none",
+            "--save", name, "--overwrite", "--json"] "" 25000
+        return last
+      let rNodeSaveA ← saveNodeBaseline "node_cand"
       IO.FS.writeFile (nodeRepo / "src" / "work.json") "{\"iters_work\": 2000000, \"cache_hits\": 10, \"mode\": \"base\"}\n"
-      let rNodeSaveB ← execTimed #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none",
-        "--save", "node_base", "--json"] "" 25000
+      let rNodeSaveB ← saveNodeBaseline "node_base"
       let rNodeShow ← execTimed #[melBin, "store", "show", "node_cand", "--config", nodeSubCfg, "--json"] "" 15000
       let rNodeDiff ← execTimed #[melBin, "store", "diff", "node_base", "node_cand", "--config", nodeSubCfg, "--json"] "" 15000
       let nodeStoreOk :=
@@ -9055,7 +9075,7 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         "id = \"node_rt\"\n" ++
         s!"command = \"\{runtime} '{jsAdapter}' bench_core.mjs\"\n" ++
         "suite = true\n")
-      let rNodeReord ← execTimed #[melBin, "compare", "--config", nodeRtCfg, "--bench", "node_rt",
+      let rNodeReord ← execClean #[melBin, "compare", "--config", nodeRtCfg, "--bench", "node_rt",
         "--base-runtime", "./nb.sh", "--cand-runtime", "./nc.sh",
         "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 35000
       let nodeReordJitOk := rNodeReord.succeeded && match Lean.Json.parse rNodeReord.stdout with
@@ -9063,7 +9083,7 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
           (j.getObjValAs? Nat "active_cases").toOption == some 2 &&
           (j.getObjValAs? String "jit_blocks_note").isOk
         | .error _ => false
-      let rNodeExtraPar ← execTimed #[melBin, "compare", "--config", nodeRtCfg, "--bench", "node_rt",
+      let rNodeExtraPar ← execClean #[melBin, "compare", "--config", nodeRtCfg, "--bench", "node_rt",
         "--base-runtime", "./nb.sh", "--cand-runtime", "./ne.sh",
         "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 30000
       let extraStillParityOk := rNodeExtraPar.exitCode == 5
@@ -9103,7 +9123,7 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         "    s.skip(\"rs_skip\", \"feature disabled\", CaseOpts { group: Some(\"native\".into()), ..Default::default() });\n" ++
         "    s.run_main();\n" ++
         "}\n")
-      let rRsBuild ← execTimed #[rustcBin, "-O", "-D", "warnings", "-o", rsExe, rsMain] rsDir.toString 60000
+      let rRsBuild ← execTimed #[rustcBin, "-O", "-D", "warnings", "-o", rsExe, rsMain] rsDir.toString 60000 #[] extToolchainUnset
       if !rRsBuild.succeeded then
         IO.eprintln s!"  rust_adapter build fail: rc={rRsBuild.exitCode} err={rRsBuild.stderr}"
       check "Rust adapter (adapters/rust/mel_suite.rs) compiles cleanly with rustc -O -D warnings" rRsBuild.succeeded
@@ -9181,7 +9201,7 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         "    });\n" ++
         "    if res.is_err() { std::process::exit(1); }\n" ++
         "}\n")
-      let rRsAdvBuild ← execTimed #[rustcBin, "-O", "-D", "warnings", "-o", rsAdvExe, rsAdvMain] rsDir.toString 60000
+      let rRsAdvBuild ← execTimed #[rustcBin, "-O", "-D", "warnings", "-o", rsAdvExe, rsAdvMain] rsDir.toString 60000 #[] extToolchainUnset
       if !rRsAdvBuild.succeeded then
         IO.eprintln s!"  rust_adv build fail: rc={rRsAdvBuild.exitCode} err={rRsAdvBuild.stderr}"
       check "Rust adapter advanced API compiles cleanly with rustc -O -D warnings" rRsAdvBuild.succeeded
@@ -9274,7 +9294,7 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         "  s.Skip(\"go_skip\", \"not needed\", melsuite.CaseOpts{Group: \"native\"})\n" ++
         "  s.RunMain()\n" ++
         "}\n")
-      let rGoBuild ← execTimed #[goBin, "build", "-o", goExe, "."] goDir.toString 30000
+      let rGoBuild ← execTimed #[goBin, "build", "-o", goExe, "."] goDir.toString 30000 #[] extToolchainUnset
       if !rGoBuild.succeeded then
         IO.eprintln s!"  go_adapter build fail: rc={rGoBuild.exitCode} err={rGoBuild.stderr}"
       check "Go adapter (adapters/go/melsuite/melsuite.go) builds cleanly with go build" rGoBuild.succeeded
@@ -9344,6 +9364,769 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
     else
       IO.println "[SKIP] Go adapter E2E tests (go not in PATH)"
 
+private def testPolyglotAndWarmWorktrees : IO Unit := do
+  IO.println "\n=== Polyglot Monorepo, Scoped Verify, diagnose --build & Warm Worktrees Tests ==="
+  -- 1. Config parsing & validation for Track A schema extensions
+  let polyToml :=
+    "build_cmd = false\n" ++
+    "build_timeout_seconds = 120\n" ++
+    "share_caches = true\n" ++
+    "warm_worktrees = true\n" ++
+    "share_paths = [\"common_share\"]\n" ++
+    "owned_prefixes = [\"global_\"]\n" ++
+    "[objectives]\n" ++
+    "layout_floor_percent = 3.0\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"rust_stack\"\n" ++
+    "command = \"./bin_rust\"\n" ++
+    "build_cmd = \"cargo build --release\"\n" ++
+    "build_timeout_seconds = 600\n" ++
+    "share_paths = [\"web/dist\", \"common_share\"]\n" ++
+    "owned_prefixes = [\"roche_server::\", \"roche_core::\"]\n" ++
+    "layout_floor_percent = 3.0\n" ++
+    "env = { SQLX_OFFLINE = \"true\" }\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"jvm_stack\"\n" ++
+    "command = \"java Main\"\n" ++
+    "build_cmd = \"./gradlew build\"\n" ++
+    "share_paths = [\"android/local.properties\"]\n" ++
+    "owned_prefixes = []\n" ++
+    "layout_floor_percent = 0.0\n" ++
+    "jit = true\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"no_build_stack\"\n" ++
+    "command = \"./bin_plain\"\n" ++
+    "build_cmd = false\n" ++
+    "[[verify]]\n" ++
+    "name = \"rust_tests\"\n" ++
+    "benchmarks = [\"rust_stack\", \"rust_stack\"]\n" ++
+    "command = \"cargo test\"\n" ++
+    "[[verify]]\n" ++
+    "name = \"jvm_tests\"\n" ++
+    "benchmarks = [\"jvm_stack\"]\n" ++
+    "command = \"./gradlew test\"\n" ++
+    "[[verify]]\n" ++
+    "name = \"global_check\"\n" ++
+    "command = \"/bin/echo ok\"\n"
+  match ← parseTomlString polyToml with
+  | .error e =>
+    IO.eprintln s!"  polyToml parse fail: {e}"
+    check "Config parses polyglot manifest (warm_worktrees, per-bench build/share/owned/floor, scoped verify)" false
+  | .ok cfg =>
+    let bRust? := cfg.benchmarks.find? (·.id == "rust_stack")
+    let bJvm? := cfg.benchmarks.find? (·.id == "jvm_stack")
+    let bNoBuild? := cfg.benchmarks.find? (·.id == "no_build_stack")
+    let vRust? := cfg.verify.find? (·.name == some "rust_tests")
+    let schemaOk :=
+      cfg.warmWorktrees == true &&
+      cfg.buildCmd == none &&
+      cfg.effectiveBuildCmd bRust? == some "cargo build --release" &&
+      cfg.effectiveBuildCmd bJvm? == some "./gradlew build" &&
+      cfg.effectiveBuildCmd bNoBuild? == none &&
+      cfg.effectiveBuildTimeoutMs bRust? == 600000 &&
+      cfg.effectiveBuildTimeoutMs bJvm? == 120000 &&
+      cfg.effectiveSharePaths [bRust?.map (·.sharePaths) |>.getD []] == ["common_share", "web/dist"] &&
+      cfg.effectiveOwnedPrefixes bRust? == ["roche_server::", "roche_core::"] &&
+      cfg.effectiveOwnedPrefixes bJvm? == [] &&
+      cfg.effectiveOwnedPrefixes bNoBuild? == ["global_"] &&
+      cfg.effectiveLayoutFloorBps bRust? == 300 &&
+      cfg.effectiveLayoutFloorBps bJvm? == 0 &&
+      cfg.effectiveLayoutFloorBps bNoBuild? == 300 &&
+      (vRust?.map (·.benchmarks)) == some ["rust_stack"]
+    check "Config parses polyglot manifest (warm_worktrees, per-bench build/share/owned/floor, scoped verify)" schemaOk
+
+    -- Test resolveBuildTasks deduplication (canonical env + no top-level leak + minStack consistency) & noBuild
+    let c1 : CompareCell := {
+      benchId? := some "rust_stack", benchGroup? := some "rust_stack", runtime? := none, runtimeExe? := none,
+      argv := #["./bin_rust"], isJit := false,
+      buildCmd? := some "/bin/echo build1", buildTimeoutMs := 120000, buildEnv := #[("B", "2"), ("A", "1")], minStackBytes := 1024
+    }
+    let c2 : CompareCell := {
+      benchId? := some "rust_stack_2", benchGroup? := some "rust_stack", runtime? := none, runtimeExe? := none,
+      argv := #["./bin_rust"], isJit := false,
+      buildCmd? := some "/bin/echo build1", buildTimeoutMs := 300000, buildEnv := #[("A", "0"), ("A", "1"), ("B", "2")], minStackBytes := 4096
+    }
+    let c3 : CompareCell := {
+      benchId? := some "jvm_stack", benchGroup? := some "jvm_stack", runtime? := none, runtimeExe? := none,
+      argv := #["java"], isJit := true,
+      buildCmd? := some "/bin/echo build2", buildTimeoutMs := 60000, buildEnv := #[]
+    }
+    let topLeakCfg ← match ← parseTomlString (
+      "build_cmd = \"/bin/echo top_build\"\n" ++
+      "[env]\nGLOBAL = \"1\"\n" ++
+      "[[benchmarks]]\nid = \"b1\"\ncommand = \"/bin/echo 1\"\nenv = { THREADS = \"1\" }\n" ++
+      "[[benchmarks]]\nid = \"b2\"\ncommand = \"/bin/echo 2\"\nenv = { THREADS = \"8\" }\n") with
+      | .ok c => pure c
+      | .error _ => pure ({} : Config)
+    let topTasksOk ← match topLeakCfg.benchmarks with
+      | [b1, b2] =>
+        let topB1Cells ← expandBenchmarkCells topLeakCfg b1 none none "." true true
+        let topB2Cells ← expandBenchmarkCells topLeakCfg b2 none none "." true true
+        match topB1Cells, topB2Cells with
+        | .ok cs1, .ok cs2 =>
+          match resolveBuildTasks topLeakCfg (cs1 ++ cs2) false false none,
+                resolveBuildTaskFor topLeakCfg (some b1) false false none with
+          | .ok ts, .ok (some t1) =>
+            pure (ts.size == 1 && ts[0]!.env == #[("GLOBAL", "1")] && t1.env == #[("GLOBAL", "1")])
+          | _, _ => pure false
+        | _, _ => pure false
+      | _ => pure false
+    let tasksOk := topTasksOk && match resolveBuildTasks cfg #[c1, c2, c3] false false none, resolveBuildTasks cfg #[c1, c2, c3] true false none with
+      | .ok ts, .ok tsNone =>
+        ts.size == 2 &&
+        ts[0]!.argv == #["/bin/echo", "build1"] && ts[0]!.timeoutMs == 300000 && ts[0]!.minStackBytes == 4096 &&
+        ts[0]!.env == #[("A", "1"), ("B", "2")] &&
+        ts[1]!.argv == #["/bin/echo", "build2"] &&
+        tsNone.isEmpty
+      | _, _ => false
+    check "Runtime.resolveBuildTasks canonicalizes env, keeps per-bench env out of inherited top-level build_cmd, and respects noBuild" tasksOk
+
+    -- Test scoped expandVerifyGates (with and without {runtime})
+    let scopedCfg : Config := {
+      verify := [
+        { name := some "va", benchmarks := ["a"], command := "/bin/echo {runtime}" },
+        { name := some "vb", benchmarks := ["b"], command := "/bin/echo {runtime}" },
+        { name := some "vg", benchmarks := [], command := "/bin/echo global" }
+      ]
+    }
+    let cellA : CompareCell := {
+      benchId? := some "a", benchGroup? := some "a", runtime? := some "rtA", runtimeExe? := some "/bin/sh",
+      argv := #["/bin/sh", "-c", "true"], isJit := false
+    }
+    let cellB : CompareCell := {
+      benchId? := some "b", benchGroup? := some "b", runtime? := some "rtB", runtimeExe? := some "/bin/sh",
+      argv := #["/bin/sh", "-c", "true"], isJit := false
+    }
+    let vgOnlyA ← expandVerifyGates scopedCfg #[cellA]
+    let vgBoth ← expandVerifyGates scopedCfg #[cellA, cellB]
+    let scopedVerifyOk := match vgOnlyA, vgBoth with
+      | .ok gsA, .ok gsB =>
+        gsA.size == 2 &&
+        gsA.any (·.name == "va@rtA") && gsA.any (·.name == "vg") && !gsA.any (fun g => g.name.startsWith "vb") &&
+        gsB.size == 3 &&
+        gsB.any (·.name == "va@rtA") && gsB.any (·.name == "vb@rtB") && gsB.any (·.name == "vg")
+      | _, _ => false
+    check "Runtime.expandVerifyGates filters benchmark-scoped gates and scopes {runtime} to matching benchmark runtimes" scopedVerifyOk
+
+  -- Config validation rejections
+  let badConfigs : List (String × String) := [
+    ("warm_worktrees non-bool", "warm_worktrees = \"yes\"\n"),
+    ("bench build_cmd int", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\nbuild_cmd = 123\n"),
+    ("bench build_cmd true", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\nbuild_cmd = true\n"),
+    ("bench build_timeout_seconds 0", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\nbuild_timeout_seconds = 0\n"),
+    ("bench share_paths escape", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\nshare_paths = [\"../secret\"]\n"),
+    ("bench share_paths .git", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\nshare_paths = [\".git/config\"]\n"),
+    ("bench share_paths newline", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\nshare_paths = [\"foo\\nbar\"]\n"),
+    ("bench owned_prefixes non-array", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\nowned_prefixes = \"foo\"\n"),
+    ("bench layout_floor negative", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\nlayout_floor_percent = -1.0\n"),
+    ("verify benchmarks empty", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\n[[verify]]\nbenchmarks = []\ncommand = \"/bin/echo ok\"\n"),
+    ("verify benchmarks unknown", "[[benchmarks]]\nid = \"a\"\ncommand = \"/bin/echo hi\"\n[[verify]]\nbenchmarks = [\"missing\"]\ncommand = \"/bin/echo ok\"\n")
+  ]
+  let mut badAllRejected := true
+  for (lbl, body) in badConfigs do
+    if (← parseTomlString body).isOk then
+      IO.eprintln s!"  config validation unexpectedly accepted: {lbl}"
+      badAllRejected := false
+  check "Config rejects invalid warm_worktrees, per-benchmark build/share_paths, and empty/unknown [[verify]].benchmarks" badAllRejected
+
+  -- 2. Warm reusable worktree slots: creation, build-cache & mtime preservation, git clean -fd,
+  --    share_paths refresh, commit switching + submodule SHA update, lock contention fallback,
+  --    and mel store cache / store cache --clean.
+  let melBin := (← IO.FS.realPath ⟨".lake/build/bin/mel"⟩).toString
+  IO.FS.withTempDir fun rawDir => do
+    let dir ← IO.FS.realPath rawDir
+    let runGitTest (args : Array String) (cwd : String) : IO Bool := do
+      let r ← execTimed (#["git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.com"] ++ args) cwd 15000
+      return r.succeeded
+
+    -- Create submodule repo with 2 commits
+    let subSrc := dir / "sub_src"
+    IO.FS.createDirAll subSrc
+    let _ ← runGitTest #["init", "-q"] subSrc.toString
+    IO.FS.writeFile (subSrc / "sub.txt") "sub_v1\n"
+    let _ ← runGitTest #["add", "."] subSrc.toString
+    let _ ← runGitTest #["commit", "-q", "-m", "sub1"] subSrc.toString
+
+    -- Create main repo with .gitignore, tracked file, and submodule
+    let repo := dir / "warm_repo"
+    IO.FS.createDirAll repo
+    let _ ← runGitTest #["init", "-q"] repo.toString
+    IO.FS.writeFile (repo / ".gitignore") "build_cache/\nshared_dir/\n"
+    IO.FS.writeFile (repo / "tracked.txt") "v1\n"
+    let _ ← runGitTest #["-c", "protocol.file.allow=always", "submodule", "add", "-q", subSrc.toString, "sub"] repo.toString
+    let _ ← runGitTest #["add", "."] repo.toString
+    let _ ← runGitTest #["commit", "-q", "-m", "v1"] repo.toString
+    let _ ← runGitTest #["tag", "v1"] repo.toString
+    let shaV1 := (← resolveCommitSha repo.toString "v1").toOption.getD ""
+
+    -- Advance submodule + main repo to v2
+    IO.FS.writeFile (subSrc / "sub.txt") "sub_v2\n"
+    let _ ← runGitTest #["add", "."] subSrc.toString
+    let _ ← runGitTest #["commit", "-q", "-m", "sub2"] subSrc.toString
+    let _ ← runGitTest #["-c", "protocol.file.allow=always", "pull", "-q"] (repo / "sub").toString
+    IO.FS.writeFile (repo / "tracked.txt") "v2\n"
+    let _ ← runGitTest #["add", "tracked.txt", "sub"] repo.toString
+    let _ ← runGitTest #["commit", "-q", "-m", "v2"] repo.toString
+    let _ ← runGitTest #["tag", "v2"] repo.toString
+    let shaV2 := (← resolveCommitSha repo.toString "v2").toOption.getD ""
+
+    -- Create live shared_dir (gitignored)
+    IO.FS.createDirAll (repo / "shared_dir")
+    IO.FS.writeFile (repo / "shared_dir" / "token.txt") "shared_v1\n"
+
+    -- Run 1: populate warm base slot at v1 (recording BOTH tracked.txt and sub/sub.txt mtimes)
+    let trackedMtime1Ref ← IO.mkRef ((0 : Int), (0 : UInt32))
+    let subMtime1Ref ← IO.mkRef ((0 : Int), (0 : UInt32))
+    let run1Ok ← match ← withGitRefPair "v1" "WORKTREE" repo.toString (shareCaches := true) (sharePaths := ["shared_dir"]) (warmWorktrees := true) fun pair => do
+      let baseP : System.FilePath := ⟨pair.baseRoot⟩
+      let expectedP := worktreesDir repo.toString / "base"
+      let inSlot := (← IO.FS.realPath baseP) == (← IO.FS.realPath expectedP)
+      let trackedOk := (← IO.FS.readFile (baseP / "tracked.txt")) == "v1\n"
+      let subOk := (← IO.FS.readFile (baseP / "sub" / "sub.txt")) == "sub_v1\n"
+      let sharedOk := (← IO.FS.readFile (baseP / "shared_dir" / "token.txt")) == "shared_v1\n"
+      let md ← (baseP / "tracked.txt").symlinkMetadata
+      trackedMtime1Ref.set (md.modified.sec, md.modified.nsec)
+      let subMd ← (baseP / "sub" / "sub.txt").symlinkMetadata
+      subMtime1Ref.set (subMd.modified.sec, subMd.modified.nsec)
+      -- Create a gitignored build artifact (MUST persist) and an untracked stray file (MUST be cleaned)
+      IO.FS.createDirAll (baseP / "build_cache")
+      IO.FS.writeFile (baseP / "build_cache" / "artifact.o") "cached_obj_bytes\n"
+      IO.FS.writeFile (baseP / "stray.tmp") "remove_me\n"
+      return .ok (inSlot && trackedOk && subOk && sharedOk)
+    with
+    | .ok ok => pure ok
+    | .error e => IO.eprintln s!"  warm run1 err: {e}"; pure false
+
+    -- Live git status must stay clean (.melpomene/.gitignore ignores .melpomene/)
+    let liveSt ← execTimed #["git", "status", "--porcelain"] repo.toString 5000
+    let liveClean := liveSt.succeeded && liveSt.stdout.isEmpty
+    let list1 ← listWarmWorktreeCache repo.toString
+    let list1Ok := match list1 with
+      | .ok arr => arr.size == 1 && arr[0]!.name == "base" && arr[0]!.ready && arr[0]!.headSha? == some shaV1 && arr[0]!.sizeBytes > 0
+      | .error _ => false
+
+    -- Update live shared_dir token before Run 2 (same SHA v1)
+    IO.FS.writeFile (repo / "shared_dir" / "token.txt") "shared_v2\n"
+    let run2Ok ← match ← withGitRefPair "v1" "WORKTREE" repo.toString (shareCaches := true) (sharePaths := ["shared_dir"]) (warmWorktrees := true) fun pair => do
+      let baseP : System.FilePath := ⟨pair.baseRoot⟩
+      let cacheKept := (← (baseP / "build_cache" / "artifact.o").pathExists) &&
+                       (← IO.FS.readFile (baseP / "build_cache" / "artifact.o")) == "cached_obj_bytes\n"
+      let strayGone := !(← (baseP / "stray.tmp").pathExists)
+      let md2 ← (baseP / "tracked.txt").symlinkMetadata
+      let mtime1 ← trackedMtime1Ref.get
+      let mtimeKept := (md2.modified.sec, md2.modified.nsec) == mtime1
+      let subMd2 ← (baseP / "sub" / "sub.txt").symlinkMetadata
+      let subMtime1 ← subMtime1Ref.get
+      let subMtimeKept := (subMd2.modified.sec, subMd2.modified.nsec) == subMtime1
+      let sharedRefreshed := (← IO.FS.readFile (baseP / "shared_dir" / "token.txt")) == "shared_v2\n"
+      let subKept := (← IO.FS.readFile (baseP / "sub" / "sub.txt")) == "sub_v1\n"
+      return .ok (cacheKept && strayGone && mtimeKept && subMtimeKept && sharedRefreshed && subKept)
+    with
+    | .ok ok => pure ok
+    | .error e => IO.eprintln s!"  warm run2 err: {e}"; pure false
+
+    -- Run 3: switch warm slot from v1 -> v2 (preserving build_cache while updating tracked + submodule)
+    let run3Ok ← match ← withGitRefPair "v2" "WORKTREE" repo.toString (shareCaches := true) (sharePaths := ["shared_dir"]) (warmWorktrees := true) fun pair => do
+      let baseP : System.FilePath := ⟨pair.baseRoot⟩
+      let cacheKept := ← (baseP / "build_cache" / "artifact.o").pathExists
+      let trackedV2 := (← IO.FS.readFile (baseP / "tracked.txt")) == "v2\n"
+      let subV2 := (← IO.FS.readFile (baseP / "sub" / "sub.txt")) == "sub_v2\n"
+      return .ok (cacheKept && trackedV2 && subV2)
+    with
+    | .ok ok => pure ok
+    | .error e => IO.eprintln s!"  warm run3 err: {e}"; pure false
+
+    let list2 ← listWarmWorktreeCache repo.toString
+    let list2Ok := match list2 with
+      | .ok arr => arr.size == 1 && arr[0]!.headSha? == some shaV2
+      | .error _ => false
+
+    -- Run 4: lock contention -> transparent fallback to ephemeral worktree + cleanWarmWorktreeCache refusal
+    let baseLockPath := (worktreesDir repo.toString / ".base.lock").toString
+    let lockTestOk ← match ← withFileLock baseLockPath do
+      let fallbackOk ← match ← withGitRefPair "v1" "WORKTREE" repo.toString (warmWorktrees := true) fun pair => do
+        let baseReal ← IO.FS.realPath ⟨pair.baseRoot⟩
+        let slotReal ← IO.FS.realPath (worktreesDir repo.toString / "base")
+        let trackedV1 := (← IO.FS.readFile (System.FilePath.mk pair.baseRoot / "tracked.txt")) == "v1\n"
+        return .ok (baseReal != slotReal && trackedV1)
+      with
+      | .ok ok => pure ok
+      | .error _ => pure false
+      let cleanRefused := !(← cleanWarmWorktreeCache repo.toString).isOk
+      return (fallbackOk && cleanRefused)
+    with
+    | .ok ok => pure ok
+    | .error _ => pure false
+
+    -- Run 5: mel store cache (text & JSON) and mel store cache --clean (JSON + text) on warm worktrees
+    let rCacheJson ← execTimed #[melBin, "store", "cache", "--json"] repo.toString 10000
+    let rCacheTxt ← execTimed #[melBin, "store", "cache"] repo.toString 10000
+    let cacheListCliOk :=
+      rCacheTxt.succeeded && rCacheTxt.stdout.contains "Warm worktrees (1, total" && rCacheTxt.stdout.contains s!"ready @ {shaV2.take 7}" &&
+      rCacheJson.succeeded && match Lean.Json.parse rCacheJson.stdout with
+        | .ok j =>
+          (j.getObjValAs? Nat "worktree_count").toOption == some 1 &&
+          (j.getObjValAs? Nat "worktree_bytes").toOption.getD 0 > 0 &&
+          match j.getObjVal? "worktrees" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 1 &&
+            (arr[0]!.getObjValAs? String "name").toOption == some "base" &&
+            (arr[0]!.getObjValAs? Bool "ready").toOption == some true &&
+            (arr[0]!.getObjValAs? String "head_sha").toOption == some shaV2
+          | _ => false
+        | .error _ => false
+    let rCleanJson ← execTimed #[melBin, "store", "cache", "--clean", "--json"] repo.toString 10000
+    let listAfterClean ← listWarmWorktreeCache repo.toString
+    let wtListAfter ← execTimed #["git", "worktree", "list", "--porcelain"] repo.toString 5000
+    let wtCountAfter := (wtListAfter.stdout.splitOn "\n").filter (·.startsWith "worktree ") |>.length
+    let cacheCleanCliOk :=
+      rCleanJson.succeeded && listAfterClean.toOption == some #[] && wtCountAfter == 1 &&
+      match Lean.Json.parse rCleanJson.stdout with
+      | .ok j =>
+        (j.getObjValAs? Nat "worktrees_removed").toOption == some 1 &&
+        (j.getObjValAs? Nat "worktrees_freed_bytes").toOption.getD 0 > 0
+      | .error _ => false
+    let warmAllOk := run1Ok && liveClean && list1Ok && run2Ok && run3Ok && list2Ok && lockTestOk && cacheListCliOk && cacheCleanCliOk
+    if !warmAllOk then
+      IO.eprintln s!"  warm_wt fail: r1={run1Ok} clean={liveClean} l1={list1Ok} r2={run2Ok} r3={run3Ok} l2={list2Ok} lock={lockTestOk} cliList={cacheListCliOk}({rCacheJson.stdout}) cliClean={cacheCleanCliOk}({rCleanJson.stdout}|wt={wtCountAfter})"
+    check "Warm reusable worktrees: build-cache & mtime preservation, git clean -fd, share_paths refresh, submodule update, lock fallback, and store cache --clean" warmAllOk
+
+    -- 3. Warm worktree security & edge-case hardening tests:
+    --    symlink slot refusal, forged .git hijack prevention, attached branch detach,
+    --    --no-share-caches cleanup + empty parent pruning + 0555 parent unlock + glob-char tracked protection,
+    --    dirty warm submodule restoration, submodule replaced by regular file without cache eviction,
+    --    untracked nested .git + 0555 untracked dir recovery, subdir share_paths non-fabrication,
+    --    linked worktree as repoRoot, and atomic store cache --clean refusal when warm slot locked.
+    let secOk : Bool ← do
+      -- 3a. Symlink at .melpomene/worktrees/base must NEVER delete external target
+      let victimDir := dir / "external_victim"
+      IO.FS.createDirAll victimDir
+      IO.FS.writeFile (victimDir / "precious.txt") "keep_me\n"
+      let wtBase := worktreesDir repo.toString / "base"
+      IO.FS.createDirAll (worktreesDir repo.toString)
+      let _ ← execTimed #["ln", "-s", "--", victimDir.toString, wtBase.toString] "" 5000
+      let symRefused := !(← withGitRefPair "v1" "WORKTREE" repo.toString (warmWorktrees := true) fun _ => pure (.ok ())).isOk
+      let victimIntact1 ← (victimDir / "precious.txt").pathExists
+      let symListed ← listWarmWorktreeCache repo.toString
+      let symListedOk := match symListed with
+        | .ok arr => arr.size == 1 && arr[0]!.name == "base" && !arr[0]!.ready
+        | .error _ => false
+      let symCleaned ← cleanWarmWorktreeCache repo.toString
+      let victimIntact2 ← (victimDir / "precious.txt").pathExists
+      let symGone := (← lstatType? wtBase).isNone
+      let symSecOk := symRefused && victimIntact1 && symListedOk && symCleaned.isOk && victimIntact2 && symGone
+
+      -- 3b. Forged .git pointing to main repo's .git must NOT detach main repo HEAD
+      let origMainBranch := (← execTimed #["git", "symbolic-ref", "-q", "HEAD"] repo.toString 5000).stdout.trimAscii.toString
+      IO.FS.createDirAll wtBase
+      IO.FS.writeFile (wtBase / ".git") s!"gitdir: {(repo / ".git").toString}\n"
+      let forgeOk ← match ← withGitRefPair "v1" "WORKTREE" repo.toString (warmWorktrees := true) fun pair => do
+        let ok := (← IO.FS.readFile (System.FilePath.mk pair.baseRoot / "tracked.txt")) == "v1\n"
+        return .ok ok
+      with
+      | .ok ok => pure ok
+      | .error _ => pure false
+      let postMainBranch := (← execTimed #["git", "symbolic-ref", "-q", "HEAD"] repo.toString 5000).stdout.trimAscii.toString
+      let mainHeadSafe := !origMainBranch.isEmpty && postMainBranch == origMainBranch
+
+      -- 3c. Attached branch HEAD in warm slot gets detached cleanly on next run
+      let _ ← runGitTest #["checkout", "-q", "-b", "warm_tmp_branch"] wtBase.toString
+      let attachFixed ← match ← withGitRefPair "v1" "WORKTREE" repo.toString (warmWorktrees := true) fun pair => do
+        let sym ← execTimed #["git", "symbolic-ref", "-q", "HEAD"] pair.baseRoot 5000
+        return .ok (!sym.succeeded)
+      with
+      | .ok ok => pure ok
+      | .error _ => pure false
+      let _ ← runGitTest #["branch", "-D", "warm_tmp_branch"] repo.toString
+
+      -- 3d. Warm submodule mutation at same SHA gets restored; 0555 untracked dir + nested .git cleaned
+      --     without evicting build_cache; --no-share-caches cleans previously shared nested path & prunes empty parents;
+      --     read-only 0555 parent dir of shared path unlocked & cleaned; glob-char tracked file never deleted.
+      IO.FS.createDirAll (repo / "gen_p" / "sub")
+      IO.FS.writeFile (repo / "gen_p" / "sub" / "tok.txt") "nested_shared\n"
+      IO.FS.createDirAll (repo / "routes" / "[id]")
+      IO.FS.writeFile (repo / "routes" / "[id]" / "page.txt") "tracked_glob\n"
+      let _ ← runGitTest #["add", "routes/[id]/page.txt"] repo.toString
+      let _ ← runGitTest #["commit", "-q", "-m", "v2_glob"] repo.toString
+      let _ ← runGitTest #["tag", "v2_glob"] repo.toString
+      let setupDirtyOk ← match ← withGitRefPair "v2_glob" "WORKTREE" repo.toString (shareCaches := true) (sharePaths := ["gen_p/sub/tok.txt", "routes/[id]"]) (warmWorktrees := true) fun pair => do
+        let bp : System.FilePath := ⟨pair.baseRoot⟩
+        IO.FS.createDirAll (bp / "build_cache")
+        IO.FS.writeFile (bp / "build_cache" / "keep.o") "obj\n"
+        -- Mutate submodule file at same SHA + add stray file inside submodule
+        IO.FS.writeFile (bp / "sub" / "sub.txt") "CORRUPTED\n"
+        IO.FS.writeFile (bp / "sub" / "stray_sub.txt") "junk\n"
+        -- Create untracked nested git repo and 0555 untracked dir
+        let nestedGit := bp / "nested_repo"
+        IO.FS.createDirAll nestedGit
+        let _ ← runGitTest #["init", "-q"] nestedGit.toString
+        let roDir := bp / "ro_untracked"
+        IO.FS.createDirAll roDir
+        IO.FS.writeFile (roDir / "x.txt") "x\n"
+        let _ ← execTimed #["/bin/chmod", "0555", roDir.toString] "" 5000
+        -- Make shared path parent dir completely unsearchable (0000) to verify EACCES is NOT conflated with ENOENT
+        let _ ← execTimed #["/bin/chmod", "0000", (bp / "gen_p" / "sub").toString] "" 5000
+        return .ok true
+      with
+      | .ok ok => pure ok
+      | .error e => IO.eprintln s!"  sec 3d setup err: {e}"; pure false
+      let recoverOk ← match ← withGitRefPair "v2_glob" "WORKTREE" repo.toString (shareCaches := false) (warmWorktrees := true) fun pair => do
+        let bp : System.FilePath := ⟨pair.baseRoot⟩
+        let subRestored := (← IO.FS.readFile (bp / "sub" / "sub.txt")) == "sub_v2\n" &&
+                           !(← (bp / "sub" / "stray_sub.txt").pathExists)
+        let cacheKept := ← (bp / "build_cache" / "keep.o").pathExists
+        let nestedGone := !(← (bp / "nested_repo").pathExists)
+        let roGone := !(← (bp / "ro_untracked").pathExists)
+        let sharedCleaned := !(← (bp / "gen_p" / "sub" / "tok.txt").pathExists) && !(← (bp / "gen_p").pathExists)
+        let globTrackedKept := (← IO.FS.readFile (bp / "routes" / "[id]" / "page.txt")) == "tracked_glob\n"
+        return .ok (subRestored && cacheKept && nestedGone && roGone && sharedCleaned && globTrackedKept)
+      with
+      | .ok ok => pure ok
+      | .error e => IO.eprintln s!"  sec 3d recover err: {e}"; pure false
+
+      -- 3e. Submodule replaced by a regular tracked file in v3 -> warm build_cache survives commit switch!
+      let _ ← runGitTest #["rm", "-f", "sub", ".gitmodules"] repo.toString
+      IO.FS.writeFile (repo / "sub") "now_a_regular_file\n"
+      IO.FS.createDirAll (repo / "new_svc")
+      IO.FS.writeFile (repo / "new_svc" / "marker.txt") "svc\n"
+      let _ ← runGitTest #["add", "sub", "new_svc/marker.txt"] repo.toString
+      let _ ← runGitTest #["commit", "-q", "-m", "v3_replace_sub"] repo.toString
+      let _ ← runGitTest #["tag", "v3"] repo.toString
+      let replaceSubOk ← match ← withGitRefPair "v3" "WORKTREE" repo.toString (warmWorktrees := true) fun pair => do
+        let bp : System.FilePath := ⟨pair.baseRoot⟩
+        let isFile := (← lstatType? (bp / "sub")) == some .file && (← IO.FS.readFile (bp / "sub")) == "now_a_regular_file\n"
+        let cacheKept := ← (bp / "build_cache" / "keep.o").pathExists
+        return .ok (isFile && cacheKept)
+      with
+      | .ok ok => pure ok
+      | .error e => IO.eprintln s!"  sec 3e err: {e}"; pure false
+
+      -- 3f. Subdir relPrefix missing in v1 cannot be fabricated by share_paths
+      IO.FS.writeFile (repo / "new_svc" / "extra.txt") "live_only\n"
+      let noFabricateOk := !(← withGitRefPair "v1" "WORKTREE" (repo / "new_svc").toString (shareCaches := true) (sharePaths := ["new_svc/extra.txt"]) (warmWorktrees := true) fun _ => pure (.ok ())).isOk
+
+      -- 3g. Atomic `mel store cache --clean`: if .base.lock is held, cached uv venvs are NOT deleted!
+      let fakeVenv := repo / ".melpomene" / "venvs" / "keep_me_venv"
+      IO.FS.createDirAll fakeVenv
+      IO.FS.writeFile (fakeVenv / ".mel_uv_ready") "ok\n"
+      let atomicCleanOk ← match ← withFileLock (worktreesDir repo.toString / ".base.lock").toString do
+        let rBusy ← execTimed #[melBin, "store", "cache", "--clean"] repo.toString 10000 #[] extToolchainUnset
+        let venvStillThere ← (fakeVenv / ".mel_uv_ready").pathExists
+        return (rBusy.exitCode == 1 && venvStillThere)
+      with
+      | .ok ok => pure ok
+      | .error _ => pure false
+      -- Clean up text output check (`Cleaned 1 warm worktree`)
+      let rCleanTxt ← execTimed #[melBin, "store", "cache", "--clean"] repo.toString 10000 #[] extToolchainUnset
+      let cleanTxtOk := rCleanTxt.succeeded && rCleanTxt.stdout.contains "Cleaned 1 warm worktree" && rCleanTxt.stdout.contains "Cleaned 1 cached uv virtualenv"
+
+      -- 3h. Warm worktree invoked from a linked git worktree
+      let linkedWt := dir / "linked_repo"
+      let _ ← runGitTest #["worktree", "add", "--detach", linkedWt.toString, "v3"] repo.toString
+      let linkedWarmOk ← match ← withGitRefPair "v1" "WORKTREE" linkedWt.toString (warmWorktrees := true) fun pair => do
+        return .ok ((← IO.FS.readFile (System.FilePath.mk pair.baseRoot / "tracked.txt")) == "v1\n")
+      with
+      | .ok ok => pure ok
+      | .error _ => pure false
+      let _ ← cleanWarmWorktreeCache linkedWt.toString
+      let _ ← runGitTest #["worktree", "remove", "--force", "--force", linkedWt.toString] repo.toString
+
+      -- 3i. 2-level nested submodule preserves mtimes across superproject commit switch &
+      --     cleanWarmWorktreeCache unlinks stray symlinks at .base.shared / .base.submodules
+      let innerSrc := dir / "inner_src"
+      let outerSrc := dir / "outer_src"
+      let nestRepo := dir / "nest_repo"
+      IO.FS.createDirAll innerSrc
+      IO.FS.createDirAll outerSrc
+      IO.FS.createDirAll nestRepo
+      let _ ← runGitTest #["init", "-q"] innerSrc.toString
+      IO.FS.writeFile (innerSrc / "in.txt") "inner_v1\n"
+      let _ ← runGitTest #["add", "."] innerSrc.toString
+      let _ ← runGitTest #["commit", "-q", "-m", "in1"] innerSrc.toString
+      let _ ← runGitTest #["init", "-q"] outerSrc.toString
+      IO.FS.writeFile (outerSrc / "out.txt") "outer_v1\n"
+      let _ ← runGitTest #["-c", "protocol.file.allow=always", "submodule", "add", "-q", innerSrc.toString, "inner"] outerSrc.toString
+      let _ ← runGitTest #["add", "."] outerSrc.toString
+      let _ ← runGitTest #["commit", "-q", "-m", "out1"] outerSrc.toString
+      let _ ← runGitTest #["init", "-q"] nestRepo.toString
+      IO.FS.writeFile (nestRepo / "top.txt") "top_v1\n"
+      let _ ← runGitTest #["-c", "protocol.file.allow=always", "submodule", "add", "-q", outerSrc.toString, "outer"] nestRepo.toString
+      let _ ← runGitTest #["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q"] nestRepo.toString
+      let _ ← runGitTest #["add", "."] nestRepo.toString
+      let _ ← runGitTest #["commit", "-q", "-m", "nv1"] nestRepo.toString
+      let _ ← runGitTest #["tag", "nv1"] nestRepo.toString
+      IO.FS.writeFile (nestRepo / "top.txt") "top_v2\n"
+      let _ ← runGitTest #["add", "top.txt"] nestRepo.toString
+      let _ ← runGitTest #["commit", "-q", "-m", "nv2"] nestRepo.toString
+      let _ ← runGitTest #["tag", "nv2"] nestRepo.toString
+      let outerMtRef ← IO.mkRef ((0 : Int), (0 : UInt32))
+      let innerMtRef ← IO.mkRef ((0 : Int), (0 : UInt32))
+      let nest1Ok ← match ← withGitRefPair "nv1" "WORKTREE" nestRepo.toString (warmWorktrees := true) fun pair => do
+        let bp : System.FilePath := ⟨pair.baseRoot⟩
+        let oMd ← (bp / "outer" / "out.txt").symlinkMetadata
+        let iMd ← (bp / "outer" / "inner" / "in.txt").symlinkMetadata
+        outerMtRef.set (oMd.modified.sec, oMd.modified.nsec)
+        innerMtRef.set (iMd.modified.sec, iMd.modified.nsec)
+        return .ok ((← IO.FS.readFile (bp / "outer" / "inner" / "in.txt")) == "inner_v1\n")
+      with
+      | .ok ok => pure ok
+      | .error _ => pure false
+      let nest2Ok ← match ← withGitRefPair "nv2" "WORKTREE" nestRepo.toString (warmWorktrees := true) fun pair => do
+        let bp : System.FilePath := ⟨pair.baseRoot⟩
+        let oMd ← (bp / "outer" / "out.txt").symlinkMetadata
+        let iMd ← (bp / "outer" / "inner" / "in.txt").symlinkMetadata
+        let oMt ← outerMtRef.get
+        let iMt ← innerMtRef.get
+        return .ok ((← IO.FS.readFile (bp / "top.txt")) == "top_v2\n" &&
+                    (oMd.modified.sec, oMd.modified.nsec) == oMt &&
+                    (iMd.modified.sec, iMd.modified.nsec) == iMt)
+      with
+      | .ok ok => pure ok
+      | .error _ => pure false
+      -- Replace .base.shared with a stray symlink and verify cleanWarmWorktreeCache unlinks it cleanly
+      let nestMetaSym := worktreesDir nestRepo.toString / ".base.shared"
+      try IO.FS.removeFile nestMetaSym catch _ => pure ()
+      let _ ← execTimed #["ln", "-s", "--", (victimDir / "precious.txt").toString, nestMetaSym.toString] "" 5000
+      let nestCleanOk := (← cleanWarmWorktreeCache nestRepo.toString).isOk &&
+                         (← lstatType? nestMetaSym).isNone &&
+                         (← (victimDir / "precious.txt").pathExists)
+      let nestedSubOk := nest1Ok && nest2Ok && nestCleanOk
+
+      let allSec := symSecOk && forgeOk && mainHeadSafe && attachFixed && setupDirtyOk && recoverOk && replaceSubOk && noFabricateOk && atomicCleanOk && cleanTxtOk && linkedWarmOk && nestedSubOk
+      if !allSec then
+        IO.eprintln s!"  warm_sec fail: sym={symSecOk} forge={forgeOk} mainSafe={mainHeadSafe} attach={attachFixed} s3d={setupDirtyOk} rec={recoverOk} repSub={replaceSubOk} noFab={noFabricateOk} atom={atomicCleanOk} txt={cleanTxtOk}({rCleanTxt.stdout}) lnk={linkedWarmOk} nest={nestedSubOk}({nest1Ok}/{nest2Ok}/{nestCleanOk})"
+      pure allSec
+    check "Warm worktree hardening: symlink/forged-.git/branch-HEAD safety, dirty/replaced submodules, 0555/nested-.git recovery, non-fabricated subdirs, atomic cache clean & linked worktree" secOk
+
+    -- 4. Polyglot Monorepo E2E CLI test: per-benchmark build_cmd, [vars]/{harness_root}, share_paths,
+    --    owned_prefixes, layout_floor_percent verdict, scoped [[verify]] (incl. --all -k deferred verify &
+    --    runtime-pair --verify), warm_worktrees CLI overrides, probe E2E, and diagnose --build (--scale/--smoke/--list).
+    let polyRepo := dir / "poly_repo"
+    IO.FS.createDirAll polyRepo
+    let _ ← runGitTest #["init", "-q"] polyRepo.toString
+    IO.FS.writeFile (polyRepo / ".gitignore") "out_a.txt\nout_b.txt\nout_c.txt\nshared_a.txt\nshared_b.txt\n"
+    let logFile := (dir / "poly_events.log").toString
+    let buildASh := (polyRepo / "build_a.sh").toString
+    let buildBSh := (polyRepo / "build_b.sh").toString
+    let workerSh := (polyRepo / "worker.sh").toString
+    IO.FS.writeFile ⟨buildASh⟩ (
+      "#!/bin/sh\nset -e\n" ++
+      "if [ \"$STACK_A_ENV\" != \"yes\" ]; then echo 'missing STACK_A_ENV' >&2; exit 2; fi\n" ++
+      "if [ ! -f shared_a.txt ]; then echo 'missing shared_a.txt' >&2; exit 3; fi\n" ++
+      s!"printf 'build_a:%s:%s\\n' \"$PWD\" \"$1\" >> '{logFile}'\n" ++
+      "printf 'built_a\\n' > out_a.txt\n")
+    IO.FS.writeFile ⟨buildBSh⟩ (
+      "#!/bin/sh\nset -e\n" ++
+      "if [ ! -f shared_b.txt ]; then echo 'missing shared_b.txt' >&2; exit 3; fi\n" ++
+      s!"printf 'build_b:%s\\n' \"$PWD\" >> '{logFile}'\n" ++
+      "printf 'built_b\\n' > out_b.txt\n")
+    IO.FS.writeFile ⟨workerSh⟩ (
+      "#!/bin/sh\n" ++
+      "tag=\"$1\"\n" ++
+      "art=\"$2\"\n" ++
+      "scale=\"${3:-10}\"\n" ++
+      "if [ ! -f \"$art\" ]; then echo \"missing $art\" >&2; exit 2; fi\n" ++
+      "while IFS= read -r line; do\n" ++
+      "  case \"$line\" in\n" ++
+      "    *'\"cmd\":\"init\"'*)\n" ++
+      "      printf '{\"protocol\":1,\"cases\":[{\"id\":\"%s_case\",\"group\":\"%s\",\"iters\":1,\"warmup_iters\":0}]}\\n' \"$tag\" \"$tag\"\n" ++
+      "      ;;\n" ++
+      "    *'\"cmd\":\"run\"'*)\n" ++
+      "      ns=$((scale * 100000))\n" ++
+      "      if [ -f fast_mode.flag ]; then ns=$((ns * 98 / 100)); fi\n" ++
+      "      printf '{\"iters\":1,\"total_ns\":%s,\"parity\":\"ok\"}\\n' \"$ns\"\n" ++
+      "      ;;\n" ++
+      "    *'\"cmd\":\"quit\"'*)\n" ++
+      "      exit 0\n" ++
+      "      ;;\n" ++
+      "  esac\n" ++
+      "done\n")
+    let _ ← execTimed #["/bin/chmod", "+x", buildASh, buildBSh, workerSh] "" 5000
+    let polyCfg := (polyRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨polyCfg⟩ (
+      "build_cmd = false\n" ++
+      "share_caches = true\n" ++
+      "warm_worktrees = true\n" ++
+      "owned_prefixes = [\"global_\"]\n" ++
+      "[vars]\n" ++
+      "build_tag = \"vtag\"\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 1.0\n" ++
+      "max_regression_percent = 2.0\n" ++
+      "layout_floor_percent = 3.0\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"stack_a\"\n" ++
+      "command = \"./worker.sh stack_a out_a.txt {input}\"\n" ++
+      "scales = [\"10\", \"20\", \"40\"]\n" ++
+      "suite = true\n" ++
+      "build_cmd = \"./build_a.sh {build_tag}:{harness_root}\"\n" ++
+      "share_paths = [\"shared_a.txt\"]\n" ++
+      "owned_prefixes = [\"stack_a_\"]\n" ++
+      "layout_floor_percent = 3.0\n" ++
+      "env = { STACK_A_ENV = \"yes\" }\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"stack_b\"\n" ++
+      "command = \"./worker.sh stack_b out_b.txt {input}\"\n" ++
+      "scales = [\"10\", \"20\", \"40\"]\n" ++
+      "suite = true\n" ++
+      "build_cmd = \"./build_b.sh\"\n" ++
+      "share_paths = [\"shared_b.txt\"]\n" ++
+      "owned_prefixes = [\"stack_b_\"]\n" ++
+      "layout_floor_percent = 0.0\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"stack_nobuild\"\n" ++
+      "command = \"/bin/echo ok\"\n" ++
+      "build_cmd = false\n" ++
+      "[[verify]]\n" ++
+      "name = \"verify_a\"\n" ++
+      "benchmarks = [\"stack_a\"]\n" ++
+      s!"command = \"/bin/sh -c 'printf verify_a\\\\n >> {logFile}'\"\n" ++
+      "[[verify]]\n" ++
+      "name = \"verify_b\"\n" ++
+      "benchmarks = [\"stack_b\"]\n" ++
+      s!"command = \"/bin/sh -c 'printf verify_b\\\\n >> {logFile}'\"\n" ++
+      "[[verify]]\n" ++
+      "name = \"verify_global\"\n" ++
+      s!"command = \"/bin/sh -c 'printf verify_global\\\\n >> {logFile}'\"\n")
+    let _ ← runGitTest #["add", "."] polyRepo.toString
+    let _ ← runGitTest #["commit", "-q", "-m", "poly"] polyRepo.toString
+    IO.FS.writeFile (polyRepo / "shared_a.txt") "a\n"
+    IO.FS.writeFile (polyRepo / "shared_b.txt") "b\n"
+    -- Turn on a deterministic 2.0% speedup in WORKTREE (`98/100`):
+    --   stack_a has layout_floor_percent = 3.0 -> PROVISIONAL_WIN (below 3% floor)
+    --   stack_b has layout_floor_percent = 0.0 -> DOMINANT_WIN (0% floor)
+    IO.FS.writeFile (polyRepo / "fast_mode.flag") "1\n"
+
+    -- 4a. compare --bench stack_a: only build_a (with [vars] + canonical {harness_root}), only shared_a.txt,
+    --     only verify_a + verify_global, creates warm slot, AND 2% win hits 3.0% layout floor -> PROVISIONAL_WIN
+    let rPolyA ← execTimed #[melBin, "compare", "--bench", "stack_a", "--blocks", "8", "--min-win-blocks", "8", "--json"]
+      polyRepo.toString 30000 #[] extToolchainUnset
+    let logA ← try IO.FS.readFile ⟨logFile⟩ catch _ => pure ""
+    let polyWt1 ← listWarmWorktreeCache polyRepo.toString
+    let baseHasSharedB ← (worktreesDir polyRepo.toString / "base" / "shared_b.txt").pathExists
+    let verdictA := (Lean.Json.parse rPolyA.stdout).toOption.bind fun j => (j.getObjValAs? String "verdict").toOption
+    let polyAOk :=
+      rPolyA.succeeded &&
+      verdictA == some "PROVISIONAL_WIN" &&
+      logA.contains "build_a:" && logA.contains "vtag:/" && !logA.contains "build_b:" &&
+      logA.contains "verify_a" && logA.contains "verify_global" && !logA.contains "verify_b" &&
+      !baseHasSharedB &&
+      (polyWt1.toOption.map Array.size) == some 1
+
+    -- 4b. compare --bench stack_b: only build_b, only shared_b.txt (shared_a cleaned), only verify_b + verify_global,
+    --     AND 2% win with layout_floor_percent = 0.0 -> DOMINANT_WIN! CLI --layout-floor 5.0 overrides to PROVISIONAL_WIN!
+    IO.FS.writeFile ⟨logFile⟩ ""
+    let rPolyB ← execTimed #[melBin, "compare", "--bench", "stack_b", "--blocks", "8", "--min-win-blocks", "8", "--json"]
+      polyRepo.toString 30000 #[] extToolchainUnset
+    let rPolyBFloorOv ← execTimed #[melBin, "compare", "--bench", "stack_b", "--blocks", "8", "--min-win-blocks", "8", "--layout-floor", "5.0", "--no-verify", "--json"]
+      polyRepo.toString 30000 #[] extToolchainUnset
+    let logB ← try IO.FS.readFile ⟨logFile⟩ catch _ => pure ""
+    let baseHasSharedA ← (worktreesDir polyRepo.toString / "base" / "shared_a.txt").pathExists
+    let verdictB := (Lean.Json.parse rPolyB.stdout).toOption.bind fun j => (j.getObjValAs? String "verdict").toOption
+    let verdictBOv := (Lean.Json.parse rPolyBFloorOv.stdout).toOption.bind fun j => (j.getObjValAs? String "verdict").toOption
+    let polyBOk :=
+      rPolyB.succeeded && verdictB == some "DOMINANT_WIN" &&
+      rPolyBFloorOv.succeeded && verdictBOv == some "PROVISIONAL_WIN" &&
+      logB.contains "build_b:" && !logB.contains "build_a:" &&
+      logB.contains "verify_b" && logB.contains "verify_global" && !logB.contains "verify_a" &&
+      !baseHasSharedA
+
+    -- 4c. compare --all -k stack_a_case: deferred verify expansion drops stack_b's verify gate (even if its tool is missing)
+    --     AND probe E2E with --no-warm-worktrees / --warm-worktrees
+    let altCfgMissingTool := (polyRepo / "alt_defer.toml").toString
+    IO.FS.writeFile ⟨altCfgMissingTool⟩ (
+      (← IO.FS.readFile ⟨polyCfg⟩) ++
+      "[[verify]]\nname = \"missing_b_tool\"\nbenchmarks = [\"stack_b\"]\ncommand = \"no_such_tool_99999\"\n")
+    IO.FS.writeFile ⟨logFile⟩ ""
+    let rPolyAllK ← execTimed #[melBin, "compare", "--config", altCfgMissingTool, "--all", "-k", "stack_a_case", "--blocks", "4", "--min-win-blocks", "4", "--json"]
+      polyRepo.toString 30000 #[] extToolchainUnset
+    let logAllK ← try IO.FS.readFile ⟨logFile⟩ catch _ => pure ""
+    -- Also test deferred verify fails closed when a {runtime} verify gate applies to surviving runtime-less stack_a!
+    let altCfgRtVerify := (polyRepo / "alt_rt_verify.toml").toString
+    IO.FS.writeFile ⟨altCfgRtVerify⟩ (
+      (← IO.FS.readFile ⟨polyCfg⟩) ++
+      "[[verify]]\nname = \"rt_needed\"\ncommand = \"{runtime} --version\"\n")
+    let rPolyAllKRtFail ← execTimed #[melBin, "compare", "--config", altCfgRtVerify, "--all", "-k", "stack_a_case", "--blocks", "4", "--min-win-blocks", "4"]
+      polyRepo.toString 30000 #[] extToolchainUnset
+    -- Test --no-warm-worktrees does not create warm slot after clean, and --warm-worktrees overrides warm_worktrees = false
+    let _ ← cleanWarmWorktreeCache polyRepo.toString
+    let rProbeNoWarm ← execTimed #[melBin, "probe", "--bench", "stack_a", "--no-warm-worktrees", "--reps", "1", "--profiler", "none", "--json"]
+      polyRepo.toString 30000 #[] extToolchainUnset
+    let wtAfterNoWarm ← listWarmWorktreeCache polyRepo.toString
+    let altColdCfg := (polyRepo / "alt_cold.toml").toString
+    IO.FS.writeFile ⟨altColdCfg⟩ ((← IO.FS.readFile ⟨polyCfg⟩).replace "warm_worktrees = true" "warm_worktrees = false")
+    let rProbeForceWarm ← execTimed #[melBin, "probe", "--config", altColdCfg, "--bench", "stack_a", "--warm-worktrees", "--reps", "1", "--profiler", "none", "--json"]
+      polyRepo.toString 30000 #[] extToolchainUnset
+    let wtAfterForceWarm ← listWarmWorktreeCache polyRepo.toString
+    let polyAllKOk :=
+      rPolyAllK.succeeded &&
+      logAllK.contains "verify_a" && logAllK.contains "verify_global" && !logAllK.contains "verify_b" &&
+      rPolyAllKRtFail.exitCode == 1 && rPolyAllKRtFail.stderr.contains "{runtime}" &&
+      rProbeNoWarm.succeeded && wtAfterNoWarm.toOption == some #[] &&
+      rProbeForceWarm.succeeded && (wtAfterForceWarm.toOption.map Array.size) == some 1
+
+    -- 4d. diagnose --build (--smoke, --list, --scale, canonical {harness_root}, fail-closed when build_cmd = false),
+    --     per-benchmark owned_prefixes on --profile (with explicit builds), local runtime-pair scoped --verify, & conflicts
+    IO.FS.writeFile ⟨logFile⟩ ""
+    try IO.FS.removeFile (polyRepo / "out_a.txt") catch _ => pure ()
+    let rDiagNoBuild ← execTimed #[melBin, "diagnose", "--bench", "stack_a", "--smoke"] polyRepo.toString 15000 #[] extToolchainUnset
+    let rDiagBuildSmoke ← execTimed #[melBin, "diagnose", "--bench", "stack_a", "--build", "--smoke", "--json"] polyRepo.toString 15000 #[] extToolchainUnset
+    let diagBuildLog ← try IO.FS.readFile ⟨logFile⟩ catch _ => pure ""
+    let diagHarnessAbs := diagBuildLog.contains s!"vtag:{polyRepo.toString}"
+    try IO.FS.removeFile (polyRepo / "out_a.txt") catch _ => pure ()
+    let rDiagBuildList ← execTimed #[melBin, "diagnose", "--bench", "stack_a", "--build", "--list", "--json"] polyRepo.toString 15000 #[] extToolchainUnset
+    try IO.FS.removeFile (polyRepo / "out_a.txt") catch _ => pure ()
+    let rDiagBuildScale ← execTimed #[melBin, "diagnose", "--bench", "stack_a", "--build", "--scale", "--reps", "1", "--json"] polyRepo.toString 20000 #[] extToolchainUnset
+    let rDiagBuildDisabled ← execTimed #[melBin, "diagnose", "--bench", "stack_nobuild", "--build"] polyRepo.toString 10000 #[] extToolchainUnset
+    let foldedPath := (dir / "poly.folded").toString
+    IO.FS.writeFile ⟨foldedPath⟩ "stack_a_hot;leaf 70\nstack_b_hot;leaf 30\n"
+    let rOwnA ← execTimed #[melBin, "diagnose", "--bench", "stack_a", "--build", "--reps", "1", "--profile", foldedPath, "--json"] polyRepo.toString 15000 #[] extToolchainUnset
+    let rOwnB ← execTimed #[melBin, "diagnose", "--bench", "stack_b", "--build", "--reps", "1", "--profile", foldedPath, "--json"] polyRepo.toString 15000 #[] extToolchainUnset
+    let rBuildProfConflict ← execTimed #[melBin, "diagnose", "--build", "--profile", foldedPath] polyRepo.toString 15000 #[] extToolchainUnset
+    let rProfArgsConflict ← execTimed #[melBin, "diagnose", "--bench", "stack_a", "--profile", foldedPath, "--", "--extra-arg"] polyRepo.toString 15000 #[] extToolchainUnset
+    let rWarmConflict ← execTimed #[melBin, "compare", "--warm-worktrees", "--no-warm-worktrees"] polyRepo.toString 10000 #[] extToolchainUnset
+    let rWarmCmdConflict ← execTimed #[melBin, "probe", "--cmd-base", "/bin/echo a", "--cmd-cand", "/bin/echo b", "--warm-worktrees"] polyRepo.toString 10000 #[] extToolchainUnset
+    let rWarmRtConflict ← execTimed #[melBin, "compare", "--base-runtime", "/bin/sh", "--cand-runtime", "/bin/sh", "--warm-worktrees"] polyRepo.toString 10000 #[] extToolchainUnset
+    let rWarmProfConflict ← execTimed #[melBin, "probe", "--profile-base", foldedPath, "--profile-cand", foldedPath, "--warm-worktrees"] polyRepo.toString 10000 #[] extToolchainUnset
+    -- Local runtime-pair `--verify` with benchmark-scoped `[[verify]]`
+    let rtPairCfg := (polyRepo / "rt_pair_scoped.toml").toString
+    IO.FS.writeFile ⟨rtPairCfg⟩ (
+      "build_cmd = false\n[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
+      "[[benchmarks]]\nid = \"rt_a\"\ncommand = \"{runtime} -c 'echo a'\"\n" ++
+      "[[benchmarks]]\nid = \"rt_b\"\ncommand = \"{runtime} -c 'echo b'\"\n" ++
+      s!"[[verify]]\nname = \"v_rt_a\"\nbenchmarks = [\"rt_a\"]\ncommand = \"/bin/sh -c 'printf v_rt_a\\\\n >> {logFile}'\"\n" ++
+      s!"[[verify]]\nname = \"v_rt_b\"\nbenchmarks = [\"rt_b\"]\ncommand = \"/bin/sh -c 'printf v_rt_b\\\\n >> {logFile}'\"\n")
+    IO.FS.writeFile ⟨logFile⟩ ""
+    let rRtPairVerify ← execTimed #[melBin, "compare", "--config", rtPairCfg, "--bench", "rt_a", "--base-runtime", "/bin/sh", "--cand-runtime", "/bin/sh", "--blocks", "4", "--min-win-blocks", "4", "--verify", "--json"]
+      polyRepo.toString 20000 #[] extToolchainUnset
+    let logRtPair ← try IO.FS.readFile ⟨logFile⟩ catch _ => pure ""
+    let rtPairVerifyOk := rRtPairVerify.succeeded && logRtPair.contains "v_rt_a" && !logRtPair.contains "v_rt_b"
+    let hasOwnedSym (r : ExecResult) (want avoid : String) : Bool :=
+      r.succeeded && match Lean.Json.parse r.stdout with
+        | .ok j =>
+          match j.getObjVal? "owned_targets" with
+          | .ok arr =>
+            let s := arr.compress
+            s.contains want && !s.contains avoid
+          | .error _ => false
+        | .error _ => false
+    let ownAOk := hasOwnedSym rOwnA "stack_a_hot" "stack_b_hot"
+    let ownBOk := hasOwnedSym rOwnB "stack_b_hot" "stack_a_hot"
+    let diagBuildOk :=
+      rDiagNoBuild.exitCode == 1 &&
+      rDiagBuildSmoke.succeeded && rDiagBuildSmoke.stdout.contains "\"smoke\": true" && diagHarnessAbs &&
+      rDiagBuildList.succeeded && rDiagBuildList.stdout.contains "stack_a_case" &&
+      rDiagBuildScale.succeeded && rDiagBuildScale.stdout.contains "\"scale\": true" &&
+      rDiagBuildDisabled.exitCode == 1 && rDiagBuildDisabled.stderr.contains "no build_cmd" &&
+      ownAOk && ownBOk && rtPairVerifyOk &&
+      rBuildProfConflict.exitCode == 1 && rProfArgsConflict.exitCode == 1 &&
+      rWarmConflict.exitCode == 1 && rWarmCmdConflict.exitCode == 1 &&
+      rWarmRtConflict.exitCode == 1 && rWarmProfConflict.exitCode == 1
+    let polyOk := polyAOk && polyBOk && polyAllKOk && diagBuildOk
+    if !polyOk then
+      IO.eprintln s!"  poly_e2e fail: A={polyAOk}(v={verdictA}|{rPolyA.exitCode}|{rPolyA.stderr}|{logA}) B={polyBOk}(v={verdictB}|ov={verdictBOv}|{rPolyB.exitCode}|{logB}|hasA={baseHasSharedA}) allK={polyAllKOk}({rPolyAllK.exitCode}|rtFail={rPolyAllKRtFail.exitCode}|noW={rProbeNoWarm.exitCode}|fW={rProbeForceWarm.exitCode}) diag={diagBuildOk}(nb={rDiagNoBuild.exitCode} sm={rDiagBuildSmoke.exitCode}|abs={diagHarnessAbs} ls={rDiagBuildList.exitCode} sc={rDiagBuildScale.exitCode}|{rDiagBuildScale.stderr} dis={rDiagBuildDisabled.exitCode} oA={ownAOk} oB={ownBOk} rtV={rtPairVerifyOk} c1={rBuildProfConflict.exitCode} c2={rProfArgsConflict.exitCode} c3={rWarmConflict.exitCode} c4={rWarmCmdConflict.exitCode} c5={rWarmRtConflict.exitCode} c6={rWarmProfConflict.exitCode})"
+    check "Polyglot monorepo E2E: per-benchmark build/share/owned/layout_floor verdicts, [vars]/{harness_root}, deferred scoped [[verify]], runtime-pair --verify, probe/warm flags & diagnose --build" polyOk
+
 def main : IO Unit := do
   testExec
   testConfig
@@ -9359,4 +10142,5 @@ def main : IO Unit := do
   testCliSimplification
   testMultiCellProbeAndOverrides
   testLanguageAgnosticWorkerProtocol
+  testPolyglotAndWarmWorktrees
   IO.println "\nALL TESTS PASSED!"
