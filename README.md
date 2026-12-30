@@ -24,8 +24,9 @@ mel diagnose --bench suite --list -k is_valid
 mel diagnose --bench suite --smoke -k is_valid -- --max-docs 5
 mel diagnose --bench suite --runtime cpython --extra format --save 0001_baseline
 mel diagnose --profile profile.json.gz --owned-prefix "my_crate::"
-# Classify runtime scaling across >= 3 input sizes (flat_or_noise, sublinear [O(log N)/O(√N)], linear, n_log_n, quadratic_mixed, superlinear, exponential)
+# Classify runtime scaling across >= 3 input sizes (single command or multi-case suite: flat_or_noise, sublinear [O(log N)/O(√N)], linear, n_log_n, quadratic_mixed, superlinear, exponential)
 mel diagnose --bench attrib --scale
+mel diagnose --bench suite --scale -k "inbox"
 mel diagnose --cmd "./my-app {input}" --scales 1000,2000,4000,8000
 
 # Fast iteration probe: wall/RSS delta + live or offline owned-code McKenney profile diff

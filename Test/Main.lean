@@ -4947,6 +4947,81 @@ private def testStoreAndWorkflow : IO Unit := do
               let b := (j.getObjValAs? Nat "b").toOption.getD 0
               pure (a >= 1650 && b >= 1055)
             | .error _ => pure false
+      -- Medium-latency (4 ms/call) JIT warmup convergence, single-spike resilience on fast JIT cases,
+      -- and case-major replay profiling order.
+      let medJitLog := (projDir / "med_jit_count.txt").toString
+      let spikeLog := (projDir / "spike_jit_count.txt").toString
+      let medJitOk ← do
+        -- 1. Case-major replay script order: 3 rounds of c_cold followed by 3 rounds of c_warm.
+        let replay := buildProfileReplayScript #[
+          { workerIdx := 0, id := "c_cold", iters := 2, warmIters := 1, maxIters := 10 },
+          { workerIdx := 1, id := "c_warm", iters := 4, warmIters := 2, maxIters := 10 }
+        ] none false true 42 3
+        let rLines := (replay.splitOn "\n").filter (!·.isEmpty)
+        let measIds := rLines.filterMap fun l =>
+          match Lean.Json.parse l with
+          | .ok j =>
+            if (j.getObjValAs? String "cmd").toOption == some "run" &&
+               (j.getObjValAs? String "phase").toOption == some "measure" then
+              (j.getObjValAs? String "id").toOption
+            else none
+          | .error _ => none
+        let replayOrderOk := measIds == ["c_cold", "c_cold", "c_cold", "c_warm", "c_warm", "c_warm"]
+        -- 2. Real-time check on 4 ms/call sleep: converges well before 1700 ms (not exhausting 2000 ms cap).
+        let medRealScript := (projDir / "bench_med_jit_real.py").toString
+        IO.FS.writeFile ⟨medRealScript⟩ (
+          "import json, sys, time\n" ++
+          "calls = 0\n" ++
+          "for raw in sys.stdin:\n" ++
+          "    req = json.loads(raw)\n" ++
+          "    cmd = req['cmd']\n" ++
+          "    if cmd == 'init':\n" ++
+          "        print(json.dumps({'protocol': 1, 'cases': [{'id': 'med_real', 'iters': 1}], 'runtime': {'jit': True, 'jit_min_iters': 2000, 'jit_loop_iters': 1000}}), flush=True)\n" ++
+          "    elif cmd == 'run':\n" ++
+          "        n = req['iters']\n" ++
+          "        if req.get('phase') == 'warm':\n" ++
+          "            calls += n\n" ++
+          "        t0 = time.perf_counter_ns()\n" ++
+          "        target = t0 + n * 4_000_000\n" ++
+          "        while time.perf_counter_ns() < target:\n" ++
+          "            pass\n" ++
+          "        print(json.dumps({'iters': n, 'total_ns': time.perf_counter_ns() - t0, 'parity': 'ok'}), flush=True)\n" ++
+          "    elif cmd == 'quit':\n" ++
+          s!"        open({repr medJitLog}, 'w').write(str(calls))\n" ++
+          "        break\n")
+        let tStart ← IO.monoNanosNow
+        let wReal ← runSingleSuiteWorker #[pyBin, medRealScript] "" none
+          #[("MEL_SUITE_JIT", "1")] 1 30000 true
+        let tElapsed := (← IO.monoNanosNow) - tStart
+        let warmCalls := (← (try pure (← IO.FS.readFile ⟨medJitLog⟩) catch _ => pure "0")).trimAscii.toString.toNat?.getD 9999
+        -- 3. Single transient wall-time stall (80 ms) on a fast JIT case must NOT poison `loopUnreachable`
+        --    and exit before `jit_loop_iters` (1000).
+        let spikeScript := (projDir / "bench_spike_jit.py").toString
+        IO.FS.writeFile ⟨spikeScript⟩ (
+          "import json, sys, time\n" ++
+          "calls = 0\n" ++
+          "warm_inv = 0\n" ++
+          "for raw in sys.stdin:\n" ++
+          "    req = json.loads(raw)\n" ++
+          "    cmd = req['cmd']\n" ++
+          "    if cmd == 'init':\n" ++
+          "        print(json.dumps({'protocol': 1, 'cases': [{'id': 'fast_spike', 'iters': 1, 'max_iters': 16}], 'runtime': {'jit': True, 'jit_min_iters': 2000, 'jit_loop_iters': 1000}}), flush=True)\n" ++
+          "    elif cmd == 'run':\n" ++
+          "        n = req['iters']\n" ++
+          "        if req.get('phase') == 'warm':\n" ++
+          "            warm_inv += 1\n" ++
+          "            calls += n\n" ++
+          "            if warm_inv == 6:\n" ++
+          "                time.sleep(0.08)\n" ++
+          "        print(json.dumps({'iters': n, 'total_ns': n * 400_000, 'parity': 'ok'}), flush=True)\n" ++
+          "    elif cmd == 'quit':\n" ++
+          s!"        open({repr spikeLog}, 'w').write(str(calls))\n" ++
+          "        break\n")
+        let wSpike ← runSingleSuiteWorker #[pyBin, spikeScript] "" none
+          #[("MEL_SUITE_JIT", "1")] 1 30000 true
+        let spikeCalls := (← (try pure (← IO.FS.readFile ⟨spikeLog⟩) catch _ => pure "0")).trimAscii.toString.toNat?.getD 0
+        pure (replayOrderOk && wReal.isOk && warmCalls >= 6 && warmCalls < 300 && tElapsed < 1_700_000_000 && wSpike.isOk && spikeCalls >= 1000)
+      check "CLI Section 3d2: medium-latency (4 ms) JIT warmup converges before 2 s cap, transient stall resilient & replay case-major" medJitOk
       -- `mel store` list / show / diff / delete end-to-end + skipped_corrupt JSON + missing explicit --config error
       let rcStoreList ← Melpomene.Cli.runCli ["store", "--config", cfgPath, "--json"]
       let storeCorruptJsonOk ←
@@ -7129,7 +7204,7 @@ private def testCliSimplification : IO Unit := do
       "input = [\"100\", \"200\"]\n" ++
       "[[benchmarks]]\n" ++
       "id = \"sc_suite\"\n" ++
-      s!"command = \"\{runtime} {scScript} \{input}\"\n" ++
+      s!"command = \"\{runtime} {dir}/sc_suite_worker.py \{input}\"\n" ++
       "suite = true\n" ++
       "scales = [\"10\", \"20\", \"40\"]\n" ++
       "[benchmarks.matrix]\n" ++
@@ -7138,6 +7213,42 @@ private def testCliSimplification : IO Unit := do
       "id = \"sc_empty\"\n" ++
       s!"command = \"\{runtime} {scScript} \{input}\"\n" ++
       "scales = []\n")
+    -- Deterministic Worker Protocol v1 suite accepting `{input}` (scale N) and optional `--tag` passthrough.
+    -- Exercises linear, quadratic, constant, sub-ns precision, partial per-scale skip, and all-scale skip.
+    IO.FS.writeFile (dir / "sc_suite_worker.py") (
+      "import json, sys\n" ++
+      "n = int(sys.argv[1])\n" ++
+      "extra = sys.argv[2:]\n" ++
+      "tag = extra[1] if len(extra) >= 2 and extra[0] == '--tag' else 'def'\n" ++
+      "grp = f'ops_{tag}'\n" ++
+      "for raw in sys.stdin:\n" ++
+      "    req = json.loads(raw)\n" ++
+      "    cmd = req['cmd']\n" ++
+      "    if cmd == 'init':\n" ++
+      "        partial = {'id': 'ops[partial]', 'group': grp, 'skipped': 'too large'} if n >= 40 else {'id': 'ops[partial]', 'group': grp, 'iters': 1, 'warmup_iters': 0}\n" ++
+      "        print(json.dumps({'protocol': 1, 'cases': [\n" ++
+      "            {'id': 'ops[linear]', 'group': grp, 'iters': 2, 'warmup_iters': 0},\n" ++
+      "            {'id': 'ops[quad]', 'group': grp, 'iters': 1, 'warmup_iters': 0},\n" ++
+      "            {'id': 'ops[const]', 'group': grp, 'iters': 4, 'warmup_iters': 0},\n" ++
+      "            {'id': 'ops[subns]', 'group': grp, 'iters': 1000, 'warmup_iters': 0},\n" ++
+      "            partial,\n" ++
+      "            {'id': 'ops[skipped]', 'group': grp, 'skipped': 'disabled'}\n" ++
+      "        ]}), flush=True)\n" ++
+      "    elif cmd == 'run':\n" ++
+      "        idx, iters = req['idx'], req['iters']\n" ++
+      "        if idx == 0:\n" ++
+      "            tot = 1_000_000 * n * iters\n" ++
+      "        elif idx == 1:\n" ++
+      "            tot = 50_000 * n * n * iters\n" ++
+      "        elif idx == 2:\n" ++
+      "            tot = 250_000 * iters\n" ++
+      "        elif idx == 3:\n" ++
+      "            tot = 40 * n  # 0.40 ns, 0.80 ns, 1.60 ns per iter at iters=1000\n" ++
+      "        else:\n" ++
+      "            tot = 500_000 * n * iters\n" ++
+      "        print(json.dumps({'iters': iters, 'total_ns': tot, 'parity': f'{tag}:{n}:{idx}'}), flush=True)\n" ++
+      "    elif cmd == 'quit':\n" ++
+      "        break\n")
     let fA := (dir / "prof_a.folded").toString
     let fB := (dir / "prof_b.folded").toString
     IO.FS.writeFile ⟨fA⟩ "main;app::foo 100\nmain;ext::bar 50\n"
@@ -7206,47 +7317,107 @@ private def testCliSimplification : IO Unit := do
       rScTxt.stdout.contains "Scaling Diagnosis [sc_toml@py] (steady-state): "
 
     let missingCfg := (dir / "does_not_exist.toml").toString
-    let scaleErrorCases : List (String × List String) := [
-      ("reps=0", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--reps", "0"]),
-      ("<3 scales", ["diagnose", "--scales", "10,20", "--cmd", s!"{pyBin} {scScript} \{input}"]),
-      ("empty --scales", ["diagnose", "--scales", "", "--cmd", s!"{pyBin} {scScript} \{input}"]),
-      ("blank --scales", ["diagnose", "--scales", " , ", "--cmd", s!"{pyBin} {scScript} \{input}"]),
-      ("empty TOML scales", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_empty"]),
-      ("missing --config", ["diagnose", "--scale", "--config", missingCfg, "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}"]),
-      ("non-nat scale", ["diagnose", "--scales", "10,abc,40", "--cmd", s!"{pyBin} {scScript} \{input}"]),
-      ("missing {input}", ["diagnose", "--scales", "10,20,40", "--cmd", "/bin/echo hi"]),
-      ("cmd+bench", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--cmd", "/bin/echo {input}", "--scales", "10,20,40"]),
-      ("--profile", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--profile", fA]),
-      ("--syms", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--syms", fA]),
-      ("--profiler", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--profiler", "none"]),
-      ("--input", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--input", "10"]),
-      ("--suite", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--suite"]),
-      ("-k", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "-k", "foo"]),
-      ("--filter", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--filter", "foo"]),
-      ("--list", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--list"]),
-      ("--smoke", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--smoke"]),
-      ("--save", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--save", "snap1"]),
-      ("--overwrite", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--overwrite"]),
-      ("--owned-prefix", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--owned-prefix", "app::"]),
-      ("-v", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "-v"]),
-      ("-- passthrough", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--", "--extra-arg"]),
-      ("--scales + --profiler", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--profiler", "none"]),
-      ("--scales + --save", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--save", "snap1"]),
-      ("--scales + --", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--", "--extra-arg"])
+    let scaleErrorCases : List (String × List String × String) := [
+      ("reps=0", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--reps", "0"], "--reps"),
+      ("<3 scales", ["diagnose", "--scales", "10,20", "--cmd", s!"{pyBin} {scScript} \{input}"], "at least 3"),
+      ("duplicate scale", ["diagnose", "--scales", "10,10,20", "--cmd", s!"{pyBin} {scScript} \{input}"], "duplicate scale '10'"),
+      ("empty --scales", ["diagnose", "--scales", "", "--cmd", s!"{pyBin} {scScript} \{input}"], "at least 3"),
+      ("blank --scales", ["diagnose", "--scales", " , ", "--cmd", s!"{pyBin} {scScript} \{input}"], "at least 3"),
+      ("empty TOML scales", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_empty", "--runtime", "py"], "at least 3"),
+      ("missing --config", ["diagnose", "--scale", "--config", missingCfg, "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}"], "config"),
+      ("non-nat scale", ["diagnose", "--scales", "10,abc,40", "--cmd", s!"{pyBin} {scScript} \{input}"], "not a natural number"),
+      ("missing {input}", ["diagnose", "--scales", "10,20,40", "--cmd", "/bin/echo hi"], "{input}"),
+      ("cmd+bench", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--cmd", "/bin/echo {input}", "--scales", "10,20,40"], "cannot be combined"),
+      ("--profile", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--profile", fA], "cannot be combined"),
+      ("--syms", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--syms", fA], "cannot be combined"),
+      ("--profiler", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--profiler", "none"], "cannot be combined"),
+      ("--input", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--input", "10"], "cannot be combined"),
+      ("--suite on non-suite script", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--suite", "--reps", "1"], "scale suite failed"),
+      ("-k", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "-k", "foo"], "requires a suite"),
+      ("--filter", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--filter", "foo"], "requires a suite"),
+      ("--list", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--list"], "cannot be combined"),
+      ("--smoke", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--smoke"], "cannot be combined"),
+      ("--save", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--save", "snap1"], "cannot be combined"),
+      ("--overwrite", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--overwrite"], "cannot be combined"),
+      ("--owned-prefix", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--owned-prefix", "app::"], "cannot be combined"),
+      ("-v", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "-v"], "non-suite"),
+      ("-- passthrough", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--", "--extra-arg"], "require a suite"),
+      ("--scales + --profiler", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--profiler", "none"], "cannot be combined"),
+      ("--scales + --save", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--save", "snap1"], "cannot be combined"),
+      ("--scales + --", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--", "--extra-arg"], "require a suite")
     ]
     let mut scaleErrorsOk := true
-    for (lbl, args) in scaleErrorCases do
-      let rc ← Melpomene.Cli.runCli args
-      if rc != 1 then
-        IO.eprintln s!"  cliSimp fail: diagnose --scale error case '{lbl}' returned rc={rc} (expected 1)"
+    for (lbl, args, wantErr) in scaleErrorCases do
+      let rErr ← execTimed (#[melBin] ++ args.toArray) "" 15000
+      if rErr.exitCode != 1 || !rErr.stderr.contains wantErr then
+        IO.eprintln s!"  cliSimp fail: diagnose --scale error case '{lbl}' rc={rErr.exitCode} want='{wantErr}' stderr={rErr.stderr}"
         scaleErrorsOk := false
 
-    -- `diagnose --scale` rejects suite = true benchmarks (with no matrix note)
-    let rScSuiteToml ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath, "--bench", "sc_suite"] "" 10000
-    let scSuiteRejectOk :=
-      rScSuiteToml.exitCode == 1 &&
-      rScSuiteToml.stderr.contains "cannot be used with suite benchmarks" &&
-      !rScSuiteToml.stderr.contains "matrix cells"
+    -- `diagnose --scale` supports `suite = true` benchmarks (per-case scaling, sub-ns precision,
+    -- partial per-scale skips, -k filter, `--` passthrough, JSON alerts & text alerts)
+    let rScSuiteJson ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
+      "--bench", "sc_suite", "--runtime", "py", "--reps", "1", "--json", "--", "--tag", "ok"] "" 25000
+    let rScSuiteTxt ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
+      "--bench", "sc_suite", "--runtime", "py", "--reps", "1"] "" 25000
+    let rScSuiteFilt ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
+      "--bench", "sc_suite", "--runtime", "py", "-k", "linear", "--reps", "1", "--json"] "" 25000
+    let scSuiteOk :=
+      rScSuiteJson.succeeded &&
+      (match Lean.Json.parse rScSuiteJson.stdout with
+        | .ok j =>
+          let casesOk := match j.getObjValAs? (Array Lean.Json) "cases" with
+            | .ok arr =>
+              let subnsOk := arr.any fun c =>
+                (c.getObjValAs? String "id").toOption == some "ops[subns]" &&
+                (c.getObjValAs? String "classification").toOption == some "linear" &&
+                match c.getObjValAs? (Array Lean.Json) "observations" with
+                | .ok obs =>
+                  obs.size == 3 &&
+                  (obs[0]!.getObjValAs? Nat "median_total_ns").toOption == some 400 &&
+                  (obs[2]!.getObjValAs? Nat "median_total_ns").toOption == some 1600
+                | .error _ => false
+              let partialOk := arr.any fun c =>
+                (c.getObjValAs? String "id").toOption == some "ops[partial]" &&
+                (c.getObjValAs? String "classification").toOption == some "insufficient_data" &&
+                match c.getObjValAs? (Array Lean.Json) "observations" with
+                | .ok obs =>
+                  obs.size == 3 &&
+                  (obs[2]!.getObjValAs? String "skipped").toOption == some "too large"
+                | .error _ => false
+              let tagGroupOk := arr.all fun c =>
+                (c.getObjValAs? String "group").toOption == some "ops_ok"
+              arr.size == 5 &&
+              tagGroupOk && subnsOk && partialOk &&
+              arr.any (fun c => (c.getObjValAs? String "id").toOption == some "ops[linear]" &&
+                                (c.getObjValAs? String "classification").toOption == some "linear") &&
+              arr.any (fun c => (c.getObjValAs? String "id").toOption == some "ops[quad]" &&
+                                ((c.getObjValAs? String "classification").toOption == some "superlinear" ||
+                                 (c.getObjValAs? String "classification").toOption == some "quadratic_mixed")) &&
+              arr.any (fun c => (c.getObjValAs? String "id").toOption == some "ops[const]" &&
+                                (c.getObjValAs? String "classification").toOption == some "flat_or_noise")
+            | .error _ => false
+          let alertsOk := match j.getObjValAs? (Array String) "alerts" with
+            | .ok arr => arr == #["ops[quad]"]
+            | .error _ => false
+          let skipOk := match j.getObjValAs? (Array Lean.Json) "skipped" with
+            | .ok arr => arr.size == 1 && (arr[0]!.getObjValAs? String "id").toOption == some "ops[skipped]"
+            | .error _ => false
+          (j.getObjValAs? Bool "scale").toOption == some true &&
+          (j.getObjValAs? Bool "suite_mode").toOption == some true &&
+          (j.getObjValAs? Nat "active_cases").toOption == some 5 &&
+          casesOk && alertsOk && skipOk
+        | .error _ => false) &&
+      rScSuiteTxt.succeeded &&
+      rScSuiteTxt.stdout.contains "Scaling Diagnosis [sc_suite@py] (suite: 5 cases, scales: 10, 20, 40):" &&
+      rScSuiteTxt.stdout.contains "0.40 ns" &&
+      rScSuiteTxt.stdout.contains "0.80 ns" &&
+      rScSuiteTxt.stdout.contains "Scaling alerts (1): ops[quad]" &&
+      rScSuiteTxt.stdout.contains "Partial skips (1): ops[partial]@N=40 (too large)" &&
+      rScSuiteTxt.stdout.contains "Skipped (1): ops[skipped]" &&
+      rScSuiteFilt.succeeded &&
+      (match Lean.Json.parse rScSuiteFilt.stdout with
+        | .ok j => (j.getObjValAs? Nat "active_cases").toOption == some 1
+        | .error _ => false)
 
     -- `diagnose --scale` ignores matrix `input` axis: benchmark_id has no `[input=...]` & stderr note omits `--input`
     let rScMatJson ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
@@ -7303,11 +7474,11 @@ private def testCliSimplification : IO Unit := do
     if !scReps2Ok then IO.eprintln s!"  cliSimp fail: scReps2 lines={repr reps2Lines}"
     if !scOverrideOk then IO.eprintln s!"  cliSimp fail: scOverride out={rScOverride.stdout}"
     if !scTxtOk then IO.eprintln s!"  cliSimp fail: scTxt out={rScTxt.stdout}"
-    if !scSuiteRejectOk then IO.eprintln s!"  cliSimp fail: scSuiteReject toml={rScSuiteToml.errSummary}"
+    if !scSuiteOk then IO.eprintln s!"  cliSimp fail: scSuite json={rScSuiteJson.exitCode}|{rScSuiteJson.stdout}|{rScSuiteJson.stderr} txt={rScSuiteTxt.exitCode}|{rScSuiteTxt.stdout} filt={rScSuiteFilt.exitCode}|{rScSuiteFilt.stdout}"
     if !scMatrixOk then IO.eprintln s!"  cliSimp fail: scMatrix json={rScMatJson.stdout} txtErr={rScMatTxt.stderr}"
     if !scFailFastOk then IO.eprintln s!"  cliSimp fail: scFailFast short={rFfShort.errSummary} noInp={rFfNoInp.errSummary} badRt={rFfBadRt.errSummary} noVenvs={ffNoVenvs}"
-    check "CLI diagnose --scale/--scales: TOML scales, --reps 1 vs warmup+reps, --scales override, suite rejection, matrix input-axis exclusion, fail-fast before uv/runtime, JSON schema, and conflict rejections"
-      (scReps1Ok && scReps2Ok && scOverrideOk && scTxtOk && scaleErrorsOk && scSuiteRejectOk && scMatrixOk && scFailFastOk)
+    check "CLI diagnose --scale/--scales: TOML scales, --reps 1 vs warmup+reps, --scales override, suite scaling + -k + alerts, matrix input-axis exclusion, fail-fast before uv/runtime, JSON schema, and conflict rejections"
+      (scReps1Ok && scReps2Ok && scOverrideOk && scTxtOk && scaleErrorsOk && scSuiteOk && scMatrixOk && scFailFastOk)
 
     -- 3. `probe --profile-base` / `--profile-cand`: config owned_prefixes, --owned-prefix override,
     --    text/JSON contract, error paths, & full conflict matrix
@@ -8951,6 +9122,122 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         if !rsOk then
           IO.eprintln s!"  rust_adapter fail: list={rRsList.exitCode} smoke={rRsSmoke.exitCode} diag={rRsDiag.exitCode}|{rRsDiag.stderr} cmp={rRsCmp.exitCode}|{rRsCmp.stderr}"
         check "Rust adapter (adapters/rust/mel_suite.rs, forbid(unsafe_code)): zero-config --suite (--list/--smoke/diagnose/compare)" rsOk
+
+      -- 6b. Rust adapter advanced API: `run_with` lazy init (`is_list` + `case_meta` + `selected`),
+      --     `case_timed` (`measure_each_try` with untimed setup/drop), `case_try` JSON error reporting,
+      --     `RuntimeOpts`, protocol error replies (malformed JSON, bad diagnostics, surrogate pairs),
+      --     and `diagnose --suite --scales` scaling!
+      let rsAdvMain := (rsDir / "adv_main.rs").toString
+      let rsAdvExe := (rsDir / "rust_adv_worker").toString
+      let rsSetupFlag := (rsDir / "setup_ran.txt").toString
+      IO.FS.writeFile ⟨rsAdvMain⟩ (
+        "mod mel_suite;\n" ++
+        "use mel_suite::{CaseOpts, RunOut, RuntimeOpts, run_with};\n" ++
+        "struct DropGuard;\n" ++
+        "impl Drop for DropGuard {\n" ++
+        "    fn drop(&mut self) { std::thread::sleep(std::time::Duration::from_millis(4)); }\n" ++
+        "}\n" ++
+        "fn main() {\n" ++
+        "    let args: Vec<String> = std::env::args().collect();\n" ++
+        "    let scale: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);\n" ++
+        "    let fail_mode = args.iter().any(|a| a == \"--fail\");\n" ++
+        "    let bad_diag = args.iter().any(|a| a == \"--bad-diag\");\n" ++
+        s!"    let marker = {repr rsSetupFlag};\n" ++
+        "    let res = run_with(|init, s| -> Result<(), String> {\n" ++
+        "        s.set_runtime(RuntimeOpts { min_warm_iters: Some(1), ..Default::default() });\n" ++
+        "        if bad_diag {\n" ++
+        "            s.case_meta(\"adv[bad]\", CaseOpts { diagnostics_json: Some(\"{bad\".to_owned()), ..Default::default() });\n" ++
+        "            return Ok(());\n" ++
+        "        }\n" ++
+        "        if init.is_list() {\n" ++
+        "            s.case_meta(\"adv[each]\", CaseOpts::default());\n" ++
+        "            s.case_meta(\"adv[lin]\", CaseOpts::default());\n" ++
+        "            s.case_meta(\"adv[try_err]\", CaseOpts::default());\n" ++
+        "            return Ok(());\n" ++
+        "        }\n" ++
+        "        let _ = std::fs::write(marker, \"ran\");\n" ++
+        "        if init.selected(\"adv[each]\") {\n" ++
+        "            s.case_timed(\"adv[each]\", CaseOpts { iters: Some(2), warmup_iters: Some(0), ..Default::default() }, move |ctx| {\n" ++
+        "                ctx.measure_each_try(\n" ++
+        "                    |_| -> Result<DropGuard, String> { std::thread::sleep(std::time::Duration::from_millis(4)); Ok(DropGuard) },\n" ++
+        "                    |_| -> Result<RunOut, String> { Ok(RunOut::parity(format!(\"s={scale}\"))) },\n" ++
+        "                )\n" ++
+        "            });\n" ++
+        "        }\n" ++
+        "        if init.selected(\"adv[lin]\") {\n" ++
+        "            s.case_timed(\"adv[lin]\", CaseOpts { iters: Some(1), warmup_iters: Some(0), ..Default::default() }, move |_ctx| -> Result<mel_suite::TimedOut, String> {\n" ++
+        "                Ok(mel_suite::TimedOut::new(scale * 1_000_000, RunOut::parity(format!(\"lin={scale}\"))))\n" ++
+        "            });\n" ++
+        "        }\n" ++
+        "        if init.selected(\"adv[try_err]\") {\n" ++
+        "            s.case_try(\"adv[try_err]\", CaseOpts { iters: Some(1), warmup_iters: Some(0), ..Default::default() }, move || -> Result<RunOut, String> {\n" ++
+        "                if fail_mode { Err(\"injected_case_failure\".to_owned()) } else { Ok(RunOut::parity(\"ok\")) }\n" ++
+        "            });\n" ++
+        "        }\n" ++
+        "        if init.selected(\"emoji[\\u{1F600}]\") {\n" ++
+        "            s.case(\"emoji[\\u{1F600}]\", CaseOpts { iters: Some(1), warmup_iters: Some(0), ..Default::default() }, || RunOut::parity(\"grin\"));\n" ++
+        "        }\n" ++
+        "        Ok(())\n" ++
+        "    });\n" ++
+        "    if res.is_err() { std::process::exit(1); }\n" ++
+        "}\n")
+      let rRsAdvBuild ← execTimed #[rustcBin, "-O", "-D", "warnings", "-o", rsAdvExe, rsAdvMain] rsDir.toString 60000
+      if !rRsAdvBuild.succeeded then
+        IO.eprintln s!"  rust_adv build fail: rc={rRsAdvBuild.exitCode} err={rRsAdvBuild.stderr}"
+      check "Rust adapter advanced API compiles cleanly with rustc -O -D warnings" rRsAdvBuild.succeeded
+      if rRsAdvBuild.succeeded then
+        let rAdvList ← execTimed #[melBin, "diagnose", "--suite", "--cmd", rsAdvExe, "--list", "--json"] "" 20000
+        let listJsonOk := match Lean.Json.parse rAdvList.stdout with
+          | .ok j =>
+            (j.getObjValAs? Nat "active_cases").toOption == some 3 &&
+            match j.getObjValAs? (Array Lean.Json) "cases" with
+            | .ok arr =>
+              arr.any (fun c => (c.getObjValAs? String "id").toOption == some "adv[each]") &&
+              arr.any (fun c => (c.getObjValAs? String "id").toOption == some "adv[lin]") &&
+              arr.any (fun c => (c.getObjValAs? String "id").toOption == some "adv[try_err]")
+            | .error _ => false
+          | .error _ => false
+        let listSkippedSetup := !(← System.FilePath.pathExists ⟨rsSetupFlag⟩)
+        let rAdvDiag ← execTimed #[melBin, "diagnose", "--suite", "--cmd", s!"{rsAdvExe} 10", "-k", "each", "--reps", "1", "--profiler", "none", "--json"] "" 20000
+        -- Verify untimed prep (4 ms) + DropGuard teardown (4 ms) are excluded from `ns_per_iter` (< 2 ms).
+        let untimedOk := match Lean.Json.parse rAdvDiag.stdout with
+          | .ok j =>
+            match j.getObjValAs? (Array Lean.Json) "cases" with
+            | .ok arr => arr.size == 1 && (arr[0]!.getObjValAs? Nat "ns_per_iter").toOption.getD 99_000_000 < 2_000_000
+            | .error _ => false
+          | .error _ => false
+        let rAdvFail ← execTimed #[melBin, "diagnose", "--suite", "--cmd", s!"{rsAdvExe} 10 --fail", "-k", "try_err", "--reps", "1", "--profiler", "none"] "" 20000
+        let failErrOk := rAdvFail.exitCode == 1 && rAdvFail.stderr.contains "injected_case_failure"
+        let rAdvScale ← execTimed #[melBin, "diagnose", "--suite", "--cmd", s!"{rsAdvExe} \{input}", "--scales", "10,20,40", "-k", "lin", "--reps", "1", "--json"] "" 20000
+        let scaleLinOk := rAdvScale.succeeded && match Lean.Json.parse rAdvScale.stdout with
+          | .ok j =>
+            match j.getObjValAs? (Array Lean.Json) "cases" with
+            | .ok arr => arr.size == 1 && (arr[0]!.getObjValAs? String "classification").toOption == some "linear"
+            | .error _ => false
+          | .error _ => false
+        -- Direct wire-protocol edge cases on `rust_adv_worker`: RuntimeOpts emission, surrogate pair
+        -- decoding (`\uD83D\uDE00`), `format_init_reply` structured error reply, and malformed JSON rejection.
+        let rProtoOk ← do
+          let grin := String.singleton (Char.ofNat 0x1F600)
+          let runProto (extra : Array String) (payload : String) : IO ExecResult := do
+            let inFile := (rsDir / "proto_in.jsonl").toString
+            IO.FS.writeFile ⟨inFile⟩ payload
+            execTimed (#[rsAdvExe, "10"] ++ extra) "" 10000 #[] #[] false 0 (some inFile)
+          let rBadDiag ← runProto #["--bad-diag"] "{\"cmd\":\"init\",\"mode\":\"list\"}\n"
+          let badDiagOk := rBadDiag.exitCode == 1 && rBadDiag.stdout.contains "\"ok\":false" && rBadDiag.stdout.contains "diagnostics"
+          let rSurrogate ← runProto #[] "{\"cmd\":\"init\",\"mode\":\"bench\",\"filter\":\"\\uD83D\\uDE00\"}\n{\"cmd\":\"quit\"}\n"
+          let surrOk := rSurrogate.succeeded && rSurrogate.stdout.contains s!"emoji[{grin}]" && rSurrogate.stdout.contains "\"min_warm_iters\":1"
+          let rMalformed ← runProto #[] "{\"cmd\":\"init\",\"mode\":\"list\"}\n{\"cmd\":\"run\",\"idx\":0,\"iters\":1.5}\n"
+          let malOk := rMalformed.exitCode == 1 && rMalformed.stdout.contains "\"ok\":false"
+          let rDupInit ← runProto #[] "{\"cmd\":\"init\",\"mode\":\"list\"}\n{\"cmd\":\"init\",\"mode\":\"list\"}\n"
+          let dupOk := rDupInit.exitCode == 1 && rDupInit.stdout.contains "duplicate init"
+          let rTrunc ← runProto #[] "{\"cmd\":\"quit\"\n"
+          let truncOk := rTrunc.exitCode == 1 && rTrunc.stdout.contains "\"ok\":false"
+          pure (badDiagOk && surrOk && malOk && dupOk && truncOk)
+        let advOk := rAdvList.succeeded && listJsonOk && listSkippedSetup && rAdvDiag.succeeded && untimedOk && failErrOk && scaleLinOk && rProtoOk
+        if !advOk then
+          IO.eprintln s!"  rust_adv fail: list={rAdvList.exitCode}|json={listJsonOk} skipSetup={listSkippedSetup} diag={rAdvDiag.exitCode} untimed={untimedOk} fail={rAdvFail.exitCode}|{rAdvFail.stderr} scale={rAdvScale.exitCode} proto={rProtoOk}"
+        check "Rust adapter `run_with` lazy list, `measure_each_try` untimed setup/drop, `case_try` & wire-protocol edge cases, and `diagnose --suite --scales`" advOk
     else
       IO.println "[SKIP] Rust adapter E2E tests (rustc not in PATH)"
 

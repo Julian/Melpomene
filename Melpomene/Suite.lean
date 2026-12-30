@@ -999,6 +999,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
     sawEpochBump := true
   lastEp := rep2.jitEpoch?.orElse fun _ => lastEp
   lastRate := Float.ofNat secondDt / Float.ofNat minIters
+  let mut lastWallRate := max lastRate (Float.ofNat rep2.rpcWallNs / Float.ofNat minIters)
   if firstDt >= 50_000_000 && secondDt * 5 < firstDt then
     w0 ← IO.monoNanosNow
 
@@ -1009,18 +1010,20 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
         let targetF := min (Float.ofNat maxIters) (Float.floor (Float.ofNat curBatch * 8_000_000.0 / Float.ofNat dt))
         max (curBatch + 1) (min (curBatch * 8) targetF.toUInt64.toNat)
     max minIters (min maxIters grown)
-  let mut batch := if secondDt < 6_000_000 then growBatch minIters secondDt else minIters
+  let mut batch :=
+    if secondDt < 6_000_000 && rep2.rpcWallNs < 25_000_000 then growBatch minIters secondDt else minIters
   let mut quiet : Nat := 0
   let mut rates : Array Float := #[]
+  let mut wallRates : Array Float := #[]
   for _ in [0:5000] do
     let now ← IO.monoNanosNow
     let elapsed0 := if now > w0 then now - w0 else 0
     if elapsed0 >= maxWarmNs then break
     let rem := maxWarmNs - elapsed0
-    if lastRate > 0.0 then
-      if batch > minIters && lastRate * Float.ofNat batch > Float.ofNat rem then
-        batch := max minIters (min maxIters (Float.floor (Float.ofNat rem / lastRate)).toUInt64.toNat)
-      if batch == minIters && wcalls >= 2 * minIters && lastRate * Float.ofNat minIters > Float.ofNat rem * 1.25 then
+    if lastWallRate > 0.0 then
+      if batch > minIters && lastWallRate * Float.ofNat batch > Float.ofNat rem then
+        batch := max minIters (min maxIters (Float.floor (Float.ofNat rem / lastWallRate)).toUInt64.toNat)
+      if batch == minIters && wcalls >= 2 * minIters && lastWallRate * Float.ofNat minIters > Float.ofNat rem * 1.25 then
         break
     let rep ← match ← w.runCase cm batch "warm" none with
       | .ok x    => pure x
@@ -1034,29 +1037,45 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
       | _, _           => false
     lastEp := rep.jitEpoch?.orElse fun _ => lastEp
     let rate := Float.ofNat dt / Float.ofNat batch
+    let wallRate := max rate (Float.ofNat rep.rpcWallNs / Float.ofNat batch)
     lastRate := rate
+    lastWallRate := wallRate
     if compiled then
       sawEpochBump := true
       quiet := 0
       rates := #[]
+      wallRates := #[]
     else if dt >= 5_000_000 || batch >= maxIters || rep.rpcWallNs >= 25_000_000 then
       quiet := quiet + 1
       rates := rates.push rate
+      wallRates := wallRates.push wallRate
+    let needQuiet := if lastRate >= 50_000_000.0 then 2 else 3
+    let tol := if lastRate >= 50_000_000.0 then 0.10 else 0.08
+    -- Use the minimum wall rate over the last `needQuiet` steady batches so a single OS/IPC stall
+    -- cannot falsely flip `loopUnreachable` and exit JIT warmup prematurely.
+    let stableEffRate :=
+      if wallRates.size >= needQuiet then
+        let wTail := wallRates.extract (wallRates.size - needQuiet) wallRates.size
+        wTail.foldl (fun acc x => min acc x) wTail[0]!
+      else
+        lastRate
     let now2 ← IO.monoNanosNow
     let elapsed := if now2 > w0 then now2 - w0 else 0
     let remToMin := if wcalls >= jitMinIters then 0 else jitMinIters - wcalls
-    let estToMin := lastRate * Float.ofNat remToMin
+    let remToLoop := if wcalls >= jitLoopIters then 0 else jitLoopIters - wcalls
+    let estToMin := stableEffRate * Float.ofNat remToMin
+    let loopUnreachable :=
+      remToLoop > 0 && Float.ofNat elapsed + stableEffRate * Float.ofNat remToLoop > Float.ofNat maxWarmNs
+    let slowFloorNs := max minWarmNs (if sawEpochBump then 250_000_000 else 300_000_000)
     let readyOk :=
       if wcalls >= jitMinIters && invocations >= 5 then
         hasOracle || elapsed >= minWarmNs
       else if wcalls >= jitLoopIters && invocations >= 5 then
         Float.ofNat elapsed + estToMin > Float.ofNat maxWarmNs
-      else if lastRate >= 10_000_000.0 then
-        invocations >= 3 && elapsed >= (if sawEpochBump then 250_000_000 else 300_000_000)
+      else if lastRate >= 10_000_000.0 || loopUnreachable then
+        invocations >= 3 && elapsed >= slowFloorNs
       else
         false
-    let needQuiet := if lastRate >= 50_000_000.0 then 2 else 3
-    let tol := if lastRate >= 50_000_000.0 then 0.10 else 0.08
     if readyOk && quiet >= needQuiet && rates.size >= needQuiet then
       let tail := (rates.extract (rates.size - needQuiet) rates.size).qsort (· < ·)
       let lo := tail[0]!
@@ -1064,9 +1083,9 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
       let med := tail[tail.size / 2]!
       if (hi == 0.0 && lo == 0.0) || (med > 0.0 && (hi - lo) <= med * tol) then
         break
-    if dt < 6_000_000 then
+    if dt < 6_000_000 && rep.rpcWallNs < 25_000_000 then
       batch := growBatch batch dt
-    else if dt > 25_000_000 && batch > minIters then
+    else if (dt > 25_000_000 || rep.rpcWallNs > 50_000_000) && batch > minIters then
       batch := max minIters (batch / 2)
   let finalRate := if rates.isEmpty then lastRate else rates[rates.size - 1]!
   return .ok { warmRateNs? := some finalRate, totalWarmIters := wcalls, lastJitEpoch? := lastEp }
@@ -1783,8 +1802,8 @@ def buildProfileReplayScript (cases : Array SuiteProfileCase) (filter? : Option 
   if hasGc then
     lines := lines.push (Json.mkObj [("cmd", Json.str "gc")]).compress
   let rounds := max 1 measureRounds
-  for r in [0:rounds] do
-    for c in cases do
+  for c in cases do
+    for r in [0:rounds] do
       lines := lines.push (buildRunRequest c.workerIdx c.id c.iters "measure" (some r)).compress
   lines := lines.push (Json.mkObj [("cmd", Json.str "quit")]).compress
   return String.intercalate "\n" lines.toList ++ "\n"

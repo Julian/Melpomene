@@ -1012,11 +1012,191 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
           IO.println s!"    ... and {sortedCases.size - 15} more"
       printSkippedCases (skippedCases.map fun s => (s.id, s.group, s.skipped.getD "skipped")) verbose
 
-private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat) : IO UInt32 := do
+private def isScalingAlert : ScalingClass → Bool
+  | .mixedQuadratic _ | .superlinear _ | .exponential => true
+  | _ => false
+
+private inductive SuiteScaleCell where
+  | active (n medTot iters : Nat)
+  | skipped (n : Nat) (reason : String)
+  | absent (n : Nat)
+  deriving Inhabited
+
+private structure SuiteScaleCaseSummary where
+  id    : String
+  group : String
+  diag  : ScalingDiagnosis
+  cells : Array SuiteScaleCell
+
+private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
+    (buildScaleArgv : String → IO (Array String)) (suiteArgs : Array String)
+    (scaleCwd : String) (filter? : Option String) (scaleEnv : Array (String × String))
+    (scaleReps scaleTimeoutMs : Nat) (scaleIsJit : Bool) (scaleStackBytes : Nat)
+    (scaleExplicitJit? : Option Bool) (scaleSeedEnv : Array String)
+    (benchId? resolvedRt? : Option String) (scaleExtras? : Option MatrixExtrasOpt)
+    (jsonMode verbose : Bool) : IO UInt32 := do
+  let mut scaleRuns : Array (Nat × SuiteSingleResult) := Array.mkEmpty parsedScales.size
+  for (n, s) in parsedScales do
+    let argv := (← buildScaleArgv s) ++ suiteArgs
+    match ← runSingleSuiteWorker argv scaleCwd filter? scaleEnv scaleReps scaleTimeoutMs
+        scaleIsJit scaleStackBytes scaleExplicitJit? scaleSeedEnv with
+    | .error e =>
+      IO.eprintln s!"error: scale suite failed at N={n}: {e}"
+      return 1
+    | .ok sr =>
+      scaleRuns := scaleRuns.push (n, sr)
+  -- Index active and skipped cases per scale and preserve canonical case order from earliest scale seen.
+  let mut activeMaps : Array (Std.HashMap String (Nat × SuiteCaseSample)) := Array.mkEmpty scaleRuns.size
+  let mut skippedMaps : Array (Std.HashMap String String) := Array.mkEmpty scaleRuns.size
+  let mut orderedCases : Array (String × String) := #[]
+  let mut seenActive : Std.HashSet String := {}
+  let mut skippedById : Std.HashMap String (String × String) := {}
+  let mut skippedOrder : Array String := #[]
+  let mut worstPCore? : Option (Nat × String) := none
+  for (n, sr) in scaleRuns do
+    let mut actMp : Std.HashMap String (Nat × SuiteCaseSample) := {}
+    let mut skMp : Std.HashMap String String := {}
+    for idx in [0:sr.active.size] do
+      let c := sr.active[idx]!
+      actMp := actMp.insert c.id (idx, c)
+      if !seenActive.contains c.id then
+        seenActive := seenActive.insert c.id
+        orderedCases := orderedCases.push (c.id, c.group)
+    for sk in sr.skipped do
+      let rsn := sk.skipped.getD "skipped"
+      skMp := skMp.insert sk.id rsn
+      if !skippedById.contains sk.id then
+        skippedById := skippedById.insert sk.id (sk.group, rsn)
+        skippedOrder := skippedOrder.push sk.id
+    if let (some cyc, some pCyc) := (sr.cycles?, sr.pCoreCycles?) then
+      if cyc >= 2000000 then
+        let share := min 10000 ((pCyc * 10000) / cyc)
+        if share < 9000 then
+          let msg := s!"scale N={n} P-core share {fmtFixed2 share}% (macOS may have scheduled run on E-cores)"
+          match worstPCore? with
+          | some (w, _) => if share < w then worstPCore? := some (share, msg)
+          | none        => worstPCore? := some (share, msg)
+    if let some (cid, cp) := findWorstLowPCoreCase (sr.active.map (·.id)) sr.casePCoreDeltas then
+      let msg := s!"case '{cid}' at N={n} P-core share {fmtFixed2 cp}% (macOS may have scheduled case on E-cores)"
+      match worstPCore? with
+      | some (w, _) => if cp < w then worstPCore? := some (cp, msg)
+      | none        => worstPCore? := some (cp, msg)
+    activeMaps := activeMaps.push actMp
+    skippedMaps := skippedMaps.push skMp
+  let skippedTriples : Array (String × String × String) :=
+    skippedOrder.filterMap fun sid =>
+      if seenActive.contains sid then none
+      else skippedById.get? sid |>.map fun (grp, rsn) => (sid, grp, rsn)
+  let scalePerMaps := activeMaps.zip skippedMaps
+  let scaleRunMaps := scaleRuns.zip scalePerMaps
+  let mut summaries : Array SuiteScaleCaseSummary := Array.mkEmpty orderedCases.size
+  for (cid, grp) in orderedCases do
+    let mut pts : Array (Nat × Rat) := Array.mkEmpty scaleRuns.size
+    let mut cells : Array SuiteScaleCell := Array.mkEmpty scaleRuns.size
+    for ((n, sr), (actMp, skMp)) in scaleRunMaps do
+      if let some (idx, c) := actMp.get? cid then
+        let iters := max 1 c.iters
+        let medTot := medianNat sr.caseTotals[idx]!
+        pts := pts.push (n, mkRat medTot iters)
+        cells := cells.push (.active n medTot iters)
+      else if let some rsn := skMp.get? cid then
+        cells := cells.push (.skipped n rsn)
+      else
+        cells := cells.push (.absent n)
+    summaries := summaries.push { id := cid, group := grp, diag := classifyScaling pts.toList, cells }
+  let alerts := summaries.filter fun s => isScalingAlert s.diag.cls
+  if jsonMode then
+    let casesJson := summaries.map fun s =>
+      let obsJson := s.cells.filterMap fun
+        | .active n medTot iters =>
+          some <| Json.mkObj [
+            ("n", toJson n),
+            ("ns_per_iter", toJson (divRound medTot iters)),
+            ("median_total_ns", toJson medTot),
+            ("iters", toJson iters)
+          ]
+        | .skipped n rsn =>
+          some <| Json.mkObj [("n", toJson n), ("skipped", Json.str rsn)]
+        | .absent _ => none
+      Json.mkObj [
+        ("id", Json.str s.id),
+        ("group", Json.str s.group),
+        ("classification", Json.str s.diag.cls.jsonName),
+        ("quad_share_bps", toJson s.diag.quadShareBps),
+        ("observations", Json.arr obsJson)
+      ]
+    let skippedJson := skippedTriples.map fun (sid, grp, rsn) => suiteSkippedToJson sid grp rsn
+    let mut fields : List (String × Json) := [
+      ("command", "diagnose"), ("scale", Json.bool true), ("suite_mode", Json.bool true),
+      ("scales", Json.arr (parsedScales.map fun (n, _) => toJson n)),
+      ("active_cases", toJson summaries.size),
+      ("alerts", Json.arr (alerts.map fun s => Json.str s.id)),
+      ("cases", Json.arr casesJson)
+    ]
+    if !skippedJson.isEmpty then fields := fields ++ [("skipped", Json.arr skippedJson)]
+    if let some (_, w) := worstPCore? then fields := fields ++ [("p_core_warning", Json.str w)]
+    if let some bid := benchId? then fields := fields ++ [("benchmark_id", Json.str bid)]
+    if let some rt := resolvedRt? then fields := fields ++ [("runtime", Json.str rt)]
+    fields := fields ++ extrasJsonFields "" scaleExtras?
+    IO.println <| (Json.mkObj fields).pretty
+  else
+    let scaleLabels := String.intercalate ", " (parsedScales.toList.map fun (n, _) => toString n)
+    IO.println s!"Scaling Diagnosis{formatTargetTag benchId? resolvedRt? false scaleExtras?} (suite: {summaries.size} {plural summaries.size "case" "cases"}, scales: {scaleLabels}):"
+    if let some (_, w) := worstPCore? then
+      IO.println s!"  Warning: {w}"
+    let shown := if verbose || summaries.size <= 30 then summaries else summaries.extract 0 30
+    let idW := min 44 (colWidth 12 (shown.map (·.id)))
+    let colHdrs := parsedScales.map fun (n, _) => s!"N={n}"
+    let mut colCells : Array (Array String) := Array.mkEmpty shown.size
+    for s in shown do
+      let row := s.cells.map fun
+        | .active _ medTot iters => fmtPerIterNs medTot iters
+        | .skipped _ _           => "skip"
+        | .absent _              => "-"
+      colCells := colCells.push row
+    let mut colWs : Array Nat := Array.mkEmpty parsedScales.size
+    for ci in [0:parsedScales.size] do
+      let mut w := colHdrs[ci]!.length
+      for row in colCells do
+        w := max w row[ci]!.length
+      colWs := colWs.push w
+    let mut hdr := s!"  {padRight "Case" idW}"
+    for ci in [0:parsedScales.size] do
+      hdr := hdr ++ s!"  {padLeft colHdrs[ci]! colWs[ci]!}"
+    hdr := hdr ++ "  Scaling"
+    IO.println hdr
+    for (s, row) in shown.zip colCells do
+      let mut line := s!"  {truncRight s.id idW}"
+      for ci in [0:parsedScales.size] do
+        line := line ++ s!"  {padLeft row[ci]! colWs[ci]!}"
+      line := line ++ s!"  {s.diag.cls.toString}"
+      IO.println line
+    if !verbose && summaries.size > shown.size then
+      IO.println s!"  ... and {summaries.size - shown.size} more (pass -v for all)"
+    if !alerts.isEmpty then
+      let alertStrs := alerts.map fun s => s!"{s.id} ({s.diag.cls.toString})"
+      IO.println s!"  Scaling alerts ({alerts.size}): {fmtTruncatedList alertStrs (if verbose then alerts.size else 5)}"
+    let mut partialSkips : Array String := #[]
+    for s in summaries do
+      for cell in s.cells do
+        if let .skipped n rsn := cell then
+          partialSkips := partialSkips.push s!"{s.id}@N={n} ({rsn})"
+    if !partialSkips.isEmpty then
+      IO.println s!"  Partial skips ({partialSkips.size}): {fmtTruncatedList partialSkips (if verbose then partialSkips.size else 5)}"
+    printSkippedCases skippedTriples verbose
+  return 0
+
+private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat)
+    (suiteArgs : Array String := #[]) : IO UInt32 := do
   let jsonMode := isJsonMode p
+  let verbose := p.hasFlag "verbose"
+  let suiteFlag := p.hasFlag "suite"
   let cmdFlag? := p.flag? "cmd" |>.map (·.as! String)
   let benchFlag? := p.flag? "bench" |>.map (·.as! String)
   let runtimeFlag? := parseRuntimeFlag p
+  let filter? ← match parseFilterFlag p with
+    | .ok f    => pure f
+    | .error e => IO.eprintln s!"error: {e}"; return 1
   let extrasFlag? ← match parseSharedExtrasFlags p with
     | .ok x    => pure x
     | .error e => IO.eprintln s!"error: {e}"; return 1
@@ -1027,25 +1207,31 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     IO.eprintln "error: --cmd and --bench cannot be combined"
     return 1
   let scaleAnchor ← cfgAnchorForIO p
-  let (benchId?, cmd, defaultScales, defaultRt?, scaleExtras?, scaleEnv0, scaleTimeoutMs, scaleStackBytes, scaleVarSubsts, scaleExtraArgs) ← match cmdFlag? with
-    | some c => pure (none, c, ([] : List String), none, extrasFlag?, cfg.env.toArray, 120000, cfg.effectiveMinStackBytes none cliStackMb?, ([] : List (String × String)), "")
+  let bOpt? ← match cmdFlag? with
+    | some _ => pure none
     | none =>
-      let bOpt? ← match benchFlag? with
-        | some bid =>
-          match findBenchmark cfg (cfgLabelFor p) bid with
-          | .ok b    => pure (some b)
-          | .error e => IO.eprintln s!"error: {e}"; return 1
-        | none => pure cfg.benchmarks.head?
-      match bOpt? with
-      | some b =>
-        if b.suite then
-          IO.eprintln "error: diagnose --scale cannot be used with suite benchmarks"
-          return 1
-        let pt ← match expandBenchmarkMatrix cfg b none runtimeFlag? extrasFlag? (ignoreInputAxis := true) with
-          | .ok pts  => pickFirstMatrixPoint b pts jsonMode runtimeFlag? none extrasFlag? (allowInput := false)
-          | .error e => IO.eprintln s!"error: {e}"; return 1
-        pure (some pt.displayId, b.command, b.scales, pt.runtime?, pt.extras?, (cfg.env ++ pt.env).toArray, (b.timeoutSeconds.getD 120) * 1000, cfg.effectiveMinStackBytes (some b) cliStackMb?, pt.varSubsts, pt.extraArgs)
-      | none => pure (none, "", ([] : List String), none, extrasFlag?, cfg.env.toArray, 120000, cfg.effectiveMinStackBytes none cliStackMb?, ([] : List (String × String)), "")
+      match benchFlag? with
+      | some bid =>
+        match findBenchmark cfg (cfgLabelFor p) bid with
+        | .ok b    => pure (some b)
+        | .error e => IO.eprintln s!"error: {e}"; return 1
+      | none => pure cfg.benchmarks.head?
+  let cmd := match cmdFlag?, bOpt? with
+    | some c, _      => c
+    | none, some b   => b.command
+    | none, none     => ""
+  let defaultScales := bOpt?.map (·.scales) |>.getD []
+  let scaleIsSuite := (bOpt?.map (·.suite) |>.getD false) || suiteFlag
+  if !scaleIsSuite then
+    if filter?.isSome then
+      IO.eprintln "error: --filter requires a suite benchmark (suite = true or --suite)"
+      return 1
+    if verbose then
+      IO.eprintln "error: --verbose cannot be combined with non-suite --scale/--scales"
+      return 1
+    if !suiteArgs.isEmpty then
+      IO.eprintln "error: extra arguments after '--' require a suite benchmark (suite = true or --suite)"
+      return 1
   let scales : List String := match p.flag? "scales" |>.map (·.as! String) with
     | some (s : String) => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
     | none              => defaultScales
@@ -1059,31 +1245,32 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
   if scales.length < 3 then
     IO.eprintln "error: diagnose --scale requires at least 3 input sizes (via --scales n1,n2,n3,... or benchmark 'scales')"
     return 1
+  let mut seenScales : Std.HashSet Nat := {}
   let mut parsedScales : Array (Nat × String) := Array.mkEmpty scales.length
   for s in scales do
     let some n := s.toNat? | do IO.eprintln s!"error: scale '{s}' is not a natural number"; return 1
+    if seenScales.contains n then
+      IO.eprintln s!"error: duplicate scale '{n}' (use --reps for repeated runs at the same scale)"
+      return 1
+    seenScales := seenScales.insert n
     parsedScales := parsedScales.push (n, s)
+  let (benchId?, defaultRt?, scaleExtras?, scaleEnv0, scaleTimeoutMs, scaleStackBytes, scaleVarSubsts, scaleExtraArgs, scaleBenchJit?, scaleSeedEnv) ← match bOpt? with
+    | some b =>
+      let pt ← match expandBenchmarkMatrix cfg b none runtimeFlag? extrasFlag? (ignoreInputAxis := true) with
+        | .ok pts  => pickFirstMatrixPoint b pts jsonMode runtimeFlag? none extrasFlag? (allowInput := false)
+        | .error e => IO.eprintln s!"error: {e}"; return 1
+      let defSec := if scaleIsSuite then 300 else 120
+      pure (some pt.displayId, pt.runtime?, pt.extras?, (cfg.env ++ pt.env).toArray, (b.timeoutSeconds.getD defSec) * 1000, cfg.effectiveMinStackBytes (some b) cliStackMb?, pt.varSubsts, pt.extraArgs, b.jit, b.seedEnv.toArray)
+    | none =>
+      let defMs := if scaleIsSuite then 300000 else 120000
+      pure (none, none, extrasFlag?, cfg.env.toArray, defMs, cfg.effectiveMinStackBytes none cliStackMb?, ([] : List (String × String)), "", none, (#[] : Array String))
   let chosenRt? := runtimeFlag?.orElse fun _ => defaultRt?
-  let hasRuntime := rawTemplateToks.any (containsPlaceholder · "runtime")
   let (resolvedRt?, resolvedExe?, scaleUvSpec?) ←
-    if hasRuntime then
-      match chosenRt? with
-      | none =>
-        IO.eprintln "error: diagnose --scale command contains '{runtime}' but neither --runtime nor runtimes is set"
-        return 1
-      | some rt =>
-        let trimmed := rt.trimAscii.toString
-        match ← resolveRuntimeExeWithUv trimmed cfg.runtimeAliases cfg.uvRuntimes scaleAnchor scaleAnchor jsonMode false cfg.repoRoot cfg.uvDefaults scaleExtras? with
-        | .ok (exe, uvSpec?) => pure (some trimmed, some exe, uvSpec?)
-        | .error e           => IO.eprintln s!"error: {e}"; return 1
-    else
-      if runtimeFlag?.isSome then
-        IO.eprintln "error: a runtime flag (--runtime/--base-runtime/--cand-runtime) was specified but diagnose --scale command does not contain '{runtime}'"
-        return 1
-      if scaleExtras?.isSome then
-        IO.eprintln "error: an extras flag (--extra/--all-extras/--no-extras) was specified but diagnose --scale command does not contain '{runtime}'"
-        return 1
-      pure (none, none, none)
+    match ← resolveTemplateRuntimeWithUvIO rawTemplateToks chosenRt? runtimeFlag?.isSome
+        cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot scaleAnchor scaleAnchor
+        jsonMode false cfg.uvDefaults scaleExtras? "diagnose --scale command" "--runtime" with
+    | .ok res  => pure res
+    | .error e => IO.eprintln s!"error: {e}"; return 1
   let baseBindings : List (String × String) :=
     (if cfg.repoRoot.isEmpty then [] else [("repo_root", cfg.repoRoot)]) ++
     cfg.vars ++
@@ -1094,9 +1281,9 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     if t.isEmpty then #[] else splitArgv t
   let scaleHarnessRoot := if cfg.repoRoot.isEmpty then scaleAnchor else cfg.repoRoot
   let buildScaleArgv (s : String) : IO (Array String) := do
-    let expanded := ((rawTemplateToks.map (expandBracedPlaceholders · (baseBindings ++ [("input", s)]))) ++ extraToks).map
-      (·.replace "{harness_root}" scaleHarnessRoot)
-    resolveAnchorVenvArgv expanded scaleAnchor benchId?.isSome
+    let expanded := (rawTemplateToks.map (expandBracedPlaceholders · (baseBindings ++ [("input", s)]))) ++ extraToks
+    let (expandedH, _) := expandHarnessRootArgvEnv expanded #[] scaleHarnessRoot
+    resolveAnchorVenvArgv expandedH scaleAnchor benchId?.isSome
   let probeArgv ← buildScaleArgv (parsedScales[0]?.map Prod.snd |>.getD "1")
   if !hasValidExe probeArgv then
     IO.eprintln "error: diagnose --scale requires --cmd <template with {input}> or a [[benchmarks]] entry"
@@ -1105,6 +1292,12 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
   let (_, scaleEnvH) := expandHarnessRootArgvEnv #[] scaleEnv0 scaleHarnessRoot
   let scaleEnv ← ensureUvProjectPythonPath scaleUvSpec? cfg.repoRoot (if scaleCwd.isEmpty then scaleAnchor else scaleCwd) scaleEnvH probeArgv
   let scaleReps : Nat := repsFlag?.getD 3
+  if scaleIsSuite then
+    let (scaleExplicitJit?, scaleIsJit) ←
+      detectUvRuntimeIsJit scaleBenchJit? scaleUvSpec? resolvedRt? resolvedExe? probeArgv scaleAnchor
+    return ← runDiagnoseScaleSuite parsedScales buildScaleArgv suiteArgs scaleCwd filter?
+      scaleEnv scaleReps scaleTimeoutMs scaleIsJit scaleStackBytes scaleExplicitJit?
+      scaleSeedEnv benchId? resolvedRt? scaleExtras? jsonMode verbose
   let doWarmup : Bool := repsFlag? != some 1
   -- Discard one warmup run at the first scale so freshly built binaries start warm
   -- (skipped for single-shot `--reps 1`).
@@ -1223,19 +1416,15 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   if scaleMode then
     let hasScaleConflict :=
       p.hasFlag "profile" || p.hasFlag "syms" || p.hasFlag "profiler" ||
-      p.hasFlag "input" || p.hasFlag "suite" || p.hasFlag "filter" ||
-      p.hasFlag "list" || p.hasFlag "smoke" || p.hasFlag "save" ||
-      p.hasFlag "overwrite" || p.hasFlag "owned-prefix" || p.hasFlag "verbose"
+      p.hasFlag "input" || p.hasFlag "list" || p.hasFlag "smoke" ||
+      p.hasFlag "save" || p.hasFlag "overwrite" || p.hasFlag "owned-prefix"
     if hasScaleConflict then
-      IO.eprintln "error: --scale/--scales cannot be combined with --profile, --syms, --profiler, --input, --suite, --filter, --list, --smoke, --save, --overwrite, --owned-prefix, or --verbose"
-      return 1
-    if !suiteArgs.isEmpty then
-      IO.eprintln "error: extra arguments after '--' cannot be combined with --scale/--scales"
+      IO.eprintln "error: --scale/--scales cannot be combined with --profile, --syms, --profiler, --input, --list, --smoke, --save, --overwrite, or --owned-prefix"
       return 1
     if repsFlag? == some 0 then
       IO.eprintln "error: --reps must be at least 1"
       return 1
-    return ← runDiagnoseScale p cfg repsFlag?
+    return ← runDiagnoseScale p cfg repsFlag? suiteArgs
   let jsonMode := isJsonMode p
   let profilePath? := p.flag? "profile" |>.map (·.as! String)
   let symsPath? := p.flag? "syms" |>.map (·.as! String)

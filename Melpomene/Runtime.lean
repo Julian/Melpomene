@@ -1154,6 +1154,35 @@ def expandCommandTokens (toks : Array String) (repoRoot : String)
   let bindings := (if repoRoot.isEmpty then [] else [("repo_root", repoRoot)]) ++ vars
   if bindings.isEmpty then toks else toks.map (expandBracedPlaceholders · bindings)
 
+/-- Resolve `{runtime}` (including uv-managed runtimes and extras validation) for a command
+    template's unexpanded tokens. Shared between `resolveTemplateArgvWithUvIO` and
+    `diagnose --scale` so runtime/extras diagnostics stay consistent. -/
+def resolveTemplateRuntimeWithUvIO (rawTokens : Array String)
+    (runtimeName? : Option String) (explicitRuntime : Bool)
+    (aliases : List (String × String) := []) (uvRuntimes : List (String × UvRuntimeSpec) := [])
+    (repoRoot : String := "") (projectDir : String := ".") (anchorDir : String := ".")
+    (quiet : Bool := false) (deferUvProvision : Bool := false)
+    (uvDefaults : UvDefaults := {}) (extrasOverride? : Option MatrixExtrasOpt := none)
+    (cmdLabel : String := "benchmark command")
+    (runtimeFlagsHint : String := "--runtime/--base-runtime/--cand-runtime") :
+    IO (Except String (Option String × Option String × Option UvRuntimeSpec)) := do
+  let hasRuntime := rawTokens.any (containsPlaceholder · "runtime")
+  if hasRuntime then
+    match runtimeName? with
+    | none =>
+      return .error s!"{cmdLabel} contains '\{runtime}' but neither --runtime nor runtimes is set"
+    | some rt =>
+      let trimmed := rt.trimAscii.toString
+      match ← resolveRuntimeExeWithUv trimmed aliases uvRuntimes projectDir anchorDir quiet deferUvProvision repoRoot uvDefaults extrasOverride? with
+      | .error e => return .error e
+      | .ok (exe, uvSpec?) => return .ok (some trimmed, some exe, uvSpec?)
+  else
+    if explicitRuntime then
+      return .error s!"a runtime flag ({runtimeFlagsHint}) was specified but {cmdLabel} does not contain '\{runtime}'"
+    if extrasOverride?.isSome then
+      return .error s!"an extras flag (--extra/--all-extras/--no-extras) was specified but {cmdLabel} does not contain '\{runtime}'"
+    return .ok (none, none, none)
+
 def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
     (inputFlag? : Option String) (allowLastScale : Bool)
     (runtimeName? : Option String) (explicitRuntime : Bool)
@@ -1170,23 +1199,12 @@ def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
   -- Check `{runtime}` and `{input}` on unexpanded `rawTokens` and perform a single
   -- simultaneous placeholder pass so `[vars]`, `{repo_root}`, runtime paths, and matrix `{var}`
   -- values can never inject or re-expand one another. `{harness_root}` stays late-bound.
-  let hasRuntime := rawTokens.any (containsPlaceholder · "runtime")
   let (resolvedRt?, resolvedExe?, uvSpec?) ←
-    if hasRuntime then
-      match runtimeName? with
-      | none =>
-        return .error "benchmark command contains '{runtime}' but neither --runtime nor runtimes is set"
-      | some rt =>
-        let trimmed := rt.trimAscii.toString
-        match ← resolveRuntimeExeWithUv trimmed aliases uvRuntimes projectDir anchorDir quiet deferUvProvision repoRoot uvDefaults extrasOverride? with
-        | .error e => return .error e
-        | .ok (exe, uvSpec?) => pure (some trimmed, some exe, uvSpec?)
-    else
-      if explicitRuntime then
-        return .error "a runtime flag (--runtime/--base-runtime/--cand-runtime) was specified but benchmark command does not contain '{runtime}'"
-      if extrasOverride?.isSome then
-        return .error "an extras flag (--extra/--all-extras/--no-extras) was specified but benchmark command does not contain '{runtime}'"
-      pure (none, none, none)
+    match ← resolveTemplateRuntimeWithUvIO rawTokens runtimeName? explicitRuntime
+        aliases uvRuntimes repoRoot projectDir anchorDir quiet deferUvProvision uvDefaults
+        extrasOverride? with
+    | .error e => return .error e
+    | .ok res  => pure res
   let hasInput := rawTokens.any (containsPlaceholder · "input")
   let resolvedInputVal? ←
     if hasInput then

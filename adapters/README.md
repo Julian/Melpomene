@@ -18,10 +18,10 @@ Any language or binary can speak this protocol directly in ~30 lines without any
 |---|---|---|---|---|---|---|
 | Python | [`python/mel_suite.py`](python/mel_suite.py) | Yes | Yes | Auto (PyPy/GraalPy/CPython JIT) | OS fd-1 capture / `/dev/null` | CLI runner or `from mel_suite import Suite`; add `seed_env = ["PYTHONHASHSEED"]` in `melpomene.toml` for hash-seed pairing; honors `MEL_UV_NATIVE=1` to avoid inserting CWD into `sys.path` |
 | JavaScript / TypeScript (Node) | [`js/mel_suite.mjs`](js/mel_suite.mjs) | When `--expose-gc` | Yes | Yes (`jit_min_iters: 2000`) | Redirects `process.stdout.write` to stderr | CLI runner or `import { Suite } from './mel_suite.mjs'`; synchronous benchmark functions only |
-| Rust | [`rust/mel_suite.rs`](rust/mel_suite.rs) | No | No | No | Route logs to `eprintln!` | Drop-in `std`-only `#![forbid(unsafe_code)]` module (`mod mel_suite;`) |
+| Rust | [`rust/mel_suite.rs`](rust/mel_suite.rs) | No | Yes (Unix) | No | Route logs to `eprintln!` | Drop-in `std`-only `#![forbid(unsafe_code)]` module (`mod mel_suite;`); supports `run_with` lazy init, `case_try`, `case_timed` (`measure_each_try`), `case_meta`, and `RuntimeOpts` |
 | Go | [`go/melsuite/melsuite.go`](go/melsuite/melsuite.go) | Yes | No | No | Route logs to `os.Stderr` | Zero-dep stdlib package (`melsuite.New()`, `s.Case(...)`, `s.Skip(...)`, `s.RunMain()`) |
 | Lean 4 | [`lean/MelSuite.lean`](lean/MelSuite.lean) | No | No | No | Route logs to `IO.eprintln` | Zero-dep stdlib module (`MelSuite.runMain #[...]`) |
-| Kotlin / JVM | [`kotlin/MelSuite.kt`](kotlin/MelSuite.kt) | Yes | No | Yes (`jit_min_iters: 2000`) | Redirects `System.out` to `System.err` | Drop-in zero-dep Kotlin file (add `package ...` if used from a named package; syntax-checked by review — no `kotlinc` on CI host) |
+| Kotlin / JVM | [`kotlin/MelSuite.kt`](kotlin/MelSuite.kt) | Yes | Yes (Unix) | Yes (configurable, default `jit_min_iters: 2000`) | Redirects `System.out` to `System.err` | Drop-in zero-dep Kotlin file (add `package ...` when used from a named package); native `suspend` (`runMainSuspendWith`), `caseTimed` (`measureEach`), `caseMeta`, `@Volatile` blackhole, and `RuntimeOpts` |
 
 ## CLI Runner Conventions (`mel_suite.py`, `mel_suite.mjs`)
 

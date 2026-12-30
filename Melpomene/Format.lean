@@ -36,6 +36,16 @@ private def fmtMetric1000 (n : Nat) (u0 u1 u2 u3 : String) : String :=
 def fmtDurationNs (ns : Nat) : String :=
   fmtMetric1000 ns " ns" " us" " ms" " s"
 
+/-- Adaptive per-iteration duration preserving sub-nanosecond precision (`0.40 ns`) when
+    `0 < totalNs < iters` and rounding integer nanosecond durations via `divRound`. -/
+def fmtPerIterNs (totalNs iters : Nat) : String :=
+  if iters == 0 then "0 ns"
+  else if totalNs > 0 && totalNs < iters then
+    let h := max 1 (divRound (totalNs * 100) iters)
+    if h >= 100 then fmtDurationNs 1 else s!"{fmtFixed2 h} ns"
+  else
+    fmtDurationNs (divRound totalNs iters)
+
 /-- Signed adaptive duration (`0 ns`, `-18.22 ms`, `+5.40 us`, `+1.50 s`). -/
 def fmtSignedDurationNs (ns : Int) : String :=
   if ns == 0 then "0 ns"
