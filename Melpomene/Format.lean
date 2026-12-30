@@ -1,4 +1,5 @@
 import Lean.Data.Json
+import Std.Data.HashMap
 import Melpomene.Config
 import Melpomene.Stats
 import Melpomene.Profile
@@ -541,6 +542,131 @@ def pairTelemetryJsonFields
     | _, _             => []) ++
   (match involWarn? with | some w => [("invol_ctx_warning", Json.str w)] | none => [])
 
+/-- Wrapper around `Lean.Json` providing a clean `Repr` instance without orphan instances. -/
+structure DiagJson where
+  val : Json
+  deriving BEq, Inhabited
+
+instance : Repr DiagJson where
+  reprPrec d _ := d.val.compress
+
+/-- Canonical key-sorted non-gating diagnostic key-value entries for a suite case. -/
+abbrev DiagnosticsEntries := Array (String × DiagJson)
+
+/-- Maximum compressed UTF-8 byte size for a single case's `diagnostics` JSON object. -/
+def maxDiagnosticsBytes : Nat := 16384
+
+def diagnosticsToJson (entries : DiagnosticsEntries) : Json :=
+  Json.mkObj (entries.toList.map fun (k, v) => (k, v.val))
+
+private def canonicalizeDiagnosticsEntries (raw : Array (String × DiagJson)) : DiagnosticsEntries := Id.run do
+  let mut byKey : Std.HashMap String DiagJson := {}
+  for (k, v) in raw do
+    byKey := byKey.insert k v
+  let mut out : Array (String × DiagJson) := Array.mkEmpty byKey.size
+  for (k, v) in byKey.toList do
+    out := out.push (k, v)
+  return out.qsort (fun a b => a.1 < b.1)
+
+/-- Validate and canonicalize an optional `diagnostics` JSON value (must be an object or `null`,
+    with compressed UTF-8 size `<= 16 KiB`). Empty objects normalize to `none`. -/
+def parseDiagnosticsJson (ctx : String) (v : Json) : Except String (Option DiagnosticsEntries) := do
+  match v with
+  | Json.null => return none
+  | Json.obj m =>
+    let mut raw : Array (String × DiagJson) := #[]
+    for (k, val) in m.toArray do
+      raw := raw.push (k, ⟨val⟩)
+    let sorted := canonicalizeDiagnosticsEntries raw
+    if sorted.isEmpty then return none
+    let bytes := (diagnosticsToJson sorted).compress.utf8ByteSize
+    if bytes > maxDiagnosticsBytes then
+      throw s!"{ctx}: 'diagnostics' exceeds {maxDiagnosticsBytes} bytes ({bytes} bytes)"
+    return some sorted
+  | _ => throw s!"{ctx}: 'diagnostics' must be a JSON object or null"
+
+/-- Shallow-merge `base?` and `over?` diagnostics objects (`over?` keys win on conflict) and
+    enforce the `16 KiB` UTF-8 size cap on the merged result. -/
+def mergeDiagnostics (base? over? : Option DiagnosticsEntries) (ctx : String := "diagnostics") :
+    Except String (Option DiagnosticsEntries) := do
+  match base?, over? with
+  | none, none     => return none
+  | some b, none   => return some b
+  | none, some o   => return some o
+  | some b, some o =>
+    let merged := canonicalizeDiagnosticsEntries (b ++ o)
+    if merged.isEmpty then return none
+    let bytes := (diagnosticsToJson merged).compress.utf8ByteSize
+    if bytes > maxDiagnosticsBytes then
+      throw s!"{ctx}: merged 'diagnostics' exceeds {maxDiagnosticsBytes} bytes ({bytes} bytes)"
+    return some merged
+
+structure DiagnosticsDiffEntry where
+  key   : String
+  base? : Option DiagJson := none
+  cand? : Option DiagJson := none
+  deriving Repr, BEq, Inhabited
+
+/-- Compute sorted per-key differences between baseline and candidate diagnostics objects. -/
+def diffDiagnostics (base? cand? : Option DiagnosticsEntries) : Array DiagnosticsDiffEntry := Id.run do
+  let mut bMap : Std.HashMap String DiagJson := {}
+  if let some bs := base? then
+    for (k, v) in bs do bMap := bMap.insert k v
+  let mut cMap : Std.HashMap String DiagJson := {}
+  if let some cs := cand? then
+    for (k, v) in cs do cMap := cMap.insert k v
+  let mut keys : Array String := #[]
+  if let some bs := base? then
+    for (k, _) in bs do keys := keys.push k
+  if let some cs := cand? then
+    for (k, _) in cs do
+      if !bMap.contains k then keys := keys.push k
+  let sortedKeys := keys.qsort (· < ·)
+  let mut out : Array DiagnosticsDiffEntry := #[]
+  for k in sortedKeys do
+    let bv := bMap.get? k
+    let cv := cMap.get? k
+    let same := match bv, cv with
+      | some a, some b => a.val.compress == b.val.compress
+      | none, none     => true
+      | _, _           => false
+    if !same then
+      out := out.push { key := k, base? := bv, cand? := cv }
+  return out
+
+def diagnosticsDiffToJson (diffs : Array DiagnosticsDiffEntry) : Json :=
+  Json.mkObj <| diffs.toList.map fun d =>
+    (d.key, Json.mkObj [("base", (d.base?.map DiagJson.val).getD Json.null),
+                        ("cand", (d.cand?.map DiagJson.val).getD Json.null)])
+
+def fmtDiagValue (v : DiagJson) (verbose : Bool := false) : String :=
+  let raw := match v.val with
+    | Json.str s => s
+    | other      => other.compress
+  let clean := (raw.replace "\n" " ").replace "\r" ""
+  if verbose || clean.length <= 80 then clean
+  else (clean.take 77).toString ++ "..."
+
+def fmtDiagnosticsInline (entries : DiagnosticsEntries) (verbose : Bool := false) : String :=
+  String.intercalate ", " <| entries.toList.map fun (k, v) => s!"{k}={fmtDiagValue v verbose}"
+
+def printDiagnosticsChanges (items : Array (String × Array DiagnosticsDiffEntry))
+    (verbose : Bool := false) : IO Unit := do
+  let changed := items.filter fun (_, ds) => !ds.isEmpty
+  if changed.isEmpty then return
+  let cap := if verbose then changed.size else 10
+  IO.println s!"  Diagnostics changes ({changed.size} {plural changed.size "case" "cases"}):"
+  for (cid, ds) in changed.extract 0 cap do
+    let parts := ds.toList.map fun d =>
+      match d.base?, d.cand? with
+      | some bv, some cv => s!"{d.key}: {fmtDiagValue bv verbose} -> {fmtDiagValue cv verbose}"
+      | none, some cv    => s!"+{d.key}={fmtDiagValue cv verbose}"
+      | some bv, none    => s!"-{d.key}={fmtDiagValue bv verbose}"
+      | none, none       => ""
+    IO.println s!"    {cid}: {String.intercalate "; " (parts.filter (!·.isEmpty))}"
+  if changed.size > cap then
+    IO.println s!"    ... and {changed.size - cap} more"
+
 structure SuiteCaseReport where
   id                   : String
   group                : String
@@ -548,6 +674,8 @@ structure SuiteCaseReport where
   singleRoundIters?    : Option Nat := none
   parity?              : Option String := none
   extraInfo?           : Option String := none
+  baseDiagnostics?     : Option DiagnosticsEntries := none
+  candDiagnostics?     : Option DiagnosticsEntries := none
   basePerIterNs        : Nat
   candPerIterNs        : Nat
   baseMedianPerIterNs? : Option Nat := none
@@ -592,6 +720,14 @@ def suiteGroupToJson (g : SuiteGroupSummary) : Json :=
     ("max_factor", jsonFloat g.maxFactor)
   ]
 
+/-- Emit optional `base_diagnostics`, `cand_diagnostics`, and `diagnostics_diff` JSON fields
+    (shared by live `compare`/`probe` case reports and offline `store diff`). -/
+def diagnosticsPairJsonFields (baseD? candD? : Option DiagnosticsEntries) : List (String × Json) :=
+  let dd := diffDiagnostics baseD? candD?
+  (match baseD? with | some d => [("base_diagnostics", diagnosticsToJson d)] | none => []) ++
+  (match candD? with | some d => [("cand_diagnostics", diagnosticsToJson d)] | none => []) ++
+  (if !dd.isEmpty then [("diagnostics_diff", diagnosticsDiffToJson dd)] else [])
+
 def suiteCaseReportToJson (c : SuiteCaseReport) (includeCerts : Bool := true) : Json :=
   let base : List (String × Json) := [
     ("id", Json.str c.id),
@@ -619,7 +755,7 @@ def suiteCaseReportToJson (c : SuiteCaseReport) (includeCerts : Bool := true) : 
   let ci := match c.ci95? with
     | some (lo, hi) => [("delta_ci_low_bps", toJson lo), ("delta_ci_high_bps", toJson hi)]
     | none          => []
-  Json.mkObj (base ++ dist ++ certs ++ ci)
+  Json.mkObj (base ++ dist ++ certs ++ ci ++ diagnosticsPairJsonFields c.baseDiagnostics? c.candDiagnostics?)
 
 def suiteSkippedToJson (id group reason : String) : Json :=
   Json.mkObj [("id", Json.str id), ("group", Json.str group), ("reason", Json.str reason)]
@@ -818,6 +954,7 @@ def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) :=
         medStr := medS, rhoStr := rhoS, dfStr := dfS, status := tag }
     let statKind := if showCerts then "per-iter means" else "per-iter medians"
     printCaseTable s!"All active cases ({s.cases.size}, {statKind}):" rows (showMedians := showCerts) (showCerts := showCerts)
+  printDiagnosticsChanges (s.cases.map fun c => (c.id, diffDiagnostics c.baseDiagnostics? c.candDiagnostics?)) verbose
   printSkippedCases s.skippedCases verbose
 
 structure MultiCellSummaryRow where
@@ -948,13 +1085,19 @@ def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := fa
     else s!"{fmtBytes r.candPeakMem} ({fmtPeakRssDelta r.basePeakMem r.memDeltaBps})"
   let cellW := min 48 (colWidth 4 cellStrs)
   let rssW := colWidth 8 rssStrs
+  let hasInstData :=
+    rows.any (fun r => !r.parityMismatch && r.baseInst?.isSome && r.candInst?.isSome)
+  let instDStrs := rows.map fun r =>
+    if r.parityMismatch then "-"
+    else match r.baseInst?, r.candInst? with
+      | some bi, some ci => if bi == 0 then "-" else fmtDeltaBps (relDeltaBps bi ci)
+      | _, _             => "-"
+  let instDW := colWidth 6 instDStrs
   IO.println s!"Summary ({rows.size} cells):"
   if !isProbe then
     let showMetric := rows.any (·.metric != .wall)
     let showWallDelta := showMetric
-    let showInstDelta :=
-      rows.any (fun r => !r.parityMismatch && r.baseInst?.isSome && r.candInst?.isSome) &&
-      !rows.all (·.metric == .instructions)
+    let showInstDelta := hasInstData && !rows.all (·.metric == .instructions)
     let metStrs := rows.map fun r => r.metric.asStr
     let verdStrs := rows.map fun r =>
       if r.parityMismatch then Verdict.parityMismatch.name else r.verdict?.getD "-"
@@ -969,17 +1112,11 @@ def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := fa
       else if r.metric == .wall then fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
       else if r.baseWallNs == 0 then "-"
       else fmtDeltaBps (relDeltaBps r.baseWallNs r.candWallNs)
-    let instDStrs := rows.map fun r =>
-      if r.parityMismatch then "-"
-      else match r.baseInst?, r.candInst? with
-        | some bi, some ci => if bi == 0 then "-" else fmtDeltaBps (relDeltaBps bi ci)
-        | _, _             => "-"
     let metW := colWidth 6 metStrs
     let verdW := colWidth 7 verdStrs
     let deltaW := colWidth 5 deltaStrs
     let facW := colWidth 6 facStrs
     let wallDW := colWidth 6 wallDStrs
-    let instDW := colWidth 6 instDStrs
     let mut hdr := s!"  {padRight "Cell" cellW}"
     if showMetric then hdr := hdr ++ s!"  {padRight "Metric" metW}"
     hdr := hdr ++ s!"  {padRight "Verdict" verdW}  {padLeft "Delta" deltaW}  {padLeft "Factor" facW}"
@@ -996,8 +1133,7 @@ def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := fa
       line := line ++ s!"  {padLeft rssStrs[i]! rssW}"
       IO.println line
   else
-    let showInstDelta :=
-      rows.any (fun r => !r.parityMismatch && r.baseInst?.isSome && r.candInst?.isSome)
+    let showInstDelta := hasInstData
     let showMinFltDelta :=
       rows.any (fun r => !r.parityMismatch && r.baseMinFaults?.isSome && r.candMinFaults?.isSome)
     let wallStrs := rows.map fun r =>
@@ -1006,11 +1142,6 @@ def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := fa
     let wallDStrs := rows.map fun r =>
       if r.parityMismatch then Verdict.parityMismatch.name
       else fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
-    let instDStrs := rows.map fun r =>
-      if r.parityMismatch then "-"
-      else match r.baseInst?, r.candInst? with
-        | some bi, some ci => if bi == 0 then "-" else fmtDeltaBps (relDeltaBps bi ci)
-        | _, _             => "-"
     let minFltDStrs := rows.map fun r =>
       if r.parityMismatch then "-"
       else match r.baseMinFaults?, r.candMinFaults? with
@@ -1018,7 +1149,6 @@ def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := fa
         | _, _             => "-"
     let wallW := colWidth 4 wallStrs
     let wallDW := colWidth 6 wallDStrs
-    let instDW := colWidth 6 instDStrs
     let minFltDW := colWidth 8 minFltDStrs
     let mut hdr := s!"  {padRight "Cell" cellW}  {padLeft "Wall" wallW}  {padLeft "Wall Δ" wallDW}"
     if showInstDelta then hdr := hdr ++ s!"  {padLeft "Inst Δ" instDW}"

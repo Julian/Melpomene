@@ -628,7 +628,7 @@ def applyECoreGate (v : Verdict) (basePCore? candPCore? : Option Nat) : Verdict 
     if hasCandDisadvantagedECoreSkew basePCore? candPCore? then .inconclusive "e_core_skew" else v
   | other => other
 
-/-- Primary comparison metric for one-shot A/B certification. -/
+/-- Primary comparison metric for non-suite A/B certification. -/
 inductive CompareMetric where
   | wall
   | instructions

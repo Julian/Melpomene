@@ -87,36 +87,42 @@ def tryWithFileLock (lockPath : String) (k : IO α) : IO (Except String (Option 
 def acquireSharedFileLock (lockPath : String) : IO (Except String FileLockGuard) :=
   Process.Lock.acquireShared ⟨lockPath⟩
 
-private def envHasNativeUvWithoutExplicitPyPath (validEnv : Array (String × String)) : Bool :=
+private def envHasNativeUv (validEnv : Array (String × String)) : Bool :=
   let lastNat := validEnv.foldl (fun acc (k, v) => if k == "MEL_UV_NATIVE" then some v else acc) none
-  let hasPyPath := validEnv.any fun (k, _) => k == "PYTHONPATH"
-  lastNat == some "1" && !hasPyPath
+  lastNat == some "1"
 
 /-- Build Melpomene's `Process.EnvPolicy`: filter invalid keys/values, apply `unsetEnv` before `env`,
-    unset inherited `PYTHONPATH` when `MEL_UV_NATIVE=1` without explicit `PYTHONPATH`, and strip
-    `MEL_TIMING_FD` whenever `timingPipe = false`. -/
+    unset inherited `PYTHONPATH` when `MEL_UV_NATIVE=1` without explicit `PYTHONPATH`, unset
+    `MEL_UV_NATIVE` unless explicitly set to `"1"`, and strip `MEL_TIMING_FD` whenever
+    `timingPipe = false`. -/
 def buildMelEnvPolicy (env : Array (String × String)) (unsetEnv : Array String)
     (timingPipe : Bool) : Process.EnvPolicy := Id.run do
   let validEnv := env.filter fun (k, v) => Process.Env.isValidKey k && Process.Env.isValidValue v
   let validUnset := unsetEnv.filter Process.Env.isValidKey
-  let mut ovs : Array (String × Option String) := Array.mkEmpty (validUnset.size + validEnv.size + 2)
+  let isNativeUv := envHasNativeUv validEnv
+  let hasPyPath := validEnv.any fun (k, _) => k == "PYTHONPATH"
+  let mut ovs : Array (String × Option String) := Array.mkEmpty (validUnset.size + validEnv.size + 3)
   for k in validUnset do
     ovs := ovs.push (k, none)
-  if envHasNativeUvWithoutExplicitPyPath validEnv then
+  if isNativeUv && !hasPyPath then
     ovs := ovs.push ("PYTHONPATH", none)
   for (k, v) in validEnv do
-    if timingPipe || k != "MEL_TIMING_FD" then
+    if (timingPipe || k != "MEL_TIMING_FD") && (isNativeUv || k != "MEL_UV_NATIVE") then
       ovs := ovs.push (k, some v)
+  if !isNativeUv then
+    ovs := ovs.push ("MEL_UV_NATIVE", none)
   if !timingPipe then
     ovs := ovs.push ("MEL_TIMING_FD", none)
   return .inherit ovs
 
 def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000)
     (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
-    (timingPipe : Bool := false) (minStackBytes : Nat := 0) : IO ExecResult :=
+    (timingPipe : Bool := false) (minStackBytes : Nat := 0)
+    (stdinFile? : Option String := none) : IO ExecResult :=
   Process.execArgv argv {
     cwd           := if cwd.isEmpty then none else some ⟨cwd⟩
     env           := buildMelEnvPolicy env unsetEnv timingPipe
+    stdin         := match stdinFile? with | some p => .file ⟨p⟩ | none => .null
     timeoutMs     := if timeoutMs == 0 then none else some timeoutMs
     phaseTiming   := if timingPipe then some { envVar := "MEL_TIMING_FD" } else none
     preferPCores  := true

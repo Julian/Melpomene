@@ -16,6 +16,9 @@ private def check (label : String) (cond : Bool) : IO Unit := do
   if !cond then throw <| IO.userError s!"FAILED: {label}"
   IO.println s!"[PASS] {label}"
 
+private def adapterPath (rel : String) : IO String := do
+  return (← IO.FS.realPath ⟨"adapters/" ++ rel⟩).toString
+
 /-- Test-only helper returning POSIX permission bits (`st_mode & 0o7777`) via `stat` (no symlink follow). -/
 private def lstatMode? (path : String) : IO (Option UInt32) := do
   if path.isEmpty || path.contains '\x00' then return none
@@ -48,9 +51,11 @@ private def testExec : IO Unit := do
   -- Pure buildMelEnvPolicy unit check
   let polOff := buildMelEnvPolicy #[("OK", "1"), ("BAD=KEY", "x"), ("MEL_UV_NATIVE", "1"), ("MEL_TIMING_FD", "9")] #["DROP", "BAD=UNSET"] false
   let polOn := buildMelEnvPolicy #[("MEL_UV_NATIVE", "1"), ("PYTHONPATH", "/x"), ("MEL_TIMING_FD", "9")] #[] true
-  check "buildMelEnvPolicy filters invalid entries, unsets PYTHONPATH for MEL_UV_NATIVE=1, and handles MEL_TIMING_FD"
+  let polPlain := buildMelEnvPolicy #[("OK", "1")] #[] false
+  check "buildMelEnvPolicy filters invalid entries, unsets PYTHONPATH for MEL_UV_NATIVE=1, unsets MEL_UV_NATIVE otherwise, and handles MEL_TIMING_FD"
     (polOff == .inherit #[("DROP", none), ("PYTHONPATH", none), ("OK", some "1"), ("MEL_UV_NATIVE", some "1"), ("MEL_TIMING_FD", none)] &&
-     polOn == .inherit #[("MEL_UV_NATIVE", some "1"), ("PYTHONPATH", some "/x"), ("MEL_TIMING_FD", some "9")])
+     polOn == .inherit #[("MEL_UV_NATIVE", some "1"), ("PYTHONPATH", some "/x"), ("MEL_TIMING_FD", some "9")] &&
+     polPlain == .inherit #[("OK", some "1"), ("MEL_UV_NATIVE", none), ("MEL_TIMING_FD", none)])
 
   -- Token-safe splitArgv & {input} expansion
   let rawToks := splitArgv "./bin --lit '{input}' --ok"
@@ -1102,7 +1107,7 @@ private def testConfig : IO Unit := do
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\nruntimes = [\"uv:3.15[format]\"]\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nunused_var = [\"1\"]\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{repo_root}/x\"\n[benchmarks.matrix]\nrepo_root = [\"a\"]\n",
-    "[[benchmarks]]\nid = \"a\"\ncommand = \"{py_suite} x\"\n[benchmarks.matrix]\npy_suite = [\"a\"]\n",
+    "[[benchmarks]]\nid = \"a\"\ncommand = \"{harness_root}/x\"\n[benchmarks.matrix]\nharness_root = [\"a\"]\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nexclude = [{ runtimes = \"py\" }]\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nexclude = [{ runtime = \"pypy3\" }]\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"{runtime} x\"\n[benchmarks.matrix]\nruntime = [\"py\"]\nextras = [[], [\"fmt\"]]\nexclude = [{ extras = [\"typo\"] }]\n",
@@ -1125,14 +1130,12 @@ private def testConfig : IO Unit := do
     "[[benchmarks]]\nid = \"a\"\ncommand = \"echo a\"\n" ++
     "[[benchmarks]]\nid = \"b\"\ncommand = \"echo b\"\nmin_stack_mb = 64\nmetric = \"minor-faults\"\n" ++
     "[[benchmarks]]\nid = \"s\"\ncommand = \"echo s\"\nsuite = true\n" ++
-    "[[benchmarks]]\nid = \"ps\"\ncommand = \"python3 {py_suite} bench.py\"\n" ++
     "[[verify]]\nname = \"v\"\ncommand = \"true\"\nmin_stack_mb = 48\n"
   ) with
     | .ok cfg =>
       let bA := cfg.benchmarks[0]?
       let bB := cfg.benchmarks[1]?
       let bS := cfg.benchmarks[2]?
-      let bPs := cfg.benchmarks[3]?
       let v0 := cfg.verify[0]?
       pure (
         cfg.minStackMb == some 32 && cfg.metric == .instructions &&
@@ -1145,7 +1148,6 @@ private def testConfig : IO Unit := do
         -- Suite benchmarks default to `.wall` rather than inheriting `[objectives] metric`,
         -- while explicit CLI `--metric` on a suite propagates so compare fails closed!
         cfg.effectiveMetric bS none == .wall &&
-        cfg.effectiveMetric bPs none == .wall &&
         cfg.effectiveMetric bS (some .instructions) == .instructions &&
         cfg.effectiveMetric none none (isSuite := true) == .wall &&
         cfg.effectiveMetric none (some .instructions) (isSuite := true) == .instructions &&
@@ -1161,7 +1163,6 @@ private def testConfig : IO Unit := do
     "[[benchmarks]]\nid = \"a\"\ncommand = \"echo a\"\nmin_stack_mb = 0\n",
     "[[benchmarks]]\nid = \"a\"\ncommand = \"echo a\"\nmetric = \"unknown\"\n",
     "[[benchmarks]]\nid = \"s\"\ncommand = \"echo s\"\nsuite = true\nmetric = \"instructions\"\n",
-    "[[benchmarks]]\nid = \"ps\"\ncommand = \"python3 {py_suite} b.py\"\nmetric = \"instructions\"\n",
     "[[verify]]\ncommand = \"true\"\nmin_stack_mb = 0\n"
   ]
   let mut badStackMetricRejected := true
@@ -1185,7 +1186,7 @@ private def testConfig : IO Unit := do
   let mockLookup (k : String) : BaseIO (Option String) := pure <| match k with
     | "SP_DIR"    => some "/opt/my data"
     | "LIVE_INJ"  => some "{input}/{runtime}/{repo_root}/{z_base}/${OTHER}"
-    | "SUITE_INJ" => some "{py_suite}"
+    | "HARN_INJ"  => some "{harness_root}"
     | "NUL_VAR"   => some "bad\x00val"
     | _           => none
   -- Sequential `[vars]` declaration order (`z_base` before `a_sub`), propagation into `[env]`,
@@ -1248,7 +1249,7 @@ private def testConfig : IO Unit := do
     "[vars]\nruntime = \"x\"\n",
     "[vars]\ninput = \"x\"\n",
     "[vars]\nrepo_root = \"x\"\n",
-    "[vars]\npy_suite = \"x\"\n",
+    "[vars]\nharness_root = \"x\"\n",
     "[vars]\nextras = \"x\"\n",
     "[vars]\n1bad = \"x\"\n",
     "[vars]\na-b = \"x\"\n"
@@ -1260,13 +1261,13 @@ private def testConfig : IO Unit := do
     let rNul ← match ← parseTomlString "[vars]\nbad = \"${NUL_VAR}\"\n" with
       | .ok c => c.expandPlaceholders "/r" "t.toml" mockLookup
       | .error e => pure (.error e)
-    let rSuite ← match ← parseTomlString "[vars]\nbad = \"${SUITE_INJ}\"\n" with
+    let rHarn ← match ← parseTomlString "[vars]\nbad = \"${HARN_INJ}\"\n" with
       | .ok c => c.expandPlaceholders "/r" "t.toml" mockLookup
       | .error e => pure (.error e)
-    let rMatSuite ← match ← parseTomlString "[[benchmarks]]\nid = \"m\"\ncommand = \"/bin/echo {x}\"\n[benchmarks.matrix]\nx = [\"${SUITE_INJ}\"]\n" with
+    let rMatHarn ← match ← parseTomlString "[[benchmarks]]\nid = \"m\"\ncommand = \"/bin/echo {x}\"\n[benchmarks.matrix]\nx = [\"${HARN_INJ}\"]\n" with
       | .ok c => c.expandPlaceholders "/r" "t.toml" mockLookup
       | .error e => pure (.error e)
-    pure (!rNul.isOk && !rSuite.isOk && !rMatSuite.isOk)
+    pure (!rNul.isOk && !rHarn.isOk && !rMatHarn.isOk)
   -- Symmetric `expandBenchmarkMatrixPair` checks: extras axis preserved for uv×uv, symmetric
   -- exclusions in both directions, fail-closed on `--bench` (`allowEmpty=false`), symmetric
   -- empty skip on `--all` (`allowEmpty=true`), compound CLI `--input` rules, empty `args = ""`,
@@ -3464,8 +3465,12 @@ private def testCli : IO Unit := do
          rcDiagSteady == 0 && rcDiagFlip == 1 && rcScaleSteady == 0 && rcScaleFlip == 1 && wtCount == 1)
 
 private def testSuite : IO Unit := do
-  -- Filter matching (OR, +-AND, !NOT), degenerate-pattern guard, env scrubbing, mel_py_suite ownership, & default group derivation
-  check "Suite.matchesFilter (OR, +-AND, !NOT), hasEffectiveFilterTerms, buildSuiteRunEnv, and mel_py_suite ownership work cleanly" (
+  let pyAdapter ← adapterPath "python/mel_suite.py"
+  -- Filter matching (OR, +-AND, !NOT), degenerate-pattern guard, worker env scrubbing, & default group derivation
+  let (wEnv, wUnset) ← buildWorkerEnv
+    #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_WORKER", "0"), ("MEL_SUITE_JIT", "1"), ("MEL_SUITE_LIST", "1")]
+    4242 #["MY_SEED"] none false
+  check "Suite.matchesFilter (OR, +-AND, !NOT), hasEffectiveFilterTerms, and buildWorkerEnv work cleanly" (
     matchesFilter "fhir" "bench_is_valid[fhir-patient]" &&
     matchesFilter "is_valid,contains" "bench_contains[end]" &&
     !matchesFilter "is_valid,contains" "bench_sourcemeta[deno]" &&
@@ -3482,14 +3487,13 @@ private def testSuite : IO Unit := do
     hasEffectiveFilterTerms "a+b" &&
     !hasEffectiveFilterTerms "" && !hasEffectiveFilterTerms "," &&
     !hasEffectiveFilterTerms "!" && !hasEffectiveFilterTerms " , ! , + , " &&
-    !defaultSymbolIsOwned "case" (some "/tmp/xyz/mel_py_suite.py") &&
     defaultSymbolIsOwned "validate" (some "/tmp/xyz/validator.py") &&
-    (let (e, u) := buildSuiteRunEnv #[("KEEP", "1"), ("MEL_SUITE_FILTER", "bad"), ("MEL_SUITE_CALIBRATION", "bad"), ("MEL_SUITE_WORKER", "1"), ("MEL_SUITE_LIST", "1"), ("MEL_SUITE_SMOKE", "1"), ("MEL_SUITE_ACTIVE_ONLY", "1")] "/tmp/o.json" none none
-     let (eAct, uAct) := buildSuiteRunEnv #[("KEEP", "1")] "/tmp/o.json" (some "/tmp/c.json") none (activeOnly := true) (isJit := true)
-     e == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json")] &&
-     u == #["MEL_SUITE_WORKER", "MEL_SUITE_LIST", "MEL_SUITE_SMOKE", "MEL_SUITE_JIT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_FILTER", "MEL_SUITE_ACTIVE_ONLY"] &&
-     eAct == #[("KEEP", "1"), ("MEL_SUITE_OUT", "/tmp/o.json"), ("MEL_SUITE_CALIBRATION", "/tmp/c.json"), ("MEL_SUITE_ACTIVE_ONLY", "1"), ("MEL_SUITE_JIT", "1")] &&
-     !uAct.contains "MEL_SUITE_ACTIVE_ONLY" && !uAct.contains "MEL_SUITE_JIT"))
+    wEnv.contains ("KEEP", "1") &&
+    wEnv.contains ("MEL_SUITE_SEED", "4242") &&
+    wEnv.contains ("MY_SEED", "4242") &&
+    wEnv.contains ("MEL_SUITE_WORKER", "1") &&
+    wEnv.contains ("MEL_SUITE_PROTOCOL", "1") &&
+    wUnset.contains "MEL_SUITE_JIT" && wUnset.contains "MEL_SUITE_LIST" && wUnset.contains "MEL_SUITE_FILTER")
   check "Suite.deriveCaseGroup extracts bracket or :: prefix and falls back to full id" (
     deriveCaseGroup "bench_is_valid[fhir]" == "bench_is_valid" &&
     deriveCaseGroup "mod::fn" == "mod" &&
@@ -3532,15 +3536,11 @@ private def testSuite : IO Unit := do
     formatTargetTag (some "val") (some "cpython") false (some { extras := [] }) == " [val[extras=none]@cpython]" &&
     formatTargetTag (some "val[extras=none]") (some "cpython") true (some { extras := [] }) == " [val[extras=none]@cpython, jit]")
 
-  -- Native-profiler SuiteContext.case path (no MEL_TIMING_FD): honors locked_iters during _warmup_case
-  -- AND strips leading/trailing whitespace in _full_id!
+  -- Python adapter strips leading/trailing whitespace in `_full_id` and honors explicit `group=` + `iters=`
   if let some pyBin ← findInPath "python3" then
     IO.FS.withTempDir fun sd => do
       let countFile := (sd / "calls.txt").toString
-      let calFile := (sd / "cal.json").toString
-      let outFile := (sd / "out.json").toString
       let scriptFile := (sd / "bench_lockwarm.py").toString
-      IO.FS.writeFile ⟨calFile⟩ "{\"grp[case1]\": 7}\n"
       IO.FS.writeFile ⟨scriptFile⟩ (
         "import atexit\n" ++
         "calls = [0]\n" ++
@@ -3548,15 +3548,14 @@ private def testSuite : IO Unit := do
         "    calls[0] += 1\n" ++
         "    return 1\n" ++
         "def bench_lw(b):\n" ++
-        "    b.case(' case1 ', work, group=' grp ', expect=1)\n" ++
+        "    b.case(' case1 ', work, group=' grp ', expect=1, iters=7, warmup=7)\n" ++
         s!"    atexit.register(lambda: open({repr countFile}, 'w').write(str(calls[0])))\n")
-      let ok ← withPySuiteArgv #[pyBin, "{py_suite}", scriptFile] fun runArgv => do
-        match ← runSuiteOnce runArgv sd.toString outFile (some calFile) none #[] "" "" 15000 false with
-        | .error _ => return false
-        | .ok (_, sr) =>
+      let ok ← match ← runSingleSuiteWorker #[pyBin, pyAdapter, scriptFile] sd.toString none #[] 1 15000 false with
+        | .error _ => pure false
+        | .ok sr =>
           let cnt := (← try IO.FS.readFile ⟨countFile⟩ catch _ => pure "").trimAscii.toString
-          return cnt == "14" && sr.cases.size == 1 && sr.cases[0]!.id == "grp[case1]" && sr.cases[0]!.group == "grp"
-      check "Suite native-profiler path warms with locked_iters (7 warmup + 7 timed = 14) and strips whitespace in _full_id" ok
+          pure (cnt == "14" && sr.active.size == 1 && sr.active[0]!.id == "bench_lw[case1]" && sr.active[0]!.group == "grp")
+      check "Python adapter honors explicit warmup + iters (7 + 7 = 14) and strips whitespace in _full_id" ok
 
   -- expandVerifyGates deduplicates `none` vs `some []` when effective uvSpec extras match, while keeping distinct extras separate
   let vgBaseCfg : Config := {
@@ -3676,7 +3675,7 @@ private def testSuite : IO Unit := do
       repoRoot := tmpDir.toString
       verify := [{
         name := some "check_pure_env"
-        command := "/bin/sh -c 'test \"$MEL_UV_NATIVE\" = \"0\"'"
+        command := "/bin/sh -c 'test -z \"${MEL_UV_NATIVE:-}\"'"
         env := [("TARGET_RT", "{runtime}")]
       }]
     }
@@ -3751,7 +3750,7 @@ private def testSuite : IO Unit := do
        wBigSame.isSome && wBigDiffLast.isNone)
 
   -- Config suite, timeout_seconds, share_paths & ${ENV:-default}/{repo_root} expansion
-  let cfgSuiteOk ← parseTomlString "share_paths = [\".cache/benchmarks/\"]\n[[benchmarks]]\nid = \"s\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\ntimeout_seconds = 600\n"
+  let cfgSuiteOk ← parseTomlString "share_paths = [\".cache/benchmarks/\"]\n[[benchmarks]]\nid = \"s\"\ncommand = \"./my-suite\"\nsuite = true\ntimeout_seconds = 600\n"
   let cfgSuiteBad ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\nsuite = \"yes\"\n"
   let cfgTimeoutZero ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\ntimeout_seconds = 0\n"
   let cfgTimeoutStr ← parseTomlString "[[benchmarks]]\nid = \"s\"\ncommand = \"echo hi\"\ntimeout_seconds = \"60\"\n"
@@ -3783,38 +3782,14 @@ private def testSuite : IO Unit := do
      | .ok (a, _, _, _) => a == #["python3", "/my repo/with spaces/bench.py"]
      | .error _ => false))
 
-  -- parseSuiteJson valid + canonical JSON parity typing + fail-closed error paths
-  let goodJson :=
-    "{\"cases\":[" ++
-    "{\"id\":\"grp[a]\",\"total_ns\":2000,\"iters\":4,\"parity\":true,\"extra_info\":{\"b\":2,\"a\":1}}," ++
-    "{\"id\":\"grp[b]\",\"group\":\"custom\",\"total_ns\":5000,\"iters\":1,\"parity\":\"ok\"}," ++
-    "{\"id\":\"grp[s]\",\"skipped\":\"missing extra\"}" ++
-    "]}"
-  let strBoolJson := "{\"cases\":[{\"id\":\"grp[a]\",\"total_ns\":2000,\"iters\":4,\"parity\":\"true\"}]}"
-  let parsedGood := parseSuiteJson goodJson
-  let parsedStrBool := parseSuiteJson strBoolJson
-  let parsedOk := match parsedGood, parsedStrBool with
-    | .ok sr, .ok sr2 =>
-      sr.cases.size == 3 &&
-      sr.cases[0]!.group == "grp" && sr.cases[0]!.totalNs == 2000 && sr.cases[0]!.iters == 4 &&
-      sr.cases[0]!.parity == some "true" &&
-      sr2.cases[0]!.parity == some "\"true\"" &&
-      sr.cases[0]!.parity != sr2.cases[0]!.parity &&
-      sr.cases[0]!.extraInfo == some "{\"a\":1,\"b\":2}" &&
-      sr.cases[1]!.group == "custom" && sr.cases[2]!.skipped == some "missing extra"
-    | _, _ => false
-  check "parseSuiteJson parses active/skipped cases, preserves JSON parity types, canonicalizes extra_info, and fails closed" (
-    parsedOk &&
-    !(parseSuiteJson "not json").isOk &&
-    !(parseSuiteJson "{\"cases\":[]}").isOk &&
-    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"total_ns\":10},{\"id\":\"a\",\"total_ns\":20}]}").isOk &&
-    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"total_ns\":-5}]}").isOk &&
-    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"total_ns\":1.5}]}").isOk &&
-    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"total_ns\":10,\"iters\":0}]}").isOk &&
-    !(parseSuiteJson "{\"cases\":[{\"id\":\"a\",\"skipped\":true}]}").isOk)
-
   -- checkSuitePairParity: reordered matching passes; count/group/skip/iters/parity/extra_info/drift (including parity drift!) fail
-  let srBase := match parsedGood with | .ok x => x | .error _ => { cases := #[] }
+  let srBase : SuiteRunResult := {
+    cases := #[
+      { id := "grp[a]", group := "grp", totalNs := 2000, iters := 4, parity := some "true", extraInfo := some "{\"a\":1,\"b\":2}" },
+      { id := "grp[b]", group := "custom", totalNs := 5000, iters := 1, parity := some "\"ok\"" },
+      { id := "grp[s]", group := "grp", totalNs := 0, iters := 0, skipped := some "missing extra" }
+    ]
+  }
   let srReordered : SuiteRunResult := { cases := #[srBase.cases[1]!, srBase.cases[2]!, srBase.cases[0]!] }
   let srBadParity : SuiteRunResult := { cases := srBase.cases.set! 0 { srBase.cases[0]! with parity := some "false" } }
   let srBadIters : SuiteRunResult := { cases := srBase.cases.set! 0 { srBase.cases[0]! with iters := 5 } }
@@ -3849,7 +3824,8 @@ private def testSuite : IO Unit := do
 
   -- PyPy warmup regression check (1.1): no suite-wide _jit_compiles_total or 600ms bailout;
   -- Case #2 must reach PyPy's function_threshold (>=1650 calls) even after Case #1 compiled!
-  let pypyScriptClean := !melPySuiteScript.contains "_jit_compiles_total" && !melPySuiteScript.contains "600_000_000"
+  let pyAdapterSrc ← IO.FS.readFile ⟨pyAdapter⟩
+  let pypyScriptClean := !pyAdapterSrc.contains "_jit_compiles_total" && !pyAdapterSrc.contains "600_000_000"
   let mut pypyCase2Warmed := true
   if let some pyBin ← findInPath "python3" then
     pypyCase2Warmed ← IO.FS.withTempDir fun pypyDir => do
@@ -3887,14 +3863,13 @@ private def testSuite : IO Unit := do
         s!"    with open({repr logFile}, 'w') as _f:\n" ++
         "        _f.write(str(c2_calls[0]))\n" ++
         "atexit.register(_write_calls)\n")
-      let res ← withPySuiteArgv #[pyBin, "{py_suite}", benchFile] fun rArgv =>
-        runSingleSuiteWorker rArgv "" none #[("PYTHONPATH", fakeModDir.toString), ("MEL_SUITE_WARMUP_MS", "2000")] 1 30000 true
+      let res ← runSingleSuiteWorker #[pyBin, pyAdapter, benchFile] "" none #[("PYTHONPATH", fakeModDir.toString), ("MEL_SUITE_WARMUP_MS", "2000")] 1 30000 true
       let calls := (← try IO.FS.readFile ⟨logFile⟩ catch _ => pure "0").trimAscii.toString.toNat?.getD 0
       return res.isOk && calls >= 1650
   check "PyPy warmup has no suite-wide _jit_compiles_total/600ms bailout and warms Case #2 past 1650 calls after Case #1 compiles"
     (pypyScriptClean && pypyCase2Warmed)
 
-  -- End-to-end live CLI suite test with {py_suite}, auto-calibration locking, bracketed case names,
+  -- End-to-end live CLI suite test with Python adapter, auto-calibration locking, bracketed case names,
   -- multi-rep diagnose measured timings, inherited MEL_SUITE_FILTER scrubbing, --all --filter, & error paths
   if (← findInPath "python3").isSome then
     IO.FS.withTempDir fun rawDir => do
@@ -3913,7 +3888,7 @@ private def testSuite : IO Unit := do
       IO.FS.writeFile ⟨s!"{repoDir}/work.py"⟩ (
         "def alpha(n):\n    return sum(range(n))\n" ++
         "def beta(n):\n    return sum(range(n))\n")
-      -- Leave `iters` unset on `list[int]` so auto-calibration and MEL_SUITE_CALIBRATION locking are exercised,
+      -- Leave `iters` unset on `list[int]` so auto-calibration locking is exercised,
       -- and verify bracketed names keep the `bench_alpha[...]` group prefix.
       IO.FS.writeFile ⟨s!"{repoDir}/benches/bench_demo.py"⟩ (
         "import work\n" ++
@@ -3936,11 +3911,11 @@ private def testSuite : IO Unit := do
         "[[benchmarks]]\n" ++
         "id = \"suite\"\n" ++
         "suite = true\n" ++
-        "command = \"{runtime} {py_suite} benches\"\n" ++
+        s!"command = \"\{runtime} '{pyAdapter}' \{harness_root}/benches\"\n" ++
         "runtimes = [\"python3\"]\n" ++
         "[[verify]]\n" ++
         "name = \"clean_env\"\n" ++
-        "command = \"{runtime} -c 'import os; assert all(k not in os.environ for k in (\\\"MEL_SUITE_OUT\\\", \\\"MEL_SUITE_CALIBRATION\\\", \\\"MEL_SUITE_FILTER\\\"))'\"\n")
+        "command = \"{runtime} -c 'import os; assert all(k not in os.environ for k in (\\\"MEL_SUITE_WORKER\\\", \\\"MEL_SUITE_SEED\\\", \\\"MEL_SUITE_FILTER\\\"))'\"\n")
       let _ ← runGit #["add", "."]
       let _ ← runGit #["commit", "-m", "v1"]
       let sha1 ← runGit #["rev-parse", "HEAD"]
@@ -3952,11 +3927,17 @@ private def testSuite : IO Unit := do
       -- Verify multi-rep diagnose reports measured reps (123000) rather than warmup (999000) AND scrubs inherited MEL_SUITE_FILTER
       let diagProbeScript := s!"{repoDir}/diag_rep_check.py"
       IO.FS.writeFile ⟨diagProbeScript⟩ (
-        "import json, os\n" ++
+        "import json, os, sys\n" ++
         "assert 'MEL_SUITE_FILTER' not in os.environ, 'leaked MEL_SUITE_FILTER'\n" ++
-        "ns = 123000 if os.environ.get('MEL_SUITE_CALIBRATION') else 999000\n" ++
-        "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-        "    json.dump({'cases': [{'id': 'c1', 'total_ns': ns, 'iters': 1}]}, f)\n")
+        "for line in sys.stdin:\n" ++
+        "    req = json.loads(line)\n" ++
+        "    if req['cmd'] == 'init':\n" ++
+        "        print(json.dumps({'protocol': 1, 'cases': [{'id': 'c1', 'iters': 1, 'warmup_iters': 1}]}), flush=True)\n" ++
+        "    elif req['cmd'] == 'run':\n" ++
+        "        ns = 123000 if req.get('phase') == 'measure' else 999000\n" ++
+        "        print(json.dumps({'iters': req['iters'], 'total_ns': ns}), flush=True)\n" ++
+        "    elif req['cmd'] == 'quit':\n" ++
+        "        break\n")
       let melBin := ".lake/build/bin/mel"
       let diagCheckRes : ExecResult ←
         if ← isExecutable melBin then
@@ -4008,14 +3989,18 @@ private def testSuite : IO Unit := do
       --    (synthetic total_ns avoids OS E-core scheduling drift flakes while exercising full CLI + Holm path)
       let regScript := s!"{repoDir}/reg_suite.py"
       IO.FS.writeFile ⟨regScript⟩ (
-        "import json, os, sys\n" ++
+        "import json, sys\n" ++
         "is_cand = (sys.argv[1] == 'cand')\n" ++
         "beta_ns = 150000 if is_cand else 100000\n" ++
-        "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-        "    json.dump({'cases': [\n" ++
-        "        {'id': 'g[alpha]', 'total_ns': 100000, 'iters': 10, 'parity': 'ok'},\n" ++
-        "        {'id': 'g[beta]', 'total_ns': beta_ns, 'iters': 10, 'parity': 'ok'}\n" ++
-        "    ]}, f)\n")
+        "for line in sys.stdin:\n" ++
+        "    req = json.loads(line)\n" ++
+        "    if req['cmd'] == 'init':\n" ++
+        "        print(json.dumps({'protocol': 1, 'cases': [{'id': 'g[alpha]', 'iters': 10, 'warmup_iters': 0}, {'id': 'g[beta]', 'iters': 10, 'warmup_iters': 0}]}), flush=True)\n" ++
+        "    elif req['cmd'] == 'run':\n" ++
+        "        ns = 100000 if req['idx'] == 0 else beta_ns\n" ++
+        "        print(json.dumps({'iters': req['iters'], 'total_ns': ns, 'parity': 'ok'}), flush=True)\n" ++
+        "    elif req['cmd'] == 'quit':\n" ++
+        "        break\n")
       let rcCmpReg ← Melpomene.Cli.runCli [
         "compare", "--suite", "--blocks", "8", "--min-win-blocks", "8", "--json",
         "--cmd-base", s!"python3 {regScript} base",
@@ -4033,7 +4018,7 @@ private def testSuite : IO Unit := do
       IO.FS.writeFile ⟨mixedCfg⟩ (
         "build_cmd = false\n" ++
         "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
-        "[[benchmarks]]\nid = \"s\"\nsuite = true\ncommand = \"python3 {py_suite} benches\"\n" ++
+        s!"[[benchmarks]]\nid = \"s\"\nsuite = true\ncommand = \"python3 '{pyAdapter}' benches\"\n" ++
         "[[benchmarks]]\nid = \"plain\"\ncommand = \"/bin/echo a\"\n")
       let rcAllNonSuite ← Melpomene.Cli.runCli [
         "compare", "--config", nonSuiteCfg, "--all", "-k", "fast", "--base", "WORKTREE", "--cand", "WORKTREE",
@@ -4062,17 +4047,17 @@ private def testSuite : IO Unit := do
       let multiSuiteCfg := s!"{repoDir}/multi_suite.toml"
       IO.FS.writeFile ⟨multiSuiteCfg⟩ (
         "build_cmd = false\n" ++
-        "[[benchmarks]]\nid = \"s1\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\n" ++
-        "[[benchmarks]]\nid = \"s2\"\ncommand = \"python3 {py_suite} benches\"\nsuite = true\n")
+        s!"[[benchmarks]]\nid = \"s1\"\ncommand = \"python3 '{pyAdapter}' benches\"\nsuite = true\n" ++
+        s!"[[benchmarks]]\nid = \"s2\"\ncommand = \"python3 '{pyAdapter}' benches\"\nsuite = true\n")
       let rcListMulti ← Melpomene.Cli.runCli ["compare", "--config", multiSuiteCfg, "--all", "--list", "--json"]
-      -- Mixed --all -k propagates syntax/import errors in {py_suite} instead of swallowing them
+      -- Mixed --all -k propagates syntax/import errors in suite instead of swallowing them
       let brokenBench := s!"{repoDir}/broken_bench.py"
       IO.FS.writeFile ⟨brokenBench⟩ "def broken(:\n"
       let brokenCfg := s!"{repoDir}/broken_mixed.toml"
       IO.FS.writeFile ⟨brokenCfg⟩ (
         "build_cmd = false\n" ++
         "[[benchmarks]]\nid = \"plain\"\ncommand = \"/bin/echo ok\"\n" ++
-        "[[benchmarks]]\nid = \"bad_suite\"\ncommand = \"python3 {py_suite} broken_bench.py\"\nsuite = true\n")
+        s!"[[benchmarks]]\nid = \"bad_suite\"\ncommand = \"python3 '{pyAdapter}' broken_bench.py\"\nsuite = true\n")
       let rcBrokenMixed ← Melpomene.Cli.runCli [
         "compare", "--config", brokenCfg, "--all", "-k", "plain", "--base", "WORKTREE", "--cand", "WORKTREE",
         "--blocks", "4", "--min-win-blocks", "4"
@@ -4129,7 +4114,7 @@ private def testSuite : IO Unit := do
       IO.FS.writeFile ⟨s!"{repoDir}/subproj/melpomene.toml"⟩ (
         "build_cmd = false\n" ++
         "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
-        "[[benchmarks]]\nid = \"sub\"\ncommand = \"python3 {py_suite} {repo_root}/benches\"\nsuite = true\n")
+        s!"[[benchmarks]]\nid = \"sub\"\ncommand = \"python3 '{pyAdapter}' \{harness_root}/benches\"\nsuite = true\n")
       let _ ← runGit #["add", "mypkg", "subproj"]
       let _ ← runGit #["commit", "-m", "add mypkg and subproj base"]
       let shaPkg ← runGit #["rev-parse", "HEAD"]
@@ -4145,17 +4130,17 @@ private def testSuite : IO Unit := do
       IO.FS.writeFile ⟨pkgCfg⟩ (
         "build_cmd = false\n" ++
         "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
-        "[[benchmarks]]\nid = \"pkg\"\ncommand = \"python3 {py_suite} {repo_root}/mypkg/benches\"\nsuite = true\n")
+        s!"[[benchmarks]]\nid = \"pkg\"\ncommand = \"python3 '{pyAdapter}' \{harness_root}/mypkg/benches\"\nsuite = true\n")
       let rcPkgHarness ← Melpomene.Cli.runCli [
         "compare", "--config", pkgCfg, "--base", shaPkg, "--cand", "WORKTREE",
         "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4", "--json"
       ]
-      -- `--harness-from base` with `{repo_root}/mypkg/benches` must run `shaPkg`'s bench_base_only (ignoring bench_pkg added in WORKTREE)
+      -- `--harness-from base` with `{harness_root}/mypkg/benches` must run `shaPkg`'s bench_base_only (ignoring bench_pkg added in WORKTREE)
       let rcPkgHarnessBase ← Melpomene.Cli.runCli [
         "compare", "--config", pkgCfg, "--base", shaPkg, "--cand", "WORKTREE",
         "--harness-from", "base", "--blocks", "4", "--min-win-blocks", "4", "--json"
       ]
-      -- Subdir config (`subproj/melpomene.toml`) with `{repo_root}/benches` under `--harness-from base` must preserve `subproj/`!
+      -- Subdir config (`subproj/melpomene.toml`) with `{harness_root}/benches` under `--harness-from base` must preserve `subproj/`!
       IO.FS.writeFile ⟨s!"{repoDir}/subproj/benches/bench_sub.py"⟩ (
         "def bench_sub(b):\n" ++
         "    b.case('s', lambda: 7, expect=7, iters=5, warmup=1)\n" ++
@@ -4181,7 +4166,7 @@ private def testSuite : IO Unit := do
       let colocCfg := s!"{repoDir}/coloc_harness.toml"
       IO.FS.writeFile ⟨colocCfg⟩ (
         "build_cmd = false\n" ++
-        "[[benchmarks]]\nid = \"coloc\"\ncommand = \"python3 {py_suite} {repo_root}/mypkg/sub\"\nsuite = true\n")
+        s!"[[benchmarks]]\nid = \"coloc\"\ncommand = \"python3 '{pyAdapter}' \{harness_root}/mypkg/sub\"\nsuite = true\n")
       let rcColocIsolated ← Melpomene.Cli.runCli [
         "compare", "--config", colocCfg, "--base", shaPkg, "--cand", "WORKTREE",
         "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4", "--json"
@@ -4207,7 +4192,7 @@ private def testSuite : IO Unit := do
       IO.FS.writeFile ⟨nsCfg⟩ (
         "build_cmd = false\n" ++
         "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\n" ++
-        "[[benchmarks]]\nid = \"ns\"\ncommand = \"python3 {py_suite} {repo_root}/ns_benches/sub\"\nsuite = true\n")
+        s!"[[benchmarks]]\nid = \"ns\"\ncommand = \"python3 '{pyAdapter}' \{harness_root}/ns_benches/sub\"\nsuite = true\n")
       let rcNsHarnessOk ← Melpomene.Cli.runCli [
         "compare", "--config", nsCfg, "--base", shaNs, "--cand", "WORKTREE",
         "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4", "--json"
@@ -4249,7 +4234,7 @@ private def testSuite : IO Unit := do
       ]
       let wtOut ← runGit #["worktree", "list", "--porcelain"]
       let wtCount := (wtOut.splitOn "\n").filter (fun s : String => s.startsWith "worktree ") |>.length
-      check "CLI suite mode ({py_suite}) runs diagnose/probe/compare, locks auto-calibration, reports measured reps, supports --list, mixed --all -k, --harness-from cand, relative verify preflight, external --config, detects parity (exit 5) & Holm regression (exit 3), and cleans all worktrees"
+      check "CLI suite mode (adapters/python/mel_suite.py) runs diagnose/probe/compare, locks auto-calibration, reports measured reps, supports --list, mixed --all -k, --harness-from cand, relative verify preflight, external --config, detects parity (exit 5) & Holm regression (exit 3), and cleans all worktrees"
         (rcDiag == 0 && diagMeasuredOk && rcProbeJson == 0 && rcProbeText == 0 &&
          rcCmpAll == 0 && rcCmpAllFilt == 0 && rcCmpOne == 0 &&
          rcCmpParity == 5 && rcCmpReg == 3 &&
@@ -4297,15 +4282,14 @@ private def testSuite : IO Unit := do
           "        b.case(f'mut{k}', _even, 4, expect=k, iters=5, warmup=1)\n" ++
           "    b.case('kw', _kw_target, name='ok_kw', expect='ok_kw', iters=5, warmup=1)\n")
         let rcLambda ← Melpomene.Cli.runCli [
-          "compare", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
-          "--cmd-base", s!"python3 \{py_suite} {bLambda}",
-          "--cmd-cand", s!"python3 \{py_suite} {bLambda}"
+          "compare", "--suite", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 '{pyAdapter}' {bLambda}",
+          "--cmd-cand", s!"python3 '{pyAdapter}' {bLambda}"
         ]
         -- Worker crashing before emitting RPC JSON must report real exit code (exit=7), NOT SIGKILL (-9)!
         let bCrash := (wDir / "bench_crash.py").toString
         IO.FS.writeFile ⟨bCrash⟩ "import os, sys\nsys.stderr.write('boom_trace\\n')\nsys.stderr.flush()\nos._exit(7)\n"
-        let crashRes ← withPySuiteArgv #["python3", "{py_suite}", bCrash] fun rArgv =>
-          listSuiteWorkerCases rArgv "" none #[] 15000
+        let crashRes ← listSuiteWorkerCases #["python3", pyAdapter, bCrash] "" none #[] 15000
         let crashExitOk := match crashRes with
           | .error e => e.contains "exit=7" && e.contains "boom_trace" && !e.contains "exit=-9"
           | .ok _    => false
@@ -4317,9 +4301,9 @@ private def testSuite : IO Unit := do
           "    def f():\n        print('same_out')\n        return 42\n" ++
           "    b.case('p', f, expect=42)\n")
         let rcStdSame ← Melpomene.Cli.runCli [
-          "compare", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
-          "--cmd-base", s!"python3 \{py_suite} {bStdSame}",
-          "--cmd-cand", s!"python3 \{py_suite} {bStdSame}"
+          "compare", "--suite", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 '{pyAdapter}' {bStdSame}",
+          "--cmd-cand", s!"python3 '{pyAdapter}' {bStdSame}"
         ]
         -- Reordered cases between baseline and candidate align by id cleanly
         let bOrdA := (wDir / "bench_ord_a.py").toString
@@ -4333,9 +4317,9 @@ private def testSuite : IO Unit := do
           "    b.case('second', lambda: 2, expect=2, iters=5, warmup=1)\n" ++
           "    b.case('first', lambda: 1, expect=1, iters=5, warmup=1)\n")
         let rcReorder ← Melpomene.Cli.runCli [
-          "compare", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
-          "--cmd-base", s!"python3 \{py_suite} {bOrdA}",
-          "--cmd-cand", s!"python3 \{py_suite} {bOrdB}"
+          "compare", "--suite", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 '{pyAdapter}' {bOrdA}",
+          "--cmd-cand", s!"python3 '{pyAdapter}' {bOrdB}"
         ]
         -- fd-1 stdout mismatch inside case and during module init both fail closed with exit 5
         let bStdA := (wDir / "bench_std_a.py").toString
@@ -4349,29 +4333,29 @@ private def testSuite : IO Unit := do
           "    def f():\n        print('out_b')\n        return 1\n" ++
           "    b.case('p', f, expect=1, iters=1, warmup=1)\n")
         let rcStdCase ← Melpomene.Cli.runCli [
-          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
-          "--cmd-base", s!"python3 \{py_suite} {bStdA}",
-          "--cmd-cand", s!"python3 \{py_suite} {bStdB}"
+          "compare", "--suite", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 '{pyAdapter}' {bStdA}",
+          "--cmd-cand", s!"python3 '{pyAdapter}' {bStdB}"
         ]
         let bInitA := (wDir / "bench_init_a.py").toString
         let bInitB := (wDir / "bench_init_b.py").toString
         IO.FS.writeFile ⟨bInitA⟩ "print('init_a')\ndef bench_i(b):\n    b.case('x', lambda: 1, expect=1, iters=1, warmup=1)\n"
         IO.FS.writeFile ⟨bInitB⟩ "print('init_b')\ndef bench_i(b):\n    b.case('x', lambda: 1, expect=1, iters=1, warmup=1)\n"
         let rcStdInit ← Melpomene.Cli.runCli [
-          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
-          "--cmd-base", s!"python3 \{py_suite} {bInitA}",
-          "--cmd-cand", s!"python3 \{py_suite} {bInitB}"
+          "compare", "--suite", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 '{pyAdapter}' {bInitA}",
+          "--cmd-cand", s!"python3 '{pyAdapter}' {bInitB}"
         ]
         -- All-skipped suite fails cleanly
         let bSkip := (wDir / "bench_skip.py").toString
         IO.FS.writeFile ⟨bSkip⟩ "def bench_sk(b):\n    b.skip('only', 'disabled')\n"
         let rcListAllSkip ← Melpomene.Cli.runCli [
-          "compare", "--list", "--cmd-base", s!"python3 \{py_suite} {bSkip}", "--cmd-cand", s!"python3 \{py_suite} {bSkip}"
+          "compare", "--suite", "--list", "--cmd-base", s!"python3 '{pyAdapter}' {bSkip}", "--cmd-cand", s!"python3 '{pyAdapter}' {bSkip}"
         ]
         let rcAllSkip ← Melpomene.Cli.runCli [
-          "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
-          "--cmd-base", s!"python3 \{py_suite} {bSkip}",
-          "--cmd-cand", s!"python3 \{py_suite} {bSkip}"
+          "compare", "--suite", "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 '{pyAdapter}' {bSkip}",
+          "--cmd-cand", s!"python3 '{pyAdapter}' {bSkip}"
         ]
         -- Worker parent-enforced wall-clock timeout (even if child ignores SIGALRM or hangs in init/atexit!),
         -- nested `def` closure snapshot in loops, and zero-execution `--list` (`MEL_SUITE_LIST=1`)
@@ -4382,9 +4366,9 @@ private def testSuite : IO Unit := do
           "        def run_k(): return k * 7\n" ++
           "        b.case(f'd{k}', run_k, expect=k * 7, iters=3, warmup=1)\n")
         let rcDefLoop ← Melpomene.Cli.runCli [
-          "compare", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
-          "--cmd-base", s!"python3 \{py_suite} {bDefLoop}",
-          "--cmd-cand", s!"python3 \{py_suite} {bDefLoop}"
+          "compare", "--suite", "--config", wCfg, "--blocks", "4", "--min-win-blocks", "4", "--json",
+          "--cmd-base", s!"python3 '{pyAdapter}' {bDefLoop}",
+          "--cmd-cand", s!"python3 '{pyAdapter}' {bDefLoop}"
         ]
         let bNoExecList := (wDir / "bench_noexec.py").toString
         IO.FS.writeFile ⟨bNoExecList⟩ (
@@ -4392,7 +4376,7 @@ private def testSuite : IO Unit := do
           "    def boom(): raise RuntimeError('must_not_run_on_list')\n" ++
           "    b.case('c1', boom, expect=1)\n")
         let rcListNoExec ← Melpomene.Cli.runCli [
-          "diagnose", "--list", "--cmd", s!"python3 \{py_suite} {bNoExecList}"
+          "diagnose", "--suite", "--list", "--cmd", s!"python3 '{pyAdapter}' {bNoExecList}"
         ]
         let bSlow := (wDir / "bench_slow.py").toString
         IO.FS.writeFile ⟨bSlow⟩ (
@@ -4401,19 +4385,17 @@ private def testSuite : IO Unit := do
           "def bench_sl(b):\n" ++
           "    b.case('hang', time.sleep, 5.0, iters=1, warmup=0)\n")
         let t0 ← IO.monoNanosNow
-        let slowRes ← withPySuiteArgv #["python3", "{py_suite}", bSlow] fun argv =>
-          runSingleSuiteWorker argv "" none #[] 1 900
+        let slowRes ← runSingleSuiteWorker #["python3", pyAdapter, bSlow] "" none #[] 1 900
         let slowElapsed := (← IO.monoNanosNow) - t0
         let slowTimedOut := !slowRes.isOk && slowElapsed < 3500000000
         -- Init-phase hang (before RPC loop) also terminates cleanly via parent timeout
         let bInitHang := (wDir / "bench_inithang.py").toString
         IO.FS.writeFile ⟨bInitHang⟩ "import time\ntime.sleep(5.0)\ndef bench_ih(b):\n    b.case('x', lambda: 1)\n"
         let t1 ← IO.monoNanosNow
-        let initHangRes ← withPySuiteArgv #["python3", "{py_suite}", bInitHang] fun argv =>
-          runSingleSuiteWorker argv "" none #[] 1 900
+        let initHangRes ← runSingleSuiteWorker #["python3", pyAdapter, bInitHang] "" none #[] 1 900
         let initHangElapsed := (← IO.monoNanosNow) - t1
         let initHangTimedOut := !initHangRes.isOk && initHangElapsed < 3500000000
-        check "Independent-wave {py_suite} worker snapshots lambda & nested def closures, zero-executes --list, avoids kwarg collision, passes identical stdout-printing cases, aligns reordered cases, detects init & per-case fd-1 stdout parity mismatch (exit 5), lists all-skipped suites cleanly while rejecting them on compare, and enforces parent-side timeouts even against SIGALRM-ignoring and init-hanging children"
+        check "Independent-wave Python adapter worker snapshots lambda & nested def closures, zero-executes --list, avoids kwarg collision, passes identical stdout-printing cases, aligns reordered cases, detects init & per-case fd-1 stdout parity mismatch (exit 5), lists all-skipped suites cleanly while rejecting them on compare, and enforces parent-side timeouts even against SIGALRM-ignoring and init-hanging children"
           (rcLambda == 0 && rcDefLoop == 0 && rcListNoExec == 0 && rcStdSame == 0 && rcReorder == 0 &&
            rcStdCase == 5 && rcStdInit == 5 && rcListAllSkip == 0 && rcAllSkip == 1 &&
            slowTimedOut && initHangTimedOut)
@@ -4594,23 +4576,19 @@ private def testStoreAndWorkflow : IO Unit := do
     let _ ← execTimed #["ln", "-s", "--", symTarget.toString, (symAnchor / ".melpomene").toString] "" 5000
     let symDirSaveFail := !(← saveBaseline symAnchor.toString snapSingle true).isOk
     let symDirListFail := !(← listBaselinesWithDiagnostics symAnchor.toString).isOk
-    -- appendSuiteArgs ignores `--` appearing BEFORE `{py_suite}` (e.g. `env -- python3 {py_suite} bench.py`)
-    let preSepArgv := appendSuiteArgs #["env", "--", "python3", "{py_suite}", "bench.py"] #["--scale", "3"]
-    let postSepArgv := appendSuiteArgs #["python3", "{py_suite}", "bench.py", "--", "--a", "1"] #["--b", "2"]
-    check "Store CRUD, skipped reason round-trip, symlink/dangling-symlink guards, strict JSON validation, corrupt-file skip in listBaselinesWithDiagnostics, sorting, suite/single diffBaselines, appendSuiteArgs pre/post-sep, and delete work cleanly" (
+    check "Store CRUD, skipped reason round-trip, symlink/dangling-symlink guards, strict JSON validation, corrupt-file skip in listBaselinesWithDiagnostics, sorting, suite/single diffBaselines, and delete work cleanly" (
       emptyList.toOption == some (#[], #[]) && s1.isOk && !sDup.isOk && sOv.isOk && s2.isOk && s3.isOk &&
       loadedA.toOption == some snapA &&
       (match listed with | .ok (arr, skipped) => arr.map SavedBaseline.name == #["0001_base", "0002_fast", "0003_single"] && skipped.isEmpty | _ => false) &&
       diffOk && diffFiltOk && idWarningsOk && singleIqrWarnOk && telStoreOk && diffMixedFail && diffSingleFiltFail && delOk.isOk && !delMissing.isOk &&
       dupIdBad && zeroItBad && negWallBad && badBool && renamedFail && listSkipsCorruptOk &&
-      dangPreFail && dangSaveFail && dangLoadFail && dangDelFail && symDirSaveFail && symDirListFail &&
-      preSepArgv == #["env", "--", "python3", "{py_suite}", "bench.py", "--", "--scale", "3"] &&
-      postSepArgv == #["python3", "{py_suite}", "bench.py", "--", "--a", "1", "--b", "2"])
+      dangPreFail && dangSaveFail && dangLoadFail && dangDelFail && symDirSaveFail && symDirListFail)
 
     -- 2. CLI integration: --base-runtime/--cand-runtime (wrapped {runtime} + verify, compare + probe +
-    --    --smoke with PYTHONHASHSEED-sensitive set ordering + --save single-round iters),
+    --    --smoke with seed_env=["PYTHONHASHSEED"] + --save single-round iters),
     --    -- <script_args> forwarding (b.args & sys.argv), and `mel store`!
     if let some pyBin ← findInPath "python3" then
+      let pyAdapter ← adapterPath "python/mel_suite.py"
       let projDir := (← IO.FS.realPath tmpDir) / "s3_proj"
       IO.FS.createDirAll projDir
       let _ ← execTimed #["git", "init", "-q"] projDir.toString 10000
@@ -4659,8 +4637,9 @@ private def testStoreAndWorkflow : IO Unit := do
         s!"rt_nofmt = \"{wrapNoFmt}\"\n" ++
         "[[benchmarks]]\n" ++
         "id = \"s3\"\n" ++
-        "command = \"/usr/bin/env MEL_WRAP=1 {runtime} {py_suite} {repo_root}/bench_s3.py\"\n" ++
+        s!"command = \"/usr/bin/env MEL_WRAP=1 \{runtime} '{pyAdapter}' \{repo_root}/bench_s3.py\"\n" ++
         "suite = true\n" ++
+        "seed_env = [\"PYTHONHASHSEED\"]\n" ++
         "runtimes = [\"rt_a\", \"rt_b\"]\n" ++
         "[[verify]]\n" ++
         "name = \"v_rt\"\n" ++
@@ -4729,9 +4708,9 @@ private def testStoreAndWorkflow : IO Unit := do
       ]
       -- Same skip mismatch via --cmd-base/--cmd-cand still fails closed with exit 5 PARITY_MISMATCH
       let rcCmdSkipStillStrict ← Melpomene.Cli.runCli [
-        "compare", "--blocks", "4", "--min-win-blocks", "4", "--json",
-        "--cmd-base", s!"{wrapA} \{py_suite} {benchScript} -- --scale 2",
-        "--cmd-cand", s!"{wrapNoFmt} \{py_suite} {benchScript} -- --scale 2"
+        "compare", "--suite", "--blocks", "4", "--min-win-blocks", "4", "--json",
+        "--cmd-base", s!"{wrapA} '{pyAdapter}' {benchScript} -- --scale 2",
+        "--cmd-cand", s!"{wrapNoFmt} '{pyAdapter}' {benchScript} -- --scale 2"
       ]
       let rcVerifyConflict ← Melpomene.Cli.runCli [
         "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b", "--verify", "--no-verify"
@@ -4758,13 +4737,19 @@ private def testStoreAndWorkflow : IO Unit := do
         "import json, os, sys\n" ++
         "mode = sys.argv[1]\n" ++
         s!"ctr_p = {repr driftCtr}\n" ++
-        "ns = 100000\n" ++
-        "if mode == 'cand':\n" ++
-        "    k = int(open(ctr_p).read()) if os.path.exists(ctr_p) else 0\n" ++
-        "    open(ctr_p, 'w').write(str(k + 1))\n" ++
-        "    ns = 100000 + k * 2000\n" ++
-        "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-        "    json.dump({'cases': [{'id': 'g[a]', 'total_ns': ns, 'iters': 10, 'parity': 'ok'}]}, f)\n")
+        "for line in sys.stdin:\n" ++
+        "    req = json.loads(line)\n" ++
+        "    if req['cmd'] == 'init':\n" ++
+        "        print(json.dumps({'protocol': 1, 'cases': [{'id': 'g[a]', 'iters': 10, 'warmup_iters': 0, 'rounds': 1}]}), flush=True)\n" ++
+        "    elif req['cmd'] == 'run':\n" ++
+        "        ns = 100000\n" ++
+        "        if mode == 'cand' and req.get('phase') == 'measure':\n" ++
+        "            k = int(open(ctr_p).read()) if os.path.exists(ctr_p) else 0\n" ++
+        "            open(ctr_p, 'w').write(str(k + 1))\n" ++
+        "            ns = 100000 + k * 2000\n" ++
+        "        print(json.dumps({'iters': req['iters'], 'total_ns': ns, 'parity': 'ok'}), flush=True)\n" ++
+        "    elif req['cmd'] == 'quit':\n" ++
+        "        break\n")
       let (rcDriftSave, driftJsonOk) ←
         if ← isExecutable melBin then
           let r ← execTimed #[melBin, "compare", "--config", cfgPath, "--suite", "--blocks", "8", "--min-win-blocks", "8",
@@ -4788,17 +4773,25 @@ private def testStoreAndWorkflow : IO Unit := do
         "import json, os, sys\n" ++
         "mode = sys.argv[1]\n" ++
         s!"ctr_p = {repr driftRegCtr}\n" ++
-        "ns_a = 100000 if mode == 'base' else 1000000\n" ++
-        "ns_b = 100000\n" ++
-        "if mode == 'cand':\n" ++
-        "    k = int(open(ctr_p).read()) if os.path.exists(ctr_p) else 0\n" ++
-        "    open(ctr_p, 'w').write(str(k + 1))\n" ++
-        "    ns_b = 100000 + k * 2500\n" ++
-        "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-        "    json.dump({'cases': [\n" ++
-        "        {'id': 'g[reg]', 'total_ns': ns_a, 'iters': 10, 'parity': 'ok'},\n" ++
-        "        {'id': 'g[drift]', 'total_ns': ns_b, 'iters': 10, 'parity': 'ok'}\n" ++
-        "    ]}, f)\n")
+        "for line in sys.stdin:\n" ++
+        "    req = json.loads(line)\n" ++
+        "    if req['cmd'] == 'init':\n" ++
+        "        print(json.dumps({'protocol': 1, 'cases': [\n" ++
+        "            {'id': 'g[reg]', 'iters': 10, 'warmup_iters': 0, 'rounds': 1},\n" ++
+        "            {'id': 'g[drift]', 'iters': 10, 'warmup_iters': 0, 'rounds': 1}\n" ++
+        "        ]}), flush=True)\n" ++
+        "    elif req['cmd'] == 'run':\n" ++
+        "        if req['idx'] == 0:\n" ++
+        "            ns = 100000 if mode == 'base' else 1000000\n" ++
+        "        else:\n" ++
+        "            ns = 100000\n" ++
+        "            if mode == 'cand' and req.get('phase') == 'measure':\n" ++
+        "                k = int(open(ctr_p).read()) if os.path.exists(ctr_p) else 0\n" ++
+        "                open(ctr_p, 'w').write(str(k + 1))\n" ++
+        "                ns = 100000 + k * 2500\n" ++
+        "        print(json.dumps({'iters': req['iters'], 'total_ns': ns, 'parity': 'ok'}), flush=True)\n" ++
+        "    elif req['cmd'] == 'quit':\n" ++
+        "        break\n")
       let (rcDriftRegSave, driftRegJsonOk) ←
         if ← isExecutable melBin then
           let r ← execTimed #[melBin, "compare", "--config", cfgPath, "--suite", "--blocks", "8", "--min-win-blocks", "8",
@@ -4873,9 +4866,7 @@ private def testStoreAndWorkflow : IO Unit := do
         "def shared_hot():\n" ++
         "    return sum(i * i for i in range(15000))\n" ++
         "def extra_only_must_not_profile():\n" ++
-        "    if os.environ.get('MEL_SUITE_ACTIVE_ONLY') == '1':\n" ++
-        "        raise RuntimeError('intersected-out case ran during live profiling!')\n" ++
-        "    return 42\n" ++
+        "    raise RuntimeError('intersected-out case ran during probe/profiling!')\n" ++
         "def bench_sp(b):\n" ++
         "    b.case('shared', shared_hot, expect=1124887502500, iters=5, warmup=1)\n" ++
         "    if os.environ.get('MEL_NO_FMT') == '1':\n" ++
@@ -4891,7 +4882,7 @@ private def testStoreAndWorkflow : IO Unit := do
         s!"rt_full = \"{pyFullWrap}\"\n" ++
         "[[benchmarks]]\n" ++
         "id = \"sp\"\n" ++
-        s!"command = \"\{runtime} \{py_suite} {skipProfScript}\"\n" ++
+        s!"command = \"\{runtime} '{pyAdapter}' {skipProfScript}\"\n" ++
         "suite = true\n")
       let probeAllowlistOk ←
         if ← isExecutable melBin then
@@ -4942,17 +4933,20 @@ private def testStoreAndWorkflow : IO Unit := do
         "    b.case('slow_125ms', case_125ms, expect=2, iters=1)\n" ++
         "    import atexit\n" ++
         s!"    atexit.register(lambda: open({repr pypyWarmLog}, 'w').write(json.dumps(\{'a': ca[0], 'b': cb[0]})))\n")
-      let pypyWarmOk ← withPySuiteArgv #[pyBin, "{py_suite}", pypyWarmScript] fun runArgv => do
-        let wRes ← runSingleSuiteWorker runArgv "" none
+      let pypyWarmOk ← do
+        let wRes ← runSingleSuiteWorker #[pyBin, pyAdapter, pypyWarmScript] "" none
           #[("PYTHONPATH", mockPypyDir.toString), ("MEL_SUITE_JIT", "1")] 1 30000 true
-        if !wRes.isOk then return false
-        let raw ← try IO.FS.readFile ⟨pypyWarmLog⟩ catch _ => return false
-        match Lean.Json.parse raw with
-        | .ok j =>
-          let a := (j.getObjValAs? Nat "a").toOption.getD 0
-          let b := (j.getObjValAs? Nat "b").toOption.getD 0
-          return a >= 1650 && b >= 1055
-        | .error _ => return false
+        if !wRes.isOk then pure false
+        else
+          match ← (try pure (some (← IO.FS.readFile ⟨pypyWarmLog⟩)) catch _ => pure none) with
+          | none => pure false
+          | some raw =>
+            match Lean.Json.parse raw with
+            | .ok j =>
+              let a := (j.getObjValAs? Nat "a").toOption.getD 0
+              let b := (j.getObjValAs? Nat "b").toOption.getD 0
+              pure (a >= 1650 && b >= 1055)
+            | .error _ => pure false
       -- `mel store` list / show / diff / delete end-to-end + skipped_corrupt JSON + missing explicit --config error
       let rcStoreList ← Melpomene.Cli.runCli ["store", "--config", cfgPath, "--json"]
       let storeCorruptJsonOk ←
@@ -5041,6 +5035,7 @@ private def testStoreAndWorkflow : IO Unit := do
 private def testCliUvLive : IO Unit := do
   IO.println "\n=== CLI uv & Orthogonal Extras Live Tests ==="
   let pyBin := (← findInPath "python3").getD "python3"
+  let pyAdapter ← adapterPath "python/mel_suite.py"
   let melBin := ".lake/build/bin/mel"
   if (← findInPath "uv").isNone then
     check "CLI Section 3f: offline uv tests (skipped: uv not installed)" true
@@ -5352,7 +5347,7 @@ private def testCliUvLive : IO Unit := do
       "[benchmarks.matrix]\nruntime = [\"py\"]\nextras = [[\"fmt\"]]\n" ++
       "[[benchmarks]]\n" ++
       "id = \"lk_ab\"\n" ++
-      s!"command = \"\{runtime} \{py_suite} {lockAbSuite}\"\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' {lockAbSuite}\"\n" ++
       "suite = true\n" ++
       "[benchmarks.matrix]\nruntime = [\"py\"]\nextras = [[], [\"fmt\"]]\n" ++
       "[[verify]]\nname = \"check_grp\"\ncommand = \"{runtime} -c 'import grpdep, extdep; assert grpdep.GRP_VAL == 11 and extdep.EXT_VAL == 7'\"\n")
@@ -5509,12 +5504,12 @@ private def testCliUvLive : IO Unit := do
       s!"py = \"uv:{pyBin}\"\n" ++
       "[[benchmarks]]\n" ++
       "id = \"nat\"\n" ++
-      "command = \"{runtime} {py_suite} benchmarks/bench_nat.py\"\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' benchmarks/bench_nat.py\"\n" ++
       "suite = true\n" ++
       "runtimes = [\"py\"]\n" ++
       "[[benchmarks]]\n" ++
       "id = \"nat_root\"\n" ++
-      "command = \"{runtime} {py_suite} bench_root_nat.py\"\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' bench_root_nat.py\"\n" ++
       "suite = true\n" ++
       "runtimes = [\"py\"]\n" ++
       "[[benchmarks]]\n" ++
@@ -5726,12 +5721,12 @@ private def testCliUvLive : IO Unit := do
       s!"py = \"uv:{pyBin}\"\n" ++
       "[[benchmarks]]\n" ++
       "id = \"b_none\"\n" ++
-      "command = \"{runtime} {py_suite} bench_fv_a.py\"\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' bench_fv_a.py\"\n" ++
       "suite = true\n" ++
       "runtimes = [\"py\"]\n" ++
       "[[benchmarks]]\n" ++
       "id = \"b_empty\"\n" ++
-      "command = \"{runtime} {py_suite} bench_fv_b.py\"\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' bench_fv_b.py\"\n" ++
       "suite = true\n" ++
       "[benchmarks.matrix]\n" ++
       "runtime = [\"py\"]\n" ++
@@ -5884,6 +5879,7 @@ private def testCliUvLive : IO Unit := do
     `--profile-base` / `--profile-cand`), diagnose (`--scales` & `--profile`), and store
     (list/show/diff), plus formatting & math boundary unit tests. -/
 private def testOutputConventions : IO Unit := do
+  let pyAdapter ← adapterPath "python/mel_suite.py"
   -- 0. Pure unit checks for Format/Scaling edge cases & boundaries
   let fmtBoundariesOk :=
     Melpomene.Format.divRound 5 2 == 3 && Melpomene.Format.divRound 4 2 == 2 &&
@@ -6155,15 +6151,22 @@ private def testOutputConventions : IO Unit := do
     --    - `n = 1` suite skips redundant 1-row `-v` table in `probe`
     let suiteScript := (dir / "suite.py").toString
     IO.FS.writeFile ⟨suiteScript⟩ (
-      "import json, os, sys\n" ++
+      "import json, sys\n" ++
       "mode = sys.argv[1]\n" ++
       "b_ns = 10000000 if mode == 'base' else 5000000\n" ++
       "c_ns = 8000000 if mode == 'base' else 6000000\n" ++
-      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-      "    json.dump({'cases': [\n" ++
-      "        {'id': 'very_long_group_name_exceeding_28_chars[very_long_benchmark_case_name_that_exceeds_forty_columns_easily]', 'group': 'very_long_group_name_exceeding_28_chars', 'total_ns': b_ns, 'iters': 10, 'parity': 'ok'},\n" ++
-      "        {'id': 'grp2[beta]', 'group': 'grp2', 'total_ns': c_ns, 'iters': 10, 'parity': 'ok'}\n" ++
-      "    ]}, f)\n")
+      "for line in sys.stdin:\n" ++
+      "    req = json.loads(line)\n" ++
+      "    if req['cmd'] == 'init':\n" ++
+      "        print(json.dumps({'protocol': 1, 'cases': [\n" ++
+      "            {'id': 'very_long_group_name_exceeding_28_chars[very_long_benchmark_case_name_that_exceeds_forty_columns_easily]', 'group': 'very_long_group_name_exceeding_28_chars', 'iters': 10, 'warmup_iters': 0, 'rounds': 1},\n" ++
+      "            {'id': 'grp2[beta]', 'group': 'grp2', 'iters': 10, 'warmup_iters': 0, 'rounds': 1}\n" ++
+      "        ]}), flush=True)\n" ++
+      "    elif req['cmd'] == 'run':\n" ++
+      "        ns = b_ns if req['idx'] == 0 else c_ns\n" ++
+      "        print(json.dumps({'iters': req['iters'], 'total_ns': ns, 'parity': 'ok'}), flush=True)\n" ++
+      "    elif req['cmd'] == 'quit':\n" ++
+      "        break\n")
     let rSuiteEarly ← execTimed #[melBin, "compare", "--suite", "--blocks", "32", "--min-win-blocks", "16",
       "--rope", "1", "--layout-floor", "0", "-v",
       "--cmd-base", s!"{pyBin} {suiteScript} base",
@@ -6191,16 +6194,25 @@ private def testOutputConventions : IO Unit := do
       "import json, os, sys\n" ++
       "mode = sys.argv[1]\n" ++
       "st = sys.argv[2]\n" ++
-      "n = 0\n" ++
-      "if mode == 'cand':\n" ++
-      "    if os.path.exists(st): n = int(open(st).read().strip() or '0')\n" ++
-      "    open(st, 'w').write(str(n + 1))\n" ++
-      "d_ns = 10000000 if mode == 'base' else (10000000 + n * 400000)\n" ++
-      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-      "    json.dump({'cases': [\n" ++
-      "        {'id': 'g[clean]', 'group': 'g', 'total_ns': 10000000, 'iters': 10, 'parity': 'ok'},\n" ++
-      "        {'id': 'g[drifty]', 'group': 'g', 'total_ns': d_ns, 'iters': 10, 'parity': 'ok'}\n" ++
-      "    ]}, f)\n")
+      "for line in sys.stdin:\n" ++
+      "    req = json.loads(line)\n" ++
+      "    if req['cmd'] == 'init':\n" ++
+      "        print(json.dumps({'protocol': 1, 'cases': [\n" ++
+      "            {'id': 'g[clean]', 'group': 'g', 'iters': 10, 'warmup_iters': 0, 'rounds': 1},\n" ++
+      "            {'id': 'g[drifty]', 'group': 'g', 'iters': 10, 'warmup_iters': 0, 'rounds': 1}\n" ++
+      "        ]}), flush=True)\n" ++
+      "    elif req['cmd'] == 'run':\n" ++
+      "        if req['idx'] == 0:\n" ++
+      "            ns = 10000000\n" ++
+      "        else:\n" ++
+      "            n = 0\n" ++
+      "            if mode == 'cand' and req.get('phase') == 'measure':\n" ++
+      "                if os.path.exists(st): n = int(open(st).read().strip() or '0')\n" ++
+      "                open(st, 'w').write(str(n + 1))\n" ++
+      "            ns = 10000000 if mode == 'base' else (10000000 + n * 400000)\n" ++
+      "        print(json.dumps({'iters': req['iters'], 'total_ns': ns, 'parity': 'ok'}), flush=True)\n" ++
+      "    elif req['cmd'] == 'quit':\n" ++
+      "        break\n")
     let rSuiteDrift ← execTimed #[melBin, "compare", "--suite", "--blocks", "16", "--min-win-blocks", "16",
       "--rope", "1", "--layout-floor", "0",
       "--cmd-base", s!"{pyBin} {driftSuiteScript} base {driftStateFile}",
@@ -6219,10 +6231,16 @@ private def testOutputConventions : IO Unit := do
       "--cmd-cand", s!"{pyBin} {suiteScript} cand"] "" 30000
     let singleCaseSuite := (dir / "suite1.py").toString
     IO.FS.writeFile ⟨singleCaseSuite⟩ (
-      "import json, os, sys\n" ++
+      "import json, sys\n" ++
       "ns = 10000000 if sys.argv[1] == 'base' else 5000000\n" ++
-      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-      "    json.dump({'cases': [{'id': 'g[only]', 'group': 'g', 'total_ns': ns, 'iters': 10, 'parity': 'ok'}]}, f)\n")
+      "for line in sys.stdin:\n" ++
+      "    req = json.loads(line)\n" ++
+      "    if req['cmd'] == 'init':\n" ++
+      "        print(json.dumps({'protocol': 1, 'cases': [{'id': 'g[only]', 'group': 'g', 'iters': 10, 'warmup_iters': 0, 'rounds': 1}]}), flush=True)\n" ++
+      "    elif req['cmd'] == 'run':\n" ++
+      "        print(json.dumps({'iters': req['iters'], 'total_ns': ns, 'parity': 'ok'}), flush=True)\n" ++
+      "    elif req['cmd'] == 'quit':\n" ++
+      "        break\n")
     let rProbeSuite1 ← execTimed #[melBin, "probe", "--suite", "--reps", "1", "--profiler", "none", "-v",
       "--cmd-base", s!"{pyBin} {singleCaseSuite} base",
       "--cmd-cand", s!"{pyBin} {singleCaseSuite} cand"] "" 30000
@@ -6321,10 +6339,10 @@ private def testOutputConventions : IO Unit := do
     IO.FS.writeFile ⟨pySuiteMod⟩ (
       "def register(b):\n" ++
       "    b.case('g[a]', lambda: 1, expect=1)\n")
-    let listCmd := s!"{pyBin} \{py_suite} {pySuiteMod}"
-    let rListDiag ← execTimed #[melBin, "diagnose", "--list", "--json", "--cmd", listCmd] "" 10000
-    let rListCmp ← execTimed #[melBin, "compare", "--list", "--json", "--cmd-base", listCmd, "--cmd-cand", listCmd] "" 10000
-    let rListPrb ← execTimed #[melBin, "probe", "--list", "--json", "--cmd-base", listCmd, "--cmd-cand", listCmd] "" 10000
+    let listCmd := s!"{pyBin} '{pyAdapter}' {pySuiteMod}"
+    let rListDiag ← execTimed #[melBin, "diagnose", "--suite", "--list", "--json", "--cmd", listCmd] "" 10000
+    let rListCmp ← execTimed #[melBin, "compare", "--suite", "--list", "--json", "--cmd-base", listCmd, "--cmd-cand", listCmd] "" 10000
+    let rListPrb ← execTimed #[melBin, "probe", "--suite", "--list", "--json", "--cmd-base", listCmd, "--cmd-cand", listCmd] "" 10000
     let checkListJson (r : ExecResult) (expectedCmd : String) : Bool :=
       r.succeeded && match Lean.Json.parse r.stdout with
       | .ok j =>
@@ -6343,10 +6361,16 @@ private def testOutputConventions : IO Unit := do
     let _ ← execTimed #["git", "config", "user.name", "T"] mcDir.toString 10000
     let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] mcDir.toString 10000
     IO.FS.writeFile (mcDir / "work.py") (
-      "import json, os, sys\n" ++
+      "import json, sys\n" ++
       "cid = sys.argv[1]\n" ++
-      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-      "    json.dump({'cases': [{'id': cid, 'group': 'g', 'total_ns': 10000000, 'iters': 10, 'parity': 'ok'}]}, f)\n")
+      "for line in sys.stdin:\n" ++
+      "    req = json.loads(line)\n" ++
+      "    if req['cmd'] == 'init':\n" ++
+      "        print(json.dumps({'protocol': 1, 'cases': [{'id': cid, 'group': 'g', 'iters': 10, 'warmup_iters': 0, 'rounds': 1}]}), flush=True)\n" ++
+      "    elif req['cmd'] == 'run':\n" ++
+      "        print(json.dumps({'iters': req['iters'], 'total_ns': 10000000, 'parity': 'ok'}), flush=True)\n" ++
+      "    elif req['cmd'] == 'quit':\n" ++
+      "        break\n")
     IO.FS.writeFile (mcDir / "melpomene.toml") (
       "build_cmd = false\n" ++
       "[objectives]\nrope_percent = 1.0\nlayout_floor_percent = 80.0\n" ++
@@ -6359,10 +6383,16 @@ private def testOutputConventions : IO Unit := do
     let _ ← execTimed #["git", "commit", "-q", "-m", "base"] mcDir.toString 10000
     -- Speed up cand to 5ms (-50%), below 80% layout_floor -> PROVISIONAL_WIN
     IO.FS.writeFile (mcDir / "work.py") (
-      "import json, os, sys\n" ++
+      "import json, sys\n" ++
       "cid = sys.argv[1]\n" ++
-      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-      "    json.dump({'cases': [{'id': cid, 'group': 'g', 'total_ns': 5000000, 'iters': 10, 'parity': 'ok'}]}, f)\n")
+      "for line in sys.stdin:\n" ++
+      "    req = json.loads(line)\n" ++
+      "    if req['cmd'] == 'init':\n" ++
+      "        print(json.dumps({'protocol': 1, 'cases': [{'id': cid, 'group': 'g', 'iters': 10, 'warmup_iters': 0, 'rounds': 1}]}), flush=True)\n" ++
+      "    elif req['cmd'] == 'run':\n" ++
+      "        print(json.dumps({'iters': req['iters'], 'total_ns': 5000000, 'parity': 'ok'}), flush=True)\n" ++
+      "    elif req['cmd'] == 'quit':\n" ++
+      "        break\n")
     let mcCfg := (mcDir / "melpomene.toml").toString
     let rMcTxt ← execTimed #[melBin, "compare", "--all", "--config", mcCfg, "--blocks", "16", "--min-win-blocks", "16"] "" 60000
     let rMcJson ← execTimed #[melBin, "compare", "--all", "--config", mcCfg, "--blocks", "16", "--min-win-blocks", "16", "--json"] "" 60000
@@ -6685,7 +6715,8 @@ private def testOutputConventions : IO Unit := do
       s!"command = \"{pyBin} -c 'print(1)'\"\n" ++
       "[[benchmarks]]\n" ++
       "id = \"suite_b\"\n" ++
-      s!"command = \"{pyBin} \{py_suite} {pySuiteStackFile}\"\n" ++
+      "suite = true\n" ++
+      s!"command = \"{pyBin} '{pyAdapter}' {pySuiteStackFile}\"\n" ++
       "[[verify]]\n" ++
       "name = \"v_stack\"\n" ++
       s!"command = \"{pyBin} -c \\\"{pyCheckStack}\\\"\"\n" ++
@@ -6698,8 +6729,8 @@ private def testOutputConventions : IO Unit := do
     let rMixAll ← execTimed #[melBin, "compare", "--config", mixCfg, "--all", "--blocks", "4", "--min-win-blocks", "4"] "" 30000
     let rMixFilterSingle ← execTimed #[melBin, "compare", "--config", mixCfg, "--all", "-k", "single_b", "--metric", "minor-faults", "--blocks", "4", "--min-win-blocks", "4"] "" 20000
     let rMixAdHocSuite ← execTimed #[melBin, "compare", "--config", mixCfg, "--suite", "--blocks", "4", "--min-win-blocks", "4",
-      "--cmd-base", s!"{pyBin} \{py_suite} {pySuiteStackFile}",
-      "--cmd-cand", s!"{pyBin} \{py_suite} {pySuiteStackFile}"] "" 20000
+      "--cmd-base", s!"{pyBin} '{pyAdapter}' {pySuiteStackFile}",
+      "--cmd-cand", s!"{pyBin} '{pyAdapter}' {pySuiteStackFile}"] "" 20000
     -- Diagnose --save & Compare --metric minor-faults --save persist real telemetry + metric!
     let rDiagSaveTel ← execTimed #[melBin, "diagnose", "--config", mixCfg, "--bench", "single_b", "--reps", "1", "--profiler", "none", "--save", "0001_diag_tel", "--json"] "" 15000
     let rCmpSaveTel ← execTimed #[melBin, "compare", "--config", mixCfg, "--blocks", "16", "--min-win-blocks", "8",
@@ -6723,7 +6754,7 @@ private def testOutputConventions : IO Unit := do
       rMixFilterSingle.succeeded && rMixAdHocSuite.succeeded && savedRealTelOk
     if !userAndScopeOk then IO.eprintln s!"  tel fail user/scope:\n{rCmpUser.stdout}\n{rCmpSteadyMfJson.stdout}\n{rCmpSteadyMfTxt.stdout}"
     if !mixSuiteStackOk then IO.eprintln s!"  tel fail mix/stack: smoke={rPySmokeStack.exitCode} diag={rPyDiagStack.exitCode} prb={rPyPrbStack.exitCode} all={rMixAll.exitCode} filt={rMixFilterSingle.exitCode} adhoc={rMixAdHocSuite.exitCode} save={savedRealTelOk}\n{rMixAll.stdout}\n{rMixAll.stderr}\n{rPySmokeStack.stderr}\n{rShowSavedMf.stdout}"
-    check "CLI end-to-end telemetry: wait4 rusage, --min-stack-mb (incl. {py_suite}, verify, scale), --metric (minor-faults/instructions/user/steady-state/mixed --all), and saved baseline telemetry"
+    check "CLI end-to-end telemetry: wait4 rusage, --min-stack-mb (incl. suite = true, verify, scale), --metric (minor-faults/instructions/user/steady-state/mixed --all), and saved baseline telemetry"
       (diagTelOk && probeTelOk && cmpMfOk && cmpInstOk && rSuiteMetricBad.exitCode == 1 && storeTelOk &&
        userAndScopeOk && mixSuiteStackOk)
 
@@ -6783,7 +6814,8 @@ private def testOutputConventions : IO Unit := do
       "input = [\"big\"]\n" ++
       "[[benchmarks]]\n" ++
       "id = \"s\"\n" ++
-      s!"command = \"\{runtime} \{py_suite} {p1Suite}\"\n" ++
+      "suite = true\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' {p1Suite}\"\n" ++
       "runtimes = [\"def_rt\"]\n" ++
       "[[verify]]\n" ++
       "name = \"v_env\"\n" ++
@@ -6872,7 +6904,7 @@ private def testOutputConventions : IO Unit := do
       "exclude = [{ runtime = \"alt_rt\", input = \"only\" }]\n" ++
       "[[benchmarks]]\n" ++
       "id = \"non_rt_suite\"\n" ++
-      s!"command = \"'{pyBin}' \{py_suite} {p1Suite}\"\n" ++
+      s!"command = \"'{pyBin}' '{pyAdapter}' {p1Suite}\"\n" ++
       "suite = true\n")
     -- Git-ref `--all -k alt_rt` skips `bad_rt_b` (never resolves missing runtime!) AND matches `good_b@alt_rt`!
     let rGitLazyAtRt ← execTimed #[melBin, "compare", "--config", p1LazyCfg, "--all", "-k", "good_b+alt_rt",
@@ -6907,7 +6939,8 @@ private def testOutputConventions : IO Unit := do
       "build_cmd = false\n" ++
       "[[benchmarks]]\n" ++
       "id = \"sm\"\n" ++
-      s!"command = \"\{runtime} \{py_suite} {p1Suite}\"\n" ++
+      "suite = true\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' {p1Suite}\"\n" ++
       "[benchmarks.matrix]\n" ++
       "args = [\"\", \"--bump\"]\n")
     let rRtSmokeMulti ← execTimed #[melBin, "compare", "--config", p1SmokeCfg, "--bench", "sm", "--smoke",
@@ -7102,12 +7135,6 @@ private def testCliSimplification : IO Unit := do
       "[benchmarks.matrix]\n" ++
       "runtime = [\"py\", \"py2\"]\n" ++
       "[[benchmarks]]\n" ++
-      "id = \"sc_pysuite\"\n" ++
-      s!"command = \"\{runtime} \{py_suite} dummy.py \{input}\"\n" ++
-      "scales = [\"10\", \"20\", \"40\"]\n" ++
-      "[benchmarks.matrix]\n" ++
-      "runtime = [\"py\", \"py2\"]\n" ++
-      "[[benchmarks]]\n" ++
       "id = \"sc_empty\"\n" ++
       s!"command = \"\{runtime} {scScript} \{input}\"\n" ++
       "scales = []\n")
@@ -7214,19 +7241,12 @@ private def testCliSimplification : IO Unit := do
         IO.eprintln s!"  cliSimp fail: diagnose --scale error case '{lbl}' returned rc={rc} (expected 1)"
         scaleErrorsOk := false
 
-    -- `diagnose --scale` rejects suite = true and {py_suite} benchmarks (with no matrix note) & --cmd {py_suite}
+    -- `diagnose --scale` rejects suite = true benchmarks (with no matrix note)
     let rScSuiteToml ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath, "--bench", "sc_suite"] "" 10000
-    let rScPySuiteToml ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath, "--bench", "sc_pysuite"] "" 10000
-    let rScPySuiteCmd ← execTimed #[melBin, "diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} \{py_suite} dummy.py \{input}"] "" 10000
     let scSuiteRejectOk :=
       rScSuiteToml.exitCode == 1 &&
       rScSuiteToml.stderr.contains "cannot be used with suite benchmarks" &&
-      !rScSuiteToml.stderr.contains "matrix cells" &&
-      rScPySuiteToml.exitCode == 1 &&
-      rScPySuiteToml.stderr.contains "cannot be used with suite benchmarks" &&
-      !rScPySuiteToml.stderr.contains "matrix cells" &&
-      rScPySuiteCmd.exitCode == 1 &&
-      rScPySuiteCmd.stderr.contains "cannot be used with suite benchmarks"
+      !rScSuiteToml.stderr.contains "matrix cells"
 
     -- `diagnose --scale` ignores matrix `input` axis: benchmark_id has no `[input=...]` & stderr note omits `--input`
     let rScMatJson ← execTimed #[melBin, "diagnose", "--scale", "--config", cfgPath,
@@ -7283,7 +7303,7 @@ private def testCliSimplification : IO Unit := do
     if !scReps2Ok then IO.eprintln s!"  cliSimp fail: scReps2 lines={repr reps2Lines}"
     if !scOverrideOk then IO.eprintln s!"  cliSimp fail: scOverride out={rScOverride.stdout}"
     if !scTxtOk then IO.eprintln s!"  cliSimp fail: scTxt out={rScTxt.stdout}"
-    if !scSuiteRejectOk then IO.eprintln s!"  cliSimp fail: scSuiteReject toml={rScSuiteToml.errSummary} pys={rScPySuiteToml.errSummary} cmd={rScPySuiteCmd.errSummary}"
+    if !scSuiteRejectOk then IO.eprintln s!"  cliSimp fail: scSuiteReject toml={rScSuiteToml.errSummary}"
     if !scMatrixOk then IO.eprintln s!"  cliSimp fail: scMatrix json={rScMatJson.stdout} txtErr={rScMatTxt.stderr}"
     if !scFailFastOk then IO.eprintln s!"  cliSimp fail: scFailFast short={rFfShort.errSummary} noInp={rFfNoInp.errSummary} badRt={rFfBadRt.errSummary} noVenvs={ffNoVenvs}"
     check "CLI diagnose --scale/--scales: TOML scales, --reps 1 vs warmup+reps, --scales override, suite rejection, matrix input-axis exclusion, fail-fast before uv/runtime, JSON schema, and conflict rejections"
@@ -7599,6 +7619,7 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
   if !(← isExecutable melBin) then
     throw <| IO.userError s!"expected executable '{melBin}' (build 'mel' before running 'lake test')"
   let some pyBin ← findInPath "python3" | return
+  let pyAdapter ← adapterPath "python/mel_suite.py"
   IO.FS.withTempDir fun rawDir => do
     let dir ← IO.FS.realPath rawDir
 
@@ -7952,25 +7973,29 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
       "    b.case('other_py', work, expect=1 + tag, iters=4, warmup=1)\n")
     let customSuiteFile := (suitePrbRepo / "custom_s.py").toString
     IO.FS.writeFile ⟨customSuiteFile⟩ (
-      "import json, os, time\n" ++
+      "import json, os, sys, time\n" ++
       "side = os.environ.get('MEL_SIDE', '')\n" ++
       "if side == 'CAND':\n" ++
       "    time.sleep(0.06)\n" ++
       "ns = 10000000 if side == 'BASE' else 5000000\n" ++
-      "flt = os.environ.get('MEL_SUITE_FILTER', '')\n" ++
-      "all_cases = [\n" ++
-      "    {'id': 'custom_s[shared_custom]', 'group': 'custom_s', 'total_ns': ns, 'iters': 10, 'parity': 'ok'},\n" ++
-      "    {'id': 'custom_s[other_custom]', 'group': 'custom_s', 'total_ns': ns, 'iters': 10, 'parity': 'ok'},\n" ++
-      "]\n" ++
-      "cases = [c for c in all_cases if not flt or flt in c['id']]\n" ++
-      "with open(os.environ['MEL_SUITE_OUT'], 'w') as f:\n" ++
-      "    json.dump({'cases': cases}, f)\n")
+      "for line in sys.stdin:\n" ++
+      "    req = json.loads(line)\n" ++
+      "    if req['cmd'] == 'init':\n" ++
+      "        print(json.dumps({'protocol': 1, 'cases': [\n" ++
+      "            {'id': 'custom_s[shared_custom]', 'group': 'custom_s', 'iters': 10, 'warmup_iters': 0, 'rounds': 1},\n" ++
+      "            {'id': 'custom_s[other_custom]', 'group': 'custom_s', 'iters': 10, 'warmup_iters': 0, 'rounds': 1}\n" ++
+      "        ]}), flush=True)\n" ++
+      "    elif req['cmd'] == 'run':\n" ++
+      "        print(json.dumps({'iters': req['iters'], 'total_ns': ns, 'parity': 'ok'}), flush=True)\n" ++
+      "    elif req['cmd'] == 'quit':\n" ++
+      "        break\n")
     let suitePrbCfg := (suitePrbRepo / "melpomene.toml").toString
     IO.FS.writeFile ⟨suitePrbCfg⟩ (
       "build_cmd = false\n" ++
       "[[benchmarks]]\n" ++
       "id = \"py_s\"\n" ++
-      "command = \"{runtime} {py_suite} py_s.py\"\n" ++
+      "suite = true\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' py_s.py\"\n" ++
       "[[benchmarks]]\n" ++
       "id = \"custom_s\"\n" ++
       "command = \"{runtime} custom_s.py\"\n" ++
@@ -7980,7 +8005,8 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
       "build_cmd = false\n" ++
       "[[benchmarks]]\n" ++
       "id = \"py_mat\"\n" ++
-      "command = \"{runtime} {py_suite} py_s.py\"\n" ++
+      "suite = true\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' py_s.py\"\n" ++
       "[benchmarks.matrix]\n" ++
       "args = [\"--a\", \"--b\"]\n")
     let rSpTxt ← execTimed #[melBin, "probe", "--config", suitePrbCfg, "--all", "--reps", "1",
@@ -8023,7 +8049,7 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
               (b.getObjValAs? String "benchmark_id").toOption == some "custom_s" &&
               (b.getObjValAs? Bool "suite_mode").toOption == some true &&
               (b.getObjValAs? Int "delta_bps").toOption == some (-5000) &&
-              (b.getObjValAs? Nat "cand_wall_ns").toOption.getD 0 > (b.getObjValAs? Nat "base_wall_ns").toOption.getD 0) &&
+              (b.getObjValAs? Nat "cand_wall_ns").toOption.getD 0 < (b.getObjValAs? Nat "base_wall_ns").toOption.getD 0) &&
             arr.any (fun b =>
               (b.getObjValAs? String "benchmark_id").toOption == some "py_s" &&
               (b.getObjValAs? Bool "suite_mode").toOption == some true &&
@@ -8056,8 +8082,8 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
       | .ok j =>
         (j.getObjValAs? String "command").toOption == some "probe" &&
         (j.getObjValAs? Bool "list").toOption == some true &&
-        (j.getObjValAs? Nat "active_cases").toOption == some 2 &&
-        rSpList.stdout.contains "shared_py" && rSpList.stdout.contains "other_py"
+        rSpList.stdout.contains "shared_py" && rSpList.stdout.contains "other_py" &&
+        rSpList.stdout.contains "shared_custom" && rSpList.stdout.contains "other_custom"
       | .error _ => false
     let rSpMat ← execTimed #[melBin, "probe", "--config", suiteMatCfg, "--bench", "py_mat", "--reps", "1", "--json",
       "--base-runtime", "./rt_base.sh", "--cand-runtime", "./rt_cand.sh"] "" 35000
@@ -8078,7 +8104,7 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
       | .error _ => false
     if !(spTxtOk && spJsonOk && spFiltOk && spListOk && spMatOk) then
       IO.eprintln s!"  mcpo suiteProbe fail: txt={spTxtOk}(custom={repr spCustomRow} py={repr spPyRow}) json={spJsonOk}({rSpJson.exitCode}|{rSpJson.stderr}) filt={spFiltOk}({rSpFilt.exitCode}|{rSpFilt.stderr}) list={spListOk}({rSpList.exitCode}|{rSpList.stderr}) mat={spMatOk}({rSpMat.exitCode}|{rSpMat.stderr})\nTXT:\n{rSpTxt.stdout}\nJSON:\n{rSpJson.stdout}"
-    check "CLI multi-cell probe ({py_suite} + custom suite = true): Summary renders '-' Wall and calibrated suite Wall Δ (not raw startup delta), plus --all -k, --all --list, and matrix {py_suite}"
+    check "CLI multi-cell probe (Python adapter + custom suite = true): Summary renders '-' Wall and calibrated suite Wall Δ (not raw startup delta), plus --all -k, --all --list, and matrix suite"
       (spTxtOk && spJsonOk && spFiltOk && spListOk && spMatOk)
 
     -- 6. Mixed `{py_suite}` (`blocks = 8`) + plain (`blocks = 16`) `mel compare --all -k <plain> --min-win-blocks 12`:
@@ -8109,7 +8135,8 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
       "max_regression_percent = 500\n" ++
       "[[benchmarks]]\n" ++
       "id = \"suite_small\"\n" ++
-      "command = \"{runtime} {py_suite} mb_suite.py\"\n" ++
+      "suite = true\n" ++
+      s!"command = \"\{runtime} '{pyAdapter}' mb_suite.py\"\n" ++
       "runtimes = [\"rt\"]\n" ++
       "blocks = 8\n" ++
       "[[benchmarks]]\n" ++
@@ -8145,7 +8172,7 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
       rMbSuiteReject.stderr.contains "blocks (8)"
     if !(mbRtOk && mbGitOk && mbSuiteRejectOk) then
       IO.eprintln s!"  mcpo mixBlk fail: rt={mbRtOk}({rMbRtOk.exitCode}|{rMbRtOk.stderr}) git={mbGitOk}({rMbGitOk.exitCode}|{rMbGitOk.stderr}) rej={mbSuiteRejectOk}({rMbSuiteReject.exitCode}|{rMbSuiteReject.stderr})"
-    check "CLI compare --all -k <plain> --min-win-blocks N: succeeds when unmatched {py_suite} has smaller blocks (runtime-pair & git-ref) and still rejects when suite matches"
+    check "CLI compare --all -k <plain> --min-win-blocks N: succeeds when unmatched suite has smaller blocks (runtime-pair & git-ref) and still rejects when suite matches"
       (mbRtOk && mbGitOk && mbSuiteRejectOk)
 
     -- 7. Benchmark IDs containing `@` (`pkg@v1`, `pkg@v2`) preserve distinct `"groups"` in `--all --json` (`compare` & `probe`)
@@ -8390,6 +8417,646 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
     else
       IO.println "[SKIP] CLI pmu_warning test (requires Darwin with hardware instructions/cycles PMU counters)"
 
+private def testLanguageAgnosticWorkerProtocol : IO Unit := do
+  IO.println "\n=== Language-Agnostic Suite Worker Protocol v1 & Diagnostics Tests ==="
+  let melBin := ".lake/build/bin/mel"
+  if !(← isExecutable melBin) then
+    throw <| IO.userError s!"expected executable '{melBin}' (build 'mel' before running 'lake test')"
+
+  -- 1. Pure unit tests: boolean `suite`, `seed_env`, and `{harness_root}` reservation/late-binding
+  let isErr {ε α : Type} : Except ε α → Bool
+    | .error _ => true
+    | .ok _    => false
+  let cfgSuiteOk := match ← parseTomlString (
+    "build_cmd = false\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"w_ext\"\n" ++
+    "command = \"./roche-bench run\"\n" ++
+    "suite = true\n" ++
+    "seed_env = [\"RUST_HASH_SEED\", \"GO_SEED\"]\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"plain_f\"\n" ++
+    "command = \"./plain\"\n" ++
+    "suite = false\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"plain_def\"\n" ++
+    "command = \"./default\"\n") with
+    | .ok cfg =>
+      match cfg.benchmarks with
+      | [b1, b2, b3] =>
+        b1.suite && b1.seedEnv == ["RUST_HASH_SEED", "GO_SEED"] &&
+        !b2.suite && !b3.suite
+      | _ => false
+    | .error _ => false
+  let cfgBadSuiteStr := isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nsuite = \"worker\"\n")
+  let cfgSeedNonSuite := isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nseed_env = [\"FOO\"]\n")
+  let cfgSeedMelPfx := isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nsuite = true\nseed_env = [\"MEL_SUITE_SEED\"]\n")
+  let cfgSeedBadKey := isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nsuite = true\nseed_env = [\"BAD=KEY\"]\n")
+  let cfgResHarnessVar := isErr (← parseTomlString "[vars]\nharness_root = \"/tmp\"\n")
+  let cfgResHarnessMat := isErr (← parseTomlString "[matrix]\nharness_root = [\"a\"]\n")
+  let lateHarnessOk ← match ← parseTomlString (
+    "build_cmd = false\n" ++
+    "[env]\n" ++
+    "HARNESS_DIR = \"{harness_root}/bench\"\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"h\"\n" ++
+    "command = \"node {harness_root}/bench/worker.mjs\"\n" ++
+    "suite = true\n") with
+    | .error _ => pure false
+    | .ok rawCfg =>
+      match ← rawCfg.expandPlaceholders "/repo" "melpomene.toml" (fun _ => pure none) with
+      | .error _ => pure false
+      | .ok cfg =>
+        let envKeep := cfg.env == [("HARNESS_DIR", "{harness_root}/bench")]
+        let cmdKeep := (cfg.benchmarks.head?.map (·.command)) == some "node {harness_root}/bench/worker.mjs"
+        let (exArgv, exEnv) := expandHarnessRootArgvEnv
+          #["node", "{harness_root}/bench/worker.mjs", "${harness_root}/keep"]
+          (cfg.env.toArray.push ("SHELL_REF", "${harness_root}/keep")) "/wt/cand"
+        pure (envKeep && cmdKeep &&
+          exArgv == #["node", "/wt/cand/bench/worker.mjs", "${harness_root}/keep"] &&
+          exEnv == #[("HARNESS_DIR", "/wt/cand/bench"), ("SHELL_REF", "${harness_root}/keep")])
+  let envInjectHarnessRejected ← match ← parseTomlString (
+    "build_cmd = false\n" ++
+    "[vars]\n" ++
+    "legit = \"{harness_root}/ok\"\n" ++
+    "p = \"${EVIL_VAR}\"\n") with
+    | .error _ => pure false
+    | .ok rawCfg =>
+      match ← rawCfg.expandPlaceholders "/repo" "melpomene.toml" (fun k => pure (if k == "EVIL_VAR" then some "{harness_root}" else none)) with
+      | .error _ => pure true
+      | .ok _    => pure false
+  check "Config boolean suite, seed_env validation, and {harness_root} reservation/late-binding"
+    (cfgSuiteOk && cfgBadSuiteStr && cfgSeedNonSuite && cfgSeedMelPfx && cfgSeedBadKey &&
+     cfgResHarnessVar && cfgResHarnessMat && lateHarnessOk && envInjectHarnessRejected)
+
+  -- 2. Pure unit tests: diagnostics validation, shallow merge, 16 KiB cap, diff, and SavedBaseline compat
+  let diagNullOk := match parseDiagnosticsJson "ctx" Lean.Json.null with | .ok none => true | _ => false
+  let diagEmptyOk := match parseDiagnosticsJson "ctx" (Lean.Json.mkObj []) with | .ok none => true | _ => false
+  let diagBadType := isErr (parseDiagnosticsJson "ctx" (Lean.Json.num 42)) &&
+    isErr (parseDiagnosticsJson "ctx" (Lean.Json.arr #[]))
+  let bigStr := String.ofList (List.replicate 17000 'x')
+  let diagTooBig := isErr (parseDiagnosticsJson "ctx" (Lean.Json.mkObj [("big", Lean.Json.str bigStr)]))
+  let diagMergeDiffOk := match
+    parseDiagnosticsJson "init" (Lean.Json.mkObj [("b", Lean.Json.num 2), ("a", Lean.Json.str "v1")]),
+    parseDiagnosticsJson "run" (Lean.Json.mkObj [("b", Lean.Json.num 99), ("c", Lean.Json.bool true)])
+    with
+    | .ok dInit, .ok dRun =>
+      match mergeDiagnostics dInit dRun "m" with
+      | .ok (some merged) =>
+        let keys := merged.map (·.1)
+        let diffs := diffDiagnostics dInit (some merged)
+        let sameDiffs := diffDiagnostics (some merged) (some merged)
+        keys == #["a", "b", "c"] &&
+        merged[1]!.2 == { val := Lean.Json.num 99 } &&
+        diffs.size == 2 &&
+        diffs[0]!.key == "b" && diffs[0]!.base? == some { val := Lean.Json.num 2 } && diffs[0]!.cand? == some { val := Lean.Json.num 99 } &&
+        diffs[1]!.key == "c" && diffs[1]!.base?.isNone && diffs[1]!.cand? == some { val := Lean.Json.bool true } &&
+        sameDiffs.isEmpty
+      | _ => false
+    | _, _ => false
+  let diagSample : DiagnosticsEntries := #[("hits", { val := Lean.Json.num 7 }), ("mode", { val := Lean.Json.str "fast" })]
+  let sbWithDiag : SavedBaseline := {
+    name := "diag_rt", createdEpochS := 1700000000, suiteMode := true,
+    cases := #[{ id := "c1", group := "g", iters := 4, perIterNs := 1000, diagnostics? := some diagSample }]
+  }
+  let sbRoundTripOk := match parseSavedBaseline sbWithDiag.toJsonObj.pretty with
+    | .ok parsed => parsed.cases.size == 1 && (parsed.cases[0]?.bind (·.diagnostics?)) == some diagSample
+    | .error _   => false
+  let legacyJson := (Lean.Json.mkObj [
+    ("schema_version", Lean.toJson (1 : Nat)),
+    ("name", Lean.Json.str "legacy_v1"),
+    ("created_epoch_s", Lean.toJson (1700000000 : Int)),
+    ("suite_mode", Lean.Json.bool true),
+    ("cases", Lean.Json.arr #[Lean.Json.mkObj [
+      ("id", Lean.Json.str "c1"), ("group", Lean.Json.str "g"),
+      ("iters", Lean.toJson (4 : Nat)), ("per_iter_ns", Lean.toJson (1000 : Nat))
+    ]])
+  ]).pretty
+  let sbLegacyCompatOk := match parseSavedBaseline legacyJson with
+    | .ok parsed => parsed.cases.size == 1 && (parsed.cases[0]?.bind (·.diagnostics?)).isNone
+    | .error _   => false
+  check "Diagnostics parsing, shallow merge, 16 KiB cap, diffDiagnostics, and SavedBaseline round-trip/v1 compat"
+    (diagNullOk && diagEmptyOk && diagBadType && diagTooBig && diagMergeDiffOk && sbRoundTripOk && sbLegacyCompatOk)
+
+  -- 3. Pure unit tests: Worker Protocol v1 `parseInitCases` fail-closed validation & idx-preserving `-k`
+  let mkInitDoc (casesArr : Array Lean.Json) : Lean.Json :=
+    Lean.Json.mkObj [("protocol", Lean.toJson (1 : Nat)), ("cases", Lean.Json.arr casesArr)]
+  let initDupErr := isErr (parseInitCases (mkInitDoc #[
+    Lean.Json.mkObj [("id", Lean.Json.str "a")],
+    Lean.Json.mkObj [("id", Lean.Json.str "a")]
+  ]))
+  let initZeroItersErr := isErr (parseInitCases (mkInitDoc #[
+    Lean.Json.mkObj [("id", Lean.Json.str "a"), ("iters", Lean.toJson (0 : Nat))]
+  ]))
+  let initBoundsErr := isErr (parseInitCases (mkInitDoc #[
+    Lean.Json.mkObj [("id", Lean.Json.str "a"), ("min_iters", Lean.toJson (10 : Nat)), ("max_iters", Lean.toJson (5 : Nat))]
+  ]))
+  let initItersOutOfBoundsErr := isErr (parseInitCases (mkInitDoc #[
+    Lean.Json.mkObj [("id", Lean.Json.str "a"), ("iters", Lean.toJson (2 : Nat)), ("min_iters", Lean.toJson (5 : Nat))]
+  ]))
+  let initBadDiagErr := isErr (parseInitCases (mkInitDoc #[
+    Lean.Json.mkObj [("id", Lean.Json.str "a"), ("diagnostics", Lean.Json.str "not_an_object")]
+  ]))
+  let initColdAndFilterOk := match parseInitCases (mkInitDoc #[
+    Lean.Json.mkObj [("id", Lean.Json.str "alpha")],
+    Lean.Json.mkObj [("id", Lean.Json.str "beta"), ("cold", Lean.Json.bool true), ("rounds", Lean.toJson (3 : Nat))],
+    Lean.Json.mkObj [("id", Lean.Json.str "gamma")]
+  ]) (some "beta") with
+    | .ok cs =>
+      cs.size == 1 && cs[0]!.id == "beta" && cs[0]!.workerIdx == 1 &&
+      cs[0]!.hints.cold && cs[0]!.hints.iters? == some 1 && cs[0]!.hints.warmupIters? == some 0 &&
+      cs[0]!.hints.rounds? == some 3
+    | .error _ => false
+  check "Worker Protocol v1 parseInitCases fail-closed hints/duplicates/diagnostics and idx-preserving -k filter"
+    (initDupErr && initZeroItersErr && initBoundsErr && initItersOutOfBoundsErr && initBadDiagErr && initColdAndFilterOk)
+
+  -- 4. Minimal POSIX `/bin/sh` external worker (~35 LOC, zero built-in knowledge in Melpomene)
+  IO.FS.withTempDir fun rawDir => do
+    let dir ← IO.FS.realPath rawDir
+    let shDir := dir / "sh_worker"
+    IO.FS.createDirAll shDir
+    IO.FS.writeFile (shDir / "Makefile") ""
+    let shWorker := (shDir / "worker.sh").toString
+    IO.FS.writeFile ⟨shWorker⟩ (
+      "#!/bin/sh\n" ++
+      "set -eu\n" ++
+      "if [ -n \"${SH_LOG_FILE:-}\" ]; then\n" ++
+      "  printf 'ARGS:%s|MEL_SEED:%s|CUST_SEED:%s\\n' \"$*\" \"${MEL_SUITE_SEED:-}\" \"${MY_CUSTOM_SEED:-}\" >> \"$SH_LOG_FILE\"\n" ++
+      "fi\n" ++
+      "while IFS= read -r line; do\n" ++
+      "  case \"$line\" in\n" ++
+      "    *'\"cmd\":\"init\"'*)\n" ++
+      "      if [ -n \"${SH_SENTINEL:-}\" ]; then : > \"$SH_SENTINEL\"; fi\n" ++
+      "      if [ \"${SH_BAD_PROTO:-}\" = \"1\" ]; then\n" ++
+      "        printf '{\"protocol\":2,\"cases\":[{\"id\":\"alpha\"}]}\\n'\n" ++
+      "      else\n" ++
+      "        printf '{\"protocol\":1,\"cases\":[{\"id\":\"alpha\",\"iters\":5,\"min_iters\":3},{\"id\":\"beta\",\"iters\":4}]}\\n'\n" ++
+      "      fi\n" ++
+      "      ;;\n" ++
+      "    *'\"cmd\":\"run\"'*)\n" ++
+      "      idx=$(printf '%s' \"$line\" | sed -n 's/.*\"idx\":[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p')\n" ++
+      "      iters=$(printf '%s' \"$line\" | sed -n 's/.*\"iters\":[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p')\n" ++
+      "      phase=$(printf '%s' \"$line\" | sed -n 's/.*\"phase\":[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n" ++
+      "      if [ -n \"${SH_LOG_FILE:-}\" ]; then\n" ++
+      "        printf 'RUN:idx=%s,iters=%s,phase=%s\\n' \"$idx\" \"$iters\" \"$phase\" >> \"$SH_LOG_FILE\"\n" ++
+      "      fi\n" ++
+      "      if [ \"${SH_STRAY_OUT:-}\" = \"1\" ]; then\n" ++
+      "        printf 'not-valid-json-noise\\n'\n" ++
+      "      fi\n" ++
+      "      rep_iters=\"$iters\"\n" ++
+      "      if [ \"${SH_WRONG_ITERS:-}\" = \"1\" ]; then rep_iters=$((iters + 1)); fi\n" ++
+      "      per_ns=\"${SH_PER_NS:-200000}\"\n" ++
+      "      tot_ns=$((rep_iters * per_ns))\n" ++
+      "      par=\"${SH_PARITY:-ok}\"\n" ++
+      "      printf '{\"iters\":%s,\"total_ns\":%s,\"parity\":\"%s\"}\\n' \"$rep_iters\" \"$tot_ns\" \"$par\"\n" ++
+      "      ;;\n" ++
+      "    *'\"cmd\":\"quit\"'*)\n" ++
+      "      if [ -n \"${SH_SENTINEL:-}\" ]; then rm -f \"$SH_SENTINEL\"; fi\n" ++
+      "      exit 0\n" ++
+      "      ;;\n" ++
+      "  esac\n" ++
+      "done\n")
+    let _ ← execTimed #["/bin/chmod", "+x", shWorker] "" 5000
+    let shCfg := (shDir / "melpomene.toml").toString
+    IO.FS.writeFile ⟨shCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"sh_suite\"\n" ++
+      "command = \"./worker.sh\"\n" ++
+      "suite = true\n" ++
+      "seed_env = [\"MY_CUSTOM_SEED\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"plain_only\"\n" ++
+      "command = \"/bin/echo plain_ok\"\n")
+
+    -- 4a. --list, --list -k, --smoke (verifying iters=1, phase=smoke despite iters=5/min_iters=3), and direct -- <args>
+    let rShList ← execTimed #[melBin, "diagnose", "--config", shCfg, "--bench", "sh_suite", "--list", "--json"] "" 20000
+    let shListOk := rShList.succeeded && match Lean.Json.parse rShList.stdout with
+      | .ok j => (j.getObjValAs? Nat "active_cases").toOption == some 2 && rShList.stdout.contains "alpha" && rShList.stdout.contains "beta"
+      | .error _ => false
+    let rShListK ← execTimed #[melBin, "diagnose", "--config", shCfg, "--bench", "sh_suite", "--list", "-k", "beta", "--json"] "" 20000
+    let shListKOk := rShListK.succeeded && match Lean.Json.parse rShListK.stdout with
+      | .ok j => (j.getObjValAs? Nat "active_cases").toOption == some 1 && rShListK.stdout.contains "beta" && !rShListK.stdout.contains "alpha"
+      | .error _ => false
+    let smokeLog := (shDir / "smoke.log").toString
+    let rShSmoke ← execTimed #[melBin, "diagnose", "--config", shCfg, "--bench", "sh_suite", "--smoke", "--json", "--", "--custom-flag", "val"] "" 20000
+      #[("SH_LOG_FILE", smokeLog)]
+    let smokeLogTxt ← if ← (System.FilePath.mk smokeLog).pathExists then IO.FS.readFile ⟨smokeLog⟩ else pure ""
+    let shSmokeOk := rShSmoke.succeeded &&
+      smokeLogTxt.contains "ARGS:--custom-flag val|" &&
+      !smokeLogTxt.contains "ARGS:-- " &&
+      smokeLogTxt.contains "RUN:idx=0,iters=1,phase=smoke" &&
+      smokeLogTxt.contains "RUN:idx=1,iters=1,phase=smoke" &&
+      match Lean.Json.parse rShSmoke.stdout with
+      | .ok j => (j.getObjValAs? Bool "smoke").toOption == some true && (j.getObjValAs? Nat "active_cases").toOption == some 2
+      | .error _ => false
+    let diagLog := (shDir / "diag.log").toString
+    let rShDiag ← execTimed #[melBin, "diagnose", "--config", shCfg, "--bench", "sh_suite", "-k", "beta", "--reps", "1", "--profiler", "none", "--json", "--", "--flag-x"] "" 25000
+      #[("SH_LOG_FILE", diagLog)]
+    let diagLogTxt ← if ← (System.FilePath.mk diagLog).pathExists then IO.FS.readFile ⟨diagLog⟩ else pure ""
+    let shDiagOk := rShDiag.succeeded &&
+      diagLogTxt.contains "ARGS:--flag-x|" &&
+      diagLogTxt.contains "RUN:idx=1,iters=4,phase=measure" &&
+      !diagLogTxt.contains "RUN:idx=0," &&
+      match Lean.Json.parse rShDiag.stdout with
+      | .ok j => (j.getObjValAs? Nat "active_cases").toOption == some 1 && rShDiag.stdout.contains "\"beta\""
+      | .error _ => false
+    if !(shListOk && shListKOk && shSmokeOk && shDiagOk) then
+      IO.eprintln s!"  sh_basic fail: list={shListOk} listK={shListKOk} smoke={shSmokeOk}({rShSmoke.exitCode}|{rShSmoke.stderr}|{smokeLogTxt}) diag={shDiagOk}({rShDiag.exitCode}|{rShDiag.stderr}|{diagLogTxt})"
+    check "POSIX /bin/sh worker: --list, -k idx preservation, --smoke (iters=1 despite hints), and direct -- <args> passthrough"
+      (shListOk && shListKOk && shSmokeOk && shDiagOk)
+
+    -- 4b. Paired compare with seed_env pairing, mixed --all -k, fail-closed checks, and graceful `quit` cleanup on PARITY_MISMATCH
+    let baseLog := (shDir / "cmp_base.log").toString
+    let candLog := (shDir / "cmp_cand.log").toString
+    let shBaseWrap := (shDir / "wrap_base.sh").toString
+    let shCandWrap := (shDir / "wrap_cand.sh").toString
+    IO.FS.writeFile ⟨shBaseWrap⟩ s!"#!/bin/sh\nexport SH_LOG_FILE='{baseLog}'\nexport SH_PER_NS=200000\nexec '{shWorker}' \"$@\"\n"
+    IO.FS.writeFile ⟨shCandWrap⟩ s!"#!/bin/sh\nexport SH_LOG_FILE='{candLog}'\nexport SH_PER_NS=100000\nexec '{shWorker}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", shBaseWrap, shCandWrap] "" 5000
+    let shPairCfg := (shDir / "pair.toml").toString
+    IO.FS.writeFile ⟨shPairCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"sh_pair\"\n" ++
+      "command = \"{runtime}\"\n" ++
+      "suite = true\n" ++
+      "seed_env = [\"MY_CUSTOM_SEED\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"plain_rt\"\n" ++
+      "command = \"/bin/sh -c 'test -x \\\"$1\\\" && echo plain_ok' _ {runtime}\"\n")
+    let rShCmp ← execTimed #[melBin, "compare", "--config", shPairCfg, "--bench", "sh_pair", "-k", "beta",
+      "--base-runtime", "./wrap_base.sh", "--cand-runtime", "./wrap_cand.sh",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 30000
+    let baseLines := ((← IO.FS.readFile ⟨baseLog⟩).splitOn "\n").filter (·.startsWith "ARGS:")
+    let candLines := ((← IO.FS.readFile ⟨candLog⟩).splitOn "\n").filter (·.startsWith "ARGS:")
+    let extractField (ln pfx : String) : String :=
+      match ln.splitOn pfx with
+      | _ :: rest :: _ => (rest.splitOn "|").headD ""
+      | _              => ""
+    let seedsPairedOk :=
+      !baseLines.isEmpty && baseLines.length == candLines.length &&
+      (baseLines.zip candLines).all fun (bl, cl) =>
+        let bm := extractField bl "MEL_SEED:"
+        let bc := extractField bl "CUST_SEED:"
+        let cm := extractField cl "MEL_SEED:"
+        let cc := extractField cl "CUST_SEED:"
+        !bm.isEmpty && bm == bc && bm == cm && cm == cc
+    let shCmpOk := rShCmp.succeeded && seedsPairedOk &&
+      (← IO.FS.readFile ⟨baseLog⟩).contains "RUN:idx=1," &&
+      !(← IO.FS.readFile ⟨baseLog⟩).contains "RUN:idx=0,"
+    -- Mixed --all -k with plain benchmark + /bin/sh worker suite
+    let rMixPlain ← execTimed #[melBin, "probe", "--config", shPairCfg, "--all", "-k", "plain_rt", "--reps", "1",
+      "--base-runtime", "./wrap_base.sh", "--cand-runtime", "./wrap_cand.sh", "--json"] "" 25000
+    let rMixWorker ← execTimed #[melBin, "probe", "--config", shPairCfg, "--all", "-k", "beta", "--reps", "1",
+      "--base-runtime", "./wrap_base.sh", "--cand-runtime", "./wrap_cand.sh", "--json"] "" 25000
+    let mixAllKOk :=
+      rMixPlain.succeeded && rMixPlain.stdout.contains "plain_rt" && !rMixPlain.stdout.contains "sh_pair" &&
+      rMixWorker.succeeded && rMixWorker.stdout.contains "sh_pair" && rMixWorker.stdout.contains "beta" && !rMixWorker.stdout.contains "plain_rt"
+    -- Fail-closed protocol checks: bad seed, bad protocol, wrong reply.iters, stray stdout
+    let rBadSeed ← execTimed #[melBin, "diagnose", "--config", shCfg, "--bench", "sh_suite", "--reps", "1", "--profiler", "none"] "" 15000
+      #[("MEL_SUITE_SEED", "notanumber")]
+    let rBadProto ← execTimed #[melBin, "diagnose", "--config", shCfg, "--bench", "sh_suite", "--reps", "1", "--profiler", "none"] "" 15000
+      #[("SH_BAD_PROTO", "1")]
+    let rWrongIters ← execTimed #[melBin, "diagnose", "--config", shCfg, "--bench", "sh_suite", "--reps", "1", "--profiler", "none"] "" 15000
+      #[("SH_WRONG_ITERS", "1")]
+    let rStrayOut ← execTimed #[melBin, "diagnose", "--config", shCfg, "--bench", "sh_suite", "--reps", "1", "--profiler", "none"] "" 15000
+      #[("SH_STRAY_OUT", "1")]
+    let failClosedOk :=
+      rBadSeed.exitCode == 1 && rBadSeed.stderr.contains "MEL_SUITE_SEED" &&
+      rBadProto.exitCode == 1 && rBadProto.stderr.contains "protocol" &&
+      rWrongIters.exitCode == 1 && rWrongIters.stderr.contains "iters" &&
+      rStrayOut.exitCode == 1 && rStrayOut.stderr.contains "JSON"
+    -- Graceful `quit` sentinel cleanup on PARITY_MISMATCH (exit 5)
+    let sentB := (shDir / "sentinel_base").toString
+    let sentC := (shDir / "sentinel_cand").toString
+    let parBaseWrap := (shDir / "par_base.sh").toString
+    let parCandWrap := (shDir / "par_cand.sh").toString
+    IO.FS.writeFile ⟨parBaseWrap⟩ s!"#!/bin/sh\nexport SH_SENTINEL='{sentB}'\nexport SH_PARITY=base_v\nexec '{shWorker}' \"$@\"\n"
+    IO.FS.writeFile ⟨parCandWrap⟩ s!"#!/bin/sh\nexport SH_SENTINEL='{sentC}'\nexport SH_PARITY=cand_v\nexec '{shWorker}' \"$@\"\n"
+    let _ ← execTimed #["/bin/chmod", "+x", parBaseWrap, parCandWrap] "" 5000
+    let rParQuit ← execTimed #[melBin, "compare", "--config", shPairCfg, "--bench", "sh_pair",
+      "--base-runtime", "./par_base.sh", "--cand-runtime", "./par_cand.sh",
+      "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 25000
+    let sentBExists ← (System.FilePath.mk sentB).pathExists
+    let sentCExists ← (System.FilePath.mk sentC).pathExists
+    let parityQuitOk := rParQuit.exitCode == 5 && !sentBExists && !sentCExists
+    if !(shCmpOk && mixAllKOk && failClosedOk && parityQuitOk) then
+      IO.eprintln s!"  sh_adv fail: cmp={shCmpOk}(seeds={seedsPairedOk} rc={rShCmp.exitCode} err={rShCmp.stderr}) mix={mixAllKOk}(p={rMixPlain.exitCode}|{rMixPlain.stderr} w={rMixWorker.exitCode}|{rMixWorker.stderr}) fail={failClosedOk}(seed={rBadSeed.exitCode}|{rBadSeed.stderr} proto={rBadProto.exitCode}|{rBadProto.stderr} iters={rWrongIters.exitCode}|{rWrongIters.stderr} stray={rStrayOut.exitCode}|{rStrayOut.stderr}) parQuit={parityQuitOk}(rc={rParQuit.exitCode} sb={sentBExists} sc={sentCExists})"
+    check "POSIX /bin/sh worker: paired MEL_SUITE_SEED + seed_env, mixed --all -k, fail-closed errors, and graceful quit on PARITY_MISMATCH"
+      (shCmpOk && mixAllKOk && failClosedOk && parityQuitOk)
+
+    -- 5. Node.js adapter (`adapters/js/mel_suite.mjs`): {harness_root} + --harness-from in git subdir,
+    --    non-gating diagnostics across diagnose/probe/compare/store, cold/reordered/JIT self-report
+    if let some nodeBin ← findInPath "node" then
+      let jsAdapter ← adapterPath "js/mel_suite.mjs"
+      let nodeRepo := dir / "node_worker_repo"
+      IO.FS.createDirAll (nodeRepo / "src")
+      IO.FS.createDirAll (nodeRepo / "benchmarks")
+      let _ ← execTimed #["git", "init", "-q"] nodeRepo.toString 10000
+      let _ ← execTimed #["git", "config", "user.email", "t@example.com"] nodeRepo.toString 5000
+      let _ ← execTimed #["git", "config", "user.name", "Test"] nodeRepo.toString 5000
+      let _ ← execTimed #["git", "config", "commit.gpgsign", "false"] nodeRepo.toString 5000
+      IO.FS.writeFile (nodeRepo / "src" / "work.json") "{\"iters_work\": 2000000, \"cache_hits\": 10, \"mode\": \"base\"}\n"
+      let nodeSuiteV1 := (nodeRepo / "benchmarks" / "bench_core.mjs").toString
+      IO.FS.writeFile ⟨nodeSuiteV1⟩ (
+        "import fs from 'node:fs';\n" ++
+        "import path from 'node:path';\n" ++
+        "export default function(b) {\n" ++
+        "  const cfg = JSON.parse(fs.readFileSync(path.join(process.cwd(), '..', 'src', 'work.json'), 'utf8'));\n" ++
+        "  b.case('alpha', () => {\n" ++
+        "    let s = 0;\n" ++
+        "    for (let i = 0; i < cfg.iters_work; i++) s += (i & 7);\n" ++
+        "    return 'p:' + (s > 0);\n" ++
+        "  }, { group: 'core', iters: 4, warmupIters: 1, diagnostics: () => ({ engine: 'v8', cache_hits: cfg.cache_hits }) });\n" ++
+        "}\n")
+      let nodeSubCfg := (nodeRepo / "benchmarks" / "melpomene.toml").toString
+      IO.FS.writeFile ⟨nodeSubCfg⟩ (
+        "build_cmd = false\n" ++
+        "[objectives]\n" ++
+        "rope_percent = 500\n" ++
+        "max_regression_percent = 500\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"node_suite\"\n" ++
+        s!"command = \"'{nodeBin}' --v8-pool-size=1 '{jsAdapter}' \{harness_root}/bench_core.mjs\"\n" ++
+        "suite = true\n")
+      let _ ← execTimed #["git", "add", "."] nodeRepo.toString 5000
+      let _ ← execTimed #["git", "commit", "-q", "-m", "v1"] nodeRepo.toString 5000
+      -- Commit 2 / WORKTREE: faster src/work.json + second case (`beta`, cold) + different diagnostics
+      IO.FS.writeFile (nodeRepo / "src" / "work.json") "{\"iters_work\": 1000000, \"cache_hits\": 95, \"mode\": \"cand\"}\n"
+      IO.FS.writeFile ⟨nodeSuiteV1⟩ (
+        "import fs from 'node:fs';\n" ++
+        "import path from 'node:path';\n" ++
+        "export default function(b) {\n" ++
+        "  const cfg = JSON.parse(fs.readFileSync(path.join(process.cwd(), '..', 'src', 'work.json'), 'utf8'));\n" ++
+        "  const rev = process.env.NODE_REVERSE === '1';\n" ++
+        "  const extraInfo = process.env.NODE_EXTRA_INFO ? { tag: process.env.NODE_EXTRA_INFO } : undefined;\n" ++
+        "  const mkDiag = (kind) => () => {\n" ++
+        "    const d = { engine: 'v8', cache_hits: cfg.cache_hits };\n" ++
+        "    if (kind) d.kind = kind;\n" ++
+        "    if (cfg.mode === 'cand') d.new_stat = 'enabled';\n" ++
+        "    return d;\n" ++
+        "  };\n" ++
+        "  const work = (tag) => () => {\n" ++
+        "    let s = 0;\n" ++
+        "    for (let i = 0; i < cfg.iters_work; i++) s += (i & 7);\n" ++
+        "    return 'p:' + (s > 0) + ':' + tag;\n" ++
+        "  };\n" ++
+        "  const addAlpha = () => b.case('alpha', work('alpha'), { group: 'core', iters: 4, warmupIters: 1, extraInfo, diagnostics: mkDiag(null) });\n" ++
+        "  const addBeta = () => b.case('beta', work('beta'), { group: 'core', cold: true, extraInfo, diagnostics: mkDiag('cold') });\n" ++
+        "  if (rev) { addBeta(); addAlpha(); } else { addAlpha(); addBeta(); }\n" ++
+        "}\n")
+
+      -- 5a. Git-ref compare --harness-from cand (2 cases, changed diagnostics does NOT trigger PARITY_MISMATCH) + probe --harness-from base (1 case)
+      let rNodeCmpJson ← execTimed #[melBin, "compare", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
+        "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 40000
+      let rNodeCmpTxt ← execTimed #[melBin, "compare", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
+        "--harness-from", "cand", "--blocks", "4", "--min-win-blocks", "4"] "" 40000
+      let rNodePrbJson ← execTimed #[melBin, "probe", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
+        "--harness-from", "cand", "--reps", "1", "--profiler", "none", "--json"] "" 35000
+      let rNodePrbBase ← execTimed #[melBin, "probe", "--config", nodeSubCfg, "--base", "HEAD", "--cand", "WORKTREE",
+        "--harness-from", "base", "--reps", "1", "--profiler", "none", "--json"] "" 35000
+      let nodeCmpJsonOk := rNodeCmpJson.succeeded && match Lean.Json.parse rNodeCmpJson.stdout with
+        | .ok j =>
+          (j.getObjValAs? Nat "active_cases").toOption == some 2 &&
+          (j.getObjValAs? String "jit_blocks_note").isOk &&
+          rNodeCmpJson.stdout.contains "\"base_diagnostics\"" &&
+          rNodeCmpJson.stdout.contains "\"cand_diagnostics\"" &&
+          rNodeCmpJson.stdout.contains "\"diagnostics_diff\"" &&
+          rNodeCmpJson.stdout.contains "\"engine\"" &&
+          rNodeCmpJson.stdout.contains "\"new_stat\""
+        | .error _ => false
+      let nodeCmpTxtOk := rNodeCmpTxt.succeeded && rNodeCmpTxt.stdout.contains "Diagnostics changes"
+      let nodePrbOk := rNodePrbJson.succeeded &&
+        rNodePrbJson.stdout.contains "\"diagnostics_diff\"" &&
+        rNodePrbBase.succeeded && match Lean.Json.parse rNodePrbBase.stdout with
+        | .ok j => (j.getObjValAs? Nat "active_cases").toOption == some 1
+        | .error _ => false
+      if !(nodeCmpJsonOk && nodeCmpTxtOk && nodePrbOk) then
+        IO.eprintln s!"  node_harness fail: cmpJ={nodeCmpJsonOk}({rNodeCmpJson.exitCode}|{rNodeCmpJson.stderr}|{rNodeCmpJson.stdout}) cmpT={nodeCmpTxtOk}({rNodeCmpTxt.exitCode}|{rNodeCmpTxt.stderr}) prb={nodePrbOk}({rNodePrbJson.exitCode}|{rNodePrbBase.exitCode}|{rNodePrbBase.stderr})"
+      check "JS/Node adapter (adapters/js/mel_suite.mjs): subdir {harness_root} + --harness-from cand|base, cold: true, runtime.jit, and non-gating diagnostics in compare & probe"
+        (nodeCmpJsonOk && nodeCmpTxtOk && nodePrbOk)
+
+      -- 5b. diagnose (JSON + text inline diagnostics), store save/show/diff (diagnostics_diff without warnings),
+      --     reordered cases across base/cand, and extra_info STILL triggers exit 5
+      let rNodeDiagTxt ← execTimed #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none"] "" 25000
+      let rNodeSaveA ← execTimed #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none",
+        "--save", "node_cand", "--json"] "" 25000
+      IO.FS.writeFile (nodeRepo / "src" / "work.json") "{\"iters_work\": 2000000, \"cache_hits\": 10, \"mode\": \"base\"}\n"
+      let rNodeSaveB ← execTimed #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none",
+        "--save", "node_base", "--json"] "" 25000
+      let rNodeShow ← execTimed #[melBin, "store", "show", "node_cand", "--config", nodeSubCfg, "--json"] "" 15000
+      let rNodeDiff ← execTimed #[melBin, "store", "diff", "node_base", "node_cand", "--config", nodeSubCfg, "--json"] "" 15000
+      let nodeStoreOk :=
+        rNodeDiagTxt.succeeded && rNodeDiagTxt.stdout.contains "cache_hits=95" &&
+        rNodeSaveA.succeeded && rNodeSaveB.succeeded &&
+        rNodeShow.succeeded && rNodeShow.stdout.contains "\"diagnostics\"" && rNodeShow.stdout.contains "\"new_stat\"" &&
+        rNodeDiff.succeeded && match Lean.Json.parse rNodeDiff.stdout with
+        | .ok j =>
+          let noDiagWarn := match j.getObjVal? "warnings" with
+            | .ok (Lean.Json.arr ws) => ws.all fun w =>
+              let s := w.compress
+              !(s.contains "diagnostic" || s.contains "parity" || s.contains "extra_info")
+            | .error _               => true
+            | _                      => false
+          noDiagWarn && rNodeDiff.stdout.contains "\"diagnostics_diff\""
+        | .error _ => false
+      let nrWrapBase := (nodeRepo / "benchmarks" / "nb.sh").toString
+      let nrWrapCand := (nodeRepo / "benchmarks" / "nc.sh").toString
+      let nrWrapExtra := (nodeRepo / "benchmarks" / "ne.sh").toString
+      IO.FS.writeFile ⟨nrWrapBase⟩ s!"#!/bin/sh\nexec '{nodeBin}' \"$@\"\n"
+      IO.FS.writeFile ⟨nrWrapCand⟩ s!"#!/bin/sh\nexport NODE_REVERSE=1\nexec '{nodeBin}' \"$@\"\n"
+      IO.FS.writeFile ⟨nrWrapExtra⟩ s!"#!/bin/sh\nexport NODE_EXTRA_INFO=changed\nexec '{nodeBin}' \"$@\"\n"
+      let _ ← execTimed #["/bin/chmod", "+x", nrWrapBase, nrWrapCand, nrWrapExtra] "" 5000
+      let nodeRtCfg := (nodeRepo / "benchmarks" / "rt.toml").toString
+      IO.FS.writeFile ⟨nodeRtCfg⟩ (
+        "build_cmd = false\n" ++
+        "[objectives]\n" ++
+        "rope_percent = 500\n" ++
+        "max_regression_percent = 500\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"node_rt\"\n" ++
+        s!"command = \"\{runtime} '{jsAdapter}' bench_core.mjs\"\n" ++
+        "suite = true\n")
+      let rNodeReord ← execTimed #[melBin, "compare", "--config", nodeRtCfg, "--bench", "node_rt",
+        "--base-runtime", "./nb.sh", "--cand-runtime", "./nc.sh",
+        "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 35000
+      let nodeReordJitOk := rNodeReord.succeeded && match Lean.Json.parse rNodeReord.stdout with
+        | .ok j =>
+          (j.getObjValAs? Nat "active_cases").toOption == some 2 &&
+          (j.getObjValAs? String "jit_blocks_note").isOk
+        | .error _ => false
+      let rNodeExtraPar ← execTimed #[melBin, "compare", "--config", nodeRtCfg, "--bench", "node_rt",
+        "--base-runtime", "./nb.sh", "--cand-runtime", "./ne.sh",
+        "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 30000
+      let extraStillParityOk := rNodeExtraPar.exitCode == 5
+      if !(nodeStoreOk && nodeReordJitOk && extraStillParityOk) then
+        IO.eprintln s!"  node_adv fail: store={nodeStoreOk}(diag={rNodeDiagTxt.exitCode} sA={rNodeSaveA.exitCode}|{rNodeSaveA.stderr} sB={rNodeSaveB.exitCode}|{rNodeSaveB.stderr} diff={rNodeDiff.stdout}) reordJit={nodeReordJitOk}({rNodeReord.exitCode}|{rNodeReord.stderr}|{rNodeReord.stdout}) extraPar={extraStillParityOk}({rNodeExtraPar.exitCode})"
+      check "JS/Node adapter: diagnose/store diagnostics (no warnings), reordered cases, runtime.jit self-report, and extra_info still gates exit 5"
+        (nodeStoreOk && nodeReordJitOk && extraStillParityOk)
+    else
+      IO.println "[SKIP] JS/Node adapter E2E tests (node not in PATH)"
+
+    -- 6. Rust adapter (`adapters/rust/mel_suite.rs`, `#![forbid(unsafe_code)]`, zero Cargo crates)
+    if let some rustcBin ← findInPath "rustc" then
+      let rsAdapter ← adapterPath "rust/mel_suite.rs"
+      let rsDir := dir / "rust_adapter_worker"
+      IO.FS.createDirAll rsDir
+      IO.FS.writeFile (rsDir / "mel_suite.rs") (← IO.FS.readFile ⟨rsAdapter⟩)
+      let rsMain := (rsDir / "main.rs").toString
+      let rsExe := (rsDir / "rust_worker").toString
+      IO.FS.writeFile ⟨rsMain⟩ (
+        "mod mel_suite;\n" ++
+        "use mel_suite::{CaseOpts, RunOut, Suite};\n" ++
+        "fn main() {\n" ++
+        "    let fast = std::env::args().any(|a| a == \"--fast\");\n" ++
+        "    let n: usize = if fast { 2000 } else { 10000 };\n" ++
+        "    let mut s = Suite::new();\n" ++
+        "    s.case(\"rs_sum\", CaseOpts { group: Some(\"native\".into()), iters: Some(8), warmup_iters: Some(1), ..Default::default() }, move || {\n" ++
+        "        let mut acc: usize = 0;\n" ++
+        "        for i in 0..n { acc = acc.wrapping_add(i & 7); }\n" ++
+        "        RunOut::parity(format!(\"ok:{}\", acc > 0)).with_diagnostics_json(format!(r#\"{{\"lang\":\"rust\",\"fast\":{fast}}}\"#))\n" ++
+        "    });\n" ++
+        "    s.case(\"rs_cold\", CaseOpts { group: Some(\"native\".into()), cold: true, ..Default::default() }, move || {\n" ++
+        "        RunOut::parity(\"cold_ok\")\n" ++
+        "    });\n" ++
+        "    s.case(\"rs_json[\\\"iters\\\":999]\", CaseOpts { group: Some(\"native\".into()), iters: Some(2), warmup_iters: Some(0), ..Default::default() }, move || {\n" ++
+        "        RunOut::parity(\"json_ok\")\n" ++
+        "    });\n" ++
+        "    s.skip(\"rs_skip\", \"feature disabled\", CaseOpts { group: Some(\"native\".into()), ..Default::default() });\n" ++
+        "    s.run_main();\n" ++
+        "}\n")
+      let rRsBuild ← execTimed #[rustcBin, "-O", "-D", "warnings", "-o", rsExe, rsMain] rsDir.toString 60000
+      if !rRsBuild.succeeded then
+        IO.eprintln s!"  rust_adapter build fail: rc={rRsBuild.exitCode} err={rRsBuild.stderr}"
+      check "Rust adapter (adapters/rust/mel_suite.rs) compiles cleanly with rustc -O -D warnings" rRsBuild.succeeded
+      if rRsBuild.succeeded then
+        let rRsList ← execTimed #[melBin, "diagnose", "--suite", "--cmd", rsExe, "--list", "--json"] "" 20000
+        let rRsSmoke ← execTimed #[melBin, "diagnose", "--suite", "--cmd", rsExe, "--smoke", "--json"] "" 20000
+        let rRsDiag ← execTimed #[melBin, "diagnose", "--suite", "--cmd", rsExe, "--reps", "1", "--profiler", "none", "--json"] "" 25000
+        let rRsCmp ← execTimed #[melBin, "compare", "--suite",
+          "--cmd-base", rsExe, "--cmd-cand", s!"{rsExe} --fast",
+          "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 35000
+        let rsOk :=
+          rRsList.succeeded && rRsList.stdout.contains "rs_sum" && rRsList.stdout.contains "rs_cold" && rRsList.stdout.contains "rs_skip" &&
+          rRsSmoke.succeeded && rRsSmoke.stdout.contains "\"smoke\": true" &&
+          rRsDiag.succeeded && rRsDiag.stdout.contains "\"lang\": \"rust\"" &&
+          rRsCmp.succeeded && rRsCmp.stdout.contains "\"diagnostics_diff\""
+        if !rsOk then
+          IO.eprintln s!"  rust_adapter fail: list={rRsList.exitCode} smoke={rRsSmoke.exitCode} diag={rRsDiag.exitCode}|{rRsDiag.stderr} cmp={rRsCmp.exitCode}|{rRsCmp.stderr}"
+        check "Rust adapter (adapters/rust/mel_suite.rs, forbid(unsafe_code)): zero-config --suite (--list/--smoke/diagnose/compare)" rsOk
+    else
+      IO.println "[SKIP] Rust adapter E2E tests (rustc not in PATH)"
+
+    -- 7. Go adapter (`adapters/go/melsuite/melsuite.go`): zero-config `--suite` + diagnostics_diff
+    if let some goBin ← findInPath "go" then
+      let goAdapter ← adapterPath "go/melsuite/melsuite.go"
+      let goDir := dir / "go_adapter_worker"
+      IO.FS.createDirAll (goDir / "melsuite")
+      IO.FS.writeFile (goDir / "go.mod") "module testworker\n\ngo 1.21\n"
+      IO.FS.writeFile (goDir / "melsuite" / "melsuite.go") (← IO.FS.readFile ⟨goAdapter⟩)
+      let goMain := (goDir / "main.go").toString
+      let goExe := (goDir / "go_worker").toString
+      IO.FS.writeFile ⟨goMain⟩ (
+        "package main\n" ++
+        "import (\n" ++
+        "  \"os\"\n" ++
+        "  \"testworker/melsuite\"\n" ++
+        ")\n" ++
+        "func main() {\n" ++
+        "  fast := false\n" ++
+        "  for _, a := range os.Args[1:] { if a == \"--fast\" { fast = true } }\n" ++
+        "  w1 := 1\n" ++
+        "  s := melsuite.New()\n" ++
+        "  s.Case(\"go_sum\", melsuite.CaseOpts{Group: \"native\", Iters: 8, WarmupIters: &w1}, func() melsuite.RunOut {\n" ++
+        "    n := 12000\n" ++
+        "    if fast { n = 3000 }\n" ++
+        "    sum := 0\n" ++
+        "    for i := 0; i < n; i++ { sum += i & 3 }\n" ++
+        "    return melsuite.RunOut{Parity: \"ok\", Diagnostics: map[string]any{\"lang\": \"go\", \"fast\": fast, \"chk\": sum > 0}}\n" ++
+        "  })\n" ++
+        "  s.Case(\"go_cold\", melsuite.CaseOpts{Group: \"native\", Cold: true}, func() melsuite.RunOut {\n" ++
+        "    return melsuite.RunOut{Parity: \"cold_ok\"}\n" ++
+        "  })\n" ++
+        "  s.Skip(\"go_skip\", \"not needed\", melsuite.CaseOpts{Group: \"native\"})\n" ++
+        "  s.RunMain()\n" ++
+        "}\n")
+      let rGoBuild ← execTimed #[goBin, "build", "-o", goExe, "."] goDir.toString 30000
+      if !rGoBuild.succeeded then
+        IO.eprintln s!"  go_adapter build fail: rc={rGoBuild.exitCode} err={rGoBuild.stderr}"
+      check "Go adapter (adapters/go/melsuite/melsuite.go) builds cleanly with go build" rGoBuild.succeeded
+      if rGoBuild.succeeded then
+        let rGoList ← execTimed #[melBin, "diagnose", "--suite", "--cmd", goExe, "--list", "--json"] "" 20000
+        let rGoSmoke ← execTimed #[melBin, "diagnose", "--suite", "--cmd", goExe, "--smoke", "--json"] "" 20000
+        let rGoDiag ← execTimed #[melBin, "diagnose", "--suite", "--cmd", goExe, "--reps", "1", "--profiler", "none", "--json"] "" 25000
+        let rGoCmp ← execTimed #[melBin, "compare", "--suite",
+          "--cmd-base", goExe, "--cmd-cand", s!"{goExe} --fast",
+          "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 35000
+        let rSuiteScale ← execTimed #[melBin, "diagnose", "--suite", "--scale", "--cmd", goExe] "" 10000
+        let rSuiteProf ← execTimed #[melBin, "diagnose", "--suite", "--profile", "/tmp/none.folded"] "" 10000
+        let goOk :=
+          rGoList.succeeded && rGoList.stdout.contains "go_sum" && rGoList.stdout.contains "go_cold" &&
+          rGoSmoke.succeeded && rGoSmoke.stdout.contains "\"smoke\": true" &&
+          rGoDiag.succeeded && rGoDiag.stdout.contains "\"lang\": \"go\"" &&
+          rGoCmp.succeeded && rGoCmp.stdout.contains "\"diagnostics_diff\"" &&
+          rSuiteScale.exitCode == 1 && rSuiteProf.exitCode == 1
+        if !goOk then
+          IO.eprintln s!"  go_adapter fail: list={rGoList.exitCode} smoke={rGoSmoke.exitCode} diag={rGoDiag.exitCode}|{rGoDiag.stderr} cmp={rGoCmp.exitCode}|{rGoCmp.stderr} scale={rSuiteScale.exitCode} prof={rSuiteProf.exitCode}"
+        check "Go adapter (adapters/go/melsuite/melsuite.go): zero-config --suite (--list/--smoke/diagnose/compare) and CLI conflict checks" goOk
+
+      -- 8. Cross-language comparison: Python (`adapters/python/mel_suite.py`, using `@dataclass`,
+      --    flat sibling helper import, `expect=None`, unconditional `"timing_fd"` capability, and
+      --    silent stdout) compared directly against Go with ZERO spurious stdout_sha256 mismatch!
+      if let some pyBin ← findInPath "python3" then
+        let pyAdapter ← adapterPath "python/mel_suite.py"
+        let xDir := dir / "cross_lang_py"
+        IO.FS.createDirAll xDir
+        IO.FS.writeFile (xDir / "_sib_helper.py") "VAL = 42\n"
+        IO.FS.writeFile (xDir / "sib_mod.py") "def ok_str():\n    s = 0\n    for i in range(1000): s += i & 3\n    return 'ok' if s > 0 else 'bad'\n"
+        let pyBench := (xDir / "bench_xlang.py").toString
+        IO.FS.writeFile ⟨pyBench⟩ (
+          "from __future__ import annotations\n" ++
+          "from dataclasses import dataclass\n" ++
+          "import sib_mod\n" ++
+          "@dataclass\n" ++
+          "class Box:\n" ++
+          "    v: int\n" ++
+          "def register(b):\n" ++
+          "    b.case('go_sum', lambda: sib_mod.ok_str(), group='native', iters=8, warmup=1, diagnostics=lambda res: {'lang': 'python', 'res': res, 'box': Box(1).v})\n" ++
+          "    b.case('go_cold', lambda: 'cold_ok', group='native', cold=True)\n" ++
+          "    b.skip('go_skip', 'not needed', group='native')\n")
+        -- Verify unconditional `timing_fd` capability and `expect=None` in Python adapter
+        let pyExpectNone := (xDir / "bench_expect_none.py").toString
+        IO.FS.writeFile ⟨pyExpectNone⟩ (
+          "def register(b):\n" ++
+          "    b.case('none_ok', lambda: None, expect=None, iters=1, warmup=0)\n")
+        let rPyNone ← execTimed #[melBin, "diagnose", "--suite",
+          "--cmd", s!"'{pyBin}' '{pyAdapter}' '{pyExpectNone}'", "--smoke", "--json"] "" 20000
+        let pyInitScript :=
+          "import subprocess, json, sys\n" ++
+          "p = subprocess.run(sys.argv[1:], input='{\"cmd\":\"init\",\"protocol\":1,\"mode\":\"bench\",\"jit\":false,\"seed\":1}\\n{\"cmd\":\"quit\"}\\n', text=True, capture_output=True, check=True)\n" ++
+          "d = json.loads(p.stdout.splitlines()[0])\n" ++
+          "assert 'timing_fd' in d['capabilities'] and 'stdout_sha256' not in d, d\n"
+        let rPyInit ← execTimed #[pyBin, "-c", pyInitScript, pyBin, pyAdapter, pyBench] "" 15000
+        let rCrossCmp ← execTimed #[melBin, "compare", "--suite",
+          "--cmd-base", s!"'{pyBin}' '{pyAdapter}' '{pyBench}'",
+          "--cmd-cand", goExe,
+          "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 35000
+        let xlangOk :=
+          rPyNone.succeeded && rPyInit.succeeded && rCrossCmp.succeeded &&
+          rCrossCmp.stdout.contains "\"diagnostics_diff\""
+        if !xlangOk then
+          IO.eprintln s!"  xlang fail: pyNone={rPyNone.exitCode}|{rPyNone.stderr} pyInit={rPyInit.exitCode}|{rPyInit.stderr} cmp={rCrossCmp.exitCode}|{rCrossCmp.stderr}|{rCrossCmp.stdout}"
+        check "Cross-language Python vs Go comparison (no stdout_sha256 mismatch), Python @dataclass/flat sibling import/expect=None/unconditional timing_fd" xlangOk
+    else
+      IO.println "[SKIP] Go adapter E2E tests (go not in PATH)"
+
 def main : IO Unit := do
   testExec
   testConfig
@@ -8404,4 +9071,5 @@ def main : IO Unit := do
   testOutputConventions
   testCliSimplification
   testMultiCellProbeAndOverrides
+  testLanguageAgnosticWorkerProtocol
   IO.println "\nALL TESTS PASSED!"

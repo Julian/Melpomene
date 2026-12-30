@@ -167,6 +167,7 @@ structure BenchmarkSpec where
   matrix?        : Option MatrixSpec := none
   jit            : Option Bool := none
   suite          : Bool := false
+  seedEnv        : List String := []
   timeoutSeconds : Option Nat := none
   minStackMb     : Option Nat := none
   blocks         : Option Nat := none
@@ -255,7 +256,7 @@ def Config.effectiveBlocks (cfg : Config) (bench? : Option BenchmarkSpec := none
     per-benchmark `metric` on a suite still fail closed while mixed configs work cleanly. -/
 def Config.effectiveMetric (cfg : Config) (bench? : Option BenchmarkSpec := none)
     (cliMetric? : Option CompareMetric := none) (isSuite : Bool := false) : CompareMetric :=
-  let suiteTarget := isSuite || (bench?.map (fun b => b.suite || b.command.contains "{py_suite}") |>.getD false)
+  let suiteTarget := isSuite || (bench?.map (·.suite) |>.getD false)
   match cliMetric? with
   | some m => m
   | none =>
@@ -620,9 +621,8 @@ private def isEnvVarName (s : String) : Bool :=
   | c :: rest =>
     (c.isAlpha || c == '_') && rest.all (fun x => x.isAlphanum || x == '_')
 
-private def reservedVarNames : List String := [
-  "runtime", "runtimes", "input", "repo_root", "py_suite", "extras", "args", "env", "exclude"
-]
+private def reservedVarNames : List String :=
+  ["runtime", "runtimes", "input", "repo_root", "harness_root", "extras", "args", "env", "exclude"]
 
 private def parseVarsTable (fileName : String) (v : Value) : Except String (List (String × String)) := do
   let kvs ← parseStringTable fileName "vars" v (allowEmptyVal := true) (isEnv := false)
@@ -947,7 +947,7 @@ private def parseMatrixTable (fileName ctx : String) (v : Value)
     else
       if k == "runtimes" then
         throw s!"{fileName}: {ctx} uses 'runtime' (singular), not 'runtimes'"
-      if k == "repo_root" || k == "py_suite" then
+      if k == "repo_root" || k == "harness_root" then
         throw s!"{fileName}: {ctx} cannot use reserved placeholder name '{k}' as a matrix axis"
       if varAxes.any (·.1 == k) then
         throw s!"{fileName}: {ctx} has duplicate axis '{k}'"
@@ -1083,93 +1083,135 @@ def expandEnvAndVars (s : String) (repoRoot : String) (vars : List (String × St
         i := i + 1
     return flushLit out lit
 
-private def expandMatrixPlaceholders (m : MatrixSpec) (fileName ctx : String)
-    (expVal : String → IO String) : IO (Except String MatrixSpec) := do
-  let mut envOut : Array (String × List String) := Array.mkEmpty m.envAxes.length
-  for (k, vs) in m.envAxes do
-    let mut vsOut : Array String := Array.mkEmpty vs.length
-    for v in vs do
-      let ev ← expVal v
-      if ev.contains '\x00' then
-        return .error s!"{fileName}: '{ctx}.env.{k}' expanded value cannot contain NUL"
-      vsOut := vsOut.push ev
-    envOut := envOut.push (k, vsOut.toList)
-  let mut varOut : Array (String × List String) := Array.mkEmpty m.varAxes.length
-  for (k, vs) in m.varAxes do
-    let mut vsOut : Array String := Array.mkEmpty vs.length
-    for v in vs do
-      let ev ← expVal v
-      if ev.contains '\x00' then
-        return .error s!"{fileName}: '{ctx}.{k}' expanded value cannot contain NUL"
-      if ev.contains "{py_suite}" then
-        return .error s!"{fileName}: '{ctx}.{k}' expanded value cannot contain '\{py_suite}'"
-      vsOut := vsOut.push ev
-    varOut := varOut.push (k, vsOut.toList)
+private def expandEnvAndVarsChecked (s : String) (repoRoot : String)
+    (vars : List (String × String)) (fileName fieldCtx : String)
+    (lookupEnv : String → BaseIO (Option String)) : IO (Except String String) := do
+  let errRef ← IO.mkRef (none : Option String)
+  let guardedLookup (varName : String) : BaseIO (Option String) := do
+    let v? ← lookupEnv varName
+    match v? with
+    | some v =>
+      if containsPlaceholder v "harness_root" then
+        errRef.modify fun e => e.orElse fun _ =>
+          some s!"{fileName}: '{fieldCtx}' expanded value cannot inject '\{harness_root}' from environment variable '{varName}'"
+      return some v
+    | none => return none
+  let ev ← expandEnvAndVars s repoRoot vars 16 guardedLookup
+  if let some e ← errRef.get then return .error e
+  if ev.contains '\x00' then
+    return .error s!"{fileName}: '{fieldCtx}' expanded value cannot contain NUL"
+  return .ok ev
+
+private def expandCheckedKvList (pairs : List (String × String)) (ctxPrefix : String)
+    (expChecked : String → String → IO (Except String String)) :
+    IO (Except String (List (String × String))) := do
+  let mut out : Array (String × String) := Array.mkEmpty pairs.length
+  for (k, v) in pairs do
+    match ← expChecked s!"{ctxPrefix}.{k}" v with
+    | .ok ev   => out := out.push (k, ev)
+    | .error e => return .error e
+  return .ok out.toList
+
+private def expandMatrixPlaceholders (m : MatrixSpec) (ctx : String)
+    (expChecked : String → String → IO (Except String String)) : IO (Except String MatrixSpec) := do
+  let expandAxes (axes : List (String × List String)) (pfx : String) :
+      IO (Except String (List (String × List String))) := do
+    let mut out : Array (String × List String) := Array.mkEmpty axes.length
+    for (k, vs) in axes do
+      let mut vsOut : Array String := Array.mkEmpty vs.length
+      for v in vs do
+        match ← expChecked s!"{pfx}.{k}" v with
+        | .ok ev   => vsOut := vsOut.push ev
+        | .error e => return .error e
+      out := out.push (k, vsOut.toList)
+    return .ok out.toList
+  let envOut ← match ← expandAxes m.envAxes s!"{ctx}.env" with
+    | .ok xs   => pure xs
+    | .error e => return .error e
+  let varOut ← match ← expandAxes m.varAxes ctx with
+    | .ok xs   => pure xs
+    | .error e => return .error e
   let mut argsOut : Array String := Array.mkEmpty m.args.length
   for a in m.args do
-    let ea ← expVal a
-    if ea.contains '\x00' then
-      return .error s!"{fileName}: '{ctx}.args' expanded value cannot contain NUL"
-    if ea.contains "{py_suite}" then
-      return .error s!"{fileName}: '{ctx}.args' expanded value cannot contain '\{py_suite}'"
-    argsOut := argsOut.push ea
+    match ← expChecked s!"{ctx}.args" a with
+    | .ok ea   => argsOut := argsOut.push ea
+    | .error e => return .error e
   let mut exclOut : Array MatrixExcludeRule := Array.mkEmpty m.exclude.length
   for r in m.exclude do
-    let mut eEnv : Array (String × String) := Array.mkEmpty r.env.length
-    for (k, v) in r.env do eEnv := eEnv.push (k, ← expVal v)
-    let mut eVars : Array (String × String) := Array.mkEmpty r.vars.length
-    for (k, v) in r.vars do eVars := eVars.push (k, ← expVal v)
-    let eArgs? ← match r.args? with | none => pure none | some a => pure (some (← expVal a))
-    exclOut := exclOut.push { r with env := eEnv.toList, vars := eVars.toList, args? := eArgs? }
-  return .ok { m with args := argsOut.toList, envAxes := envOut.toList, varAxes := varOut.toList, exclude := exclOut.toList }
+    let eEnv ← match ← expandCheckedKvList r.env s!"{ctx}.exclude.env" expChecked with
+      | .ok xs   => pure xs
+      | .error e => return .error e
+    let eVars ← match ← expandCheckedKvList r.vars s!"{ctx}.exclude" expChecked with
+      | .ok xs   => pure xs
+      | .error e => return .error e
+    let eArgs? ← match r.args? with
+      | none   => pure none
+      | some a =>
+        match ← expChecked s!"{ctx}.exclude.args" a with
+        | .ok ea   => pure (some ea)
+        | .error e => return .error e
+    exclOut := exclOut.push { r with env := eEnv, vars := eVars, args? := eArgs? }
+  return .ok { m with args := argsOut.toList, envAxes := envOut, varAxes := varOut, exclude := exclOut.toList }
 
-private def expandUvOptionFields (fileName ctx : String) (expVal : String → IO String)
+private def expandUvOptionFields (fileName ctx : String)
+    (expChecked : String → String → IO (Except String String))
     (pythonPreference : Option String) (extras groups packages : List String) :
     IO (Except String (Option String × List String × List String × List String)) := do
   let pref? ← match pythonPreference with
     | none   => pure none
     | some p =>
-      match validateUvPythonPreference fileName ctx (← expVal p) with
-      | .ok x    => pure (some x)
+      match ← expChecked s!"{ctx}.python_preference" p with
       | .error e => return .error e
+      | .ok ep   =>
+        match validateUvPythonPreference fileName ctx ep with
+        | .ok x    => pure (some x)
+        | .error e => return .error e
   let mut exs : Array String := Array.mkEmpty extras.length
   for ex in extras do
-    match validateUvArgEntry fileName ctx "extras" (← expVal ex) with
-    | .ok x    => if !exs.contains x then exs := exs.push x
+    match ← expChecked s!"{ctx}.extras" ex with
     | .error e => return .error e
+    | .ok eex  =>
+      match validateUvArgEntry fileName ctx "extras" eex with
+      | .ok x    => if !exs.contains x then exs := exs.push x
+      | .error e => return .error e
   let mut grps : Array String := Array.mkEmpty groups.length
   for g in groups do
-    match validateUvArgEntry fileName ctx "groups" (← expVal g) with
-    | .ok x    => if !grps.contains x then grps := grps.push x
+    match ← expChecked s!"{ctx}.groups" g with
     | .error e => return .error e
+    | .ok eg   =>
+      match validateUvArgEntry fileName ctx "groups" eg with
+      | .ok x    => if !grps.contains x then grps := grps.push x
+      | .error e => return .error e
   let mut pkgs : Array String := Array.mkEmpty packages.length
   for p in packages do
-    match validateUvPackageEntry fileName ctx (← expVal p) with
-    | .ok x    => if !pkgs.contains x then pkgs := pkgs.push x
+    match ← expChecked s!"{ctx}.packages" p with
     | .error e => return .error e
+    | .ok ep   =>
+      match validateUvPackageEntry fileName ctx ep with
+      | .ok x    => if !pkgs.contains x then pkgs := pkgs.push x
+      | .error e => return .error e
   return .ok (pref?, exs.toList, grps.toList, pkgs.toList)
 
 /-- Expand `[vars]` sequentially first (`${ENV:-default}`, `{repo_root}`, and earlier `[vars]`),
     then expand `${ENV:-default}` + `{repo_root}` + `[vars]` across `[uv]`, `[runtimes]`,
     `[matrix]`, and `[env]` values, re-validating expanded runtime specs (preventing empty or
-    `-`-prefixed CLI flag injection from env vars) and recording `repoRoot` + expanded `vars` on
-    `Config` so `{repo_root}` and `{var}` inside `command`/`build_cmd`/`[[verify]]` expand
-    per-token in a single pass after `splitArgv`. -/
+    `-`-prefixed CLI flag injection from env vars) and rejecting any `{harness_root}` injected
+    from environment variables, while recording `repoRoot` + expanded `vars` on `Config` so
+    `{repo_root}` and `{var}` inside `command`/`build_cmd`/`[[verify]]` expand per-token in a
+    single pass after `splitArgv`. -/
 def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
     (fileName : String := "melpomene.toml")
     (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO (Except String Config) := do
   let mut expandedVars : Array (String × String) := Array.mkEmpty cfg.vars.length
   for (k, v) in cfg.vars do
-    let ev ← expandEnvAndVars v repoRoot expandedVars.toList 16 lookupEnv
-    if ev.contains '\x00' then
-      return .error s!"{fileName}: 'vars.{k}' expanded value cannot contain NUL"
-    if ev.contains "{py_suite}" then
-      return .error s!"{fileName}: 'vars.{k}' expanded value cannot contain '\{py_suite}'"
-    expandedVars := expandedVars.push (k, ev)
+    match ← expandEnvAndVarsChecked v repoRoot expandedVars.toList fileName s!"vars.{k}" lookupEnv with
+    | .ok ev   => expandedVars := expandedVars.push (k, ev)
+    | .error e => return .error e
   let varsList := expandedVars.toList
-  let expVal (v : String) : IO String := expandEnvAndVars v repoRoot varsList 16 lookupEnv
+  let expChecked (fieldCtx v : String) : IO (Except String String) :=
+    expandEnvAndVarsChecked v repoRoot varsList fileName fieldCtx lookupEnv
   let (defPref?, defExs, defGrps, defPkgs) ←
-    match ← expandUvOptionFields fileName "[uv]" expVal
+    match ← expandUvOptionFields fileName "[uv]" expChecked
         cfg.uvDefaults.pythonPreference cfg.uvDefaults.extras cfg.uvDefaults.groups cfg.uvDefaults.packages with
     | .ok x    => pure x
     | .error e => return .error e
@@ -1183,8 +1225,10 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
   let mut rts : Array (String × String) := #[]
   let mut uvRts : Array (String × UvRuntimeSpec) := #[]
   for (k, v) in cfg.runtimeAliases do
-    let expanded := (← expVal v).trimAscii.toString
-    if expanded.isEmpty || expanded.contains '\x00' then
+    let expanded ← match ← expChecked s!"runtimes.{k}" v with
+      | .ok ev   => pure ev.trimAscii.toString
+      | .error e => return .error e
+    if expanded.isEmpty then
       return .error s!"{fileName}: 'runtimes.{k}' expanded to an invalid empty or NUL-containing string"
     if expanded.startsWith "uv:" then
       match parseInlineUvRuntimeSpec expanded with
@@ -1198,11 +1242,14 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
       rts := rts.push (k, expanded)
   for (k, s) in cfg.uvRuntimes do
     let ctx := s!"[runtimes.{k}]"
-    let py ← match validateUvPythonSpec fileName ctx (← expVal s.python) with
+    let rawPy ← match ← expChecked s!"{ctx}.python" s.python with
+      | .ok ev   => pure ev
+      | .error e => return .error e
+    let py ← match validateUvPythonSpec fileName ctx rawPy with
       | .ok x    => pure x
       | .error e => return .error e
     let (pref?, exs, grps, pkgs) ←
-      match ← expandUvOptionFields fileName ctx expVal s.pythonPreference s.extras s.groups s.packages with
+      match ← expandUvOptionFields fileName ctx expChecked s.pythonPreference s.extras s.groups s.packages with
       | .ok x    => pure x
       | .error e => return .error e
     uvRts := uvRts.push (k, {
@@ -1216,39 +1263,30 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
   let cfgMatrix'? ← match cfg.matrix? with
     | none   => pure none
     | some m =>
-      match ← expandMatrixPlaceholders m fileName "matrix" expVal with
+      match ← expandMatrixPlaceholders m "matrix" expChecked with
       | .ok m'   => pure (some m')
       | .error e => return .error e
-  let mut gEnv : Array (String × String) := Array.mkEmpty cfg.env.length
-  for (k, v) in cfg.env do
-    let ev ← expVal v
-    if ev.contains '\x00' then
-      return .error s!"{fileName}: 'env.{k}' expanded value cannot contain NUL"
-    gEnv := gEnv.push (k, ev)
+  let gEnv ← match ← expandCheckedKvList cfg.env "env" expChecked with
+    | .ok xs   => pure xs
+    | .error e => return .error e
   let mut benches : Array BenchmarkSpec := Array.mkEmpty cfg.benchmarks.length
   for b in cfg.benchmarks do
-    let mut bEnv : Array (String × String) := Array.mkEmpty b.env.length
-    for (k, v) in b.env do
-      let ev ← expVal v
-      if ev.contains '\x00' then
-        return .error s!"{fileName}: 'benchmarks.{b.id}.env.{k}' expanded value cannot contain NUL"
-      bEnv := bEnv.push (k, ev)
+    let bEnv ← match ← expandCheckedKvList b.env s!"benchmarks.{b.id}.env" expChecked with
+      | .ok xs   => pure xs
+      | .error e => return .error e
     let bMat'? ← match b.matrix? with
       | none   => pure none
       | some m =>
-        match ← expandMatrixPlaceholders m fileName s!"benchmarks.{b.id}.matrix" expVal with
+        match ← expandMatrixPlaceholders m s!"benchmarks.{b.id}.matrix" expChecked with
         | .ok m'   => pure (some m')
         | .error e => return .error e
-    benches := benches.push { b with env := bEnv.toList, matrix? := bMat'? }
+    benches := benches.push { b with env := bEnv, matrix? := bMat'? }
   let mut verifies : Array VerifySpec := Array.mkEmpty cfg.verify.length
   for v in cfg.verify do
-    let mut vEnv : Array (String × String) := Array.mkEmpty v.env.length
-    for (k, val) in v.env do
-      let ev ← expVal val
-      if ev.contains '\x00' then
-        return .error s!"{fileName}: 'verify.{v.name.getD v.command}.env.{k}' expanded value cannot contain NUL"
-      vEnv := vEnv.push (k, ev)
-    verifies := verifies.push { v with env := vEnv.toList }
+    let vEnv ← match ← expandCheckedKvList v.env s!"verify.{v.name.getD v.command}.env" expChecked with
+      | .ok xs   => pure xs
+      | .error e => return .error e
+    verifies := verifies.push { v with env := vEnv }
   return .ok {
     cfg with
     repoRoot
@@ -1257,7 +1295,7 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
     matrix? := cfgMatrix'?
     runtimeAliases := rts.toList
     uvRuntimes := uvRts.toList
-    env := gEnv.toList
+    env := gEnv
     benchmarks := benches.toList
     verify := verifies.toList
   }
@@ -1392,7 +1430,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
-            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "timeout_seconds", "min_stack_mb", "blocks", "metric", "env"] then
+            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "seed_env", "timeout_seconds", "min_stack_mb", "blocks", "metric", "env"] then
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
@@ -1460,15 +1498,30 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let suite ← match tblGet bt "suite" with
           | none                => pure false
           | some (.boolean _ b) => pure b
-          | some _              => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'suite' must be a boolean"
+          | some _              =>
+            return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'suite' must be a boolean"
+        let seedEnv ← match tblGet bt "seed_env" with
+          | none => pure ([] : List String)
+          | some sv =>
+            match parseStrListStrict fileName s!"benchmarks.{id}.seed_env" sv with
+            | .error e => return .error e
+            | .ok xs =>
+              let mut out : Array String := Array.mkEmpty xs.length
+              for k in xs do
+                if !isEnvVarName k then
+                  return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'seed_env' contains invalid env var name '{k}'"
+                if k.startsWith "MEL_SUITE_" || k == "MEL_TIMING_FD" then
+                  return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'seed_env' cannot set Melpomene-managed key '{k}'"
+                if !out.contains k then out := out.push k
+              pure out.toList
+        if !seedEnv.isEmpty && !suite then
+          return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'seed_env' on a non-suite benchmark"
         let timeoutSeconds ← match tblGet bt "timeout_seconds" with
           | none => pure none
           | some tv =>
-            match asNat? tv with
-            | some n =>
-              if n > 0 then pure (some n)
-              else return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'timeout_seconds' must be a positive integer"
-            | none => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'timeout_seconds' must be a positive integer"
+            match parsePosNatField fileName s!"benchmarks.{id}.timeout_seconds" tv with
+            | .ok n    => pure (some n)
+            | .error e => return .error e
         let bMinStackMb ← match tblGet bt "min_stack_mb" with
           | none    => pure none
           | some sv =>
@@ -1487,7 +1540,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             match parseMetricField fileName s!"benchmarks.{id}.metric" mv with
             | .ok m    => pure (some m)
             | .error e => return .error e
-        if (suite || cmd.contains "{py_suite}") && bMetric.isSome && bMetric != some .wall then
+        if suite && bMetric.isSome && bMetric != some .wall then
           return .error s!"{fileName}: [[benchmarks]] entry '{id}' is a suite benchmark and cannot set non-wall metric '{(bMetric.getD .wall).asStr}' (suite benchmarks only support 'wall')"
         let bEnv ← match tblGet bt "env" with
           | none => pure ([] : List (String × String))
@@ -1495,7 +1548,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             match parseStringTable fileName s!"benchmarks.{id}.env" ev (allowEmptyVal := true) (isEnv := true) with
             | .ok xs   => pure xs
             | .error e => return .error e
-        benches := benches.push { id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, timeoutSeconds, minStackMb := bMinStackMb, blocks := bBlocks, metric := bMetric, env := bEnv }
+        benches := benches.push { id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, seedEnv, timeoutSeconds, minStackMb := bMinStackMb, blocks := bBlocks, metric := bMetric, env := bEnv }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     let mut verifies : Array VerifySpec := #[]
     match tblGet t "verify" with
@@ -1519,10 +1572,10 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           | some _ => return .error s!"{fileName}: [[verify]] entry 'name' must be a string"
         let timeoutSeconds ← match tblGet vt "timeout_seconds" with
           | none => pure none
-          | some (.integer _ n) =>
-            if n > 0 then pure (some n.toNat)
-            else return .error s!"{fileName}: [[verify]] entry 'timeout_seconds' must be a positive integer"
-          | some _ => return .error s!"{fileName}: [[verify]] entry 'timeout_seconds' must be a positive integer"
+          | some tv =>
+            match parsePosNatField fileName s!"verify.{vname.getD vcmd}.timeout_seconds" tv with
+            | .ok n    => pure (some n)
+            | .error e => return .error e
         let vMinStackMb ← match tblGet vt "min_stack_mb" with
           | none    => pure none
           | some sv =>

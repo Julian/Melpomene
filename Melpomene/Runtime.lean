@@ -637,6 +637,14 @@ private def evictOldSourceKeyedVenvs (venvsDir : System.FilePath) (keepKey : Str
     - Uses non-editable `uv pip install` when no `uv.lock` exists.
     - Strips any editable `.pth` shims and copied pure-Python project code (preserving `*.dist-info`)
       so cached venvs never contain dangling temp-worktree paths or shadow `PYTHONPATH` isolation. -/
+private def resolveUvProjectDir (noProject : Bool) (dir fallbackRoot : String) : IO String := do
+  let raw := if dir.isEmpty then "." else dir
+  if noProject then return raw
+  if ← dirHasUvProjectManifest raw then return raw
+  if !fallbackRoot.isEmpty && fallbackRoot != raw && (← dirHasUvProjectManifest fallbackRoot) then
+    return fallbackRoot
+  return raw
+
 def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anchorDir : String)
     (quiet : Bool := false) (repoRootDir : String := "") : IO (Except String String) := do
   let some uvBin ← findInPath "uv"
@@ -647,13 +655,7 @@ def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anc
   let venvsDir := melDir / "venvs"
   if let .error e := ← ensureDirRaceSafe melDir then return .error e
   if let .error e := ← ensureDirRaceSafe venvsDir then return .error e
-  let rawProj := if projectDir.isEmpty then "." else projectDir
-  let projCwd ←
-    if spec.noProject then pure rawProj
-    else if ← dirHasUvProjectManifest rawProj then pure rawProj
-    else if !repoRootDir.isEmpty && repoRootDir != rawProj && (← dirHasUvProjectManifest repoRootDir) then
-      pure repoRootDir
-    else pure rawProj
+  let projCwd ← resolveUvProjectDir spec.noProject projectDir repoRootDir
   let uvVer ← queryUvVersion uvBin
   let baseKey ← computeUvVenvKey spec projCwd uvVer
   let nativeMarkerPath := venvsDir / s!".{baseKey}.native"
@@ -1128,6 +1130,22 @@ def detectRuntimeIsJit (explicitJit? : Option Bool) (rtLabel? rtExe? : Option St
     if runtimeLooksLikeJit lbl then return true
   return false
 
+/-- Classify whether a runtime (including optional `uv` spec and deferred placeholder exe) is a JIT,
+    returning `(explicitJit?, detectedIsJit)` with precedence: explicit `jit` override > `uv` python
+    name > resolved executable/pyvenv inspection > runtime label. -/
+def detectUvRuntimeIsJit (benchJit? : Option Bool) (uvSpec? : Option UvRuntimeSpec)
+    (rtLabel? resolvedExe? : Option String) (argv : Array String)
+    (anchorDir : String := ".") : IO (Option Bool × Bool) := do
+  let explicitJit? := benchJit?.orElse fun _ => uvSpec?.bind (·.jit)
+  let jitOv := explicitJit?.orElse fun _ =>
+    uvSpec?.bind fun s => if runtimeLooksLikeJit s.python then some true else none
+  let exeForJit := match resolvedExe? with
+    | some e => if isDeferredUvExe e then none else some e
+    | none   => argv[0]?.filter (!isDeferredUvExe ·)
+  let isJit ← detectRuntimeIsJit jitOv (rtLabel?.orElse fun _ => uvSpec?.map (·.python))
+    exeForJit anchorDir
+  return (explicitJit?, isJit)
+
 /-- Expand `{repo_root}` and `[vars]` placeholders across already-tokenized argv in a single
     simultaneous pass (never re-scanning substituted values and leaving shell `${...}` and
     unknown `{...}` untouched). -/
@@ -1149,9 +1167,9 @@ def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
   let rawTokens := splitArgv cmdTemplate
   if !hasValidExe rawTokens then
     return .error "benchmark command must be non-empty"
-  -- Check `{runtime}`, `{input}`, and `{py_suite}` on unexpanded `rawTokens` and perform a single
+  -- Check `{runtime}` and `{input}` on unexpanded `rawTokens` and perform a single
   -- simultaneous placeholder pass so `[vars]`, `{repo_root}`, runtime paths, and matrix `{var}`
-  -- values can never inject or re-expand one another.
+  -- values can never inject or re-expand one another. `{harness_root}` stays late-bound.
   let hasRuntime := rawTokens.any (containsPlaceholder · "runtime")
   let (resolvedRt?, resolvedExe?, uvSpec?) ←
     if hasRuntime then
@@ -1194,10 +1212,7 @@ def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
   let trimmedExtra := extraArgs.trimAscii.toString
   let argv :=
     if trimmedExtra.isEmpty then argv0
-    else
-      let extraToks := splitArgv trimmedExtra
-      if rawTokens.any (·.contains "{py_suite}") then appendSuiteArgs argv0 extraToks
-      else argv0 ++ extraToks
+    else argv0 ++ splitArgv trimmedExtra
   if !hasValidExe argv then
     return .error "benchmark command must be non-empty"
   return .ok (argv, resolvedRt?, resolvedExe?, uvSpec?)
@@ -1359,10 +1374,8 @@ private def applyPythonIsolationEnv (userEnv : Array (String × String))
     (isNativeUv needPyPath : Bool) (rootDir cwdDir : String) :
     IO (Array (String × String)) := do
   if isNativeUv then return addNativeUvEnv userEnv
-  if needPyPath then
-    let m ← mergeWorktreePyEnv userEnv rootDir cwdDir
-    return m.push ("MEL_UV_NATIVE", "0")
-  return userEnv.push ("MEL_UV_NATIVE", "0")
+  if needPyPath then return ← mergeWorktreePyEnv userEnv rootDir cwdDir
+  return userEnv
 
 /-- Prepend `projectDir` (and `rootDir` + PEP-517 `src/`) to `PYTHONPATH` whenever a pure-Python
     `uv` project runtime (`no_project = false`, no compiled native extensions in site-packages)
@@ -1372,12 +1385,12 @@ def ensureUvProjectPythonPath (uvSpec? : Option UvRuntimeSpec) (rootDir cwdDir :
     (env : Array (String × String)) (argv : Array String := #[]) : IO (Array (String × String)) := do
   match uvSpec? with
   | some spec =>
-    if spec.noProject then return env.push ("MEL_UV_NATIVE", "0")
+    if spec.noProject then return env
     let isNat ← argvHasNativeUv argv
     let effCwd := if cwdDir.isEmpty then "." else cwdDir
     let effRoot := if rootDir.isEmpty then effCwd else rootDir
     applyPythonIsolationEnv env isNat true effRoot effCwd
-  | none => return env.push ("MEL_UV_NATIVE", "0")
+  | none => return env
 
 def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
     (gitMeta? : Option (GitRefPair × Option String))
@@ -1424,18 +1437,35 @@ def resolveWorktreeVenvArgv (argv : Array String) (wtCwd anchorDir : String)
   | some absExe => return argv.set! 0 absExe
   | none        => return argv
 
+/-- True when `argv` or `env` contains the late-bound `{harness_root}` placeholder (leaving
+    POSIX shell `${harness_root}` untouched). -/
+def usesHarnessRoot (argv : Array String) (env : Array (String × String) := #[]) : Bool :=
+  argv.any (containsPlaceholder · "harness_root") ||
+  env.any fun (_, v) => containsPlaceholder v "harness_root"
+
+/-- Expand the late-bound `{harness_root}` placeholder across `argv` and `env` without disturbing
+    POSIX shell `${harness_root}` references. -/
+def expandHarnessRootArgvEnv (argv : Array String) (env : Array (String × String))
+    (harnessRoot : String) : Array String × Array (String × String) :=
+  let root := if harnessRoot.isEmpty then "." else harnessRoot
+  let bindings := [("harness_root", root)]
+  (argv.map (expandBracedPlaceholders · bindings),
+   env.map fun (k, v) => (k, expandBracedPlaceholders v bindings))
+
 def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool)
     (env : Array (String × String) := #[]) (minStackBytes : Nat := 0) (timeoutMs : Nat := 300000) :
     IO (Except String Unit) := do
   if let some bArgv := buildArgv? then
-    let cleanEnv := stripSuiteEnv env
+    let cleanEnv := stripBuildAndVerifySuiteEnv env
     let baseBuildCwd := if buildAtRoot then pair.baseRoot else pair.baseCwd
     let candBuildCwd := if buildAtRoot then pair.candRoot else pair.candCwd
-    let bRes ← execTimed bArgv baseBuildCwd timeoutMs cleanEnv scrubSuiteEnvKeys (minStackBytes := minStackBytes)
+    let (bArgvB, envB) := expandHarnessRootArgvEnv bArgv cleanEnv baseBuildCwd
+    let bRes ← execTimed bArgvB baseBuildCwd timeoutMs envB scrubBuildAndVerifySuiteEnvKeys (minStackBytes := minStackBytes)
     if !bRes.succeeded then
       return .error s!"baseline ({pair.baseLabel}) build failed {bRes.errSummary}"
     if candBuildCwd != baseBuildCwd then
-      let cRes ← execTimed bArgv candBuildCwd timeoutMs cleanEnv scrubSuiteEnvKeys (minStackBytes := minStackBytes)
+      let (bArgvC, envC) := expandHarnessRootArgvEnv bArgv cleanEnv candBuildCwd
+      let cRes ← execTimed bArgvC candBuildCwd timeoutMs envC scrubBuildAndVerifySuiteEnvKeys (minStackBytes := minStackBytes)
       if !cRes.succeeded then
         return .error s!"candidate ({pair.candLabel}) build failed {cRes.errSummary}"
   return .ok ()
@@ -1459,13 +1489,18 @@ structure CompareCell where
   uvSpec?        : Option UvRuntimeSpec := none
   argv           : Array String
   isJit          : Bool
-  isSuite        : Bool := false
+  explicitJit?   : Option Bool := none
+  suite          : Bool := false
+  seedEnv        : Array String := #[]
   filter?        : Option String := none
   timeoutSeconds : Option Nat := none
   minStackBytes  : Nat := 0
   blocks?        : Option Nat := none
   metric         : CompareMetric := .wall
   env            : Array (String × String) := #[]
+
+def CompareCell.isSuite (c : CompareCell) : Bool :=
+  c.suite
 
 /-- Provision (if deferred) or re-provision a `uv`-managed runtime for a git worktree whenever
     that worktree's Python manifests differ from `anchorDir` (checking `wtRoot`/`liveRoot` when
@@ -1476,11 +1511,7 @@ def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option St
     IO (Except String (Array String × Option String)) := do
   match uvSpec?, anchorExe? with
   | some spec, some oldExe =>
-    let effWtProj ←
-      if spec.noProject then pure wtCwd
-      else if ← dirHasUvProjectManifest wtCwd then pure wtCwd
-      else if !wtRoot.isEmpty && wtRoot != wtCwd && (← dirHasUvProjectManifest wtRoot) then pure wtRoot
-      else pure wtCwd
+    let effWtProj ← resolveUvProjectDir spec.noProject wtCwd wtRoot
     let lbl := rtLabel?.getD spec.python
     if isDeferredUvExe oldExe then
       match ← provisionUvRuntime lbl spec effWtProj anchorDir quiet wtRoot with
@@ -1488,10 +1519,7 @@ def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option St
       | .ok newExe => return .ok (argv.map (·.replace oldExe newExe), some newExe)
     if spec.noProject then
       return .ok (argv, some oldExe)
-    let effAnchorProj ←
-      if ← dirHasUvProjectManifest anchorDir then pure anchorDir
-      else if !liveRoot.isEmpty && liveRoot != anchorDir && (← dirHasUvProjectManifest liveRoot) then pure liveRoot
-      else pure anchorDir
+    let effAnchorProj ← resolveUvProjectDir false anchorDir liveRoot
     let needsSourceKey ← uvVenvNeedsSourceKey oldExe
     if effWtProj == effAnchorProj && !needsSourceKey then
       return .ok (argv, some oldExe)
@@ -1635,17 +1663,18 @@ private def runVerifyGatesCore (cfg : Config) (gates : Array ResolvedVerifyGate)
         else
           pure (some rtExe, g.argv, g.env)
       | none => pure (none, g.argv, g.env)
-    let argv ← resolveArgv argv0
-    let userEnv := stripSuiteEnv (cfg.env.toArray ++ gateEnv)
+    let (argvH, allEnvH) := expandHarnessRootArgvEnv argv0 (cfg.env.toArray ++ gateEnv) pyCwd
+    let argv ← resolveArgv argvH
+    let userEnv := stripBuildAndVerifySuiteEnv allEnvH
     let rtExeNative ← match effRtExe? with
       | some e => uvVenvHasNative e
       | none   => pure false
     let isNativeUv ←
       if (← argvHasNativeUv argv) || rtExeNative then pure true
-      else gateEnv.anyM fun (_, v) => uvVenvHasNative v
+      else allEnvH.anyM fun (_, v) => uvVenvHasNative v
     let needPy ← if isNativeUv then pure false else needsPyFor g argv
     let env ← applyPythonIsolationEnv userEnv isNativeUv needPy pyRoot pyCwd
-    let res ← execTimed argv execCwd g.timeoutMs env scrubSuiteEnvKeys (minStackBytes := g.minStackBytes)
+    let res ← execTimed argv execCwd g.timeoutMs env scrubBuildAndVerifySuiteEnvKeys (minStackBytes := g.minStackBytes)
     let err? := if res.succeeded then none else some res.errSummary
     outcomes := outcomes.push { name := g.name, runtime? := g.runtime?, extras? := g.extras?, command := g.command,
                                 passed := res.succeeded, wallNs := res.wallNs, error? := err? }
@@ -1728,23 +1757,15 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
         runtimeFlag?.isSome cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir
         quiet deferUvProvision cfg.uvDefaults pt.varSubsts pt.extraArgs pt.extras? cfg.vars with
     | .ok (argv, resolvedRt?, resolvedExe?, uvSpec?) =>
-      let jitOv := b.jit.orElse fun _ =>
-        uvSpec?.bind fun s => s.jit.orElse fun _ =>
-          if runtimeLooksLikeJit s.python then some true else none
-      let exeForJit := match resolvedExe? with
-        | some e => if isDeferredUvExe e then none else some e
-        | none   => argv[0]?.filter (!isDeferredUvExe ·)
-      let isJit ← detectRuntimeIsJit jitOv (resolvedRt?.orElse fun _ => uvSpec?.map (·.python))
-        exeForJit anchorDir
+      let (explicitJit?, isJit) ← detectUvRuntimeIsJit b.jit uvSpec? resolvedRt? resolvedExe? argv anchorDir
       let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
-      let isSuiteCell := b.suite || argv.any (·.contains "{py_suite}")
       cells := cells.push {
         benchId? := some pt.displayId, benchGroup? := some b.id, runtime? := resolvedRt?, extras? := pt.extras?,
-        input? := resolvedInput?, runtimeExe? := resolvedExe?, uvSpec?, argv, isJit,
-        isSuite := isSuiteCell, timeoutSeconds := b.timeoutSeconds,
+        input? := resolvedInput?, runtimeExe? := resolvedExe?, uvSpec?, argv, isJit, explicitJit?,
+        suite := b.suite, seedEnv := b.seedEnv.toArray, timeoutSeconds := b.timeoutSeconds,
         minStackBytes := cfg.effectiveMinStackBytes (some b) cliMinStackMb?,
         blocks? := b.blocks,
-        metric := cfg.effectiveMetric (some b) cliMetric? (isSuite := isSuiteCell),
+        metric := cfg.effectiveMetric (some b) cliMetric? (isSuite := b.suite),
         env := pt.env.toArray
       }
     | .error e =>

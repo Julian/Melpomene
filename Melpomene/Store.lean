@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import Std.Time
 import Melpomene.Exec
+import Melpomene.Config
 import Melpomene.Stats
 import Melpomene.Suite
 import Melpomene.Format
@@ -9,6 +10,7 @@ namespace Melpomene.Store
 
 open Lean (Json ToJson toJson)
 open Melpomene.Exec
+open Melpomene.Config
 open Melpomene.Stats
 open Melpomene.Suite
 open Melpomene.Format
@@ -25,6 +27,7 @@ structure SavedCaseStat where
   iqrPerIterNs?     : Option Nat := none
   parity?           : Option String := none
   extraInfo?        : Option String := none
+  diagnostics?      : Option DiagnosticsEntries := none
   deriving Repr, BEq
 
 structure SavedBaseline where
@@ -69,12 +72,14 @@ structure SavedBaseline where
   deriving Repr, BEq, Inhabited
 
 structure BaselineCaseDiff where
-  id       : String
-  group    : String
-  baseNs   : Nat
-  candNs   : Nat
-  factor   : Float
-  deltaBps : Int
+  id               : String
+  group            : String
+  baseNs           : Nat
+  candNs           : Nat
+  factor           : Float
+  deltaBps         : Int
+  baseDiagnostics? : Option DiagnosticsEntries := none
+  candDiagnostics? : Option DiagnosticsEntries := none
   deriving Repr, Inhabited
 
 structure BaselineDiffReport where
@@ -156,7 +161,8 @@ private def savedCaseToJson (c : SavedCaseStat) : Json :=
     (match c.minPerIterNs? with | some v => [("min_per_iter_ns", toJson v)] | none => []) ++
     (match c.iqrPerIterNs? with | some v => [("iqr_per_iter_ns", toJson v)] | none => []) ++
     (match c.parity? with | some v => [("parity", Json.str v)] | none => []) ++
-    (match c.extraInfo? with | some v => [("extra_info", Json.str v)] | none => [])
+    (match c.extraInfo? with | some v => [("extra_info", Json.str v)] | none => []) ++
+    (match c.diagnostics? with | some d => [("diagnostics", diagnosticsToJson d)] | none => [])
   Json.mkObj (base ++ opt)
 
 def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
@@ -268,12 +274,15 @@ private def parseSavedCase (j : Json) : Except String SavedCaseStat := do
   let some perIterNs := ← jsonOptNatStrict j "per_iter_ns" | throw s!"saved case '{id}' missing integer 'per_iter_ns'"
   let parity? := jsonOptScalarStr? j "parity"
   let extraInfo? := jsonOptScalarStr? j "extra_info"
+  let diagnostics? ← match jsonField? j "diagnostics" with
+    | none   => pure none
+    | some v => parseDiagnosticsJson s!"saved case '{id}'" v
   return {
     id, group, iters, perIterNs,
     medianPerIterNs? := ← jsonOptNatStrict j "median_per_iter_ns",
     minPerIterNs? := ← jsonOptNatStrict j "min_per_iter_ns",
     iqrPerIterNs? := ← jsonOptNatStrict j "iqr_per_iter_ns",
-    parity?, extraInfo?
+    parity?, extraInfo?, diagnostics?
   }
 
 def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
@@ -489,20 +498,12 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
     warnings := warnings.push s!"host differs ({a.os}/{a.arch} vs {b.os}/{b.arch})"
   if a.runtime? != b.runtime? then
     warnings := warnings.push s!"runtime differs ({a.runtime?.getD "unspecified"} vs {b.runtime?.getD "unspecified"})"
-  let normEx (s : SavedBaseline) : Bool × Array String :=
-    if s.allExtras? == some true then (true, #[])
-    else
-      let sorted := (s.extras?.getD #[]).qsort (· < ·)
-      let dedup := sorted.foldl (fun acc x => if acc.contains x then acc else acc.push x) #[]
-      (false, dedup)
-  let fmtNormEx (nx : Bool × Array String) : String :=
-    if nx.1 then "all"
-    else if nx.2.isEmpty then "none"
-    else String.intercalate "," nx.2.toList
+  let normEx (s : SavedBaseline) : MatrixExtrasOpt :=
+    ({ allExtras := s.allExtras? == some true, extras := (s.extras?.getD #[]).toList } : MatrixExtrasOpt).canonical
   let nxA := normEx a
   let nxB := normEx b
   if nxA != nxB then
-    warnings := warnings.push s!"extras differ ({fmtNormEx nxA} vs {fmtNormEx nxB})"
+    warnings := warnings.push s!"extras differ ({nxA.tag} vs {nxB.tag})"
   if a.runtimeSpec? != b.runtimeSpec? then
     warnings := warnings.push s!"runtime spec differs ({a.runtimeSpec?.getD "unspecified"} vs {b.runtimeSpec?.getD "unspecified"})"
   if a.benchmarkId? != b.benchmarkId? then
@@ -585,7 +586,10 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
         grpItems := grpItems.push (ca.group, bNs, cNs)
         minFac? := some (match minFac? with | some cur => min cur fac | none => fac)
         maxFac? := some (match maxFac? with | some cur => max cur fac | none => fac)
-      diffs := diffs.push { id := ca.id, group := ca.group, baseNs := bNs, candNs := cNs, factor := fac, deltaBps := dBps }
+      diffs := diffs.push {
+        id := ca.id, group := ca.group, baseNs := bNs, candNs := cNs, factor := fac, deltaBps := dBps,
+        baseDiagnostics? := ca.diagnostics?, candDiagnostics? := cb.diagnostics?
+      }
   let mut onlyInCand : Array String := #[]
   let mut cSeen : Std.HashMap String Bool := {}
   for cb in bCases do
@@ -725,16 +729,18 @@ def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : 
           | some m => if m != c.perIterNs then s!", median={fmtDurationNs m}/iter" else ""
           | none   => ""
         IO.println s!"    {c.id}: {fmtDurationNs c.perIterNs}/iter (iters={c.iters}{medTag})"
+        if let some d := c.diagnostics? then
+          IO.println s!"      diag: {fmtDiagnosticsInline d (verbose := false)}"
     printSkippedCases keptSkipped (verbose := true)
 
 def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO Unit := do
   if jsonMode then
     let casesJson := rep.cases.map fun c =>
-      Json.mkObj [
+      Json.mkObj ([
         ("id", Json.str c.id), ("group", Json.str c.group),
         ("base_ns_per_iter", toJson c.baseNs), ("cand_ns_per_iter", toJson c.candNs),
         ("factor", jsonFloat c.factor), ("delta_bps", toJson c.deltaBps)
-      ]
+      ] ++ diagnosticsPairJsonFields c.baseDiagnostics? c.candDiagnostics?)
     let mut fields : List (String × Json) := [
       ("command", Json.str "store"), ("action", Json.str "diff"),
       ("offline_snapshot_diff", Json.bool true),
@@ -779,17 +785,18 @@ def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO 
   let bothSteady :=
     rep.baseSnap.timingMode? == some "steady_state" &&
     rep.candSnap.timingMode? == some "steady_state"
-  if !rep.suiteMode then
-    let lblW := if bothSteady then 13 else 9
-    let timeLbl := padRight (if bothSteady then "Steady-state:" else "Wall:") lblW
-    let rssLbl := padRight "Peak RSS:" lblW
-    IO.println s!"  {timeLbl} {fmtDurationNs rep.baseWallNs} -> {fmtDurationNs rep.candWallNs} ({fmtTimeDeltaWithFactor rep.baseWallNs rep.wallDeltaBps rep.wallFactor})"
+  let printFootTelemetry (lblW : Nat) : IO Unit := do
     if rep.baseSnap.peakMemBytes > 0 || rep.candSnap.peakMemBytes > 0 then
-      IO.println s!"  {rssLbl} {fmtBytes rep.baseSnap.peakMemBytes} -> {fmtBytes rep.candSnap.peakMemBytes} ({fmtPeakRssDelta rep.baseSnap.peakMemBytes rep.memDeltaBps})"
+      IO.println s!"  {padRight "Peak RSS:" lblW} {fmtBytes rep.baseSnap.peakMemBytes} -> {fmtBytes rep.candSnap.peakMemBytes} ({fmtPeakRssDelta rep.baseSnap.peakMemBytes rep.memDeltaBps})"
     if let some cpuLine := fmtPairCpuLine? rep.baseSnap.instructions? rep.candSnap.instructions? rep.baseSnap.cycles? rep.candSnap.cycles? rep.baseSnap.ipcX100? rep.candSnap.ipcX100? then
       IO.println s!"  {padRight "CPU:" lblW} {cpuLine}"
     if let some osLine := fmtPairRusageLine? rep.baseSnap.minorFaults? rep.candSnap.minorFaults? rep.baseSnap.majorFaults? rep.candSnap.majorFaults? rep.baseSnap.volCtxSwitches? rep.candSnap.volCtxSwitches? rep.baseSnap.involCtxSwitches? rep.candSnap.involCtxSwitches? then
       IO.println s!"  {padRight "OS:" lblW} {osLine}"
+  if !rep.suiteMode then
+    let lblW := if bothSteady then 13 else 9
+    let timeLbl := padRight (if bothSteady then "Steady-state:" else "Wall:") lblW
+    IO.println s!"  {timeLbl} {fmtDurationNs rep.baseWallNs} -> {fmtDurationNs rep.candWallNs} ({fmtTimeDeltaWithFactor rep.baseWallNs rep.wallDeltaBps rep.wallFactor})"
+    printFootTelemetry lblW
   else
     if rep.cases.size == 1 then
       let c := rep.cases[0]!
@@ -813,15 +820,11 @@ def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO 
           deltaStr := fmtTimeDeltaBps c.baseNs c.deltaBps c.factor
           facStr := fmtFactor c.factor }
       printCaseTable s!"All matched cases ({rep.cases.size}, per-iter):" rows (showMedians := false) (showCerts := false)
+    printDiagnosticsChanges (rep.cases.map fun c => (c.id, diffDiagnostics c.baseDiagnostics? c.candDiagnostics?)) verbose
     if !rep.onlyInBase.isEmpty then
       IO.println s!"  Only in '{rep.baseSnap.name}' ({rep.onlyInBase.size}): {fmtTruncatedList rep.onlyInBase 5}"
     if !rep.onlyInCand.isEmpty then
       IO.println s!"  Only in '{rep.candSnap.name}' ({rep.onlyInCand.size}): {fmtTruncatedList rep.onlyInCand 5}"
-    if rep.baseSnap.peakMemBytes > 0 || rep.candSnap.peakMemBytes > 0 then
-      IO.println s!"  Peak RSS: {fmtBytes rep.baseSnap.peakMemBytes} -> {fmtBytes rep.candSnap.peakMemBytes} ({fmtPeakRssDelta rep.baseSnap.peakMemBytes rep.memDeltaBps})"
-    if let some cpuLine := fmtPairCpuLine? rep.baseSnap.instructions? rep.candSnap.instructions? rep.baseSnap.cycles? rep.candSnap.cycles? rep.baseSnap.ipcX100? rep.candSnap.ipcX100? then
-      IO.println s!"  CPU:      {cpuLine}"
-    if let some osLine := fmtPairRusageLine? rep.baseSnap.minorFaults? rep.candSnap.minorFaults? rep.baseSnap.majorFaults? rep.candSnap.majorFaults? rep.baseSnap.volCtxSwitches? rep.candSnap.volCtxSwitches? rep.baseSnap.involCtxSwitches? rep.candSnap.involCtxSwitches? then
-      IO.println s!"  OS:       {osLine}"
+    printFootTelemetry 9
 
 end Melpomene.Store
