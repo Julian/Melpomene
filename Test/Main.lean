@@ -2397,9 +2397,13 @@ private def testProfileTimingAndJvm : IO Unit := do
           (attr.ownedCosts[0]?.bind fun (sid, c) =>
             if c == 7000000 then ir.symbols[sid]?.map Symbol.name else none) == some "roche_core::html::parse")
       | .error _ => pure false
-    check "demangleProfileIR handles Rust v0, Mach-O __R, duplicate bucket consolidation, C++, and offline xctrace auto-demangling"
-      (rustOk && cppOk && plainOk && demAttr.ownedCosts.size == 1 &&
-       demAttr.ownedCosts[0]?.map Prod.snd == some 8000000 && fastPathEq && offlineXcDemOk)
+    let demAllOk :=
+      rustOk && cppOk && plainOk && demAttr.ownedCosts.size == 1 &&
+      demAttr.ownedCosts[0]?.map Prod.snd == some 8000000 && fastPathEq && offlineXcDemOk
+    if !demAllOk then
+      let syms := String.intercalate ", " (demIr.symbols.toList.map fun s => s!"{s.name}(owned={s.isOwned})")
+      IO.eprintln s!"  demangleProfileIR fail: rustOk={rustOk} cppOk={cppOk} plainOk={plainOk} ownedCosts={demAttr.ownedCosts.size} fastPathEq={fastPathEq} offlineXcDemOk={offlineXcDemOk} syms=[{syms}]"
+    check "demangleProfileIR handles Rust v0, Mach-O __R, duplicate bucket consolidation, C++, and offline xctrace auto-demangling" demAllOk
 
   -- 5b. Direct withTimingFifo, parseRawTimingLine?, closeTimingWindow, & wrapArgv tests (incl. live FIFO embedded NUL)
   let rawParseOk :=
@@ -3377,8 +3381,10 @@ private def testReviewRegressions : IO Unit := do
     let binDual := tmpAbs / "bin_dual"
     let binBadExit := tmpAbs / "bin_bad_exit"
     let binBadLines := tmpAbs / "bin_bad_lines"
+    let binGnu := tmpAbs / "bin_gnu"
+    let binApple := tmpAbs / "bin_apple"
     let binEmpty := tmpAbs / "bin_empty"
-    for d in [binLlvm, binRust, binDual, binBadExit, binBadLines, binEmpty] do
+    for d in [binLlvm, binRust, binDual, binBadExit, binBadLines, binGnu, binApple, binEmpty] do
       IO.FS.createDirAll d
     let mockLlvm := (binLlvm / "llvm-cxxfilt-18").toString
     IO.FS.writeFile ⟨mockLlvm⟩ (
@@ -3428,15 +3434,87 @@ private def testReviewRegressions : IO Unit := do
     IO.FS.writeFile ⟨badExitBin⟩ "#!/bin/sh\nexit 1\n"
     let badLinesBin := (binBadLines / "c++filt").toString
     IO.FS.writeFile ⟨badLinesBin⟩ "#!/bin/sh\nprintf 'only_one_line\\n'\n"
-    let _ ← execTimed #["/bin/chmod", "+x", mockLlvm, mockRustfilt, dualCxx, dualRf, badExitBin, badLinesBin] "" 5000
+    -- Mock GNU binutils `c++filt`: emits verbose `[hex]` Rust v0 crate disambiguators unless `--no-verbose` is passed
+    let mockGnu := (binGnu / "c++filt").toString
+    IO.FS.writeFile ⟨mockGnu⟩ (
+      "#!/bin/sh\n" ++
+      "verbose=1\n" ++
+      "for arg in \"$@\"; do\n" ++
+      "  case \"$arg\" in\n" ++
+      "    --no-strip-underscores|--no-strip-underscore|-n) ;;\n" ++
+      "    --no-verbose|-i) verbose=0 ;;\n" ++
+      "    *) printf 'unknown option: %s\\n' \"$arg\" >&2; exit 1 ;;\n" ++
+      "  esac\n" ++
+      "done\n" ++
+      "while IFS= read -r line; do\n" ++
+      "  case \"$line\" in\n" ++
+      "    _RNvNtCsdrVb2U0nPS0_10roche_core4html5parse)\n" ++
+      "      if [ \"$verbose\" = 1 ]; then printf 'roche_core[9caa262aeaba6a29]::html::parse\\n'\n" ++
+      "      else printf 'roche_core::html::parse\\n'; fi ;;\n" ++
+      "    _RNvNtCs11111111111_10roche_core4html5parse)\n" ++
+      "      if [ \"$verbose\" = 1 ]; then printf 'roche_core[bd6ac11cbc1c0ec]::html::parse\\n'\n" ++
+      "      else printf 'roche_core::html::parse\\n'; fi ;;\n" ++
+      "    _ZN3foo3barEv) printf 'foo::bar()\\n' ;;\n" ++
+      "    *) printf '%s\\n' \"$line\" ;;\n" ++
+      "  esac\n" ++
+      "done\n")
+    -- Mock Apple/LLVM `c++filt`: rejects `--no-verbose` and `--no-strip-underscores`, hides disambiguators by default
+    let mockApple := (binApple / "c++filt").toString
+    IO.FS.writeFile ⟨mockApple⟩ (
+      "#!/bin/sh\n" ++
+      "for arg in \"$@\"; do\n" ++
+      "  case \"$arg\" in\n" ++
+      "    --no-strip-underscore|-n) ;;\n" ++
+      "    *) printf 'c++filt: error: unknown argument %s\\n' \"$arg\" >&2; exit 1 ;;\n" ++
+      "  esac\n" ++
+      "done\n" ++
+      "while IFS= read -r line; do\n" ++
+      "  case \"$line\" in\n" ++
+      "    _RNvNtCsdrVb2U0nPS0_10roche_core4html5parse|_RNvNtCs11111111111_10roche_core4html5parse)\n" ++
+      "      printf 'roche_core::html::parse\\n' ;;\n" ++
+      "    _ZN3foo3barEv) printf 'foo::bar()\\n' ;;\n" ++
+      "    *) printf '%s\\n' \"$line\" ;;\n" ++
+      "  esac\n" ++
+      "done\n")
+    let _ ← execTimed #["/bin/chmod", "+x", mockLlvm, mockRustfilt, dualCxx, dualRf, badExitBin, badLinesBin, mockGnu, mockApple] "" 5000
     let envLlvm := #[("PATH", binLlvm.toString)]
     let envRust := #[("PATH", binRust.toString)]
     let envDual := #[("PATH", binDual.toString)]
-    -- Broader discovery checks
+    let envGnu := #[("PATH", binGnu.toString)]
+    let envApple := #[("PATH", binApple.toString)]
+    -- Broader discovery checks (incl. GNU `--no-verbose` probe & Apple fallback)
     let foundOk :=
+      (← findDemangler envGnu #[]) == some (mockGnu, #["--no-strip-underscores", "--no-verbose"]) &&
+      (← findDemangler envApple #[]) == some (mockApple, #["--no-strip-underscore"]) &&
+      (← findDemangler #[("PATH", binBadLines.toString)] #[]) == some (badLinesBin, #["--no-strip-underscore"]) &&
       (← findDemangler envLlvm #[]) == some (mockLlvm, #["--no-strip-underscore"]) &&
       (← findDemangler envRust #[]) == some (mockRustfilt, #[]) &&
       (← findDemangler #[("PATH", binEmpty.toString)] #[]).isNone
+    -- Both GNU `c++filt` (via `--no-verbose`) and Apple `c++filt` (fallback) consolidate Rust v0 disambiguators
+    let v0Ir : ProfileIR := {
+      symbols := #[
+        { name := "<root>", isOwned := false },
+        { name := "_RNvNtCsdrVb2U0nPS0_10roche_core4html5parse", isOwned := false },
+        { name := "__RNvNtCsdrVb2U0nPS0_10roche_core4html5parse", isOwned := false },
+        { name := "_RNvNtCs11111111111_10roche_core4html5parse", isOwned := false },
+        { name := "_ZN3foo3barEv", isOwned := false }
+      ]
+      cctNodes := #[
+        { parentId := none, symbolId := 0, selfNs := 0 },
+        { parentId := some 0, symbolId := 1, selfNs := 5000000 },
+        { parentId := some 0, symbolId := 2, selfNs := 2000000 },
+        { parentId := some 0, symbolId := 3, selfNs := 1000000 },
+        { parentId := some 0, symbolId := 4, selfNs := 3000000 }
+      ]
+    }
+    let checkV0 := fun (ir : ProfileIR) =>
+      let attr := computeOwnedAttribution ir
+      ir.symbols.any (fun s => s.name == "roche_core::html::parse" && s.isOwned) &&
+      ir.symbols.any (fun s => s.name == "foo::bar()" && !s.isOwned) &&
+      attr.ownedCosts.size == 1 &&
+      attr.ownedCosts[0]?.map Prod.snd == some 8000000
+    let gnuV0Ok := checkV0 (← demangleProfileIR v0Ir (makeOwnershipFn ["roche_core::"]) #[] envGnu)
+    let appleV0Ok := checkV0 (← demangleProfileIR v0Ir (makeOwnershipFn ["roche_core::"]) #[] envApple)
     -- `importPerfScriptWithDsos` + `demangleProfileIRWithHints` + offline `loadProfileFile` on `.perf.txt`
     let perfTxt :=
       "  myapp 100 100.000001: 2000000 cpu-clock:\n" ++
@@ -3492,7 +3570,7 @@ private def testReviewRegressions : IO Unit := do
     let negExitIr ← demangleProfileIR dualIr (makeOwnershipFn ["roche_core::"]) #[] #[("PATH", binBadExit.toString)]
     let negLinesIr ← demangleProfileIR dualIr (makeOwnershipFn ["roche_core::"]) #[] #[("PATH", binBadLines.toString)]
     let negOk := negExitIr == dualIr && negLinesIr == dualIr
-    pure (foundOk && perfHintsOk && dualOk && negOk)
+    pure (foundOk && gnuV0Ok && appleV0Ok && perfHintsOk && dualOk && negOk)
   check "demangleProfileIRWithHints preserves perf DSO ownership, runs secondary rustfilt pass, discovers llvm-cxxfilt-18/rustfilt, and survives demangler errors" demSuiteOk
 
   -- 4. CLI `mel diagnose --profile` surfaces `Top External Call Paths (external=...)` iff external >= 20%

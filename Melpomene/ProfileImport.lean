@@ -1013,11 +1013,33 @@ def demanglerCandidates : List (String × Array String) := [
   ("rustfilt", #[])
 ]
 
-/-- Locate the highest-priority available demangler binary and its CLI flags via `PATH`. -/
+/-- Probe whether a `c++filt` binary accepts a candidate flag set (e.g. GNU binutils
+    `--no-strip-underscores --no-verbose` to clear `DMGL_VERBOSE`, which otherwise appends
+    `[<hex>]` crate disambiguators to Rust v0 symbols and `::h<16-hex>` hashes to legacy Rust
+    symbols; Apple/LLVM `c++filt` hides disambiguators by default and rejects `--no-verbose`). -/
+private def probeDemanglerFlags (bin : String) (flags : Array String)
+    (env : Array (String × String)) (unsetEnv : Array String) : IO Bool := do
+  let demEnv := env.filter fun (k, _) => k == "PATH"
+  let r ← Process.execArgv (#[bin] ++ flags) {
+    env       := buildMelEnvPolicy demEnv unsetEnv false
+    stdin     := .null
+    stdout    := .capture 1024
+    stderr    := .discard
+    timeoutMs := some 3000
+  }
+  return r.succeeded && !r.stdoutTruncated && r.stdoutBytes.isEmpty
+
+/-- Locate the highest-priority available demangler binary and its CLI flags via `PATH`.
+    For `c++filt`, probes GNU binutils `--no-strip-underscores --no-verbose` first so Rust v0
+    crate disambiguators (`[hex]`) are suppressed consistently across Linux and macOS. -/
 def findDemangler (env : Array (String × String) := #[]) (unsetEnv : Array String := #[]) :
     IO (Option (String × Array String)) := do
   for (tool, flags) in demanglerCandidates do
     if let some p ← findInEnvPath tool "" env unsetEnv then
+      if tool == "c++filt" then
+        let gnuFlags := #["--no-strip-underscores", "--no-verbose"]
+        if ← probeDemanglerFlags p gnuFlags env unsetEnv then
+          return some (p, gnuFlags)
       return some (p, flags)
   return none
 
