@@ -68,6 +68,12 @@ tasks.test {
 }
 
 publishing {
+    repositories {
+        maven {
+            name = "staging"
+            url = uri(layout.buildDirectory.dir("staging-deploy"))
+        }
+    }
     publications {
         create<MavenPublication>("mavenJava") {
             from(components["java"])
@@ -107,8 +113,35 @@ fun nonBlankPropOrEnv(prop: String, env: String): String? =
         .orElse(providers.environmentVariable(env).filter { it.isNotBlank() })
         .orNull
 
-val signingKey = nonBlankPropOrEnv("signingInMemoryKey", "SIGNING_KEY")
-val signingKeyId = nonBlankPropOrEnv("signingInMemoryKeyId", "SIGNING_KEY_ID")
+val signingKey =
+    nonBlankPropOrEnv("signingInMemoryKey", "SIGNING_KEY")?.let { raw ->
+        val trimmed = raw.trimStart('\uFEFF').trim()
+        val resolved =
+            if (trimmed.startsWith("-----BEGIN PGP")) {
+                trimmed
+            } else {
+                runCatching {
+                        String(java.util.Base64.getMimeDecoder().decode(trimmed), Charsets.UTF_8)
+                            .trimStart('\uFEFF')
+                            .trim()
+                    }
+                    .getOrNull()
+                    ?.takeIf { it.startsWith("-----BEGIN PGP") }
+            }
+        requireNotNull(resolved) {
+            "SIGNING_KEY / signingInMemoryKey must be an ASCII-armored PGP private key (raw or Base64-encoded)."
+        }
+    }
+val signingKeyId =
+    nonBlankPropOrEnv("signingInMemoryKeyId", "SIGNING_KEY_ID")?.let { raw ->
+        val hex = raw.filterNot(Char::isWhitespace).removePrefix("0x").removePrefix("0X")
+        require(
+            hex.length >= 8 && hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        ) {
+            "SIGNING_KEY_ID / signingInMemoryKeyId must contain at least 8 hexadecimal characters."
+        }
+        hex.takeLast(8).uppercase()
+    }
 val signingPassword =
     nonBlankPropOrEnv("signingInMemoryKeyPassword", "SIGNING_KEY_PASSWORD").orEmpty()
 val hasGpgKeyId = providers.gradleProperty("signing.keyId").filter { it.isNotBlank() }.isPresent

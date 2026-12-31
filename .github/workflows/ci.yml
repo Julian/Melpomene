@@ -176,6 +176,62 @@ jobs:
           cargo package "${pkg_args[@]}"
           test -f "adapters/rust/target/package/mel-suite-${CRATE_VERSION}.crate"
 
+  kotlin:
+    name: Kotlin Adapter (mel-suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Set up Java
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6.5.0
+        with:
+          gradle-version: "9.9.4"
+          cache-disabled: true
+
+      - name: Resolve adapter version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tag '$REF_NAME' must match YYYY.MM.PATCH (with optional leading 'v')."
+              exit 1
+            fi
+            MEL_VERSION="${REF_NAME#v}"
+          else
+            MEL_VERSION="$(tr -d '[:space:]' < VERSION)"
+          fi
+          printf 'MEL_VERSION=%s\n' "$MEL_VERSION" >> "$GITHUB_ENV"
+
+      - name: Test, stage, and verify Central Portal bundle
+        shell: bash
+        run: |
+          gradle -p adapters/kotlin test publishAllPublicationsToStagingRepository --configuration-cache
+          ./.github/scripts/publish_maven_central.py \
+            --version="$MEL_VERSION" \
+            --staging-dir=adapters/kotlin/build/staging-deploy \
+            --bundle-out=adapters/kotlin/build/mel-suite-bundle.zip \
+            --bundle-only
+
   prek:
     name: pre-commit
     runs-on: ubuntu-latest
@@ -229,7 +285,7 @@ jobs:
 
   release:
     name: Release
-    needs: [build, rust, prek, zizmor, actions-lock]
+    needs: [build, rust, kotlin, prek, zizmor, actions-lock]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -334,3 +390,70 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --manifest-path adapters/rust/Cargo.toml --allow-dirty
+
+  publish-maven:
+    name: Publish mel-suite to Maven Central
+    needs: [release]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment:
+      name: maven-central
+      url: https://central.sonatype.com/artifact/com.grayvines.melpomene/mel-suite
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Set up Java
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6.5.0
+        with:
+          gradle-version: "9.9.4"
+          cache-disabled: true
+
+      - name: Resolve release version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tag '$TAG' must match YYYY.MM.PATCH (with optional leading 'v')."
+            exit 1
+          fi
+          MEL_VERSION="${TAG#v}"
+          printf 'MEL_VERSION=%s\n' "$MEL_VERSION" >> "$GITHUB_ENV"
+
+      - name: Build and sign Maven staging repository
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_KEY_ID: ${{ secrets.SIGNING_KEY_ID }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: gradle -p adapters/kotlin clean publishAllPublicationsToStagingRepository --no-configuration-cache
+
+      - name: Upload and publish bundle to Maven Central
+        shell: bash
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          ./.github/scripts/publish_maven_central.py \
+            --tag="$GITHUB_REF_NAME" \
+            --staging-dir=adapters/kotlin/build/staging-deploy \
+            --bundle-out=adapters/kotlin/build/mel-suite-bundle.zip \
+            --upload
