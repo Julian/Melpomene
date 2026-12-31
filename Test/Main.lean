@@ -10708,9 +10708,9 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         check "Rust adapter (adapters/rust/mel_suite.rs, forbid(unsafe_code)): zero-config --suite (--list/--smoke/diagnose/compare)" rsOk
 
       -- 6b. Rust adapter advanced API: `run_with` lazy init (`is_list` + `case_meta` + `selected`),
-      --     `case_timed` (`measure_each_try` with untimed setup/drop), `case_try` JSON error reporting,
-      --     `RuntimeOpts`, protocol error replies (malformed JSON, bad diagnostics, surrogate pairs),
-      --     and `diagnose --suite --scales` scaling!
+      --     `case_timed` (`measure_each_try_then` with untimed setup/drop/finish & `measure_try_then`),
+      --     `case_try` JSON error reporting, `RuntimeOpts`, protocol error replies (malformed JSON,
+      --     bad diagnostics, surrogate pairs), and `diagnose --suite --scales` scaling!
       let rsAdvMain := (rsDir / "adv_main.rs").toString
       let rsAdvExe := (rsDir / "rust_adv_worker").toString
       let rsSetupFlag := (rsDir / "setup_ran.txt").toString
@@ -10735,6 +10735,7 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         "        }\n" ++
         "        if init.is_list() {\n" ++
         "            s.case_meta(\"adv[each]\", CaseOpts::default());\n" ++
+        "            s.case_meta(\"adv[then]\", CaseOpts::default());\n" ++
         "            s.case_meta(\"adv[lin]\", CaseOpts::default());\n" ++
         "            s.case_meta(\"adv[try_err]\", CaseOpts::default());\n" ++
         "            return Ok(());\n" ++
@@ -10742,9 +10743,18 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         "        let _ = std::fs::write(marker, \"ran\");\n" ++
         "        if init.selected(\"adv[each]\") {\n" ++
         "            s.case_timed(\"adv[each]\", CaseOpts { iters: Some(2), warmup_iters: Some(0), ..Default::default() }, move |ctx| {\n" ++
-        "                ctx.measure_each_try(\n" ++
+        "                ctx.measure_each_try_then(\n" ++
         "                    |_| -> Result<DropGuard, String> { std::thread::sleep(std::time::Duration::from_millis(4)); Ok(DropGuard) },\n" ++
-        "                    |_| -> Result<RunOut, String> { Ok(RunOut::parity(format!(\"s={scale}\"))) },\n" ++
+        "                    |_| -> Result<u64, String> { Ok(scale + 1) },\n" ++
+        "                    |v| { std::thread::sleep(std::time::Duration::from_millis(10)); RunOut::parity(format!(\"s={v}\")) },\n" ++
+        "                )\n" ++
+        "            });\n" ++
+        "        }\n" ++
+        "        if init.selected(\"adv[then]\") {\n" ++
+        "            s.case_timed(\"adv[then]\", CaseOpts { iters: Some(2), warmup_iters: Some(0), ..Default::default() }, move |ctx| {\n" ++
+        "                ctx.measure_try_then(\n" ++
+        "                    |i| -> Result<u64, String> { Ok(scale + i) },\n" ++
+        "                    |last| { std::thread::sleep(std::time::Duration::from_millis(10)); RunOut::parity(format!(\"t={last}\")) },\n" ++
         "                )\n" ++
         "            });\n" ++
         "        }\n" ++
@@ -10773,21 +10783,24 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         let rAdvList ← execTimed #[melBin, "diagnose", "--suite", "--cmd", rsAdvExe, "--list", "--json"] "" 20000
         let listJsonOk := match Lean.Json.parse rAdvList.stdout with
           | .ok j =>
-            (j.getObjValAs? Nat "active_cases").toOption == some 3 &&
+            (j.getObjValAs? Nat "active_cases").toOption == some 4 &&
             match j.getObjValAs? (Array Lean.Json) "cases" with
             | .ok arr =>
               arr.any (fun c => (c.getObjValAs? String "id").toOption == some "adv[each]") &&
+              arr.any (fun c => (c.getObjValAs? String "id").toOption == some "adv[then]") &&
               arr.any (fun c => (c.getObjValAs? String "id").toOption == some "adv[lin]") &&
               arr.any (fun c => (c.getObjValAs? String "id").toOption == some "adv[try_err]")
             | .error _ => false
           | .error _ => false
         let listSkippedSetup := !(← System.FilePath.pathExists ⟨rsSetupFlag⟩)
-        let rAdvDiag ← execTimed #[melBin, "diagnose", "--suite", "--cmd", s!"{rsAdvExe} 10", "-k", "each", "--reps", "1", "--profiler", "none", "--json"] "" 20000
-        -- Verify untimed prep (4 ms) + DropGuard teardown (4 ms) are excluded from `ns_per_iter` (< 2 ms).
+        let rAdvDiag ← execTimed #[melBin, "diagnose", "--suite", "--cmd", s!"{rsAdvExe} 10", "-k", "each,then", "--reps", "1", "--profiler", "none", "--json"] "" 20000
+        -- Verify untimed prep (4 ms), DropGuard teardown (4 ms), and finish (10 ms) are excluded from `ns_per_iter` (< 3.5 ms).
         let untimedOk := match Lean.Json.parse rAdvDiag.stdout with
           | .ok j =>
             match j.getObjValAs? (Array Lean.Json) "cases" with
-            | .ok arr => arr.size == 1 && (arr[0]!.getObjValAs? Nat "ns_per_iter").toOption.getD 99_000_000 < 2_000_000
+            | .ok arr =>
+              arr.size == 2 &&
+              arr.all (fun c => (c.getObjValAs? Nat "ns_per_iter").toOption.getD 99_000_000 < 3_500_000)
             | .error _ => false
           | .error _ => false
         let rAdvFail ← execTimed #[melBin, "diagnose", "--suite", "--cmd", s!"{rsAdvExe} 10 --fail", "-k", "try_err", "--reps", "1", "--profiler", "none"] "" 20000
@@ -10800,7 +10813,8 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
             | .error _ => false
           | .error _ => false
         -- Direct wire-protocol edge cases on `rust_adv_worker`: RuntimeOpts emission, surrogate pair
-        -- decoding (`\uD83D\uDE00`), `format_init_reply` structured error reply, and malformed JSON rejection.
+        -- decoding (`\uD83D\uDE00`), `*_then` parity values (`s=11`, `t=11`), `format_init_reply`
+        -- structured error reply, and malformed JSON rejection.
         let rProtoOk ← do
           let grin := String.singleton (Char.ofNat 0x1F600)
           let runProto (extra : Array String) (payload : String) : IO ExecResult := do
@@ -10811,17 +10825,32 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
           let badDiagOk := rBadDiag.exitCode == 1 && rBadDiag.stdout.contains "\"ok\":false" && rBadDiag.stdout.contains "diagnostics"
           let rSurrogate ← runProto #[] "{\"cmd\":\"init\",\"mode\":\"bench\",\"filter\":\"\\uD83D\\uDE00\"}\n{\"cmd\":\"quit\"}\n"
           let surrOk := rSurrogate.succeeded && rSurrogate.stdout.contains s!"emoji[{grin}]" && rSurrogate.stdout.contains "\"min_warm_iters\":1"
+          let rThenParity ← runProto #[] "{\"cmd\":\"init\",\"mode\":\"bench\",\"filter\":\"each,then\"}\n{\"cmd\":\"run\",\"idx\":0,\"iters\":2,\"phase\":\"measure\"}\n{\"cmd\":\"run\",\"idx\":1,\"iters\":2,\"phase\":\"measure\"}\n{\"cmd\":\"quit\"}\n"
+          let thenParityOk := rThenParity.succeeded && rThenParity.stdout.contains "\"parity\":\"s=11\"" && rThenParity.stdout.contains "\"parity\":\"t=11\""
           let rMalformed ← runProto #[] "{\"cmd\":\"init\",\"mode\":\"list\"}\n{\"cmd\":\"run\",\"idx\":0,\"iters\":1.5}\n"
           let malOk := rMalformed.exitCode == 1 && rMalformed.stdout.contains "\"ok\":false"
           let rDupInit ← runProto #[] "{\"cmd\":\"init\",\"mode\":\"list\"}\n{\"cmd\":\"init\",\"mode\":\"list\"}\n"
           let dupOk := rDupInit.exitCode == 1 && rDupInit.stdout.contains "duplicate init"
           let rTrunc ← runProto #[] "{\"cmd\":\"quit\"\n"
           let truncOk := rTrunc.exitCode == 1 && rTrunc.stdout.contains "\"ok\":false"
-          pure (badDiagOk && surrOk && malOk && dupOk && truncOk)
+          pure (badDiagOk && surrOk && thenParityOk && malOk && dupOk && truncOk)
         let advOk := rAdvList.succeeded && listJsonOk && listSkippedSetup && rAdvDiag.succeeded && untimedOk && failErrOk && scaleLinOk && rProtoOk
         if !advOk then
           IO.eprintln s!"  rust_adv fail: list={rAdvList.exitCode}|json={listJsonOk} skipSetup={listSkippedSetup} diag={rAdvDiag.exitCode} untimed={untimedOk} fail={rAdvFail.exitCode}|{rAdvFail.stderr} scale={rAdvScale.exitCode} proto={rProtoOk}"
-        check "Rust adapter `run_with` lazy list, `measure_each_try` untimed setup/drop, `case_try` & wire-protocol edge cases, and `diagnose --suite --scales`" advOk
+        check "Rust adapter `run_with` lazy list, `measure_each_try_then` / `measure_try_then` untimed setup/drop/finish, `case_try` & wire-protocol edge cases, and `diagnose --suite --scales`" advOk
+
+      -- 6c. Rust adapter Cargo crate (`adapters/rust/Cargo.toml`): offline `cargo test` in temp copy
+      --     (unit tests + runnable doctests, zero source-tree mutation).
+      if let some cargoBin ← findInPath "cargo" then
+        let rsCrateDir := rsDir / "crate"
+        IO.FS.createDirAll rsCrateDir
+        for fname in #["Cargo.toml", "mel_suite.rs", "README.md", "LICENSE"] do
+          let src ← adapterPath s!"rust/{fname}"
+          IO.FS.writeFile (rsCrateDir / fname) (← IO.FS.readFile ⟨src⟩)
+        let rCargoTest ← execTimed #[cargoBin, "test", "--offline", "--manifest-path", (rsCrateDir / "Cargo.toml").toString] rsCrateDir.toString 60000 #[] extToolchainUnset
+        if !rCargoTest.succeeded then
+          IO.eprintln s!"  rust_crate cargo test fail: rc={rCargoTest.exitCode} out={rCargoTest.stdout} err={rCargoTest.stderr}"
+        check "Rust adapter crate (adapters/rust/Cargo.toml): offline cargo test (unit + doctests)" rCargoTest.succeeded
     else
       IO.println "[SKIP] Rust adapter E2E tests (rustc not in PATH)"
 

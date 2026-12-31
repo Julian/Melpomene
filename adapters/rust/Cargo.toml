@@ -1,0 +1,17 @@
+[package]
+name = "mel-suite"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.66"
+license = "MIT"
+description = "Zero-dependency Melpomene Worker Protocol v1 benchmark suite adapter for Rust"
+repository = "https://github.com/Julian/Melpomene"
+homepage = "https://github.com/Julian/Melpomene"
+readme = "README.md"
+keywords = ["benchmark", "performance", "melpomene", "profiling"]
+categories = ["development-tools::profiling"]
+include = ["mel_suite.rs", "Cargo.toml", "README.md", "LICENSE"]
+
+[lib]
+name = "mel_suite"
+path = "mel_suite.rs"
