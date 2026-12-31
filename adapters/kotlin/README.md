@@ -1,6 +1,6 @@
 # Melpomene Suite Adapter for Kotlin / JVM (`mel-suite`)
 
-Zero-dependency [Melpomene Worker Protocol v1](../README.md) adapter for Kotlin and the JVM (`com.grayvines.melpomene:mel-suite:0.1.0`).
+Zero-dependency [Melpomene Worker Protocol v1](../README.md) adapter for Kotlin and the JVM (`com.grayvines.melpomene:mel-suite`, versioned in lockstep with Melpomene via [`VERSION`](../../VERSION)).
 
 - **Zero runtime dependencies** beyond the Kotlin standard library.
 - **JVM 17+ bytecode target** (compiled with `-Xjdk-release=17` and `-Werror`).
@@ -14,7 +14,7 @@ Zero-dependency [Melpomene Worker Protocol v1](../README.md) adapter for Kotlin 
 
 ```kotlin
 dependencies {
-    implementation("com.grayvines.melpomene:mel-suite:0.1.0")
+    implementation("com.grayvines.melpomene:mel-suite:<version>")
 }
 ```
 

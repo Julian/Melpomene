@@ -11,7 +11,26 @@ plugins {
 
 group = "com.grayvines.melpomene"
 
-version = "0.1.0"
+fun Provider<String>.normalizedVersion(): Provider<String> =
+    map { it.trim() }.filter { it.isNotEmpty() && it != Project.DEFAULT_VERSION }
+
+val rootVersionFile = layout.projectDirectory.file("../../VERSION")
+
+val cliVersion =
+    providers.gradleProperty("melVersion").normalizedVersion().let { scoped ->
+        if (gradle.parent == null) {
+            scoped.orElse(providers.gradleProperty("version").normalizedVersion())
+        } else {
+            scoped
+        }
+    }
+
+version =
+    cliVersion
+        .orElse(providers.environmentVariable("MEL_VERSION").normalizedVersion())
+        .orElse(providers.fileContents(rootVersionFile).asText.normalizedVersion())
+        .orElse("0.0.0-dev")
+        .get()
 
 java {
     sourceCompatibility = JavaVersion.VERSION_17

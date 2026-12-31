@@ -1,6 +1,6 @@
 # `mel-suite`
 
-Zero-dependency, `#![forbid(unsafe_code)]` Rust adapter for the **Melpomene Worker Protocol v1** (`mel diagnose --suite` / `mel compare --suite`).
+Zero-dependency, `#![forbid(unsafe_code)]` Rust adapter for the [**Melpomene Worker Protocol v1**](https://github.com/Julian/Melpomene/blob/main/adapters/README.md) (`mel diagnose --suite` / `mel compare --suite`).
 
 - **Zero dependencies** (`std` only, no dev-dependencies)
 - **`#![forbid(unsafe_code)]`**
@@ -11,13 +11,19 @@ Zero-dependency, `#![forbid(unsafe_code)]` Rust adapter for the **Melpomene Work
 
 ### As a Cargo dependency
 
-Add `mel-suite` to `Cargo.toml` (from crates.io or a local checkout):
+Add `mel-suite` from crates.io:
+
+```sh
+cargo add mel-suite
+```
+
+`mel-suite` is published in lockstep with Melpomene releases, with January–September `YYYY.0M.PATCH` versions normalized to SemVer 2.0.0 `YYYY.M.PATCH` (for example, Melpomene `2027.01.0` publishes as `mel-suite = "2027.1.0"`).
+
+Or depend on a local Melpomene checkout in `Cargo.toml`:
 
 ```toml
 [dependencies]
-mel-suite = "0.1.0"
-# Or from a local Melpomene checkout:
-# mel-suite = { path = "../../Melpomene/adapters/rust" }
+mel-suite = { path = "../../Melpomene/adapters/rust" }
 ```
 
 ```rust
@@ -61,13 +67,13 @@ fn main() {
             ..Default::default()
         });
         if init.is_list() {
-            s.case_meta("db[cold]", CaseOpts::default());
+            s.case_meta("db[cold]", CaseOpts { cold: true, ..Default::default() });
             return Ok(());
         }
         if init.selected("db[cold]") {
             s.case_timed(
                 "db[cold]",
-                CaseOpts::default(),
+                CaseOpts { cold: true, ..Default::default() },
                 |ctx| -> Result<_, String> {
                     ctx.measure_each_try_then(
                         |_| Ok(vec![3u64, 1, 2]),

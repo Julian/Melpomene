@@ -51,8 +51,7 @@
 //! ```
 //!
 //! Use [`Suite::run_io`] and [`run_with_io`] to drive the Worker Protocol v1 loop over arbitrary
-//! [`BufRead`](std::io::BufRead) / [`Write`](std::io::Write) streams for deterministic in-process
-//! testing.
+//! [`BufRead`] / [`Write`] streams for deterministic in-process testing.
 //!
 //! Hygiene note: Worker Protocol v1 frames JSONL on stdout. Route any diagnostic logs inside
 //! benchmark cases to stderr (`eprintln!`) rather than stdout (`println!`).

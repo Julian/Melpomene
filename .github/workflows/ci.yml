@@ -127,6 +127,52 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  rust:
+    name: Rust Adapter (mel-suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve crate version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            CRATE_VERSION="$(python3 .github/scripts/stamp_crate_version.py --tag "$REF_NAME")"
+          else
+            CRATE_VERSION="$(python3 .github/scripts/stamp_crate_version.py --check-version-file VERSION)"
+          fi
+          printf 'CRATE_VERSION=%s\n' "$CRATE_VERSION" >> "$GITHUB_ENV"
+
+      - name: Ensure clippy component is installed
+        shell: bash
+        run: rustup component add clippy
+
+      - name: Test, lint, doc, and verify package
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          cargo test --offline --manifest-path adapters/rust/Cargo.toml
+          cargo clippy --offline --manifest-path adapters/rust/Cargo.toml --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps --manifest-path adapters/rust/Cargo.toml
+          pkg_args=(--offline --manifest-path adapters/rust/Cargo.toml)
+          if [ "$REF_TYPE" = "tag" ]; then
+            pkg_args+=(--allow-dirty)
+          fi
+          cargo package "${pkg_args[@]}"
+          test -f "adapters/rust/target/package/mel-suite-${CRATE_VERSION}.crate"
+          actual_pkg_version="$(python3 -c 'import json, subprocess; data = json.loads(subprocess.check_output(["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1", "--manifest-path", "adapters/rust/Cargo.toml"])); print(data["packages"][0]["version"])')"
+          test "$actual_pkg_version" = "$CRATE_VERSION"
+
   prek:
     name: pre-commit
     runs-on: ubuntu-latest
@@ -180,7 +226,7 @@ jobs:
 
   release:
     name: Release
-    needs: [build, prek, zizmor, actions-lock]
+    needs: [build, rust, prek, zizmor, actions-lock]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -243,3 +289,42 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --generate-notes
+
+  publish-crate:
+    name: Publish mel-suite to crates.io
+    needs: [release]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/mel-suite
+    permissions:
+      contents: read
+      id-token: write # for crates.io Trusted Publishing (OIDC)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Stamp lockstep crate version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          CRATE_VERSION="$(python3 .github/scripts/stamp_crate_version.py --tag "$TAG")"
+          actual_pkg_version="$(python3 -c 'import json, subprocess; data = json.loads(subprocess.check_output(["cargo", "metadata", "--offline", "--no-deps", "--format-version", "1", "--manifest-path", "adapters/rust/Cargo.toml"])); print(data["packages"][0]["version"])')"
+          test "$actual_pkg_version" = "$CRATE_VERSION"
+          echo "Publishing mel-suite v${CRATE_VERSION}"
+
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1.0.6
+
+      - name: Publish to crates.io
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --manifest-path adapters/rust/Cargo.toml --allow-dirty
