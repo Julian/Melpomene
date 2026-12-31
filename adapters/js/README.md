@@ -4,7 +4,7 @@ Zero-dependency JavaScript / TypeScript (Node.js) adapter for the [**Melpomene W
 
 - **Zero runtime dependencies**: pure Node.js ESM (`>= 18`) with bundled TypeScript declarations (`mel_suite.d.ts`).
 - **Single source of truth**: `mel_suite.mjs` works identically as an npm package (`mel-suite`), via the `mel-suite` CLI runner, or as a drop-in single file.
-- **Full Worker Protocol v1 support**: `gc` (when launched with `--expose-gc`), `MEL_TIMING_FD` (`READY` / `DONE`), V8 JIT warmup defaults (`jit_min_iters: 2000`), stdout-to-stderr isolation, `expect` checks, and per-case `diagnostics`.
+- **Full Worker Protocol v1 support**: `gc` (when launched with `--expose-gc`), `MEL_TIMING_FD` (`READY` / `DONE`), configurable V8 JIT warmup defaults (`RuntimeOpts`, default `jitMinIters: 2000`), stdout-to-stderr isolation, `expect` checks, per-case `diagnostics`, lazy `runWith` initialization (`InitCtx`, `caseMeta`), untimed setup/teardown/finalization (`caseTimed` + `RunCtx`), `blackhole`, `matchesFilter`, and custom-stream in-process testing (`Suite.runIo` / `runWithIo`).
 
 ## Usage
 
@@ -14,7 +14,7 @@ Zero-dependency JavaScript / TypeScript (Node.js) adapter for the [**Melpomene W
 pnpm add -D mel-suite
 ```
 
-Run a file or directory exporting `export default (suite)` or `export function bench_*(suite)` with the `mel-suite` CLI:
+Run a file or directory exporting `export default (suite, init)` or `export function bench_*(suite, init)` with the `mel-suite` CLI:
 
 ```sh
 mel diagnose --suite --cmd "pnpm exec mel-suite benches/"
@@ -31,6 +31,37 @@ s.case('cold_init', () => coldInit(), { cold: true });
 s.skip('disabled', 'pending fixture');
 await s.runMain();
 ```
+
+### Lazy initialization, untimed setup/teardown, and in-process testing
+
+Use `runWith` (which accepts an `async` setup callback) to skip heavy fixture setup on `--list` or filtered runs, `caseMeta` for metadata-only discovery, and `caseTimed` (`RunCtx.measureThen` / `measureEach` / `measureEachThen`) to keep setup, teardown, and result finalization strictly outside the timer:
+
+```js
+import { runWith } from 'mel-suite';
+
+await runWith(async (init, s) => {
+  if (init.isList) {
+    s.caseMeta('db[cold]', { cold: true });
+    return;
+  }
+  if (init.selected('db[cold]')) {
+    const fixture = await loadFixture();
+    s.caseTimed(
+      'db[cold]',
+      (ctx) =>
+        ctx.measureEachThen(
+          () => resetCache(fixture),
+          (cache) => queryDb(cache),
+          (rows) => ({ parity: rows.length }),
+          { teardown: (cache) => cache.close() },
+        ),
+      { cold: true },
+    );
+  }
+});
+```
+
+Use `suite.runIo(input, output)` or `runWithIo(input, output, setup)` to test suites deterministically in-process without redirecting `process.stdout` or touching `MEL_TIMING_FD`.
 
 ### As a single-file drop-in
 

@@ -1,12 +1,14 @@
 """Tests for the zero-dependency Python Melpomene Worker Protocol v1 adapter."""
 
 import hashlib
+import io
 import json
 import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ADAPTER_DIR = pathlib.Path(__file__).resolve().parent.parent
@@ -32,14 +34,65 @@ def _run_worker(argv, requests, *, env=None, pass_fds=()):
     return proc, replies
 
 
+def _run_io_lines(requests, runner):
+    raw_in = "".join(r if isinstance(r, str) else json.dumps(r) + "\n" for r in requests)
+    in_buf = io.StringIO(raw_in)
+    out_buf = io.StringIO()
+    err = None
+    try:
+        runner(in_buf, out_buf)
+    except Exception as exc:
+        err = exc
+    replies = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]
+    return replies, err
+
+
 class PythonAdapterUnitTests(unittest.TestCase):
-    def test_duplicate_case_and_skip_ids_fail_closed(self):
+    def test_duplicate_and_blank_case_ids_fail_closed(self):
         s = mel_suite.Suite()
         s.case("dup", lambda: 1)
         with self.assertRaises(ValueError):
             s.case("dup", lambda: 2)
         with self.assertRaises(ValueError):
+            s.case_timed("dup", lambda ctx: mel_suite.TimedOut(0))
+        with self.assertRaises(ValueError):
+            s.case_meta("dup")
+        with self.assertRaises(ValueError):
             s.skip("dup", "already registered")
+        with self.assertRaises(ValueError):
+            s.case("   ", lambda: 1)
+        with self.assertRaises(ValueError):
+            s.case_meta("")
+        with self.assertRaises(ValueError):
+            s.skip("", "blank")
+        with self.assertRaises(ValueError):
+            s.case(None, lambda: 1)
+
+    def test_parse_timing_fd_rejects_stdio_and_non_ascii_digits(self):
+        prev = os.environ.get("MEL_TIMING_FD")
+        try:
+            for bad in ("", "0", "1", "2", "-1", "³", "abc"):
+                os.environ["MEL_TIMING_FD"] = bad
+                self.assertEqual(mel_suite._parse_timing_fd(), -1, f"expected -1 for {bad!r}")
+            os.environ["MEL_TIMING_FD"] = "3"
+            self.assertEqual(mel_suite._parse_timing_fd(), 3)
+        finally:
+            if prev is None:
+                os.environ.pop("MEL_TIMING_FD", None)
+            else:
+                os.environ["MEL_TIMING_FD"] = prev
+
+    def test_full_id_handles_empty_matching_and_prefixed_names(self):
+        s = mel_suite.Suite(group="bench_iter_errors")
+        self.assertEqual(s._full_id(""), "bench_iter_errors")
+        self.assertEqual(s._full_id("   "), "bench_iter_errors")
+        self.assertEqual(s._full_id("bench_iter_errors"), "bench_iter_errors")
+        self.assertEqual(s._full_id("bench_iter_errors[fast]"), "bench_iter_errors[fast]")
+        self.assertEqual(s._full_id("fast"), "bench_iter_errors[fast]")
+        # Ensure registering b.case("", ...) inside bench_* emits "bench_iter_errors", not "bench_iter_errors[]".
+        s.case("", lambda: 1)
+        self.assertEqual(s._cases[0][0]["id"], "bench_iter_errors")
+        self.assertEqual(s._cases[0][0]["group"], "bench_iter_errors")
 
     def test_loop_closure_snapshotting(self):
         s = mel_suite.Suite()
@@ -48,7 +101,13 @@ class PythonAdapterUnitTests(unittest.TestCase):
         values = [run_fn() for (_, run_fn, _, _) in s._cases]
         self.assertEqual(values, [0, 1, 2, 3])
 
-    def test_filter_selected(self):
+    def test_matches_filter_and_selected(self):
+        self.assertTrue(mel_suite.matches_filter(None, "anything"))
+        self.assertTrue(mel_suite.matches_filter("", "anything"))
+        self.assertTrue(mel_suite.matches_filter("parse+json, !slow", "Parse[JSON_fast]"))
+        self.assertFalse(mel_suite.matches_filter("parse+json, !slow", "parse[json_slow]"))
+        self.assertTrue(mel_suite.matches_filter("xml, parse+json", "xml[fast]"))
+
         prev = os.environ.get("MEL_SUITE_FILTER")
         os.environ["MEL_SUITE_FILTER"] = "parse+json, !slow"
         try:
@@ -72,9 +131,207 @@ class PythonAdapterUnitTests(unittest.TestCase):
             (["a.py"], ["--scale", "2"]),
         )
 
+    def test_warmup_and_warmup_iters_conflict(self):
+        s = mel_suite.Suite()
+        with self.assertRaises(ValueError):
+            s.case("both", lambda: 1, warmup=1, warmup_iters=2)
+        s.case("alias", lambda: 1, warmup_iters=5)
+        self.assertEqual(s._cases[0][0]["warmup_iters"], 5)
+
+    def test_diagnostics_validation_size_and_type(self):
+        s = mel_suite.Suite()
+        with self.assertRaises(ValueError):
+            s.case("bad_type", lambda: 1, diagnostics=["not", "a", "dict"])
+        huge = {"blob": "x" * (mel_suite.MAX_DIAGNOSTICS_BYTES + 1)}
+        with self.assertRaises(ValueError):
+            s.case("too_big", lambda: 1, diagnostics=huge)
+        with self.assertRaises(ValueError):
+            s.case_meta("too_big_meta", diagnostics=huge)
+        with self.assertRaises(ValueError):
+            s.case("nan_diag", lambda: 1, diagnostics={"x": float("nan")})
+
+    def test_run_ctx_measure_and_measure_each_helpers(self):
+        # Zero iterations must not invoke callbacks.
+        called = []
+        ctx0 = mel_suite.RunCtx("z", 0, mel_suite.Phase.MEASURE, None)
+        res0 = ctx0.measure_each_then(
+            lambda i: called.append(("setup", i)),
+            lambda st: called.append(("work", st)),
+            lambda last: mel_suite.RunOut(parity="never"),
+            teardown=lambda st: called.append(("teardown", st)),
+        )
+        self.assertEqual(res0, mel_suite.TimedOut(0, mel_suite.RunOut()))
+        self.assertEqual(called, [])
+
+        # measure_then times work and invokes finish strictly outside timer with final value.
+        events = []
+        ctx = mel_suite.RunCtx("mt", 3, mel_suite.Phase.MEASURE, 2)
+        timed = ctx.measure_then(
+            lambda i: (events.append(("w", i)), i * 10)[1],
+            lambda last: (time.sleep(0.02), events.append(("f", last)), mel_suite.RunOut(parity=last))[2],
+        )
+        self.assertEqual(events, [("w", 0), ("w", 1), ("w", 2), ("f", 20)])
+        self.assertEqual(timed.out.parity, 20)
+        # 20ms sleep inside finish must not be included in total_ns.
+        self.assertLess(timed.total_ns, 15_000_000)
+
+        # measure_each_then excludes setup, teardown, and finish from timer and preserves primary error.
+        seq = []
+        timed_each = ctx.measure_each_then(
+            lambda i: (time.sleep(0.01), seq.append(("s", i)), i + 1)[2],
+            lambda st: (seq.append(("w", st)), st * 3)[1],
+            lambda last: (seq.append(("f", last)), mel_suite.RunOut(parity=last))[1],
+            teardown=lambda st: (time.sleep(0.01), seq.append(("t", st))),
+        )
+        self.assertEqual(
+            seq,
+            [("s", 0), ("w", 1), ("t", 1), ("s", 1), ("w", 2), ("t", 2), ("s", 2), ("w", 3), ("t", 3), ("f", 9)],
+        )
+        self.assertEqual(timed_each.out.parity, 9)
+        self.assertLess(timed_each.total_ns, 20_000_000)
+
+        # Teardown runs on body error; primary body error wins even if teardown also raises.
+        td_called = []
+        with self.assertRaisesRegex(RuntimeError, "primary-boom"):
+            ctx.measure_each(
+                lambda i: f"state-{i}",
+                lambda st: (_ for _ in ()).throw(RuntimeError("primary-boom")),
+                teardown=lambda st: (td_called.append(st), (_ for _ in ()).throw(ValueError("td-boom"))),
+            )
+        self.assertEqual(td_called, ["state-0"])
+
+        # Setup error must not invoke teardown.
+        td_skip = []
+        with self.assertRaisesRegex(RuntimeError, "setup-boom"):
+            ctx.measure_each(
+                lambda i: (_ for _ in ()).throw(RuntimeError("setup-boom")),
+                lambda st: mel_suite.RunOut(),
+                teardown=lambda st: td_skip.append(st),
+            )
+        self.assertEqual(td_skip, [])
+
+
+class PythonAdapterInProcessStreamTests(unittest.TestCase):
+    def test_run_with_io_lazy_list_filter_case_meta_case_timed_and_runtime_opts(self):
+        heavy_setup_runs = []
+
+        def setup(init: mel_suite.InitCtx, s: mel_suite.Suite) -> None:
+            self.assertEqual(init.seed, 99)
+            s.set_runtime(mel_suite.RuntimeOpts(jit=False, min_warm_iters=3, min_warm_ms=10))
+            if init.is_list:
+                s.case_meta("db[fast]", cold=True, iters=1)
+                s.case_meta("db[slow]")
+                return
+            heavy_setup_runs.append(init.mode)
+            if init.selected("db[fast]"):
+                s.case_timed(
+                    "db[fast]",
+                    lambda ctx: ctx.measure_each_then(
+                        lambda i: i + 1,
+                        lambda st: st * 2,
+                        lambda last: mel_suite.RunOut(
+                            parity=f"{ctx.id}:{ctx.phase.value}:r{ctx.round}:{last}",
+                            diagnostics={"iters": ctx.iters},
+                        ),
+                    ),
+                    cold=True,
+                    extra_info={"static": 1},
+                )
+            if init.selected("db[slow]"):
+                s.case("db[slow]", lambda: "slow")
+
+        # 1. List mode skips heavy setup and registers metadata-only cases.
+        list_replies, list_err = _run_io_lines(
+            [
+                {"cmd": "init", "protocol": 1, "mode": "list", "filter": None, "jit": False, "seed": 99},
+                {"cmd": "quit"},
+            ],
+            lambda inp, out: mel_suite.run_with_io(inp, out, setup),
+        )
+        self.assertIsNone(list_err)
+        self.assertEqual(heavy_setup_runs, [])
+        self.assertEqual(len(list_replies), 1)
+        self.assertEqual([c["id"] for c in list_replies[0]["cases"]], ["db[fast]", "db[slow]"])
+        self.assertEqual(list_replies[0]["runtime"], {"jit": False, "min_warm_iters": 3, "min_warm_ms": 10})
+
+        # 2. Filtered bench mode builds only the selected case and executes case_timed.
+        bench_replies, bench_err = _run_io_lines(
+            [
+                {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "fast", "jit": False, "seed": 99},
+                {"cmd": "gc"},
+                {"cmd": "run", "idx": 0, "iters": 4, "phase": "measure", "round": 7},
+                {"cmd": "quit"},
+            ],
+            lambda inp, out: mel_suite.run_with_io(inp, out, setup),
+        )
+        self.assertIsNone(bench_err)
+        self.assertEqual(heavy_setup_runs, [mel_suite.InitMode.BENCH])
+        self.assertEqual(len(bench_replies), 3)
+        self.assertEqual([c["id"] for c in bench_replies[0]["cases"]], ["db[fast]"])
+        self.assertEqual(bench_replies[1], {"ok": True})
+        self.assertEqual(bench_replies[2]["iters"], 4)
+        self.assertEqual(bench_replies[2]["parity"], "db[fast]:measure:r7:8")
+        self.assertEqual(bench_replies[2]["extra_info"], {"static": 1})
+        self.assertEqual(bench_replies[2]["diagnostics"], {"iters": 4})
+
+    def test_run_with_io_ignores_ambient_mel_suite_filter_when_init_filter_is_null(self):
+        prev = os.environ.get("MEL_SUITE_FILTER")
+        os.environ["MEL_SUITE_FILTER"] = "only_this_would_match"
+        try:
+            seen = []
+
+            def setup(init: mel_suite.InitCtx, s: mel_suite.Suite) -> None:
+                seen.append((init.selected("other_case"), s.selected("other_case")))
+                s.case("other_case", lambda: 1)
+
+            replies, err = _run_io_lines(
+                [
+                    {"cmd": "init", "protocol": 1, "mode": "bench", "filter": None, "jit": False, "seed": 1},
+                    {"cmd": "quit"},
+                ],
+                lambda inp, out: mel_suite.run_with_io(inp, out, setup),
+            )
+            self.assertIsNone(err)
+            self.assertEqual(seen, [(True, True)])
+            self.assertEqual([c["id"] for c in replies[0]["cases"]], ["other_case"])
+        finally:
+            if prev is None:
+                os.environ.pop("MEL_SUITE_FILTER", None)
+            else:
+                os.environ["MEL_SUITE_FILTER"] = prev
+
+    def test_suite_run_io_and_structured_error_replies(self):
+        # Running case_meta, duplicate init, run/gc before init, malformed JSON, and bad diagnostics emit {"ok":false,"error":...}.
+        def make_suite():
+            s = mel_suite.Suite()
+            s.case_meta("meta_only")
+            s.case("ok", lambda: 1)
+            s.case_timed("bad_ret", lambda ctx: "not-timed")
+            s.case_timed("bad_diag", lambda ctx: mel_suite.TimedOut(1, mel_suite.RunOut(diagnostics="oops")))
+            return s
+
+        error_scenarios = [
+            (["not-json\n"], "malformed JSON"),
+            (["[]\n"], "expected JSON object"),
+            ([{"cmd": "run", "idx": 0, "iters": 1}], "before 'init'"),
+            ([{"cmd": "gc"}], "before 'init'"),
+            ([{"cmd": "init"}, {"cmd": "init"}], "duplicate init"),
+            ([{"cmd": "init"}, {"cmd": "run", "idx": 0, "iters": 1}], "metadata-only"),
+            ([{"cmd": "init"}, {"cmd": "run", "idx": 2, "iters": 1}], "TimedOut"),
+            ([{"cmd": "init"}, {"cmd": "run", "idx": 3, "iters": 1}], "JSON object"),
+            ([{"cmd": "init"}, {"cmd": "bogus"}], "unknown worker command"),
+        ]
+        for reqs, expected_substr in error_scenarios:
+            s = make_suite()
+            replies, err = _run_io_lines(reqs, s.run_io)
+            self.assertIsNotNone(err, f"expected error for {reqs}")
+            self.assertGreaterEqual(len(replies), 1, f"expected error reply for {reqs}")
+            self.assertIs(replies[-1]["ok"], False)
+            self.assertIn(expected_substr, replies[-1]["error"])
+
 
 class PythonAdapterProtocolTests(unittest.TestCase):
-    def test_cli_discovery_protocol_stdout_capture_and_timing_fd(self):
+    def test_cli_discovery_protocol_stdout_capture_empty_name_init_arg_and_timing_fd(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
             (tmp_path / "_ignored.py").write_text(
@@ -85,7 +342,7 @@ class PythonAdapterProtocolTests(unittest.TestCase):
             )
             (tmp_path / "bench_sample.py").write_text(
                 "import helper_mod\n"
-                "def register(b):\n"
+                "def register(b, init):\n"
                 "    scale = int(b.args[1]) if len(b.args) >= 2 and b.args[0] == '--scale' else 1\n"
                 "    b.case(\n"
                 "        'reg_case',\n"
@@ -100,13 +357,15 @@ class PythonAdapterProtocolTests(unittest.TestCase):
                 "        max_warmup_ms=50,\n"
                 "        rounds=2,\n"
                 "        target_ms=25,\n"
-                "        extra_info={'scale': scale},\n"
+                "        extra_info={'scale': scale, 'seed': init.seed},\n"
                 "        diagnostics=lambda res: {'res': res},\n"
                 "    )\n"
                 "    b.case('none_expect', lambda: None, expect=None)\n"
                 "    b.skip('skipped_case', 'not ready', group='custom')\n"
                 "def bench_grp(b):\n"
-                "    b.case('sub', lambda: 'ok', parity=lambda r: f'p:{r}', diagnostics=lambda: {'zero_arg': True})\n",
+                "    b.case('sub', lambda: 'ok', parity=lambda r: f'p:{r}', diagnostics=lambda: {'zero_arg': True})\n"
+                "def bench_single(b):\n"
+                "    b.case('', lambda: 123, expect=123)\n",
                 encoding="utf-8",
             )
 
@@ -123,6 +382,7 @@ class PythonAdapterProtocolTests(unittest.TestCase):
                         {"cmd": "run", "idx": 0, "iters": 2, "phase": "measure"},
                         {"cmd": "run", "idx": 1, "iters": 1, "phase": "smoke"},
                         {"cmd": "run", "idx": 3, "iters": 3, "phase": "measure"},
+                        {"cmd": "run", "idx": 4, "iters": 1, "phase": "measure"},
                         {"cmd": "quit"},
                     ],
                     env=env,
@@ -135,16 +395,19 @@ class PythonAdapterProtocolTests(unittest.TestCase):
 
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(timing_data, b"READY\nDONE\n")
-            self.assertEqual(len(replies), 6)
+            self.assertEqual(len(replies), 7)
 
-            init_rep, gc_rep, warm_rep, meas_rep, none_rep, grp_rep = replies
+            init_rep, gc_rep, warm_rep, meas_rep, none_rep, grp_rep, single_rep = replies
             self.assertEqual(init_rep["protocol"], 1)
             self.assertIn("gc", init_rep["capabilities"])
             self.assertIn("timing_fd", init_rep["capabilities"])
             self.assertNotIn("stdout_sha256", init_rep)
 
             ids = [c["id"] for c in init_rep["cases"]]
-            self.assertEqual(ids, ["reg_case", "none_expect", "skipped_case", "bench_grp[sub]"])
+            self.assertEqual(
+                ids,
+                ["reg_case", "none_expect", "skipped_case", "bench_grp[sub]", "bench_single"],
+            )
             c0 = init_rep["cases"][0]
             self.assertEqual(c0["group"], "custom")
             self.assertTrue(c0["cold"])
@@ -160,7 +423,7 @@ class PythonAdapterProtocolTests(unittest.TestCase):
             self.assertEqual(meas_rep["stdout_sha256"], hashlib.sha256(expected_stdout).hexdigest())
             self.assertEqual(meas_rep["stdout_len"], len(expected_stdout))
             self.assertEqual(meas_rep["parity"], 21)
-            self.assertEqual(meas_rep["extra_info"], {"scale": 3})
+            self.assertEqual(meas_rep["extra_info"], {"scale": 3, "seed": 42})
             self.assertEqual(meas_rep["diagnostics"], {"res": 21})
 
             self.assertNotIn("stdout_sha256", none_rep)
@@ -168,6 +431,7 @@ class PythonAdapterProtocolTests(unittest.TestCase):
 
             self.assertEqual(grp_rep["parity"], "p:ok")
             self.assertEqual(grp_rep["diagnostics"], {"zero_arg": True})
+            self.assertEqual(single_rep["parity"], 123)
 
     def test_fail_closed_on_bad_requests_and_expect_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -178,16 +442,20 @@ class PythonAdapterProtocolTests(unittest.TestCase):
                 "    b.skip('sk', 'reason')\n",
                 encoding="utf-8",
             )
+            init_cmd = {"cmd": "init", "protocol": 1, "mode": "bench", "filter": None, "jit": False, "seed": 1}
             cases = [
                 [{"cmd": "run", "idx": 0, "iters": 1, "phase": "measure"}],
-                [{"cmd": "run", "idx": 1, "iters": 1, "phase": "measure"}],
-                [{"cmd": "run", "idx": True, "iters": 1, "phase": "measure"}],
-                [{"cmd": "run", "idx": 0, "iters": 0, "phase": "measure"}],
-                [{"cmd": "bogus"}],
+                [init_cmd, {"cmd": "run", "idx": 0, "iters": 1, "phase": "measure"}],
+                [init_cmd, {"cmd": "run", "idx": 1, "iters": 1, "phase": "measure"}],
+                [init_cmd, {"cmd": "run", "idx": True, "iters": 1, "phase": "measure"}],
+                [init_cmd, {"cmd": "run", "idx": 0, "iters": 0, "phase": "measure"}],
+                [init_cmd, {"cmd": "bogus"}],
             ]
             for reqs in cases:
-                proc, _ = _run_worker([sys.executable, str(ADAPTER_FILE), str(bench)], reqs)
+                proc, replies = _run_worker([sys.executable, str(ADAPTER_FILE), str(bench)], reqs)
                 self.assertNotEqual(proc.returncode, 0, f"expected failure for {reqs}")
+                self.assertGreaterEqual(len(replies), 1)
+                self.assertIs(replies[-1]["ok"], False)
 
 
 if __name__ == "__main__":

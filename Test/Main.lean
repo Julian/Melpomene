@@ -10,6 +10,7 @@ import Melpomene.Format
 import Melpomene.Store
 import Melpomene.Runtime
 import Melpomene.Cli
+import MelSuite
 
 open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.ProfileTiming Melpomene.Profile Melpomene.Scaling Melpomene.Git Melpomene.Suite Melpomene.Format Melpomene.Store Melpomene.Runtime
 
@@ -11125,6 +11126,238 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
       if !autoSeedOk then
         IO.eprintln s!"  auto_py_seed fail: auto={rAutoSeed.exitCode}|{rAutoSeed.stdout}|{rAutoSeed.stderr} optout={rOptOutSeed.exitCode}|{rOptOutSeed.stdout}|{rOptOutSeed.stderr} pinned={rPinnedSeed.exitCode}|{rPinnedSeed.stdout}|{rPinnedSeed.stderr}"
       check "Python suite workers auto-mirror MEL_SUITE_SEED -> PYTHONHASHSEED by default, honor seed_env = [] opt-out, and preserve explicit PYTHONHASHSEED" autoSeedOk
+
+    -- 9. Lean 4 adapter (`adapters/lean/MelSuite.lean`): matchesFilter, RunCtx timing helpers,
+    --    `runWithIO` lazy list / filter / `caseMeta` / `caseTimed` / `RuntimeOpts`, structured
+    --    `{"ok":false,"error":...}` replies, and real subprocess E2E + `MEL_TIMING_FD` pipe.
+    let runLeanStream (input : String) (runner : IO.FS.Stream → IO.FS.Stream → IO Unit) :
+        IO (Array Lean.Json × Option String) := do
+      let inRef ← IO.mkRef ({ data := input.toUTF8, pos := 0 } : IO.FS.Stream.Buffer)
+      let outRef ← IO.mkRef ({ data := ByteArray.empty, pos := 0 } : IO.FS.Stream.Buffer)
+      let inStream := IO.FS.Stream.ofBuffer inRef
+      let outStream := IO.FS.Stream.ofBuffer outRef
+      let err? ←
+        try
+          runner inStream outStream
+          pure none
+        catch err =>
+          pure (some (toString err))
+      let outText := String.fromUTF8! (← outRef.get).data
+      let mut replies : Array Lean.Json := #[]
+      for raw in outText.splitOn "\n" do
+        let t := raw.trimAscii.toString
+        if !t.isEmpty then
+          match Lean.Json.parse t with
+          | .ok j    => replies := replies.push j
+          | .error e => throw <| IO.userError s!"MelSuite test: invalid JSONL output line {repr t}: {e}"
+      pure (replies, err?)
+
+    -- 9a. `matchesFilter` and `RunCtx` timing helpers (`measureThen`, `measureEachThen`, error safety)
+    let filterOk :=
+      MelSuite.matchesFilter "" "anything" &&
+      MelSuite.matchesFilter "parse+json, !slow" "Parse[JSON_fast]" &&
+      !MelSuite.matchesFilter "parse+json, !slow" "parse[json_slow]" &&
+      MelSuite.matchesFilter "xml, parse+json" "xml[fast]"
+    let ctx0 : MelSuite.RunCtx := { id := "z", iters := 0, phase := .measure }
+    let calledRef ← IO.mkRef (0 : Nat)
+    let r0 ← ctx0.measureEachThen
+      (setup := fun _ => do calledRef.modify (· + 1); pure ())
+      (work := fun _ => do calledRef.modify (· + 1); pure ())
+      (finish := fun _ => do calledRef.modify (· + 1); pure (MelSuite.RunOut.parity "never"))
+      (teardown := fun _ => calledRef.modify (· + 1))
+    let zeroIterOk := r0.totalNs == 0 && r0.out.parity?.isNone && (← calledRef.get) == 0
+
+    let ctx3 : MelSuite.RunCtx := { id := "mt", iters := 3, phase := .measure, round? := some 2 }
+    let rThen ← ctx3.measureThen
+      (work := fun i => pure (i * 10))
+      (finish := fun last => do IO.sleep 15; pure (MelSuite.RunOut.parity s!"{last}"))
+    let seqRef ← IO.mkRef (#[] : Array String)
+    let rEach ← ctx3.measureEachThen
+      (setup := fun i => do IO.sleep 8; seqRef.modify (·.push s!"s{i}"); pure (i + 1))
+      (work := fun st => do seqRef.modify (·.push s!"w{st}"); pure (st * 3))
+      (finish := fun last => do seqRef.modify (·.push s!"f{last}"); pure (MelSuite.RunOut.parity s!"{last}"))
+      (teardown := fun st => do IO.sleep 8; seqRef.modify (·.push s!"t{st}"))
+    let tdErrRef ← IO.mkRef (#[] : Array Nat)
+    let bodyErrMsg ←
+      try
+        let _ ← ctx3.measureEach
+          (setup := fun i => pure i)
+          (work := fun _ => throw (IO.userError "primary-boom"))
+          (teardown := fun st => do tdErrRef.modify (·.push st); throw (IO.userError "td-boom"))
+        pure ""
+      catch err => pure (toString err)
+    let tdSkipRef ← IO.mkRef (0 : Nat)
+    let setupErrMsg ←
+      try
+        let _ ← ctx3.measureEach
+          (setup := fun _ => throw (IO.userError "setup-boom"))
+          (work := fun (_ : Unit) => pure {})
+          (teardown := fun _ => tdSkipRef.modify (· + 1))
+        pure ""
+      catch err => pure (toString err)
+    let timingHelpersOk :=
+      filterOk && zeroIterOk &&
+      rThen.out.parity? == some "20" && rThen.totalNs < 12_000_000 &&
+      rEach.out.parity? == some "9" && rEach.totalNs < 18_000_000 &&
+      (← seqRef.get) == #["s0", "w1", "t1", "s1", "w2", "t2", "s2", "w3", "t3", "f9"] &&
+      bodyErrMsg.contains "primary-boom" && (← tdErrRef.get) == #[0] &&
+      setupErrMsg.contains "setup-boom" && (← tdSkipRef.get) == 0
+    if !timingHelpersOk then
+      IO.eprintln s!"  lean_adapter_helpers fail: filt={filterOk} z={zeroIterOk} rThen={rThen.totalNs}/{rThen.out.parity?} rEach={rEach.totalNs}/{rEach.out.parity?} seq={repr (← seqRef.get)} bodyErr={bodyErrMsg} setupErr={setupErrMsg}"
+    check "Lean MelSuite adapter: matchesFilter and RunCtx.measureThen / measureEachThen untimed setup/teardown/finish & error safety" timingHelpersOk
+
+    -- 9b. `runWithIO` lazy list / filter / `caseMeta` / `caseTimed` / `RuntimeOpts` / `extra_info` fallback
+    let heavyRunsRef ← IO.mkRef (0 : Nat)
+    let lazySetup : MelSuite.InitCtx → IO MelSuite.Suite := fun init => do
+      let rt : MelSuite.RuntimeOpts := { jit? := some false, minWarmIters? := some 3, minWarmMs? := some 10 }
+      if init.isList then
+        return {
+          cases := #[
+            MelSuite.caseMeta "db[fast]" { cold := true, iters? := some 1 },
+            MelSuite.caseMeta "db[slow]"
+          ],
+          runtime := rt
+        }
+      heavyRunsRef.modify (· + 1)
+      let mut cs : Array MelSuite.CaseSpec := #[]
+      if init.selected "db[fast]" then
+        cs := cs.push (MelSuite.caseTimed "db[fast]" (fun ctx =>
+          ctx.measureEachThen
+            (setup := fun i => pure (i + 1))
+            (work := fun st => pure (st * 2))
+            (finish := fun last => pure (
+              (MelSuite.RunOut.parity s!"{ctx.id}:{reprStr ctx.phase}:r{ctx.round?.getD 0}:{last}:s{init.seed}")
+                |>.withDiagnostics (Lean.Json.mkObj [("iters", Lean.toJson ctx.iters)]))))
+          { cold := true, extraInfo? := some (Lean.Json.mkObj [("static", Lean.toJson (1 : Nat))]) })
+      if init.selected "db[slow]" then
+        cs := cs.push (MelSuite.case "db[slow]" (pure (MelSuite.RunOut.parity "slow")))
+      return { cases := cs, runtime := rt }
+
+    let (listReps, listErr?) ← runLeanStream
+      "{\"cmd\":\"init\",\"protocol\":1,\"mode\":\"list\",\"filter\":null,\"jit\":false,\"seed\":99}\n{\"cmd\":\"quit\"}\n"
+      (fun inp out => MelSuite.runWithIO inp out lazySetup)
+    let lazyListSkippedHeavy := (← heavyRunsRef.get) == 0
+    let (benchReps, benchErr?) ← runLeanStream
+      "{\"cmd\":\"init\",\"protocol\":1,\"mode\":\"bench\",\"filter\":\"fast\",\"jit\":false,\"seed\":99}\n{\"cmd\":\"run\",\"idx\":0,\"iters\":4,\"phase\":\"measure\",\"round\":7}\n{\"cmd\":\"quit\"}\n"
+      (fun inp out => MelSuite.runWithIO inp out lazySetup)
+    let leanStreamOk :=
+      listErr?.isNone && lazyListSkippedHeavy && listReps.size == 1 &&
+      listReps[0]!.compress.contains "\"db[fast]\"" &&
+      listReps[0]!.compress.contains "\"db[slow]\"" &&
+      listReps[0]!.compress.contains "\"min_warm_iters\":3" &&
+      listReps[0]!.compress.contains "\"min_warm_ms\":10" &&
+      benchErr?.isNone && (← heavyRunsRef.get) == 1 && benchReps.size == 2 &&
+      benchReps[0]!.compress.contains "\"db[fast]\"" &&
+      !benchReps[0]!.compress.contains "\"db[slow]\"" &&
+      benchReps[1]!.compress.contains "\"parity\":\"db[fast]:MelSuite.Phase.measure:r7:8:s99\"" &&
+      benchReps[1]!.compress.contains "\"extra_info\":{\"static\":1}" &&
+      benchReps[1]!.compress.contains "\"diagnostics\":{\"iters\":4}"
+    if !leanStreamOk then
+      IO.eprintln s!"  lean_adapter_stream fail: listErr={repr listErr?} list={listReps.map Lean.Json.compress} heavy={← heavyRunsRef.get} benchErr={repr benchErr?} bench={benchReps.map Lean.Json.compress}"
+    check "Lean MelSuite adapter: runWithIO lazy list, filter, caseMeta, caseTimed, RuntimeOpts, and extra_info fallback" leanStreamOk
+
+    -- 9c. Structured `{"ok":false,"error":...}` error replies on protocol & validation errors
+    let errCases : Array MelSuite.CaseSpec := #[
+      MelSuite.caseMeta "meta_only",
+      MelSuite.skip "sk" "disabled",
+      MelSuite.caseTimed "bad_diag" (fun _ => pure { totalNs := 1, out := { diagnostics? := some (Lean.Json.str "not-obj") } }),
+      { id := "sk_with_fn", skipped? := some "manual", runTimed? := some (fun _ => pure {}) }
+    ]
+    let errInputs : Array (String × String) := #[
+      ("not-json\n", "malformed JSON"),
+      ("[]\n", "expected JSON object"),
+      ("{\"cmd\":\"run\",\"idx\":0,\"iters\":1}\n", "before 'init'"),
+      ("{\"cmd\":\"init\"}\n{\"cmd\":\"init\"}\n", "duplicate init"),
+      ("{\"cmd\":\"init\"}\n{\"cmd\":\"run\",\"idx\":0,\"iters\":1}\n", "metadata-only"),
+      ("{\"cmd\":\"init\"}\n{\"cmd\":\"run\",\"idx\":1,\"iters\":1}\n", "skipped case"),
+      ("{\"cmd\":\"init\"}\n{\"cmd\":\"run\",\"idx\":3,\"iters\":1}\n", "skipped case"),
+      ("{\"cmd\":\"init\"}\n{\"cmd\":\"run\",\"idx\":9,\"iters\":1}\n", "out of bounds"),
+      ("{\"cmd\":\"init\"}\n{\"cmd\":\"run\",\"idx\":2,\"iters\":0}\n", ">= 1"),
+      ("{\"cmd\":\"init\"}\n{\"cmd\":\"run\",\"idx\":2,\"iters\":1}\n", "JSON object"),
+      ("{\"cmd\":\"init\"}\n{\"cmd\":\"bogus\"}\n", "unknown command")
+    ]
+    let mut errRepliesOk := true
+    for (inp, needle) in errInputs do
+      let (reps, err?) ← runLeanStream inp (fun i o => MelSuite.runIO i o errCases)
+      let okOne :=
+        err?.isSome && reps.size >= 1 &&
+        reps.back!.compress.contains "\"ok\":false" &&
+        reps.back!.compress.contains needle
+      if !okOne then
+        errRepliesOk := false
+        IO.eprintln s!"  lean_adapter_err fail for {repr inp}: err={repr err?} reps={reps.map Lean.Json.compress}"
+    -- Also check duplicate id, blank id, and oversized diagnostics (> 16 KiB) fail closed with {"ok":false}.
+    let hugeDiag := Lean.Json.mkObj [("blob", Lean.Json.str (String.ofList (List.replicate 16500 'x')))]
+    let badSuites : Array (Array MelSuite.CaseSpec × String) := #[
+      (#[MelSuite.case "dup" (pure {}), MelSuite.case "dup" (pure {})], "duplicate"),
+      (#[MelSuite.case "   " (pure {})], "non-blank"),
+      (#[MelSuite.case "big" (pure {}) { diagnostics? := some hugeDiag }], "maximum size")
+    ]
+    for (badCs, needle) in badSuites do
+      let (reps, err?) ← runLeanStream "{\"cmd\":\"init\"}\n" (fun i o => MelSuite.runIO i o badCs)
+      let okOne :=
+        err?.isSome && reps.size == 1 &&
+        reps[0]!.compress.contains "\"ok\":false" &&
+        reps[0]!.compress.contains needle
+      if !okOne then
+        errRepliesOk := false
+        IO.eprintln s!"  lean_adapter_bad_suite fail: err={repr err?} reps={reps.map Lean.Json.compress}"
+    check "Lean MelSuite adapter: fail-closed structured {\"ok\":false,\"error\":...} replies on protocol and validation errors" errRepliesOk
+
+    -- 9d. Real subprocess E2E with `mel diagnose --suite` + `MEL_TIMING_FD` pipe via `lean --run`
+    if let some leanBin ← findInPath "lean" then
+      let leanDir := dir / "lean_adapter"
+      IO.FS.createDirAll leanDir
+      let leanBench := (leanDir / "bench_lean.lean").toString
+      IO.FS.writeFile ⟨leanBench⟩ (
+        "import MelSuite\n" ++
+        "def main : IO Unit :=\n" ++
+        "  MelSuite.runWith fun init => do\n" ++
+        "    if init.isList then\n" ++
+        "      return { cases := #[MelSuite.caseMeta \"lean[fast]\", MelSuite.skip \"lean[sk]\" \"skip-list\"] }\n" ++
+        "    return {\n" ++
+        "      cases := #[\n" ++
+        "        MelSuite.caseTimed \"lean[fast]\" (fun ctx =>\n" ++
+        "          ctx.measureEachThen\n" ++
+        "            (setup := fun i => pure (i + 1))\n" ++
+        "            (work := fun st => pure (st * 7))\n" ++
+        "            (finish := fun last => pure (\n" ++
+        "              (MelSuite.RunOut.parity s!\"v={last}\")\n" ++
+        "                |>.withDiagnostics (Lean.Json.mkObj [(\"lang\", Lean.Json.str \"lean\")]))))\n" ++
+        "          { iters? := some 2, warmupIters? := some 0 },\n" ++
+        "        MelSuite.skip \"lean[sk]\" \"skip-bench\"\n" ++
+        "      ]\n" ++
+        "    }\n")
+      let leanCmd := s!"'{leanBin}' --run '{leanBench}'"
+      let leanLibDir : System.FilePath := ⟨".lake/build/lib/lean"⟩
+      let leanEnv : Array (String × String) ←
+        if ← leanLibDir.isDir then
+          let absLib := (← IO.FS.realPath leanLibDir).toString
+          let curPath := (← IO.getEnv "LEAN_PATH").getD ""
+          let merged := if curPath.isEmpty then absLib else s!"{absLib}:{curPath}"
+          pure #[("LEAN_PATH", merged)]
+        else
+          pure #[]
+      let rLeanList ← execTimed #[melBin, "diagnose", "--suite", "--cmd", leanCmd, "--list", "--json"] "" 30000 leanEnv
+      let rLeanSmoke ← execTimed #[melBin, "diagnose", "--suite", "--cmd", leanCmd, "--smoke", "--json"] "" 30000 leanEnv
+      let rLeanDiag ← execTimed #[melBin, "diagnose", "--suite", "--cmd", leanCmd, "--reps", "1", "--profiler", "none", "--json"] "" 45000 leanEnv
+      let replayPath := (leanDir / "timing_replay.jsonl").toString
+      IO.FS.writeFile ⟨replayPath⟩ (
+        "{\"cmd\":\"init\",\"protocol\":1,\"mode\":\"bench\",\"filter\":null,\"jit\":false,\"seed\":1}\n" ++
+        "{\"cmd\":\"run\",\"idx\":0,\"iters\":2,\"phase\":\"warm\"}\n" ++
+        "{\"cmd\":\"run\",\"idx\":0,\"iters\":2,\"phase\":\"measure\"}\n" ++
+        "{\"cmd\":\"quit\"}\n")
+      let rLeanTiming ← execTimed #[leanBin, "--run", leanBench] "" 30000 leanEnv #[] (timingPipe := true) (stdinFile? := some replayPath)
+      let leanE2eOk :=
+        rLeanList.succeeded && rLeanList.stdout.contains "\"lean[fast]\"" && rLeanList.stdout.contains "\"skip-list\"" &&
+        rLeanSmoke.succeeded && rLeanSmoke.stdout.contains "\"status\": \"PASS\"" &&
+        rLeanDiag.succeeded && rLeanDiag.stdout.contains "\"lang\": \"lean\"" &&
+        rLeanTiming.succeeded && (rLeanTiming.phaseTiming.map (·.sawDone)) == some true &&
+        rLeanTiming.stdout.contains "\"capabilities\":[\"timing_fd\"]" &&
+        rLeanTiming.stdout.contains "\"parity\":\"v=14\""
+      if !leanE2eOk then
+        IO.eprintln s!"  lean_e2e fail: list={rLeanList.exitCode}|{rLeanList.stdout}|{rLeanList.stderr} smoke={rLeanSmoke.exitCode}|{rLeanSmoke.stdout}|{rLeanSmoke.stderr} diag={rLeanDiag.exitCode}|{rLeanDiag.stdout}|{rLeanDiag.stderr} timing={rLeanTiming.exitCode}|pt={repr rLeanTiming.phaseTiming}|{rLeanTiming.stdout}|{rLeanTiming.stderr}"
+      check "Lean MelSuite adapter E2E: mel diagnose --suite (--list, --smoke, diagnose) with lazy runWith, caseTimed, and MEL_TIMING_FD pipe" leanE2eOk
 
 private def testPolyglotAndWarmWorktrees : IO Unit := do
   IO.println "\n=== Polyglot Monorepo, Scoped Verify, diagnose --build & Warm Worktrees Tests ==="
