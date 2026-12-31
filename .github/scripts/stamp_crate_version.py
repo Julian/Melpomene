@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.14"
+# dependencies = []
+# ///
 """Validate and stamp lockstep versions for adapters/rust/Cargo.toml.
 
 Melpomene releases use CalVer tags `vYYYY.MM.PATCH` (or `YYYY.MM.PATCH`).
@@ -7,11 +11,11 @@ so January-September months `01`..`09` are normalized to `1`..`9`
 (e.g. `v2027.01.0` -> `2027.1.0`).
 """
 
-from __future__ import annotations
-
 import argparse
+import json
 import pathlib
 import re
+import subprocess
 import sys
 import tomllib
 
@@ -33,12 +37,44 @@ def tag_to_crate_version(tag: str) -> str:
     return f"{year}.{int(month)}.{patch}"
 
 
-def read_package_version(cargo_toml: pathlib.Path) -> str:
-    data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+def read_package_version_text(toml_text: str, source: str) -> str:
+    data = tomllib.loads(toml_text)
     version = data.get("package", {}).get("version")
     if not isinstance(version, str) or not version:
-        raise ValueError(f"Missing [package].version in {cargo_toml}")
+        raise ValueError(f"Missing [package].version in {source}")
     return version
+
+
+def read_package_version(cargo_toml: pathlib.Path) -> str:
+    return read_package_version_text(
+        cargo_toml.read_text(encoding="utf-8"), str(cargo_toml)
+    )
+
+
+def verify_cargo_metadata(cargo_toml: pathlib.Path, expected_version: str) -> None:
+    raw = subprocess.check_output(
+        [
+            "cargo",
+            "metadata",
+            "--offline",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            str(cargo_toml),
+        ],
+        text=True,
+    )
+    packages = json.loads(raw).get("packages", [])
+    if len(packages) != 1:
+        raise ValueError(
+            f"Expected 1 package in cargo metadata for {cargo_toml}, got {len(packages)}"
+        )
+    actual = packages[0].get("version")
+    if actual != expected_version:
+        raise ValueError(
+            f"cargo metadata version mismatch for {cargo_toml}: expected {expected_version!r}, got {actual!r}"
+        )
 
 
 def stamp_package_version(cargo_toml: pathlib.Path, new_version: str) -> None:
@@ -67,12 +103,13 @@ def stamp_package_version(cargo_toml: pathlib.Path, new_version: str) -> None:
             f"Expected exactly 1 [package].version assignment in {cargo_toml}, found {replaced}"
         )
 
-    cargo_toml.write_text("".join(out), encoding="utf-8")
-    actual = read_package_version(cargo_toml)
-    if actual != new_version:
+    rendered = "".join(out)
+    parsed = read_package_version_text(rendered, str(cargo_toml))
+    if parsed != new_version:
         raise ValueError(
-            f"Post-stamp verification failed for {cargo_toml}: expected {new_version!r}, got {actual!r}"
+            f"Pre-write verification failed for {cargo_toml}: expected {new_version!r}, got {parsed!r}"
         )
+    cargo_toml.write_text(rendered, encoding="utf-8")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -82,6 +119,11 @@ def main(argv: list[str] | None = None) -> int:
         type=pathlib.Path,
         default=pathlib.Path("adapters/rust/Cargo.toml"),
         help="Path to Cargo.toml (default: adapters/rust/Cargo.toml)",
+    )
+    parser.add_argument(
+        "--verify-cargo",
+        action="store_true",
+        help="Verify the resolved version via `cargo metadata --offline --no-deps`",
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
@@ -98,24 +140,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.tag is not None:
         crate_version = tag_to_crate_version(args.tag)
         stamp_package_version(args.manifest, crate_version)
-        print(crate_version)
-        return 0
+    else:
+        expected = args.check_version_file.read_text(encoding="utf-8").strip()
+        crate_version = read_package_version(args.manifest)
+        if crate_version != expected:
+            raise ValueError(
+                f"{args.manifest} version {crate_version!r} must match {args.check_version_file} ({expected!r})."
+            )
 
-    expected = args.check_version_file.read_text(encoding="utf-8").strip()
-    actual = read_package_version(args.manifest)
-    if actual != expected:
-        print(
-            f"::error::{args.manifest} version {actual!r} must match {args.check_version_file} ({expected!r}).",
-            file=sys.stderr,
-        )
-        return 1
-    print(actual)
+    if args.verify_cargo:
+        verify_cargo_metadata(args.manifest, crate_version)
+
+    print(crate_version)
     return 0
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except ValueError as err:
+    except (ValueError, subprocess.CalledProcessError) as err:
         print(f"::error::{err}", file=sys.stderr)
         raise SystemExit(1)
