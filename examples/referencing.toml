@@ -1,26 +1,22 @@
-# referencing — pure Python library with {py_suite}, [uv] defaults, and pytest verification
+# referencing — pure Python library with mel-suite, [uv] defaults, and pytest verification
 
 owned_prefixes = ["referencing/", "!referencing/tests/", "!benchmarks/"]
 
 [uv]
-groups = ["test"]
+groups = ["test", "bench"]
 
 [runtimes]
 cpython    = "uv:3.15"
 cpython-ft = "uv:3.15t"
 pypy       = "uv:pypy3.12"
 
-[objectives]
-rope_percent = 1.0
-max_regression_percent = 2.0
-layout_floor_percent = 0.0
-blocks = 32
+[matrix]
+runtime = ["cpython", "cpython-ft", "pypy"]
 
 [[benchmarks]]
 id = "resolve"
-command = "{runtime} {py_suite} benchmarks"
+command = "{runtime} -m mel_suite {harness_root}/benchmarks"
 suite = true
-runtimes = ["cpython", "cpython-ft", "pypy"]
 timeout_seconds = 300
 
 [[verify]]

@@ -472,6 +472,59 @@ def resolvePairedSuiteSeed (envB envC : Array (String × String)) : IO (Except S
 def resolveSingleSuiteSeed (env : Array (String × String)) : IO (Except String Nat) :=
   resolvePairedSuiteSeed env env
 
+/-- Peel a leading POSIX `env` wrapper (`env`, `/usr/bin/env`, flags like `-i`/`-u VAR`/`-C DIR`,
+    `--`, and `KEY=VAL` assignments) to inspect the effective executable and remaining args. -/
+private def unwrapEnvWrapper (argv : Array String) : Array String := Id.run do
+  let some exe := argv[0]? | return argv
+  let base0 := ((exe.splitOn "/").getLast?.getD exe).toLower
+  let base := if base0.endsWith ".exe" then (base0.dropEnd 4).toString else base0
+  if base != "env" then return argv
+  let mut i : Nat := 1
+  while i < argv.size do
+    let tok := argv[i]!
+    if tok == "--" then
+      i := i + 1
+      break
+    else if tok == "-u" || tok == "-C" || tok == "--unset" || tok == "--chdir" then
+      i := i + 2
+    else if tok.startsWith "-" && tok != "-" then
+      i := i + 1
+    else if tok.contains '=' && !tok.startsWith "=" then
+      i := i + 1
+    else
+      break
+  return argv.extract i argv.size
+
+/-- True when `argv` invokes a Python interpreter or `mel-suite` CLI (including via `env` or
+    `uv run`), so Melpomene automatically mirrors `MEL_SUITE_SEED` into `PYTHONHASHSEED` unless
+    the benchmark explicitly overrides `seed_env` (e.g. `seed_env = []`) or pins `PYTHONHASHSEED`. -/
+def isPythonSuiteArgv (argv : Array String) : Bool :=
+  let eff := unwrapEnvWrapper argv
+  match eff[0]? with
+  | none => false
+  | some exe =>
+    let isPyName (tok : String) : Bool :=
+      let base0 := ((tok.splitOn "/").getLast?.getD tok).toLower
+      let base := if base0.endsWith ".exe" then (base0.dropEnd 4).toString else base0
+      base == "python" || base == "python3" || base == "python3t" ||
+      base == "python3-dbg" || base == "python3d" || base.startsWith "python3." ||
+      base == "pypy" || base == "pypy3" || base.startsWith "pypy3." ||
+      base == "graalpy" || base.startsWith "graalpy3" || base == "mel-suite"
+    let isUvPy : Bool :=
+      let base0 := ((exe.splitOn "/").getLast?.getD exe).toLower
+      let base := if base0.endsWith ".exe" then (base0.dropEnd 4).toString else base0
+      base == "uv" && (eff.extract 1 eff.size).any fun a =>
+        isPyName a || a == "mel_suite" || a.endsWith ".py"
+    isPyName exe || isUvPy
+
+/-- Resolve effective `seed_env` keys for a suite worker: explicit `seed_env` overrides (including
+    `some #[]` opt-out) take precedence; when omitted (`none`), Python workers default to
+    `#["PYTHONHASHSEED"]`. -/
+def effectiveSeedEnvKeys (argv : Array String) (seedEnvKeys? : Option (Array String)) : Array String :=
+  match seedEnvKeys? with
+  | some keys => keys
+  | none      => if isPythonSuiteArgv argv then #["PYTHONHASHSEED"] else #[]
+
 /-- Build `(setEnv, unsetEnv)` for a Worker Protocol v1 process (used identically by worker runs,
     `--list`, `--smoke`, and deterministic JSONL replay live profiling). -/
 def buildWorkerEnv (baseEnv : Array (String × String)) (seed : Nat)
@@ -675,13 +728,14 @@ private def buildInitRequest (mode : String) (filter? : Option String) (isJit : 
   ]
 
 private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : Option String)
-    (baseEnv : Array (String × String)) (seed : Nat) (seedEnvKeys : Array String)
+    (baseEnv : Array (String × String)) (seed : Nat) (seedEnvKeys? : Option (Array String))
     (tag : String) (timeoutMs : Nat) (isJit : Bool := false)
     (mode : String := "bench") (minStackBytes : Nat := 0) :
     IO (Except String PendingSuiteWorker) := do
   if argv.isEmpty || argv[0]!.isEmpty then
     return .error s!"{tag}: empty worker command"
-  let (setEnv, unsetEnv) ← buildWorkerEnv baseEnv seed seedEnvKeys filter? isJit mode (keepTimingFd := false)
+  let effSeedKeys := effectiveSeedEnvKeys argv seedEnvKeys?
+  let (setEnv, unsetEnv) ← buildWorkerEnv baseEnv seed effSeedKeys filter? isJit mode (keepTimingFd := false)
   match ← workerSpawn argv cwd setEnv unsetEnv minStackBytes with
   | .error e => return .error s!"{tag} worker spawn failed: {e}"
   | .ok handle =>
@@ -790,12 +844,12 @@ private def finishPendingWorker (p : PendingSuiteWorker) (filter? : Option Strin
 def SuiteWorker.spawn (argv : Array String) (cwd : String) (filter? : Option String)
     (baseEnv : Array (String × String)) (tag : String) (timeoutMs : Nat := 300000)
     (isJit : Bool := false) (allowEmpty : Bool := false) (mode : String := "bench")
-    (minStackBytes : Nat := 0) (seedEnvKeys : Array String := #[]) :
+    (minStackBytes : Nat := 0) (seedEnvKeys? : Option (Array String) := none) :
     IO (Except String SuiteWorker) := do
   let seed ← match ← resolveSingleSuiteSeed baseEnv with
     | .ok s    => pure s
     | .error e => return .error e
-  match ← spawnPendingWorker argv cwd filter? baseEnv seed seedEnvKeys tag timeoutMs isJit mode minStackBytes with
+  match ← spawnPendingWorker argv cwd filter? baseEnv seed seedEnvKeys? tag timeoutMs isJit mode minStackBytes with
   | .error e => return .error e
   | .ok p    => finishPendingWorker p filter? allowEmpty
 
@@ -1205,7 +1259,7 @@ private def withPairedSuiteWorkers
     (argvC : Array String) (cwdC : String) (envC0 : Array (String × String)) (candTag : String)
     (filter? : Option String) (timeoutMs : Nat) (isJitB isJitC : Bool)
     (mode : String) (template? : Option SuiteRunResult) (allowSkipIntersection : Bool)
-    (minStackBytes : Nat) (seedEnvKeysB seedEnvKeysC : Array String)
+    (minStackBytes : Nat) (seedEnvKeysB? seedEnvKeysC? : Option (Array String))
     (body : SuiteWorker → SuiteWorker → Array AlignedCasePair →
       Array SuiteCaseSample → IO (Except String (Except String α))) :
     IO (Except String (Except String α)) := do
@@ -1213,10 +1267,10 @@ private def withPairedSuiteWorkers
     | .ok s    => pure s
     | .error e => return .error e
   -- Spawn and send `init` to both workers before reading either reply so startup runs in parallel.
-  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB0 seed seedEnvKeysB baseTag timeoutMs isJitB mode minStackBytes with
+  let pB ← match ← spawnPendingWorker argvB cwdB filter? envB0 seed seedEnvKeysB? baseTag timeoutMs isJitB mode minStackBytes with
     | .ok p    => pure p
     | .error e => return .error e
-  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC0 seed seedEnvKeysC candTag timeoutMs isJitC mode minStackBytes with
+  let pC ← match ← spawnPendingWorker argvC cwdC filter? envC0 seed seedEnvKeysC? candTag timeoutMs isJitC mode minStackBytes with
     | .ok p    => pure p
     | .error e => pB.abort; return .error e
   let wB ← match ← finishPendingWorker pB filter? with
@@ -1325,15 +1379,15 @@ def calibratePairedSuiteWave
     (minStackBytes : Nat := 0)
     (explicitJitB? : Option Bool := none)
     (explicitJitC? : Option Bool := explicitJitB?)
-    (seedEnvKeysB : Array String := #[])
-    (seedEnvKeysC : Array String := seedEnvKeysB) :
+    (seedEnvKeysB? : Option (Array String) := none)
+    (seedEnvKeysC? : Option (Array String) := seedEnvKeysB?) :
     IO (Except String (Except String SuiteWaveCal)) := do
   let targetNsB ← resolveSuiteTargetNs envB0
   let warmNsB ← resolveSuiteWarmupNs envB0
   let warmNsC ← resolveSuiteWarmupNs envC0
   withPairedSuiteWorkers argvB cwdB envB0 baseTag argvC cwdC envC0 candTag
     filter? timeoutMs isJitB isJitC "bench" none allowSkipIntersection minStackBytes
-    seedEnvKeysB seedEnvKeysC
+    seedEnvKeysB? seedEnvKeysC?
     fun wB wC actPairs skippedCases => do
       let effIsJitB := resolveEffIsJit explicitJitB? wB.runtime.jit? isJitB
       let effIsJitC := resolveEffIsJit explicitJitC? wC.runtime.jit? isJitC
@@ -1409,15 +1463,15 @@ def runPairedSuiteWave
     (minStackBytes : Nat := 0)
     (explicitJitB? : Option Bool := none)
     (explicitJitC? : Option Bool := explicitJitB?)
-    (seedEnvKeysB : Array String := #[])
-    (seedEnvKeysC : Array String := seedEnvKeysB) :
+    (seedEnvKeysB? : Option (Array String) := none)
+    (seedEnvKeysC? : Option (Array String) := seedEnvKeysB?) :
     IO (Except String (Except String SuiteWaveResult)) := do
   let targetNsB ← resolveSuiteTargetNs envB0
   let warmNsB ← resolveSuiteWarmupNs envB0
   let warmNsC ← resolveSuiteWarmupNs envC0
   withPairedSuiteWorkers argvB cwdB envB0 baseTag argvC cwdC envC0 candTag
     filter? timeoutMs isJitB isJitC "bench" (prevCal?.map (·.template)) allowSkipIntersection
-    minStackBytes seedEnvKeysB seedEnvKeysC
+    minStackBytes seedEnvKeysB? seedEnvKeysC?
     fun wB wC actPairs skippedCases => do
       let effIsJitB := resolveEffIsJit explicitJitB? wB.runtime.jit? isJitB
       let effIsJitC := resolveEffIsJit explicitJitC? wC.runtime.jit? isJitC
@@ -1587,11 +1641,11 @@ def runPairedSuiteWave
 def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option String)
     (env : Array (String × String)) (reps : Nat) (timeoutMs : Nat := 300000) (isJit : Bool := false)
     (minStackBytes : Nat := 0) (explicitJit? : Option Bool := none)
-    (seedEnvKeys : Array String := #[]) :
+    (seedEnvKeys? : Option (Array String) := none) :
     IO (Except String SuiteSingleResult) := do
   let targetNs ← resolveSuiteTargetNs env
   let warmNs ← resolveSuiteWarmupNs env
-  let w ← match ← SuiteWorker.spawn argv cwd filter? env "diagnose" timeoutMs isJit false "bench" minStackBytes seedEnvKeys with
+  let w ← match ← SuiteWorker.spawn argv cwd filter? env "diagnose" timeoutMs isJit false "bench" minStackBytes seedEnvKeys? with
     | .ok x    => pure x
     | .error e => return .error e
   let effIsJit := resolveEffIsJit explicitJit? w.runtime.jit? isJit
@@ -1709,11 +1763,11 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
     `matchesFilter` authoritatively, and closing gracefully with `quit`. -/
 def listSuiteWorkerCases (argv : Array String) (cwd : String) (filter? : Option String)
     (env : Array (String × String)) (timeoutMs : Nat := 300000) (minStackBytes : Nat := 0)
-    (seedEnvKeys : Array String := #[]) :
+    (seedEnvKeys? : Option (Array String) := none) :
     IO (Except String (Array SuiteWorkerCaseMeta)) := do
   let w ← match ← SuiteWorker.spawn argv cwd filter? env "list" timeoutMs false
       (allowEmpty := true) (mode := "list") (minStackBytes := minStackBytes)
-      (seedEnvKeys := seedEnvKeys) with
+      (seedEnvKeys? := seedEnvKeys?) with
     | .ok x    => pure x
     | .error e => return .error e
   let cases := w.initCases
@@ -1728,11 +1782,11 @@ structure SuiteSmokeResult where
     `min_iters` hints) over the standard Worker Protocol v1 `run` RPC. -/
 def runSuiteSmokeSingle (argv : Array String) (cwd : String) (filter? : Option String)
     (env : Array (String × String)) (tag : String := "smoke") (timeoutMs : Nat := 300000)
-    (minStackBytes : Nat := 0) (seedEnvKeys : Array String := #[]) :
+    (minStackBytes : Nat := 0) (seedEnvKeys? : Option (Array String) := none) :
     IO (Except String SuiteSmokeResult) := do
   let w ← match ← SuiteWorker.spawn argv cwd filter? env tag timeoutMs false
       (allowEmpty := false) (mode := "smoke") (minStackBytes := minStackBytes)
-      (seedEnvKeys := seedEnvKeys) with
+      (seedEnvKeys? := seedEnvKeys?) with
     | .ok x    => pure x
     | .error e => return .error e
   let gracefulExitRef ← IO.mkRef false
@@ -1761,11 +1815,11 @@ def runSuiteSmokePaired (argvB : Array String) (cwdB : String) (envB0 : Array (S
     (tagB : String) (argvC : Array String) (cwdC : String) (envC0 : Array (String × String))
     (tagC : String) (filter? : Option String) (timeoutMs : Nat := 300000)
     (allowSkipIntersection : Bool := false) (minStackBytes : Nat := 0)
-    (seedEnvKeysB : Array String := #[]) (seedEnvKeysC : Array String := seedEnvKeysB) :
+    (seedEnvKeysB? : Option (Array String) := none) (seedEnvKeysC? : Option (Array String) := seedEnvKeysB?) :
     IO (Except String (Except String (Array SuiteCaseSample × Array SuiteCaseSample))) :=
   withPairedSuiteWorkers argvB cwdB envB0 tagB argvC cwdC envC0 tagC
     filter? timeoutMs false false "smoke" none allowSkipIntersection minStackBytes
-    seedEnvKeysB seedEnvKeysC
+    seedEnvKeysB? seedEnvKeysC?
     fun wB wC actPairs skippedCases => do
       let mut actOut : Array SuiteCaseSample := Array.mkEmpty actPairs.size
       for ap in actPairs do

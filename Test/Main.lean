@@ -932,10 +932,10 @@ private def testConfig : IO Unit := do
                     ("validate[extras=format]", some "pypy", some { extras := ["format"] })]
               | .error _ => false
             | none => false
-          if cfg.uvDefaults.groups != ["test"] ||
-             cfg.lookupUvRuntime "cpython" != some { python := "3.15", groups := ["test"] } ||
-             cfg.lookupUvRuntime "cpython-ft" != some { python := "3.15t", groups := ["test"] } ||
-             cfg.lookupUvRuntime "pypy" != some { python := "pypy3.12", groups := ["test"] } ||
+          if cfg.uvDefaults.groups != ["test", "bench"] ||
+             cfg.lookupUvRuntime "cpython" != some { python := "3.15", groups := ["test", "bench"] } ||
+             cfg.lookupUvRuntime "cpython-ft" != some { python := "3.15t", groups := ["test", "bench"] } ||
+             cfg.lookupUvRuntime "pypy" != some { python := "pypy3.12", groups := ["test", "bench"] } ||
              !matCellsOk ||
              !(cfg.verify.any fun v => (v.command.splitOn "virtue").length > 1) then
             allExamplesOk := false
@@ -10279,6 +10279,15 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
     "suite = true\n" ++
     "seed_env = [\"RUST_HASH_SEED\", \"GO_SEED\"]\n" ++
     "[[benchmarks]]\n" ++
+    "id = \"w_optout\"\n" ++
+    "command = \"python3 bench.py\"\n" ++
+    "suite = true\n" ++
+    "seed_env = []\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"w_default\"\n" ++
+    "command = \"python3 bench.py\"\n" ++
+    "suite = true\n" ++
+    "[[benchmarks]]\n" ++
     "id = \"plain_f\"\n" ++
     "command = \"./plain\"\n" ++
     "suite = false\n" ++
@@ -10287,15 +10296,73 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
     "command = \"./default\"\n") with
     | .ok cfg =>
       match cfg.benchmarks with
-      | [b1, b2, b3] =>
-        b1.suite && b1.seedEnv == ["RUST_HASH_SEED", "GO_SEED"] &&
+      | [b1, bOptOut, bDef, b2, b3] =>
+        b1.suite && b1.seedEnv? == some ["RUST_HASH_SEED", "GO_SEED"] &&
+        bOptOut.suite && bOptOut.seedEnv? == some [] &&
+        bDef.suite && bDef.seedEnv?.isNone &&
         !b2.suite && !b3.suite
       | _ => false
     | .error _ => false
   let cfgBadSuiteStr := isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nsuite = \"worker\"\n")
-  let cfgSeedNonSuite := isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nseed_env = [\"FOO\"]\n")
+  let cfgSeedNonSuite := isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nseed_env = [\"FOO\"]\n") &&
+    isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nseed_env = []\n")
   let cfgSeedMelPfx := isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nsuite = true\nseed_env = [\"MEL_SUITE_SEED\"]\n")
   let cfgSeedBadKey := isErr (← parseTomlString "[[benchmarks]]\nid = \"x\"\ncommand = \"./x\"\nsuite = true\nseed_env = [\"BAD=KEY\"]\n")
+  -- Top-level [matrix] runtime inheritance into [benchmarks.matrix] (extras + exclude)
+  let matInheritOk := match ← parseTomlString (
+    "[runtimes]\n" ++
+    "cpython = \"uv:3.15\"\n" ++
+    "pypy = \"uv:pypy3.12\"\n" ++
+    "[matrix]\n" ++
+    "runtime = [\"cpython\", \"pypy\"]\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"formats\"\n" ++
+    "command = \"{runtime} -m mel_suite benches\"\n" ++
+    "suite = true\n" ++
+    "[benchmarks.matrix]\n" ++
+    "extras = [[\"format\"], [\"format-nongpl\"]]\n" ++
+    "exclude = [{ runtime = \"pypy\", extras = [\"format\"] }]\n") with
+    | .ok cfg =>
+      match cfg.benchmarks.head? with
+      | some b =>
+        let singleOk := match expandBenchmarkMatrix cfg b none none with
+          | .ok pts =>
+            pts.map (fun p => (p.displayId, p.runtime?, p.extras?)) ==
+              #[("formats[extras=format]", some "cpython", some { extras := ["format"] }),
+                ("formats[extras=format-nongpl]", some "cpython", some { extras := ["format-nongpl"] }),
+                ("formats[extras=format-nongpl]", some "pypy", some { extras := ["format-nongpl"] })]
+          | .error _ => false
+        let pairOk := match expandBenchmarkMatrixPair cfg b "cpython" "pypy" none with
+          | .ok pts =>
+            pts.map (fun p => (p.displayId, p.extras?)) ==
+              #[("formats[extras=format-nongpl]", some { extras := ["format-nongpl"] })]
+          | .error _ => false
+        singleOk && pairOk
+      | none => false
+    | .error _ => false
+  let matNoRtExtrasErr := isErr (← parseTomlString (
+    "[[benchmarks]]\n" ++
+    "id = \"formats\"\n" ++
+    "command = \"{runtime} -m mel_suite benches\"\n" ++
+    "[benchmarks.matrix]\n" ++
+    "extras = [[\"format\"]]\n"))
+  let autoPySeedUnitOk :=
+    effectiveSeedEnvKeys #["/repo/.melpomene/venvs/3.15/bin/python", "-m", "mel_suite"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["python3.15", "mel_suite.py"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["python3t", "-m", "mel_suite"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["python3.15t", "-m", "mel_suite"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["python3.15-dbg", "-m", "mel_suite"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["pypy3.12", "-m", "mel_suite"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["mel-suite", "benches"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["uv", "run", "mel-suite", "benches"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["env", "FOO=1", "python3", "-m", "mel_suite", "benches"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["/usr/bin/env", "-u", "BAR", "uv", "run", "mel-suite", "benches"] none == #["PYTHONHASHSEED"] &&
+    effectiveSeedEnvKeys #["python3", "mel_suite.py"] (some #[]) == #[] &&
+    effectiveSeedEnvKeys #["python3", "mel_suite.py"] (some #["CUSTOM_SEED"]) == #["CUSTOM_SEED"] &&
+    effectiveSeedEnvKeys #["/bin/sh", "worker.sh"] none == #[] &&
+    effectiveSeedEnvKeys #["env", "FOO=1", "node", "mel_suite.mjs"] none == #[] &&
+    effectiveSeedEnvKeys #["node", "mel_suite.mjs"] none == #[] &&
+    effectiveSeedEnvKeys #["./rust_worker"] none == #[]
   let cfgResHarnessVar := isErr (← parseTomlString "[vars]\nharness_root = \"/tmp\"\n")
   let cfgResHarnessMat := isErr (← parseTomlString "[matrix]\nharness_root = [\"a\"]\n")
   let lateHarnessOk ← match ← parseTomlString (
@@ -10329,8 +10396,9 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
       match ← rawCfg.expandPlaceholders "/repo" "melpomene.toml" (fun k => pure (if k == "EVIL_VAR" then some "{harness_root}" else none)) with
       | .error _ => pure true
       | .ok _    => pure false
-  check "Config boolean suite, seed_env validation, and {harness_root} reservation/late-binding"
+  check "Config boolean suite, seed_env validation, auto-PYTHONHASHSEED, [matrix] runtime inheritance, and {harness_root} reservation/late-binding"
     (cfgSuiteOk && cfgBadSuiteStr && cfgSeedNonSuite && cfgSeedMelPfx && cfgSeedBadKey &&
+     matInheritOk && matNoRtExtrasErr && autoPySeedUnitOk &&
      cfgResHarnessVar && cfgResHarnessMat && lateHarnessOk && envInjectHarnessRejected)
 
   -- 2. Pure unit tests: diagnostics validation, shallow merge, 16 KiB cap, diff, and SavedBaseline compat
@@ -10999,13 +11067,64 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
     else
       IO.println "[SKIP] Rust adapter E2E tests (rustc not in PATH)"
 
-    -- 7. Suite CLI conflict checks (`--suite --scale`, `--suite --profile`)
-    let rSuiteScale ← execTimed #[melBin, "diagnose", "--suite", "--scale", "--cmd", "/usr/bin/true"] "" 10000
+    -- 7. Suite CLI conflict checks (`--suite --scale --list`, `--suite --profile`, missing `{input}`)
+    let rSuiteScaleNoInput ← execTimed #[melBin, "diagnose", "--suite", "--scale", "--cmd", "/usr/bin/true"] "" 10000
+    let rSuiteScaleList ← execTimed #[melBin, "diagnose", "--suite", "--scale", "--list", "--cmd", "/usr/bin/true {input}"] "" 10000
     let rSuiteProf ← execTimed #[melBin, "diagnose", "--suite", "--profile", "/tmp/none.folded"] "" 10000
-    let cliConflictOk := rSuiteScale.exitCode == 1 && rSuiteProf.exitCode == 1
+    let cliConflictOk :=
+      rSuiteScaleNoInput.exitCode == 1 && rSuiteScaleNoInput.stderr.contains "{input}" &&
+      rSuiteScaleList.exitCode == 1 && rSuiteScaleList.stderr.contains "cannot be combined" &&
+      rSuiteProf.exitCode == 1 && rSuiteProf.stderr.contains "cannot be combined"
     if !cliConflictOk then
-      IO.eprintln s!"  suite_cli_conflict fail: scale={rSuiteScale.exitCode} prof={rSuiteProf.exitCode}"
-    check "Suite CLI conflict checks (--suite --scale and --suite --profile reject with exit 1)" cliConflictOk
+      IO.eprintln s!"  suite_cli_conflict fail: noInput={rSuiteScaleNoInput.exitCode}|{rSuiteScaleNoInput.stderr} scaleList={rSuiteScaleList.exitCode}|{rSuiteScaleList.stderr} prof={rSuiteProf.exitCode}|{rSuiteProf.stderr}"
+    check "Suite CLI conflict checks (--suite --scale without {input}, --suite --scale --list, --suite --profile reject with exit 1)" cliConflictOk
+
+    -- 8. Auto-PYTHONHASHSEED mirroring for Python suite workers (and `seed_env = []` opt-out)
+    if let some pyBin ← findInPath "python3" then
+      let pyAdapter ← adapterPath "python/mel_suite.py"
+      let pySeedDir := dir / "auto_py_seed"
+      IO.FS.createDirAll pySeedDir
+      let pySeedBench := (pySeedDir / "bench_seed.py").toString
+      IO.FS.writeFile ⟨pySeedBench⟩ (
+        "import os\n" ++
+        "def register(b):\n" ++
+        "    mode = b.args[0] if b.args else 'auto'\n" ++
+        "    def check_seed():\n" ++
+        "        hs = os.environ.get('PYTHONHASHSEED')\n" ++
+        "        ms = os.environ.get('MEL_SUITE_SEED')\n" ++
+        "        if mode == 'auto':\n" ++
+        "            return hs is not None and hs == ms\n" ++
+        "        if mode == 'optout':\n" ++
+        "            return hs is None\n" ++
+        "        return hs == '77'\n" ++
+        "    b.case('hashseed', check_seed, expect=True, iters=1, warmup=0)\n")
+      let pySeedCfg := (pySeedDir / "melpomene.toml").toString
+      IO.FS.writeFile ⟨pySeedCfg⟩ (
+        "build_cmd = false\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"auto\"\n" ++
+        s!"command = \"'{pyBin}' '{pyAdapter}' '{pySeedBench}' -- auto\"\n" ++
+        "suite = true\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"optout\"\n" ++
+        s!"command = \"'{pyBin}' '{pyAdapter}' '{pySeedBench}' -- optout\"\n" ++
+        "suite = true\n" ++
+        "seed_env = []\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"pinned\"\n" ++
+        s!"command = \"'{pyBin}' '{pyAdapter}' '{pySeedBench}' -- pinned\"\n" ++
+        "suite = true\n" ++
+        "env = { PYTHONHASHSEED = \"77\" }\n")
+      let rAutoSeed ← execTimed #[melBin, "diagnose", "--config", pySeedCfg, "--bench", "auto", "--smoke", "--json"] "" 20000 #[] #["PYTHONHASHSEED"]
+      let rOptOutSeed ← execTimed #[melBin, "diagnose", "--config", pySeedCfg, "--bench", "optout", "--smoke", "--json"] "" 20000 #[] #["PYTHONHASHSEED"]
+      let rPinnedSeed ← execTimed #[melBin, "diagnose", "--config", pySeedCfg, "--bench", "pinned", "--smoke", "--json"] "" 20000 #[] #["PYTHONHASHSEED"]
+      let autoSeedOk :=
+        rAutoSeed.succeeded && rAutoSeed.stdout.contains "\"status\": \"PASS\"" &&
+        rOptOutSeed.succeeded && rOptOutSeed.stdout.contains "\"status\": \"PASS\"" &&
+        rPinnedSeed.succeeded && rPinnedSeed.stdout.contains "\"status\": \"PASS\""
+      if !autoSeedOk then
+        IO.eprintln s!"  auto_py_seed fail: auto={rAutoSeed.exitCode}|{rAutoSeed.stdout}|{rAutoSeed.stderr} optout={rOptOutSeed.exitCode}|{rOptOutSeed.stdout}|{rOptOutSeed.stderr} pinned={rPinnedSeed.exitCode}|{rPinnedSeed.stdout}|{rPinnedSeed.stderr}"
+      check "Python suite workers auto-mirror MEL_SUITE_SEED -> PYTHONHASHSEED by default, honor seed_env = [] opt-out, and preserve explicit PYTHONHASHSEED" autoSeedOk
 
 private def testPolyglotAndWarmWorktrees : IO Unit := do
   IO.println "\n=== Polyglot Monorepo, Scoped Verify, diagnose --build & Warm Worktrees Tests ==="

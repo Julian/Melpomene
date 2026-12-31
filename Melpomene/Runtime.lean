@@ -1518,7 +1518,7 @@ structure CompareCell where
   isJit           : Bool
   explicitJit?    : Option Bool := none
   suite           : Bool := false
-  seedEnv         : Array String := #[]
+  seedEnv?        : Option (Array String) := none
   filter?         : Option String := none
   timeoutSeconds  : Option Nat := none
   minStackBytes   : Nat := 0
@@ -1896,7 +1896,7 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
       cells := cells.push {
         benchId? := some pt.displayId, benchGroup? := some b.id, runtime? := resolvedRt?, extras? := pt.extras?,
         input? := resolvedInput?, runtimeExe? := resolvedExe?, uvSpec?, argv, isJit, explicitJit?,
-        suite := b.suite, seedEnv := b.seedEnv.toArray, timeoutSeconds := b.timeoutSeconds,
+        suite := b.suite, seedEnv? := b.seedEnv?.map List.toArray, timeoutSeconds := b.timeoutSeconds,
         minStackBytes := cfg.effectiveMinStackBytes (some b) cliMinStackMb?,
         blocks? := b.blocks,
         metric := cfg.effectiveMetric (some b) cliMetric? (isSuite := b.suite),

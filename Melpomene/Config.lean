@@ -167,7 +167,7 @@ structure BenchmarkSpec where
   matrix?             : Option MatrixSpec := none
   jit                 : Option Bool := none
   suite               : Bool := false
-  seedEnv             : List String := []
+  seedEnv?            : Option (List String) := none
   timeoutSeconds      : Option Nat := none
   minStackMb          : Option Nat := none
   blocks              : Option Nat := none
@@ -296,20 +296,6 @@ def Config.effectiveMetric (cfg : Config) (bench? : Option BenchmarkSpec := none
 def Config.lookupUvRuntime (cfg : Config) (name : String) : Option UvRuntimeSpec :=
   cfg.uvRuntimes.find? (·.1 == name) |>.map Prod.snd
 
-/-- Effective matrix for benchmark `b`: uses `b.matrix?`, or inherits top-level `cfg.matrix?`
-    when `b` does not specify its own `runtimes` and satisfies the matrix's placeholders. -/
-def Config.effectiveMatrixFor (cfg : Config) (b : BenchmarkSpec) : Option MatrixSpec :=
-  match b.matrix? with
-  | some m => some m
-  | none   =>
-    if !b.runtimes.isEmpty then none
-    else match cfg.matrix? with
-      | none => none
-      | some m =>
-        let rtOk := m.runtimes.isEmpty || b.command.contains "{runtime}"
-        let varsOk := m.varAxes.all fun (k, _) => b.command.contains s!"\{{k}}"
-        if rtOk && varsOk then some m else none
-
 /-- If `chars[i]` starts a non-empty `{name}` placeholder not immediately preceded by `$`
     (leaving POSIX shell `${name}` syntax untouched), return `some (name, closeIdx)`. -/
 private def matchPlaceholderAt (chars : Array Char) (i : Nat) : Option (String × Nat) :=
@@ -338,6 +324,30 @@ def containsPlaceholder (s name : String) : Bool := Id.run do
     | none =>
       i := i + 1
   return false
+
+/-- Effective matrix for benchmark `b`: uses `b.matrix?` (inheriting only `topM.runtimes` from
+    top-level `[matrix]` when `b.matrix?` omits `runtime`, `b.runtimes` is empty, and `b.command`
+    uses `{runtime}`; other top-level axes and `exclude` rules are not merged), or inherits
+    top-level `cfg.matrix?` in full when `b` defines neither `matrix` nor `runtimes` and satisfies
+    the matrix's placeholders. -/
+def Config.effectiveMatrixFor (cfg : Config) (b : BenchmarkSpec) : Option MatrixSpec :=
+  match b.matrix? with
+  | some m =>
+    if m.runtimes.isEmpty && b.runtimes.isEmpty && containsPlaceholder b.command "runtime" then
+      match cfg.matrix? with
+      | some topM =>
+        if !topM.runtimes.isEmpty then some { m with runtimes := topM.runtimes }
+        else some m
+      | none => some m
+    else some m
+  | none   =>
+    if !b.runtimes.isEmpty then none
+    else match cfg.matrix? with
+      | none => none
+      | some m =>
+        let rtOk := m.runtimes.isEmpty || containsPlaceholder b.command "runtime"
+        let varsOk := m.varAxes.all fun (k, _) => containsPlaceholder b.command k
+        if rtOk && varsOk then some m else none
 
 /-- Single-pass simultaneous substitution of `{name}` placeholders using `bindings` (last-wins).
     Never re-scans substituted values (preventing placeholder injection between `repo_root`,
@@ -1506,19 +1516,24 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
               return .error s!"{fileName}: [[benchmarks]] entry '{id}': {e}"
           else if !rt.contains '/' && (rt.contains '[' || rt.contains ']') then
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' runtime '{rt}': bracketed '[extras]' syntax is not supported; use '[runtimes.<name>]' or '[benchmarks.matrix] extras = [...]' instead"
+        let inheritedRuntimes : List String :=
+          if !runtimes.isEmpty then runtimes
+          else if containsPlaceholder cmd "runtime" then
+            (topMatrix?.map (·.runtimes)).getD []
+          else []
         let bMatrix? ← match tblGet bt "matrix" with
           | none    => pure none
           | some mv =>
-            match parseMatrixTable fileName s!"benchmarks.{id}.matrix" mv (externalRuntimes := runtimes) with
+            match parseMatrixTable fileName s!"benchmarks.{id}.matrix" mv (externalRuntimes := inheritedRuntimes) with
             | .ok m    => pure (some m)
             | .error e => return .error e
         if let some m := bMatrix? then
           if !runtimes.isEmpty && !m.runtimes.isEmpty then
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' cannot set both 'runtimes' and 'matrix.runtime'"
-          if !m.runtimes.isEmpty && !cmd.contains "{runtime}" then
+          if !m.runtimes.isEmpty && !containsPlaceholder cmd "runtime" then
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.runtime' but 'command' does not contain '\{runtime}'"
-          if !m.extras.isEmpty && m.runtimes.isEmpty && runtimes.isEmpty then
-            return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.extras' without 'matrix.runtime' or 'runtimes'"
+          if !m.extras.isEmpty && m.runtimes.isEmpty && inheritedRuntimes.isEmpty then
+            return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.extras' without 'matrix.runtime', top-level '[matrix].runtime', or 'runtimes'"
           if !m.extras.isEmpty && !cmd.contains "{runtime}" then
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.extras' but 'command' does not contain '\{runtime}'"
           for (vk, _) in m.varAxes do
@@ -1533,8 +1548,8 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           | some (.boolean _ b) => pure b
           | some _              =>
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'suite' must be a boolean"
-        let seedEnv ← match tblGet bt "seed_env" with
-          | none => pure ([] : List String)
+        let seedEnv? ← match tblGet bt "seed_env" with
+          | none => pure (none : Option (List String))
           | some sv =>
             match parseStrListStrict fileName s!"benchmarks.{id}.seed_env" sv with
             | .error e => return .error e
@@ -1546,8 +1561,8 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
                 if k.startsWith "MEL_SUITE_" || k == "MEL_TIMING_FD" then
                   return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'seed_env' cannot set Melpomene-managed key '{k}'"
                 if !out.contains k then out := out.push k
-              pure out.toList
-        if !seedEnv.isEmpty && !suite then
+              pure (some out.toList)
+        if seedEnv?.isSome && !suite then
           return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'seed_env' on a non-suite benchmark"
         let timeoutSeconds ← match tblGet bt "timeout_seconds" with
           | none => pure none
@@ -1611,7 +1626,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             | .ok xs   => pure xs
             | .error e => return .error e
         benches := benches.push {
-          id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, seedEnv,
+          id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, seedEnv?,
           timeoutSeconds, minStackMb := bMinStackMb, blocks := bBlocks, metric := bMetric,
           buildCmd? := bBuildCmd?, buildTimeoutSeconds := bBuildTimeoutSeconds,
           sharePaths := bSharePaths, ownedPrefixes? := bOwnedPrefixes?,

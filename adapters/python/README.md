@@ -47,7 +47,7 @@ Copy [`mel_suite.py`](https://github.com/Julian/Melpomene/blob/main/adapters/pyt
 
 Melpomene appends arguments after `--` to the suite command (`mel compare -- --scale 2`). Flag-prefixed arguments are parsed into `suite.args` automatically; pass positional extra arguments after a second `--` (`mel compare -- -- my_pos_arg`).
 
-Add `seed_env = ["PYTHONHASHSEED"]` in `melpomene.toml` for deterministic hash-seed pairing across paired runs.
+Melpomene automatically mirrors each paired wave's `MEL_SUITE_SEED` into `PYTHONHASHSEED` for Python suite workers (unless `PYTHONHASHSEED` is already pinned or opted out with `seed_env = []` in `melpomene.toml`).
 
 ## Versioning
 
