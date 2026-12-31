@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mel-suite"
+version = "0.0.0.dev0"
+description = "Zero-dependency Melpomene Worker Protocol v1 benchmark suite adapter for Python"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "Julian Berman" }]
+keywords = ["benchmark", "performance", "melpomene", "profiling"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Operating System :: POSIX",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Programming Language :: Python :: Implementation :: PyPy",
+  "Topic :: Software Development :: Testing",
+  "Topic :: System :: Benchmark",
+]
+
+[project.urls]
+Homepage = "https://github.com/Julian/Melpomene"
+Repository = "https://github.com/Julian/Melpomene"
+Documentation = "https://github.com/Julian/Melpomene/blob/main/adapters/python/README.md"
+
+[project.scripts]
+mel-suite = "mel_suite:_main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["mel_suite.py"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "LICENSE",
+  "README.md",
+  "mel_suite.py",
+  "pyproject.toml",
+  "tests/test_mel_suite.py",
+]

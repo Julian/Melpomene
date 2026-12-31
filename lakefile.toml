@@ -54,6 +54,10 @@ roots = [
 name = "MelpomeneProofs"
 roots = ["Melpomene.Proofs"]
 
+[[lean_lib]]
+name = "MelSuite"
+srcDir = "adapters/lean"
+
 [[lean_exe]]
 name = "mel"
 root = "Melpomene.Main"

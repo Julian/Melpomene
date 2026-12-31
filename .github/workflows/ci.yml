@@ -70,7 +70,7 @@ jobs:
         with:
           use-github-cache: ${{ github.ref_type != 'tag' }}
           build: true
-          build-args: "mel MelpomeneProofs mel-bench mel-test"
+          build-args: "mel MelpomeneProofs MelSuite mel-bench mel-test"
           test: true
 
       - name: Verify proofs with independent kernels
@@ -221,6 +221,162 @@ jobs:
         shell: bash
         run: gradle -p adapters/kotlin test publishToMavenLocal --configuration-cache
 
+  python:
+    name: Python Adapter (mel-suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Resolve adapter version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tag '$REF_NAME' must match YYYY.MM.PATCH (with optional leading 'v')."
+              exit 1
+            fi
+            VERSION="${REF_NAME#v}"
+            # PEP 440 canonical form strips leading zero on month (e.g. 2027.01.0 -> 2027.1.0).
+            PY_VERSION="$(printf '%s' "$VERSION" | sed -E 's/^([0-9]{4})\.0([1-9]\.)/\1.\2/')"
+            uv version --directory adapters/python --frozen "$PY_VERSION"
+          else
+            RAW_VERSION="$(tr -d '[:space:]' < VERSION)"
+            if [ "$RAW_VERSION" = "0.0.0-dev" ]; then
+              PY_VERSION="0.0.0.dev0"
+            else
+              PY_VERSION="$(printf '%s' "$RAW_VERSION" | sed -E 's/^([0-9]{4})\.0([1-9]\.)/\1.\2/')"
+            fi
+            actual_py_version="$(uv version --directory adapters/python --short)"
+            if [ "$actual_py_version" != "$PY_VERSION" ]; then
+              echo "::error::adapters/python/pyproject.toml version '$actual_py_version' does not match VERSION ('$RAW_VERSION' -> '$PY_VERSION')."
+              exit 1
+            fi
+          fi
+          actual_py_version="$(uv version --directory adapters/python --short)"
+          test "$actual_py_version" = "$PY_VERSION"
+          printf 'PY_VERSION=%s\n' "$PY_VERSION" >> "$GITHUB_ENV"
+
+      - name: Test, build, and verify Python package
+        shell: bash
+        run: |
+          uv run --no-project python -m unittest discover -s adapters/python/tests -v
+          rm -rf dist/python
+          uv build --no-create-gitignore --out-dir dist/python adapters/python
+          whl="dist/python/mel_suite-${PY_VERSION}-py3-none-any.whl"
+          sdist="dist/python/mel_suite-${PY_VERSION}.tar.gz"
+          test -f "$whl"
+          test -f "$sdist"
+          uv run --no-project python - "$whl" "$sdist" <<'PY'
+          import sys, tarfile, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              names = set(zf.namelist())
+              assert "mel_suite.py" in names, names
+              assert any(n.endswith(".dist-info/licenses/LICENSE") for n in names), names
+              assert not any(n.startswith("tests/") or "/tests/" in n for n in names), names
+          with tarfile.open(sys.argv[2], "r:gz") as tf:
+              members = set(tf.getnames())
+              assert any(m.endswith("/mel_suite.py") for m in members), members
+              assert any(m.endswith("/tests/test_mel_suite.py") for m in members), members
+          PY
+          uv run --no-project --with "$whl" python -c "import mel_suite; assert hasattr(mel_suite, 'Suite')"
+          tmp_bench="$(mktemp -d)"
+          trap 'rm -rf "$tmp_bench"' EXIT
+          printf 'def register(b):\n    b.case("smoke", lambda: 1)\n' > "$tmp_bench/bench.py"
+          printf '{"cmd":"init","protocol":1,"mode":"bench","filter":null,"jit":false,"seed":1}\n{"cmd":"quit"}\n' \
+            | uv run --no-project --with "$whl" mel-suite "$tmp_bench/bench.py" \
+            | grep -F '"smoke"'
+
+      - name: Upload Python distributions
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: python-dist
+          path: dist/python/*
+          if-no-files-found: error
+          retention-days: 1
+
+  js:
+    name: JS/TS Adapter (mel-suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm and Node.js
+        uses: pnpm/setup@v3.2.0
+        with:
+          version: "12.31.0"
+          runtime: "node@24"
+          install: false
+          cache: false
+
+      - name: Resolve adapter version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tag '$REF_NAME' must match YYYY.MM.PATCH (with optional leading 'v')."
+              exit 1
+            fi
+            VERSION="${REF_NAME#v}"
+            # npm enforces SemVer 2.0.0 (no leading zeroes on numeric components).
+            NPM_VERSION="$(printf '%s' "$VERSION" | sed -E 's/^([0-9]{4})\.0([1-9]\.)/\1.\2/')"
+          else
+            RAW_VERSION="$(tr -d '[:space:]' < VERSION)"
+            actual_js_version="$(node -p 'require("./adapters/js/package.json").version')"
+            if [ "$actual_js_version" != "$RAW_VERSION" ]; then
+              echo "::error::adapters/js/package.json version '$actual_js_version' does not match VERSION ('$RAW_VERSION')."
+              exit 1
+            fi
+            NPM_VERSION="$RAW_VERSION"
+          fi
+          printf 'NPM_VERSION=%s\n' "$NPM_VERSION" >> "$GITHUB_ENV"
+
+      - name: Test and verify npm package
+        shell: bash
+        run: |
+          pnpm -C adapters/js test
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          pnpm -C adapters/js pack --pack-destination "$tmp_dir"
+          tgz="$tmp_dir/mel-suite-$(node -p 'require("./adapters/js/package.json").version').tgz"
+          test -f "$tgz"
+          tar -tzvf "$tgz"
+          actual_files="$(tar -tzf "$tgz" | LC_ALL=C sort)"
+          expected_files="$(printf '%s\n' package/LICENSE package/README.md package/mel_suite.d.ts package/mel_suite.mjs package/package.json)"
+          if [ "$actual_files" != "$expected_files" ]; then
+            echo "::error::Unexpected npm tarball file list: $actual_files"
+            exit 1
+          fi
+          if ! tar -tzvf "$tgz" | grep -E '^-rwx.+package/mel_suite\.mjs$' >/dev/null; then
+            echo "::error::package/mel_suite.mjs is missing executable permission in npm tarball."
+            exit 1
+          fi
+          cp -R adapters/js "$tmp_dir/pkg"
+          pnpm -C "$tmp_dir/pkg" publish --dry-run --new-version "$NPM_VERSION" --access public --no-git-checks
+
   prek:
     name: pre-commit
     runs-on: ubuntu-latest
@@ -274,7 +430,7 @@ jobs:
 
   release:
     name: Release
-    needs: [build, rust, kotlin, prek, zizmor, actions-lock]
+    needs: [build, rust, kotlin, python, js, prek, zizmor, actions-lock]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -455,3 +611,71 @@ jobs:
           fi
           unset RAW_SIGNING_KEY RAW_SIGNING_KEY_ID
           gradle -p adapters/kotlin publishToMavenCentral -PsignAllPublications=true --no-configuration-cache
+
+  publish-pypi:
+    name: Publish mel-suite to PyPI
+    needs: [release]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/mel-suite/
+    permissions:
+      id-token: write # for PyPI Trusted Publishing (OIDC) + PEP 740 attestations
+
+    steps:
+      - name: Download Python distributions
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: python-dist
+          path: dist/python
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          packages-dir: dist/python
+
+  publish-npm:
+    name: Publish mel-suite to npm
+    needs: [release]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/mel-suite
+    permissions:
+      contents: read
+      id-token: write # for npm Trusted Publishing (OIDC) + provenance
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm and Node.js
+        uses: pnpm/setup@v3.2.0
+        with:
+          version: "12.31.0"
+          runtime: "node@24"
+          install: false
+          cache: false
+
+      - name: Resolve release version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tag '$TAG' must match YYYY.MM.PATCH (with optional leading 'v')."
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          NPM_VERSION="$(printf '%s' "$VERSION" | sed -E 's/^([0-9]{4})\.0([1-9]\.)/\1.\2/')"
+          printf 'NPM_VERSION=%s\n' "$NPM_VERSION" >> "$GITHUB_ENV"
+
+      - name: Publish to npm
+        shell: bash
+        run: pnpm -C adapters/js publish --new-version "$NPM_VERSION" --provenance --access public --no-git-checks

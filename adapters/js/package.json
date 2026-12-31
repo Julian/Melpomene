@@ -1,0 +1,46 @@
+{
+  "name": "mel-suite",
+  "version": "0.0.0-dev",
+  "description": "Zero-dependency Melpomene Worker Protocol v1 benchmark suite adapter for JavaScript and TypeScript (Node.js)",
+  "type": "module",
+  "main": "./mel_suite.mjs",
+  "types": "./mel_suite.d.ts",
+  "exports": {
+    ".": {
+      "types": "./mel_suite.d.ts",
+      "import": "./mel_suite.mjs"
+    }
+  },
+  "bin": {
+    "mel-suite": "./mel_suite.mjs"
+  },
+  "files": [
+    "mel_suite.mjs",
+    "mel_suite.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test tests/mel_suite.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "benchmark",
+    "performance",
+    "melpomene",
+    "profiling"
+  ],
+  "author": "Julian Berman",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Julian/Melpomene.git",
+    "directory": "adapters/js"
+  },
+  "homepage": "https://github.com/Julian/Melpomene/blob/main/adapters/js/README.md",
+  "bugs": {
+    "url": "https://github.com/Julian/Melpomene/issues"
+  }
+}

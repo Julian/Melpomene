@@ -9,4 +9,6 @@ __pycache__/
 .DS_Store
 adapters/rust/target/
 adapters/rust/Cargo.lock
+adapters/python/dist/
+adapters/js/*.tgz
 .gradle/
