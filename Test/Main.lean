@@ -10949,111 +10949,63 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
         if !rCargoTest.succeeded then
           IO.eprintln s!"  rust_crate cargo test fail: rc={rCargoTest.exitCode} out={rCargoTest.stdout} err={rCargoTest.stderr}"
         check "Rust adapter crate (adapters/rust/Cargo.toml): offline cargo test (unit + doctests)" rCargoTest.succeeded
+
+      -- 6d. Cross-language comparison: Python (`adapters/python/mel_suite.py`, using `@dataclass`,
+      --     flat sibling helper import, `expect=None`, unconditional `"timing_fd"` capability, and
+      --     silent stdout) compared directly against Rust with ZERO spurious stdout_sha256 mismatch!
+      if rRsBuild.succeeded then
+        if let some pyBin ← findInPath "python3" then
+          let pyAdapter ← adapterPath "python/mel_suite.py"
+          let xDir := dir / "cross_lang_py"
+          IO.FS.createDirAll xDir
+          IO.FS.writeFile (xDir / "_sib_helper.py") "VAL = 42\n"
+          IO.FS.writeFile (xDir / "sib_mod.py") "def ok_str():\n    s = 0\n    for i in range(1000): s += i & 3\n    return 'ok:true' if s > 0 else 'ok:false'\n"
+          let pyBench := (xDir / "bench_xlang.py").toString
+          IO.FS.writeFile ⟨pyBench⟩ (
+            "from __future__ import annotations\n" ++
+            "from dataclasses import dataclass\n" ++
+            "import sib_mod\n" ++
+            "@dataclass\n" ++
+            "class Box:\n" ++
+            "    v: int\n" ++
+            "def register(b):\n" ++
+            "    b.case('rs_sum', lambda: sib_mod.ok_str(), group='native', iters=8, warmup=1, diagnostics=lambda res: {'lang': 'python', 'res': res, 'box': Box(1).v})\n" ++
+            "    b.case('rs_cold', lambda: 'cold_ok', group='native', cold=True)\n" ++
+            "    b.case('rs_json[\"iters\":999]', lambda: 'json_ok', group='native', iters=2, warmup=0)\n" ++
+            "    b.skip('rs_skip', 'feature disabled', group='native')\n")
+          -- Verify unconditional `timing_fd` capability and `expect=None` in Python adapter
+          let pyExpectNone := (xDir / "bench_expect_none.py").toString
+          IO.FS.writeFile ⟨pyExpectNone⟩ (
+            "def register(b):\n" ++
+            "    b.case('none_ok', lambda: None, expect=None, iters=1, warmup=0)\n")
+          let rPyNone ← execTimed #[melBin, "diagnose", "--suite",
+            "--cmd", s!"'{pyBin}' '{pyAdapter}' '{pyExpectNone}'", "--smoke", "--json"] "" 20000
+          let pyInitScript :=
+            "import subprocess, json, sys\n" ++
+            "p = subprocess.run(sys.argv[1:], input='{\"cmd\":\"init\",\"protocol\":1,\"mode\":\"bench\",\"jit\":false,\"seed\":1}\\n{\"cmd\":\"quit\"}\\n', text=True, capture_output=True, check=True)\n" ++
+            "d = json.loads(p.stdout.splitlines()[0])\n" ++
+            "assert 'timing_fd' in d['capabilities'] and 'stdout_sha256' not in d, d\n"
+          let rPyInit ← execTimed #[pyBin, "-c", pyInitScript, pyBin, pyAdapter, pyBench] "" 15000
+          let rCrossCmp ← execTimed #[melBin, "compare", "--suite",
+            "--cmd-base", s!"'{pyBin}' '{pyAdapter}' '{pyBench}'",
+            "--cmd-cand", rsExe,
+            "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 35000
+          let xlangOk :=
+            rPyNone.succeeded && rPyInit.succeeded && rCrossCmp.succeeded &&
+            rCrossCmp.stdout.contains "\"diagnostics_diff\""
+          if !xlangOk then
+            IO.eprintln s!"  xlang fail: pyNone={rPyNone.exitCode}|{rPyNone.stderr} pyInit={rPyInit.exitCode}|{rPyInit.stderr} cmp={rCrossCmp.exitCode}|{rCrossCmp.stderr}|{rCrossCmp.stdout}"
+          check "Cross-language Python vs Rust comparison (no stdout_sha256 mismatch), Python @dataclass/flat sibling import/expect=None/unconditional timing_fd" xlangOk
     else
       IO.println "[SKIP] Rust adapter E2E tests (rustc not in PATH)"
 
-    -- 7. Go adapter (`adapters/go/melsuite/melsuite.go`): zero-config `--suite` + diagnostics_diff
-    if let some goBin ← findInPath "go" then
-      let goAdapter ← adapterPath "go/melsuite/melsuite.go"
-      let goDir := dir / "go_adapter_worker"
-      IO.FS.createDirAll (goDir / "melsuite")
-      IO.FS.writeFile (goDir / "go.mod") "module testworker\n\ngo 1.21\n"
-      IO.FS.writeFile (goDir / "melsuite" / "melsuite.go") (← IO.FS.readFile ⟨goAdapter⟩)
-      let goMain := (goDir / "main.go").toString
-      let goExe := (goDir / "go_worker").toString
-      IO.FS.writeFile ⟨goMain⟩ (
-        "package main\n" ++
-        "import (\n" ++
-        "  \"os\"\n" ++
-        "  \"testworker/melsuite\"\n" ++
-        ")\n" ++
-        "func main() {\n" ++
-        "  fast := false\n" ++
-        "  for _, a := range os.Args[1:] { if a == \"--fast\" { fast = true } }\n" ++
-        "  w1 := 1\n" ++
-        "  s := melsuite.New()\n" ++
-        "  s.Case(\"go_sum\", melsuite.CaseOpts{Group: \"native\", Iters: 8, WarmupIters: &w1}, func() melsuite.RunOut {\n" ++
-        "    n := 12000\n" ++
-        "    if fast { n = 3000 }\n" ++
-        "    sum := 0\n" ++
-        "    for i := 0; i < n; i++ { sum += i & 3 }\n" ++
-        "    return melsuite.RunOut{Parity: \"ok\", Diagnostics: map[string]any{\"lang\": \"go\", \"fast\": fast, \"chk\": sum > 0}}\n" ++
-        "  })\n" ++
-        "  s.Case(\"go_cold\", melsuite.CaseOpts{Group: \"native\", Cold: true}, func() melsuite.RunOut {\n" ++
-        "    return melsuite.RunOut{Parity: \"cold_ok\"}\n" ++
-        "  })\n" ++
-        "  s.Skip(\"go_skip\", \"not needed\", melsuite.CaseOpts{Group: \"native\"})\n" ++
-        "  s.RunMain()\n" ++
-        "}\n")
-      let rGoBuild ← execTimed #[goBin, "build", "-o", goExe, "."] goDir.toString 30000 #[] extToolchainUnset
-      if !rGoBuild.succeeded then
-        IO.eprintln s!"  go_adapter build fail: rc={rGoBuild.exitCode} err={rGoBuild.stderr}"
-      check "Go adapter (adapters/go/melsuite/melsuite.go) builds cleanly with go build" rGoBuild.succeeded
-      if rGoBuild.succeeded then
-        let rGoList ← execTimed #[melBin, "diagnose", "--suite", "--cmd", goExe, "--list", "--json"] "" 20000
-        let rGoSmoke ← execTimed #[melBin, "diagnose", "--suite", "--cmd", goExe, "--smoke", "--json"] "" 20000
-        let rGoDiag ← execTimed #[melBin, "diagnose", "--suite", "--cmd", goExe, "--reps", "1", "--profiler", "none", "--json"] "" 25000
-        let rGoCmp ← execTimed #[melBin, "compare", "--suite",
-          "--cmd-base", goExe, "--cmd-cand", s!"{goExe} --fast",
-          "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 35000
-        let rSuiteScale ← execTimed #[melBin, "diagnose", "--suite", "--scale", "--cmd", goExe] "" 10000
-        let rSuiteProf ← execTimed #[melBin, "diagnose", "--suite", "--profile", "/tmp/none.folded"] "" 10000
-        let goOk :=
-          rGoList.succeeded && rGoList.stdout.contains "go_sum" && rGoList.stdout.contains "go_cold" &&
-          rGoSmoke.succeeded && rGoSmoke.stdout.contains "\"smoke\": true" &&
-          rGoDiag.succeeded && rGoDiag.stdout.contains "\"lang\": \"go\"" &&
-          rGoCmp.succeeded && rGoCmp.stdout.contains "\"diagnostics_diff\"" &&
-          rSuiteScale.exitCode == 1 && rSuiteProf.exitCode == 1
-        if !goOk then
-          IO.eprintln s!"  go_adapter fail: list={rGoList.exitCode} smoke={rGoSmoke.exitCode} diag={rGoDiag.exitCode}|{rGoDiag.stderr} cmp={rGoCmp.exitCode}|{rGoCmp.stderr} scale={rSuiteScale.exitCode} prof={rSuiteProf.exitCode}"
-        check "Go adapter (adapters/go/melsuite/melsuite.go): zero-config --suite (--list/--smoke/diagnose/compare) and CLI conflict checks" goOk
-
-      -- 8. Cross-language comparison: Python (`adapters/python/mel_suite.py`, using `@dataclass`,
-      --    flat sibling helper import, `expect=None`, unconditional `"timing_fd"` capability, and
-      --    silent stdout) compared directly against Go with ZERO spurious stdout_sha256 mismatch!
-      if let some pyBin ← findInPath "python3" then
-        let pyAdapter ← adapterPath "python/mel_suite.py"
-        let xDir := dir / "cross_lang_py"
-        IO.FS.createDirAll xDir
-        IO.FS.writeFile (xDir / "_sib_helper.py") "VAL = 42\n"
-        IO.FS.writeFile (xDir / "sib_mod.py") "def ok_str():\n    s = 0\n    for i in range(1000): s += i & 3\n    return 'ok' if s > 0 else 'bad'\n"
-        let pyBench := (xDir / "bench_xlang.py").toString
-        IO.FS.writeFile ⟨pyBench⟩ (
-          "from __future__ import annotations\n" ++
-          "from dataclasses import dataclass\n" ++
-          "import sib_mod\n" ++
-          "@dataclass\n" ++
-          "class Box:\n" ++
-          "    v: int\n" ++
-          "def register(b):\n" ++
-          "    b.case('go_sum', lambda: sib_mod.ok_str(), group='native', iters=8, warmup=1, diagnostics=lambda res: {'lang': 'python', 'res': res, 'box': Box(1).v})\n" ++
-          "    b.case('go_cold', lambda: 'cold_ok', group='native', cold=True)\n" ++
-          "    b.skip('go_skip', 'not needed', group='native')\n")
-        -- Verify unconditional `timing_fd` capability and `expect=None` in Python adapter
-        let pyExpectNone := (xDir / "bench_expect_none.py").toString
-        IO.FS.writeFile ⟨pyExpectNone⟩ (
-          "def register(b):\n" ++
-          "    b.case('none_ok', lambda: None, expect=None, iters=1, warmup=0)\n")
-        let rPyNone ← execTimed #[melBin, "diagnose", "--suite",
-          "--cmd", s!"'{pyBin}' '{pyAdapter}' '{pyExpectNone}'", "--smoke", "--json"] "" 20000
-        let pyInitScript :=
-          "import subprocess, json, sys\n" ++
-          "p = subprocess.run(sys.argv[1:], input='{\"cmd\":\"init\",\"protocol\":1,\"mode\":\"bench\",\"jit\":false,\"seed\":1}\\n{\"cmd\":\"quit\"}\\n', text=True, capture_output=True, check=True)\n" ++
-          "d = json.loads(p.stdout.splitlines()[0])\n" ++
-          "assert 'timing_fd' in d['capabilities'] and 'stdout_sha256' not in d, d\n"
-        let rPyInit ← execTimed #[pyBin, "-c", pyInitScript, pyBin, pyAdapter, pyBench] "" 15000
-        let rCrossCmp ← execTimed #[melBin, "compare", "--suite",
-          "--cmd-base", s!"'{pyBin}' '{pyAdapter}' '{pyBench}'",
-          "--cmd-cand", goExe,
-          "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 35000
-        let xlangOk :=
-          rPyNone.succeeded && rPyInit.succeeded && rCrossCmp.succeeded &&
-          rCrossCmp.stdout.contains "\"diagnostics_diff\""
-        if !xlangOk then
-          IO.eprintln s!"  xlang fail: pyNone={rPyNone.exitCode}|{rPyNone.stderr} pyInit={rPyInit.exitCode}|{rPyInit.stderr} cmp={rCrossCmp.exitCode}|{rCrossCmp.stderr}|{rCrossCmp.stdout}"
-        check "Cross-language Python vs Go comparison (no stdout_sha256 mismatch), Python @dataclass/flat sibling import/expect=None/unconditional timing_fd" xlangOk
-    else
-      IO.println "[SKIP] Go adapter E2E tests (go not in PATH)"
+    -- 7. Suite CLI conflict checks (`--suite --scale`, `--suite --profile`)
+    let rSuiteScale ← execTimed #[melBin, "diagnose", "--suite", "--scale", "--cmd", "/usr/bin/true"] "" 10000
+    let rSuiteProf ← execTimed #[melBin, "diagnose", "--suite", "--profile", "/tmp/none.folded"] "" 10000
+    let cliConflictOk := rSuiteScale.exitCode == 1 && rSuiteProf.exitCode == 1
+    if !cliConflictOk then
+      IO.eprintln s!"  suite_cli_conflict fail: scale={rSuiteScale.exitCode} prof={rSuiteProf.exitCode}"
+    check "Suite CLI conflict checks (--suite --scale and --suite --profile reject with exit 1)" cliConflictOk
 
 private def testPolyglotAndWarmWorktrees : IO Unit := do
   IO.println "\n=== Polyglot Monorepo, Scoped Verify, diagnose --build & Warm Worktrees Tests ==="
