@@ -188,11 +188,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.2
-        with:
-          enable-cache: false
-
       - name: Set up Java
         uses: actions/setup-java@v6.3.0
         with:
@@ -222,15 +217,9 @@ jobs:
           fi
           printf 'MEL_VERSION=%s\n' "$MEL_VERSION" >> "$GITHUB_ENV"
 
-      - name: Test, stage, and verify Central Portal bundle
+      - name: Test and verify local Maven publication
         shell: bash
-        run: |
-          gradle -p adapters/kotlin test publishAllPublicationsToStagingRepository --configuration-cache
-          ./.github/scripts/publish_maven_central.py \
-            --version="$MEL_VERSION" \
-            --staging-dir=adapters/kotlin/build/staging-deploy \
-            --bundle-out=adapters/kotlin/build/mel-suite-bundle.zip \
-            --bundle-only
+        run: gradle -p adapters/kotlin test publishToMavenLocal --configuration-cache
 
   prek:
     name: pre-commit
@@ -409,11 +398,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.4.2
-        with:
-          enable-cache: false
-
       - name: Set up Java
         uses: actions/setup-java@v6.3.0
         with:
@@ -438,22 +422,36 @@ jobs:
           MEL_VERSION="${TAG#v}"
           printf 'MEL_VERSION=%s\n' "$MEL_VERSION" >> "$GITHUB_ENV"
 
-      - name: Build and sign Maven staging repository
+      - name: Publish to Maven Central
         shell: bash
         env:
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-          SIGNING_KEY_ID: ${{ secrets.SIGNING_KEY_ID }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-        run: gradle -p adapters/kotlin clean publishAllPublicationsToStagingRepository --no-configuration-cache
-
-      - name: Upload and publish bundle to Maven Central
-        shell: bash
-        env:
-          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
-          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          RAW_SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          RAW_SIGNING_KEY_ID: ${{ secrets.SIGNING_KEY_ID }}
         run: |
-          ./.github/scripts/publish_maven_central.py \
-            --tag="$GITHUB_REF_NAME" \
-            --staging-dir=adapters/kotlin/build/staging-deploy \
-            --bundle-out=adapters/kotlin/build/mel-suite-bundle.zip \
-            --upload
+          if [ -z "$RAW_SIGNING_KEY" ]; then
+            echo "::error::SIGNING_KEY secret is empty."
+            exit 1
+          fi
+          if [[ "$RAW_SIGNING_KEY" == *"-----BEGIN PGP"* ]]; then
+            signing_key="$RAW_SIGNING_KEY"
+          elif printf '%s' "$RAW_SIGNING_KEY" | tr -d '[:space:]' | base64 -d 2>/dev/null | grep -F -- '-----BEGIN PGP' >/dev/null 2>&1; then
+            signing_key="$(printf '%s' "$RAW_SIGNING_KEY" | tr -d '[:space:]' | base64 -d)"
+          else
+            signing_key="$RAW_SIGNING_KEY"
+          fi
+          export ORG_GRADLE_PROJECT_signingInMemoryKey="$signing_key"
+          if [ -n "$RAW_SIGNING_KEY_ID" ]; then
+            key_id="${RAW_SIGNING_KEY_ID//[[:space:]]/}"
+            key_id="${key_id#0x}"
+            key_id="${key_id#0X}"
+            if [[ ! "$key_id" =~ ^[0-9a-fA-F]{8,}$ ]]; then
+              echo "::error::SIGNING_KEY_ID must contain at least 8 hexadecimal characters."
+              exit 1
+            fi
+            export ORG_GRADLE_PROJECT_signingInMemoryKeyId="${key_id: -8}"
+          fi
+          unset RAW_SIGNING_KEY RAW_SIGNING_KEY_ID
+          gradle -p adapters/kotlin publishToMavenCentral -PsignAllPublications=true --no-configuration-cache
