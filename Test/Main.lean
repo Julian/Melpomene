@@ -2456,13 +2456,30 @@ private def testProfileTimingAndJvm : IO Unit := do
     let (okNulRecover, wsNulRecover) ← runFifoScript "printf 'READY\\0\\nREADY\\nDONE\\n' >&$MEL_TIMING_FD"
     let longLine := String.ofList (List.replicate 70 'A')
     let (okLong, wsLong) ← runFifoScript s!"printf '{longLine}\\n' >&$MEL_TIMING_FD"
-    -- wrapArgv #[] must exit non-zero (127), NOT 0
+    -- wrapArgv #[] must exit non-zero (127), NOT 0; hyphen-prefixed cmdArgv[0] must fail closed
     let emptyWrapOk ← match ← withTimingFifo tmpAbs fun fifo => do
       let r ← execTimed (fifo.wrapArgv #[]) "" 5000
       let _ ← fifo.finish false
       pure (!r.succeeded && r.exitCode == 127)
     with | .ok b => pure b | .error _ => pure false
-    pure (repOk && cleanedAfter && crashOk &&
+    let dashOptFailOk ← match ← withTimingFifo tmpAbs fun fifo => do
+      let r ← execTimed (fifo.wrapArgv #["-c", "echo", "injected"]) "" 5000
+      let _ ← fifo.finish false
+      pure (!r.succeeded)
+    with | .ok b => pure b | .error _ => pure false
+    -- Exercise `wrapArgv` shim directly under `/bin/dash` when present (e.g. macOS & Linux)
+    let dashWrapOk ←
+      if ← isExecutable "/bin/dash" then
+        match ← withTimingFifo tmpAbs fun fifo => do
+          let baseArgv := fifo.wrapArgv #["/bin/dash", "-c", "printf 'READY\\nDONE\\n' >&$MEL_TIMING_FD"]
+          let dashArgv := baseArgv.set! 0 "/bin/dash"
+          let r ← execTimed dashArgv "" 10000
+          let ws ← fifo.finish r.succeeded
+          pure (r.succeeded && ws.size == 1)
+        with | .ok b => pure b | .error _ => pure false
+      else
+        pure true
+    let allFifo := repOk && cleanedAfter && crashOk &&
       okNoR && wsNoR.isEmpty &&
       okEof && wsEof.size == 1 &&
       okDoneFirst && wsDoneFirst.isEmpty &&
@@ -2472,8 +2489,11 @@ private def testProfileTimingAndJvm : IO Unit := do
       okNulFifo && wsNulFifo.isEmpty &&
       okNulRecover && wsNulRecover.size == 1 &&
       okLong && wsLong.isEmpty &&
-      emptyWrapOk)
-  check "withTimingFifo covers repeatable READY/DONE, embedded NUL rejection, EOF close, crash cleanup, CRLF/double-CR/unterminated/>64B, idempotent finish, and wrapArgv #[]"
+      emptyWrapOk && dashOptFailOk && dashWrapOk
+    if !allFifo then
+      IO.eprintln s!"  withTimingFifo fail: rep={repOk} clean={cleanedAfter} crash={crashOk} noR={okNoR}/{wsNoR.size} eof={okEof}/{wsEof.size} doneFirst={okDoneFirst}/{wsDoneFirst.size} unterm={okUnterm}/{wsUnterm.size} crlf={okCrlf}/{wsCrlf.size} dblCr={okDblCr}/{wsDblCr.size} nul={okNulFifo}/{wsNulFifo.size} nulRec={okNulRecover}/{wsNulRecover.size} long={okLong}/{wsLong.size} empty={emptyWrapOk} dashOpt={dashOptFailOk} dash={dashWrapOk}"
+    pure allFifo
+  check "withTimingFifo covers repeatable READY/DONE, embedded NUL rejection, EOF close, crash cleanup, CRLF/double-CR/unterminated/>64B, idempotent finish, /bin/dash compat, and wrapArgv #[]"
     (rawParseOk && fifoOk)
 
   -- 5c. findAsprofAgent, mock JVM/asprof stdout init-error fallback, special chars, paired probe fallback/crash/cross-lang

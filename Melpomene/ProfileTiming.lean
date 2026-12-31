@@ -497,18 +497,21 @@ structure TimingFifoHandle where
 
 /-- Wrap `cmdArgv` with a POSIX `/bin/sh` exec shim that opens `fifoPath` on fd 3, exports
     `MEL_TIMING_FD=3`, optionally redirects stdin from `redirectStdin?` before opening the FIFO
-    (so unreadable stdin fails fast without blocking on FIFO open), and `exec --`s `cmdArgv`
-    in-place (preserving PID for external profilers and exiting 127 if `cmdArgv` is empty). -/
+    (so unreadable stdin fails fast without blocking on FIFO open), and `exec`s `cmdArgv`
+    in-place (preserving PID for external profilers and exiting 127 if `cmdArgv` is empty).
+    Avoids unconditional `exec --` because POSIX `dash` (Linux `/bin/sh`) does not parse `--`
+    on `exec` and tries to execute a binary named `--`; hyphen-prefixed `cmdArgv[0]` still uses
+    `exec --` so `bash` (`/bin/sh` on macOS) cannot interpret it as an `exec` option. -/
 def TimingFifoHandle.wrapArgv (h : TimingFifoHandle) (cmdArgv : Array String)
     (redirectStdin? : Option String := none) : Array String :=
   match redirectStdin? with
   | none =>
     #["/bin/sh", "-c",
-      "exec 3>\"$1\"; export MEL_TIMING_FD=3; shift; [ $# -gt 0 ] || exit 127; exec -- \"$@\"",
+      "exec 3>\"$1\"; export MEL_TIMING_FD=3; shift; [ $# -gt 0 ] || exit 127; case \"$1\" in -*) exec -- \"$@\" ;; *) exec \"$@\" ;; esac",
       "_", h.fifoPath] ++ cmdArgv
   | some stdinPath =>
     #["/bin/sh", "-c",
-      "exec < \"$2\"; exec 3>\"$1\"; export MEL_TIMING_FD=3; shift 2; [ $# -gt 0 ] || exit 127; exec -- \"$@\"",
+      "exec < \"$2\"; exec 3>\"$1\"; export MEL_TIMING_FD=3; shift 2; [ $# -gt 0 ] || exit 127; case \"$1\" in -*) exec -- \"$@\" ;; *) exec \"$@\" ;; esac",
       "_", h.fifoPath, stdinPath] ++ cmdArgv
 
 /-- Idempotently finalize the timing FIFO monitor and return all observed `[READY, DONE]` windows.
