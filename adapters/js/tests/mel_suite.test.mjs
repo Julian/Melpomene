@@ -4,9 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL } from 'node:url';
 
 import {
+  InitCtx,
   MAX_DIAGNOSTICS_BYTES,
   RunCtx,
   Suite,
@@ -15,7 +16,7 @@ import {
   runWithIo,
 } from '../mel_suite.mjs';
 
-const adapterDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const adapterDir = path.resolve(import.meta.dirname, '..');
 const adapterFile = path.join(adapterDir, 'mel_suite.mjs');
 
 function runWorker(cmd, args, requests, opts = {}) {
@@ -556,4 +557,147 @@ test('fail-closed on Promise, non-finite parity, expect mismatch, skipped case, 
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('expect uses own property check, defaultGroup handles delimiter precedence, and private fields stay encapsulated', async () => {
+  const s = new Suite();
+  const inheritedOpts = Object.create({ expect: 'must-not-run' });
+  s.case('inherited_expect', () => 'actual', inheritedOpts);
+  s.case('own_undef_expect', () => undefined, { expect: undefined });
+  s.case('own_undef_mismatch', () => 1, { expect: undefined });
+  s.caseMeta('a::b[c]');
+  s.caseMeta('a[b]::c');
+  s.caseMeta('[lead]::sub');
+  s.caseMeta('::lead[sub]');
+  s.caseMeta('[leading]');
+  s.caseMeta('::leading');
+  s.setRuntime({ jit: false }).setRuntime(null);
+
+  assert.equal('_seen' in s, false);
+  assert.equal('_filter' in s, false);
+  assert.equal('_parsedFilter' in new InitCtx({ filter: 'a' }), false);
+
+  const okRes = await runIoLines(
+    [
+      { cmd: 'init', protocol: 1, mode: 'bench', filter: null, jit: true, seed: 1 },
+      { cmd: 'run', idx: 0, iters: 1, phase: 'measure' },
+      { cmd: 'run', idx: 1, iters: 1, phase: 'measure' },
+      { cmd: 'quit' },
+    ],
+    (inp, out) => s.runIo(inp, out),
+  );
+  assert.equal(okRes.err, null);
+  assert.deepEqual(okRes.replies[0].runtime, { jit: true, jit_min_iters: 2000 });
+  assert.deepEqual(
+    okRes.replies[0].cases.slice(3).map((c) => c.group),
+    ['a', 'a', '[lead]', '::lead', '[leading]', '::leading'],
+  );
+  assert.equal(okRes.replies[1].parity, 'actual');
+  assert.equal('parity' in okRes.replies[2], false);
+
+  const badRes = await runIoLines(
+    [
+      { cmd: 'init', protocol: 1, mode: 'bench', filter: null, jit: true, seed: 1 },
+      { cmd: 'run', idx: 2, iters: 1, phase: 'measure' },
+      { cmd: 'quit' },
+    ],
+    (inp, out) => s.runIo(inp, out),
+  );
+  assert.notEqual(badRes.err, null);
+  assert.match(badRes.replies.at(-1).error, /failed expect check/);
+
+  const ctx = new RunCtx('undef_out', 2, 'measure', 0);
+  assert.deepEqual(ctx.measure(() => undefined).out, {});
+});
+
+test('CLI discovery traverses nested directories, symlinked directories, and symlinked files in sorted order', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mel-suite-js-walk-'));
+  try {
+    const rootDir = path.join(tmpDir, 'root');
+    const nestedDir = path.join(rootDir, 'a_nested');
+    const ignoredDir = path.join(rootDir, '_ignored_dir');
+    const externalDir = path.join(tmpDir, 'external_dir');
+    const externalFile = path.join(tmpDir, 'external_file.mjs');
+
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.mkdirSync(ignoredDir, { recursive: true });
+    fs.mkdirSync(externalDir, { recursive: true });
+
+    fs.writeFileSync(path.join(nestedDir, 'b1.mjs'), "export default (b) => b.case('nested', () => 1);\n");
+    fs.writeFileSync(path.join(ignoredDir, 'bad.mjs'), "export default (b) => b.case('ignored', () => 0);\n");
+    fs.writeFileSync(path.join(externalDir, 'b2.mjs'), "export default (b) => b.case('sym_dir', () => 2);\n");
+    fs.writeFileSync(externalFile, "export default (b) => b.case('sym_file', () => 3);\n");
+
+    fs.symlinkSync(externalDir, path.join(rootDir, 'b_symdir'));
+    fs.symlinkSync(externalFile, path.join(rootDir, 'c_symfile.mjs'));
+    fs.symlinkSync(path.join(tmpDir, 'does_not_exist'), path.join(rootDir, 'd_dangling_non_js'));
+    fs.symlinkSync('e_self_loop', path.join(rootDir, 'e_self_loop'));
+    fs.symlinkSync(rootDir, path.join(rootDir, 'f_dir_cycle'));
+    fs.symlinkSync(rootDir, path.join(nestedDir, 'g_ancestor_cycle'));
+
+    const { res, replies } = runWorker(
+      process.execPath,
+      [adapterFile, rootDir],
+      [
+        { cmd: 'init', protocol: 1, mode: 'list', filter: null, jit: true, seed: 1 },
+        { cmd: 'quit' },
+      ],
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(
+      replies[0].cases.map((c) => c.id),
+      ['nested', 'sym_dir', 'sym_file'],
+    );
+
+    // A broken .mjs symlink still fails closed when imported.
+    const brokenJsDir = path.join(tmpDir, 'broken_js');
+    fs.mkdirSync(brokenJsDir, { recursive: true });
+    fs.symlinkSync(path.join(tmpDir, 'missing.mjs'), path.join(brokenJsDir, 'broken.mjs'));
+    const brokenRun = runWorker(
+      process.execPath,
+      [adapterFile, brokenJsDir],
+      [{ cmd: 'init', protocol: 1, mode: 'list', filter: null, jit: true, seed: 1 }],
+    );
+    assert.notEqual(brokenRun.res.status, 0);
+    assert.equal(brokenRun.replies.at(-1).ok, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runMain preserves process.stdout.write own-property and prototype state', () => {
+  const adapterUrl = JSON.stringify(pathToFileURL(adapterFile).href);
+  const protoCheck = `
+    import assert from 'node:assert/strict';
+    import { Suite } from ${adapterUrl};
+    const hadOwnBefore = Object.hasOwn(process.stdout, 'write');
+    const origWrite = process.stdout.write;
+    const s = new Suite();
+    await s.runMain();
+    assert.equal(Object.hasOwn(process.stdout, 'write'), hadOwnBefore);
+    assert.equal(process.stdout.write, origWrite);
+  `;
+  const resProto = spawnSync(process.execPath, ['--input-type=module', '-e', protoCheck], {
+    input: '{"cmd":"quit"}\n',
+    encoding: 'utf8',
+  });
+  assert.equal(resProto.status, 0, resProto.stderr);
+
+  const ownCheck = `
+    import assert from 'node:assert/strict';
+    import { Suite } from ${adapterUrl};
+    const origWrite = process.stdout.write;
+    const customWrite = function (...args) { return origWrite.apply(this, args); };
+    process.stdout.write = customWrite;
+    assert.equal(Object.hasOwn(process.stdout, 'write'), true);
+    const s = new Suite();
+    await s.runMain();
+    assert.equal(Object.hasOwn(process.stdout, 'write'), true);
+    assert.equal(process.stdout.write, customWrite);
+  `;
+  const resOwn = spawnSync(process.execPath, ['--input-type=module', '-e', ownCheck], {
+    input: '{"cmd":"quit"}\n',
+    encoding: 'utf8',
+  });
+  assert.equal(resOwn.status, 0, resOwn.stderr);
 });

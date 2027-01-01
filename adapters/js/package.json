@@ -24,7 +24,7 @@
     "test": "node --test tests/mel_suite.test.mjs"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "keywords": [
     "benchmark",

@@ -34,7 +34,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { Readable } from 'node:stream';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 
 export const PROTOCOL_VERSION = 1;
 export const MAX_DIAGNOSTICS_BYTES = 16_384;
@@ -42,6 +42,7 @@ export const MAX_DIAGNOSTICS_BYTES = 16_384;
 const DEFAULT_JIT_MIN_ITERS = 2000;
 const MIN_TIMING_FD = 3;
 const MAX_UINT32 = 0xffff_ffff;
+const identity = (x) => x;
 
 let _blackholeSink = null;
 
@@ -82,12 +83,10 @@ function emitTimingSignal(fd, msg) {
 }
 
 function defaultGroup(id) {
-  let best = id.length;
-  for (const sep of ['[', '::']) {
-    const idx = id.indexOf(sep);
-    if (idx > 0 && idx < best) best = idx;
-  }
-  return best < id.length ? id.slice(0, best) : id;
+  const b = id.indexOf('[');
+  const c = id.indexOf('::');
+  const idx = b > 0 && c > 0 ? Math.min(b, c) : Math.max(b, c);
+  return idx > 0 ? id.slice(0, idx) : id;
 }
 
 function parseFilter(pattern) {
@@ -183,6 +182,17 @@ function toJsonParity(val, caseId) {
   return serialized;
 }
 
+function resolveDiagnostics(overrideDiag, optDiag, arg, caseId) {
+  if (overrideDiag !== undefined) {
+    return validateDiagnostics(overrideDiag, `case '${caseId}' diagnostics`);
+  }
+  if (optDiag !== undefined) {
+    const rawDiag = typeof optDiag === 'function' ? optDiag(arg) : optDiag;
+    return validateDiagnostics(rawDiag, `case '${caseId}' diagnostics`);
+  }
+  return undefined;
+}
+
 function buildRuntimeReply(runtimeOpts) {
   if (!runtimeOpts) {
     return { jit: true, jit_min_iters: DEFAULT_JIT_MIN_ITERS };
@@ -206,13 +216,15 @@ function buildRuntimeReply(runtimeOpts) {
 
 /** Context parsed from Melpomene's `init` command before case registration. */
 export class InitCtx {
+  #parsedFilter;
+
   constructor({ mode = 'bench', filter = null, jit = false, seed = 1 } = {}) {
     this.mode = normalizeInitMode(mode);
     const trimmedFilter = typeof filter === 'string' ? filter.trim() : '';
     this.filter = trimmedFilter || null;
     this.jit = Boolean(jit);
     this.seed = Number.isInteger(seed) && seed >= 0 && seed <= MAX_UINT32 ? seed : 1;
-    this._parsedFilter = parseFilter(this.filter ?? '');
+    this.#parsedFilter = this.filter !== null ? parseFilter(this.filter) : null;
   }
 
   get isList() {
@@ -224,8 +236,7 @@ export class InitCtx {
   }
 
   selected(id) {
-    if (this.filter === null) return true;
-    return matchesParsedFilter(this._parsedFilter, id);
+    return this.#parsedFilter === null || matchesParsedFilter(this.#parsedFilter, id);
   }
 }
 
@@ -243,7 +254,7 @@ export class RunCtx {
 
   /** Times `this.iters` contiguous calls to `work(iterIdx)` returning a `RunOut` object. */
   measure(work) {
-    return this.measureThen(work, (r) => r);
+    return this.measureThen(work, identity);
   }
 
   /** Times `this.iters` calls to `work(iterIdx)`, then invokes `finish(last)` outside the timer. */
@@ -252,23 +263,17 @@ export class RunCtx {
     let last;
     const t0 = process.hrtime.bigint();
     for (let i = 0; i < this.iters; i++) {
-      const value = work(i);
-      _blackholeSink = value;
-      last = value;
+      last = work(i);
+      _blackholeSink = last;
     }
     const totalNs = Number(process.hrtime.bigint() - t0);
     assertNotThenable(last, `case '${this.id}'`);
-    const out = finish(last);
-    assertNotThenable(out, `case '${this.id}' finish`);
-    if (out !== undefined && !isPlainObject(out)) {
-      throw new Error(`case '${this.id}' finish callback must return a RunOut object`);
-    }
-    return { totalNs, out: out ?? {} };
+    return this.#finishTimed(totalNs, last, finish);
   }
 
   /** Runs untimed `setup(iterIdx)` / optional `teardown(state)` around each timed `work(state)`. */
   measureEach(setup, work, opts = {}) {
-    return this.measureEachThen(setup, work, (r) => r, opts);
+    return this.measureEachThen(setup, work, identity, opts);
   }
 
   /** Runs untimed `setup(iterIdx)` / optional `teardown(state)` per iter and `finish(last)` after. */
@@ -280,7 +285,6 @@ export class RunCtx {
     for (let i = 0; i < this.iters; i++) {
       const state = setup(i);
       assertNotThenable(state, `case '${this.id}' setup`);
-      let bodyErr;
       let hasBodyErr = false;
       try {
         const t0 = process.hrtime.bigint();
@@ -291,7 +295,6 @@ export class RunCtx {
         totalNs += elapsed;
         last = value;
       } catch (err) {
-        bodyErr = err;
         hasBodyErr = true;
         throw err;
       } finally {
@@ -309,12 +312,16 @@ export class RunCtx {
         }
       }
     }
+    return this.#finishTimed(Number(totalNs), last, finish);
+  }
+
+  #finishTimed(totalNs, last, finish) {
     const out = finish(last);
     assertNotThenable(out, `case '${this.id}' finish`);
     if (out !== undefined && !isPlainObject(out)) {
       throw new Error(`case '${this.id}' finish callback must return a RunOut object`);
     }
-    return { totalNs: Number(totalNs), out: out ?? {} };
+    return { totalNs, out: out ?? {} };
   }
 }
 
@@ -364,86 +371,110 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
           throw new Error('malformed JSON request: expected JSON object');
         }
 
-        if (req.cmd === 'init') {
-          if (suite !== null) {
-            throw new Error('duplicate init command');
-          }
-          const initCtx = parseInitCtx(req);
-          suite = await onInit(initCtx);
-          for (const entry of suite._cases) {
-            if (entry.meta.diagnostics !== undefined) {
-              validateDiagnostics(entry.meta.diagnostics, `case '${entry.meta.id}' diagnostics`);
+        switch (req.cmd) {
+          case 'init': {
+            if (suite !== null) {
+              throw new Error('duplicate init command');
             }
+            const initCtx = parseInitCtx(req);
+            suite = await onInit(initCtx);
+            for (const entry of suite._cases) {
+              if (entry.meta.diagnostics !== undefined) {
+                validateDiagnostics(entry.meta.diagnostics, `case '${entry.meta.id}' diagnostics`);
+              }
+            }
+            const capabilities = hasGc ? ['gc', 'timing_fd'] : ['timing_fd'];
+            const reply = {
+              protocol: PROTOCOL_VERSION,
+              cases: suite._cases.map((c) => c.meta),
+              capabilities,
+              runtime: buildRuntimeReply(suite._runtime),
+            };
+            writeFn(encodeStrictJson(reply, 'init reply') + '\n');
+            break;
           }
-          const capabilities = ['timing_fd'];
-          if (hasGc) capabilities.unshift('gc');
-          const reply = {
-            protocol: PROTOCOL_VERSION,
-            cases: suite._cases.map((c) => c.meta),
-            capabilities,
-            runtime: buildRuntimeReply(suite._runtime),
-          };
-          writeFn(encodeStrictJson(reply, 'init reply') + '\n');
-        } else if (req.cmd === 'gc') {
-          if (suite === null) {
-            throw new Error("received 'gc' before 'init'");
+          case 'gc': {
+            if (suite === null) {
+              throw new Error("received 'gc' before 'init'");
+            }
+            _blackholeSink = null;
+            if (hasGc) globalThis.gc();
+            writeFn('{"ok":true}\n');
+            break;
           }
-          _blackholeSink = null;
-          if (hasGc) globalThis.gc();
-          writeFn('{"ok":true}\n');
-        } else if (req.cmd === 'run') {
-          if (suite === null) {
-            throw new Error("received 'run' before 'init'");
-          }
-          if (!Number.isInteger(req.idx) || req.idx < 0 || req.idx >= suite._cases.length) {
-            throw new Error(`case idx out of range: ${String(req.idx)}`);
-          }
-          if (!Number.isSafeInteger(req.iters) || req.iters < 1) {
-            throw new Error(`invalid iters: ${String(req.iters)}`);
-          }
-          const entry = suite._cases[req.idx];
-          if (!entry || !entry.active || !entry.fn) {
-            throw new Error(`cannot run skipped or metadata-only case '${entry?.meta?.id ?? req.idx}'`);
-          }
-          const phase = normalizePhase(typeof req.phase === 'string' ? req.phase : undefined);
-          const round =
-            Number.isSafeInteger(req.round) && req.round >= 0 ? req.round : null;
-          if (phase === 'measure' && !timingReady) {
-            emitTimingSignal(timingFd, 'READY\n');
-            timingReady = true;
-          }
+          case 'run': {
+            if (suite === null) {
+              throw new Error("received 'run' before 'init'");
+            }
+            if (!Number.isInteger(req.idx) || req.idx < 0 || req.idx >= suite._cases.length) {
+              throw new Error(`case idx out of range: ${String(req.idx)}`);
+            }
+            if (!Number.isSafeInteger(req.iters) || req.iters < 1) {
+              throw new Error(`invalid iters: ${String(req.iters)}`);
+            }
+            const entry = suite._cases[req.idx];
+            if (!entry || !entry.active || !entry.fn) {
+              throw new Error(`cannot run skipped or metadata-only case '${entry?.meta?.id ?? req.idx}'`);
+            }
+            const phase = normalizePhase(typeof req.phase === 'string' ? req.phase : undefined);
+            const round =
+              Number.isSafeInteger(req.round) && req.round >= 0 ? req.round : null;
+            if (phase === 'measure' && !timingReady) {
+              emitTimingSignal(timingFd, 'READY\n');
+              timingReady = true;
+            }
 
-          const iters = req.iters;
-          const cpu0 = process.cpuUsage();
-          let totalNs;
-          let jsonPar;
-          let effExtraInfo;
-          let effDiag;
+            const caseId = entry.meta.id;
+            const iters = req.iters;
+            const cpu0 = process.cpuUsage();
+            let totalNs;
+            let cpu;
+            let jsonPar;
+            let effExtraInfo;
+            let effDiag;
 
-          if (entry.isTimed) {
-            const ctx = new RunCtx(entry.meta.id, iters, phase, round);
-            const timed = entry.fn(ctx);
-            assertNotThenable(timed, `case '${entry.meta.id}'`);
-            const cpu = process.cpuUsage(cpu0);
-            if (!isPlainObject(timed) || !Number.isSafeInteger(timed.totalNs) || timed.totalNs < 0) {
-              throw new Error(`case '${entry.meta.id}' timed callback must return { totalNs >= 0, out? }`);
+            if (entry.isTimed) {
+              const ctx = new RunCtx(caseId, iters, phase, round);
+              const timed = entry.fn(ctx);
+              assertNotThenable(timed, `case '${caseId}'`);
+              cpu = process.cpuUsage(cpu0);
+              if (!isPlainObject(timed) || !Number.isSafeInteger(timed.totalNs) || timed.totalNs < 0) {
+                throw new Error(`case '${caseId}' timed callback must return { totalNs >= 0, out? }`);
+              }
+              if (timed.out !== undefined && !isPlainObject(timed.out)) {
+                throw new Error(`case '${caseId}' TimedOut.out must be an object`);
+              }
+              const out = timed.out ?? {};
+              totalNs = timed.totalNs;
+              jsonPar = toJsonParity(out.parity, caseId);
+              effExtraInfo = out.extraInfo !== undefined ? out.extraInfo : entry.opts.extraInfo;
+              effDiag = resolveDiagnostics(out.diagnostics, entry.opts.diagnostics, out, caseId);
+            } else {
+              const t0 = process.hrtime.bigint();
+              let last;
+              for (let i = 0; i < iters; i++) {
+                last = entry.fn();
+              }
+              totalNs = Number(process.hrtime.bigint() - t0);
+              cpu = process.cpuUsage(cpu0);
+              assertNotThenable(last, `case '${caseId}'`);
+              if (Object.hasOwn(entry.opts, 'expect')) {
+                const exp = entry.opts.expect;
+                const ok = typeof exp === 'function' ? Boolean(exp(last)) : last === exp;
+                if (!ok) throw new Error(`case '${caseId}' failed expect check: got ${String(last)}`);
+              }
+              const par =
+                typeof entry.opts.parity === 'function'
+                  ? entry.opts.parity(last)
+                  : entry.opts.parity !== undefined
+                    ? entry.opts.parity
+                    : last;
+              assertNotThenable(par, `case '${caseId}' parity`);
+              jsonPar = toJsonParity(par, caseId);
+              effExtraInfo = entry.opts.extraInfo;
+              effDiag = resolveDiagnostics(undefined, entry.opts.diagnostics, last, caseId);
             }
-            if (timed.out !== undefined && !isPlainObject(timed.out)) {
-              throw new Error(`case '${entry.meta.id}' TimedOut.out must be an object`);
-            }
-            const out = timed.out ?? {};
-            totalNs = timed.totalNs;
-            jsonPar = toJsonParity(out.parity, entry.meta.id);
-            effExtraInfo = out.extraInfo !== undefined ? out.extraInfo : entry.opts.extraInfo;
-            if (out.diagnostics !== undefined) {
-              effDiag = validateDiagnostics(out.diagnostics, `case '${entry.meta.id}' diagnostics`);
-            } else if (entry.opts.diagnostics !== undefined) {
-              const rawDiag =
-                typeof entry.opts.diagnostics === 'function'
-                  ? entry.opts.diagnostics(out)
-                  : entry.opts.diagnostics;
-              effDiag = validateDiagnostics(rawDiag, `case '${entry.meta.id}' diagnostics`);
-            }
+
             const rep = {
               iters,
               total_ns: totalNs,
@@ -453,55 +484,13 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
             if (jsonPar !== undefined) rep.parity = jsonPar;
             if (effExtraInfo !== undefined) rep.extra_info = effExtraInfo;
             if (effDiag !== undefined) rep.diagnostics = effDiag;
-            writeFn(encodeStrictJson(rep, `case '${entry.meta.id}' reply`) + '\n');
-          } else {
-            const t0 = process.hrtime.bigint();
-            let last;
-            for (let i = 0; i < iters; i++) {
-              last = entry.fn();
-            }
-            totalNs = Number(process.hrtime.bigint() - t0);
-            const cpu = process.cpuUsage(cpu0);
-            assertNotThenable(last, `case '${entry.meta.id}'`);
-            if ('expect' in entry.opts) {
-              const exp = entry.opts.expect;
-              const ok = typeof exp === 'function' ? Boolean(exp(last)) : last === exp;
-              if (!ok) throw new Error(`case '${entry.meta.id}' failed expect check: got ${String(last)}`);
-            }
-            const rep = {
-              iters,
-              total_ns: totalNs,
-              user_ns: cpu.user * 1000,
-              sys_ns: cpu.system * 1000,
-            };
-            const par =
-              typeof entry.opts.parity === 'function'
-                ? entry.opts.parity(last)
-                : entry.opts.parity !== undefined
-                  ? entry.opts.parity
-                  : last;
-            assertNotThenable(par, `case '${entry.meta.id}' parity`);
-            jsonPar = toJsonParity(par, entry.meta.id);
-            if (jsonPar !== undefined) rep.parity = jsonPar;
-            if (entry.opts.extraInfo !== undefined) rep.extra_info = entry.opts.extraInfo;
-            if (entry.opts.diagnostics !== undefined) {
-              const rawDiag =
-                typeof entry.opts.diagnostics === 'function'
-                  ? entry.opts.diagnostics(last)
-                  : entry.opts.diagnostics;
-              rep.diagnostics = validateDiagnostics(rawDiag, `case '${entry.meta.id}' diagnostics`);
-            }
-            writeFn(encodeStrictJson(rep, `case '${entry.meta.id}' reply`) + '\n');
+            writeFn(encodeStrictJson(rep, `case '${caseId}' reply`) + '\n');
+            break;
           }
-        } else if (req.cmd === 'quit') {
-          if (timingReady) {
-            emitTimingSignal(timingFd, 'DONE\n');
-            timingReady = false;
-          }
-          rl.close();
-          return;
-        } else {
-          throw new Error(`unknown worker command: ${String(req.cmd)}`);
+          case 'quit':
+            return;
+          default:
+            throw new Error(`unknown worker command: ${String(req.cmd)}`);
         }
       } catch (err) {
         writeErrorReply(writeFn, err);
@@ -517,16 +506,33 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
   }
 }
 
+async function withStdoutIsolated(fn) {
+  const hadOwnWrite = Object.hasOwn(process.stdout, 'write');
+  const origStdout = process.stdout.write;
+  const stdoutWrite = origStdout.bind(process.stdout);
+  const stderrWrite = process.stderr.write.bind(process.stderr);
+  // Route user `console.log` / `process.stdout.write` to stderr while keeping protocol replies on real stdout.
+  process.stdout.write = stderrWrite;
+  try {
+    return await fn(stdoutWrite);
+  } finally {
+    if (hadOwnWrite) process.stdout.write = origStdout;
+    else delete process.stdout.write;
+  }
+}
+
 export class Suite {
+  #filter;
+  #seen = new Set();
+
   constructor(group = '', args = process.argv.slice(2), opts = {}) {
     this._group = group;
     this.args = [...args];
     this.init = opts?.init ?? null;
     this._runtime = opts?.runtime ?? null;
     const filterSrc = this.init !== null ? (this.init.filter ?? '') : (process.env.MEL_SUITE_FILTER ?? '');
-    this._filter = parseFilter(filterSrc);
+    this.#filter = filterSrc ? parseFilter(filterSrc) : null;
     this._cases = [];
-    this._seen = new Set();
   }
 
   /** Configures optional runtime hints reported in the `init` reply. */
@@ -535,7 +541,7 @@ export class Suite {
     return this;
   }
 
-  _computeFullId(name) {
+  #computeFullId(name) {
     const g = String(this._group ?? '').trim();
     const n = String(name ?? '').trim();
     if (!g) return n;
@@ -545,21 +551,21 @@ export class Suite {
   }
 
   _fullId(name) {
-    const id = this._computeFullId(name);
+    const id = this.#computeFullId(name);
     if (!id) throw new Error('suite case id must be non-blank');
     return id;
   }
 
   /** Optional pre-filter hint so benchmarks can skip expensive fixture setup. */
   selected(name) {
-    const id = this._computeFullId(name);
+    const id = this.#computeFullId(name);
     if (!id) return false;
-    return matchesParsedFilter(this._filter, id);
+    return this.#filter === null || matchesParsedFilter(this.#filter, id);
   }
 
-  _buildMeta(name, opts = {}, skipped = undefined) {
+  #buildMeta(name, opts = {}, skipped = undefined) {
     const id = this._fullId(name);
-    if (this._seen.has(id)) throw new Error(`duplicate suite case id: ${id}`);
+    if (this.#seen.has(id)) throw new Error(`duplicate suite case id: ${id}`);
     const grpRaw = opts.group !== undefined ? String(opts.group).trim() : String(this._group ?? '').trim();
     const meta = { id, group: grpRaw || defaultGroup(id) };
     if (skipped !== undefined) meta.skipped = skipped;
@@ -575,98 +581,77 @@ export class Suite {
     if (opts.diagnostics !== undefined && typeof opts.diagnostics !== 'function') {
       meta.diagnostics = validateDiagnostics(opts.diagnostics, `case '${id}' diagnostics`);
     }
-    this._seen.add(id);
+    this.#seen.add(id);
     return meta;
+  }
+
+  #applyInit(initCtx) {
+    this.init = initCtx;
+    this.#filter = initCtx.filter !== null ? parseFilter(initCtx.filter) : null;
+    return this;
   }
 
   skip(name, reason = 'skipped', opts = {}) {
     const cleanReason = String(reason ?? '').trim() || 'skipped';
-    const meta = this._buildMeta(name, opts, cleanReason);
+    const meta = this.#buildMeta(name, opts, cleanReason);
     this._cases.push({ meta, fn: null, opts, active: false, isTimed: false });
   }
 
   /** Registers metadata for a case without a runnable body (for fast `init.isList` discovery). */
   caseMeta(name, opts = {}) {
-    const meta = this._buildMeta(name, opts);
+    const meta = this.#buildMeta(name, opts);
     this._cases.push({ meta, fn: null, opts, active: false, isTimed: false });
   }
 
   case(name, fn, opts = {}) {
-    const meta = this._buildMeta(name, opts);
+    const meta = this.#buildMeta(name, opts);
     this._cases.push({ meta, fn, opts, active: true, isTimed: false });
   }
 
   /** Registers a case with explicit per-round / per-iteration timing control via `RunCtx`. */
   caseTimed(name, fn, opts = {}) {
-    const meta = this._buildMeta(name, opts);
+    const meta = this.#buildMeta(name, opts);
     this._cases.push({ meta, fn, opts, active: true, isTimed: true });
   }
 
   /** Runs the Worker Protocol v1 loop over custom streams (no stdout hijack or `MEL_TIMING_FD`). */
   async runIo(input, output) {
     await driveWorkerIo(input, (chunk) => output.write(chunk), {
-      onInit: (initCtx) => {
-        this.init = initCtx;
-        this._filter = parseFilter(initCtx.filter ?? '');
-        return this;
-      },
+      onInit: (initCtx) => this.#applyInit(initCtx),
       timingFd: -1,
     });
   }
 
   async runMain() {
-    const origStdoutWrite = process.stdout.write.bind(process.stdout);
-    const stderrWrite = process.stderr.write.bind(process.stderr);
-    // Route user `console.log` / `process.stdout.write` to stderr while keeping protocol replies on real stdout.
-    process.stdout.write = stderrWrite;
-    try {
-      await driveWorkerIo(process.stdin, origStdoutWrite, {
-        onInit: (initCtx) => {
-          this.init = initCtx;
-          this._filter = parseFilter(initCtx.filter ?? '');
-          return this;
-        },
+    await withStdoutIsolated((stdoutWrite) =>
+      driveWorkerIo(process.stdin, stdoutWrite, {
+        onInit: (initCtx) => this.#applyInit(initCtx),
         timingFd: parseTimingFd(),
-      });
-    } finally {
-      process.stdout.write = origStdoutWrite;
-    }
+      }),
+    );
   }
+}
+
+async function initSuiteWith(initCtx, setup, args, runtime) {
+  const suite = new Suite('', args, { init: initCtx, runtime: runtime ?? null });
+  await setup(initCtx, suite);
+  return suite;
 }
 
 /** Runs a Worker Protocol v1 session with lazy registration after reading Melpomene's `init`. */
 export async function runWith(setup, opts = {}) {
-  const origStdoutWrite = process.stdout.write.bind(process.stdout);
-  const stderrWrite = process.stderr.write.bind(process.stderr);
-  process.stdout.write = stderrWrite;
-  try {
-    await driveWorkerIo(process.stdin, origStdoutWrite, {
-      onInit: async (initCtx) => {
-        const suite = new Suite('', opts.args ?? process.argv.slice(2), {
-          init: initCtx,
-          runtime: opts.runtime ?? null,
-        });
-        await setup(initCtx, suite);
-        return suite;
-      },
+  await withStdoutIsolated((stdoutWrite) =>
+    driveWorkerIo(process.stdin, stdoutWrite, {
+      onInit: (initCtx) => initSuiteWith(initCtx, setup, opts.args ?? process.argv.slice(2), opts.runtime),
       timingFd: parseTimingFd(),
-    });
-  } finally {
-    process.stdout.write = origStdoutWrite;
-  }
+    }),
+  );
 }
 
 /** Runs a lazy Worker Protocol v1 session against custom streams for deterministic testing. */
 export async function runWithIo(input, output, setup, opts = {}) {
   await driveWorkerIo(input, (chunk) => output.write(chunk), {
-    onInit: async (initCtx) => {
-      const suite = new Suite('', opts.args ?? [], {
-        init: initCtx,
-        runtime: opts.runtime ?? null,
-      });
-      await setup(initCtx, suite);
-      return suite;
-    },
+    onInit: (initCtx) => initSuiteWith(initCtx, setup, opts.args ?? [], opts.runtime),
     timingFd: -1,
   });
 }
@@ -688,20 +673,46 @@ function splitCliArgs(argv) {
   return { targets, extra };
 }
 
+function isSymlinkToDir(full) {
+  try {
+    return fs.statSync(full).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function discoverFiles(targets) {
   const out = [];
-  for (const t of targets) {
-    const st = fs.statSync(t);
-    if (st.isDirectory()) {
-      for (const name of fs.readdirSync(t).sort()) {
-        if (name.startsWith('_')) continue;
-        const full = path.join(t, name);
-        if (fs.statSync(full).isDirectory()) out.push(...discoverFiles([full]));
-        else if (name.endsWith('.mjs') || name.endsWith('.js')) out.push(full);
-      }
-    } else {
-      out.push(t);
+  const activeDirs = new Set();
+  const walkDir = (dir) => {
+    let realDir = dir;
+    try {
+      realDir = fs.realpathSync(dir);
+    } catch {
+      // Fall back to lexical path if realpath cannot be resolved.
     }
+    if (activeDirs.has(realDir)) return;
+    activeDirs.add(realDir);
+    try {
+      const entries = fs
+        .readdirSync(dir, { withFileTypes: true })
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const ent of entries) {
+        if (ent.name.startsWith('_')) continue;
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory() || (ent.isSymbolicLink() && isSymlinkToDir(full))) {
+          walkDir(full);
+        } else if (ent.name.endsWith('.mjs') || ent.name.endsWith('.js')) {
+          out.push(full);
+        }
+      }
+    } finally {
+      activeDirs.delete(realDir);
+    }
+  };
+  for (const t of targets) {
+    if (fs.statSync(t).isDirectory()) walkDir(t);
+    else out.push(t);
   }
   return out;
 }
@@ -709,9 +720,9 @@ function discoverFiles(targets) {
 function isMainModule() {
   if (!process.argv[1]) return false;
   try {
-    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(import.meta.filename);
   } catch {
-    return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+    return path.resolve(process.argv[1]) === import.meta.filename;
   }
 }
 

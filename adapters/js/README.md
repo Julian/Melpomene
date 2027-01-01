@@ -2,7 +2,7 @@
 
 Zero-dependency JavaScript / TypeScript (Node.js) adapter for the [**Melpomene Worker Protocol v1**](https://github.com/Julian/Melpomene/blob/main/adapters/README.md) (`mel diagnose --suite` / `mel compare --suite`).
 
-- **Zero runtime dependencies**: pure Node.js ESM (`>= 18`) with bundled TypeScript declarations (`mel_suite.d.ts`).
+- **Zero runtime dependencies**: pure Node.js ESM (`>= 22`) with bundled TypeScript declarations (`mel_suite.d.ts`).
 - **Single source of truth**: `mel_suite.mjs` works identically as an npm package (`mel-suite`), via the `mel-suite` CLI runner, or as a drop-in single file.
 - **Full Worker Protocol v1 support**: `gc` (when launched with `--expose-gc`), `MEL_TIMING_FD` (`READY` / `DONE`), configurable V8 JIT warmup defaults (`RuntimeOpts`, default `jitMinIters: 2000`), stdout-to-stderr isolation, `expect` checks, per-case `diagnostics`, lazy `runWith` initialization (`InitCtx`, `caseMeta`), untimed setup/teardown/finalization (`caseTimed` + `RunCtx`), `blackhole`, `matchesFilter`, and custom-stream in-process testing (`Suite.runIo` / `runWithIo`).
 

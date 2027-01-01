@@ -1,5 +1,3 @@
-import type { Readable } from 'node:stream';
-
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonObject | readonly JsonValue[];
 export interface JsonObject {
@@ -75,6 +73,14 @@ export interface RunWithOpts {
   runtime?: RuntimeOpts | null;
 }
 
+export interface TextReader {
+  readonly readable: boolean;
+  pause(): unknown;
+  resume(): unknown;
+  on(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
 export interface TextWriter {
   write(chunk: string): unknown;
 }
@@ -100,17 +106,17 @@ export declare class RunCtx {
   readonly phase: Phase;
   readonly round: number | null;
   constructor(id: string, iters: number, phase: Phase, round?: number | null);
-  measure(work: (iterIdx: number) => RunOut): TimedOut;
-  measureThen<T>(work: (iterIdx: number) => T, finish: (last: T) => RunOut): TimedOut;
+  measure(work: (iterIdx: number) => RunOut | undefined): TimedOut;
+  measureThen<T>(work: (iterIdx: number) => T, finish: (last: T) => RunOut | undefined): TimedOut;
   measureEach<S>(
     setup: (iterIdx: number) => S,
-    work: (state: S) => RunOut,
+    work: (state: S) => RunOut | undefined,
     opts?: MeasureEachOpts<S>,
   ): TimedOut;
   measureEachThen<S, T>(
     setup: (iterIdx: number) => S,
     work: (state: S) => T,
-    finish: (last: T) => RunOut,
+    finish: (last: T) => RunOut | undefined,
     opts?: MeasureEachOpts<S>,
   ): TimedOut;
 }
@@ -119,13 +125,13 @@ export declare class Suite {
   args: string[];
   init: InitCtx | null;
   constructor(group?: string, args?: readonly string[], opts?: SuiteOpts);
-  setRuntime(runtime: RuntimeOpts): this;
+  setRuntime(runtime: RuntimeOpts | null): this;
   selected(name: string): boolean;
   skip(name: string, reason?: string, opts?: SkipOpts): void;
   caseMeta(name: string, opts?: CaseMetaOpts): void;
   case<T = unknown>(name: string, fn: () => T, opts?: CaseOpts<T>): void;
   caseTimed(name: string, fn: (ctx: RunCtx) => TimedOut, opts?: CaseTimedOpts): void;
-  runIo(input: Readable | string, output: TextWriter): Promise<void>;
+  runIo(input: TextReader | string, output: TextWriter): Promise<void>;
   runMain(): Promise<void>;
 }
 
@@ -135,7 +141,7 @@ export declare function runWith(
 ): Promise<void>;
 
 export declare function runWithIo(
-  input: Readable | string,
+  input: TextReader | string,
   output: TextWriter,
   setup: (init: InitCtx, suite: Suite) => void | Promise<void>,
   opts?: RunWithOpts,
