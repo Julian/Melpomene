@@ -65,6 +65,23 @@ def fmtBytes (b : Nat) : String :=
       if mib100 < 102400 then s!"{fmtFixed2 mib100} MiB"
       else s!"{fmtFixed2 (divRound (b * 100) (1024 * 1024 * 1024))} GiB"
 
+/-- Signed binary byte size (`0 B`, `-12.40 MiB`, `+512.00 KiB`). -/
+def fmtSignedBytes (b : Int) : String :=
+  if b == 0 then "0 B"
+  else
+    let sign := if b < 0 then "-" else "+"
+    s!"{sign}{fmtBytes b.natAbs}"
+
+/-- Format a profile sample weight according to `ProfileEvent` (bytes for `alloc`, duration for
+    `cpu`/`wall`/`lock`). -/
+def fmtProfileCost (event : ProfileEvent) (v : Nat) : String :=
+  if event.isBytes then fmtBytes v else fmtDurationNs v
+
+/-- Format a signed profile delta according to `ProfileEvent` (bytes for `alloc`, duration for
+    `cpu`/`wall`/`lock`). -/
+def fmtSignedProfileCost (event : ProfileEvent) (v : Int) : String :=
+  if event.isBytes then fmtSignedBytes v else fmtSignedDurationNs v
+
 /-- Short count formatter (`999`, `1.25K`, `12.34M`, `2.50B`) with rounded unit carry. -/
 def fmtCountShort (n : Nat) : String :=
   fmtMetric1000 n "" "K" "M" "B"
@@ -232,25 +249,21 @@ def minNat (xs : Array Nat) : Nat :=
 def meanNat (xs : Array Nat) : Nat :=
   if xs.isEmpty then 0 else xs.foldl (· + ·) 0 / xs.size
 
+def fmtNameLoc (name : String) (file? : Option String) (line? : Option Nat := none) : String :=
+  match file?, line? with
+  | some f, some l => s!"{name} ({f}:{l})"
+  | some f, none   => s!"{name} ({f})"
+  | none, _        => name
+
 def fmtSymLoc (sym? : Option Symbol) (sid : Nat) : String :=
   match sym? with
-  | none => s!"sym_{sid}"
-  | some s =>
-    match s.file, s.line with
-    | some f, some l => s!"{s.name} ({f}:{l})"
-    | some f, none   => s!"{s.name} ({f})"
-    | none, _        => s.name
+  | none   => s!"sym_{sid}"
+  | some s => fmtNameLoc s.name s.file s.line
 
-def fmtHotPath (ir : ProfileIR) (frames : Array Nat) (ownerSid? : Option Nat) : String :=
-  let names := frames.map fun fid => (ir.symbols[fid]?.map Symbol.name).getD s!"sym_{fid}"
+private def fmtAnchoredFrameNames (names : Array String) (anchor? : Option Nat) : String :=
   if names.size <= 6 then
     String.intercalate " -> " names.toList
   else
-    let anchor? := ownerSid?.bind fun osid => Id.run do
-      let mut last : Option Nat := none
-      for i in [0:frames.size] do
-        if frames[i]! == osid then last := some i
-      return last
     let (lo, hi) := match anchor? with
       | some idx =>
         let lo0 := if idx >= 2 then idx - 2 else 0
@@ -262,6 +275,15 @@ def fmtHotPath (ir : ProfileIR) (frames : Array Nat) (ownerSid? : Option Nat) : 
     let withPre := if lo > 0 then "..." :: core else core
     let withPost := if hi < names.size then withPre ++ ["..."] else withPre
     String.intercalate " -> " withPost
+
+def fmtHotPath (ir : ProfileIR) (frames : Array Nat) (ownerSid? : Option Nat) : String :=
+  let names := frames.map fun fid => (ir.symbols[fid]?.map Symbol.name).getD s!"sym_{fid}"
+  let anchor? := ownerSid?.bind fun osid => Id.run do
+    let mut last : Option Nat := none
+    for i in [0:frames.size] do
+      if frames[i]! == osid then last := some i
+    return last
+  fmtAnchoredFrameNames names anchor?
 
 def groupTopHotPaths (ir : ProfileIR) (maxPerOwner : Nat := 3) :
     Std.HashMap Nat (Array HotCallPath) × Array HotCallPath := Id.run do
@@ -278,31 +300,281 @@ def groupTopHotPaths (ir : ProfileIR) (maxPerOwner : Nat := 3) :
         extPaths := extPaths.push hp
   return (byOwner, extPaths)
 
-def hotPathToJson (ir : ProfileIR) (totCost : Nat) (hp : HotCallPath) : Json :=
+def profileEventJsonFields (event : ProfileEvent) (enabled : Bool := true) : List (String × Json) :=
+  if enabled && event != .cpu then
+    [("profile_event", Json.str event.asStr), ("profile_unit", Json.str event.unitStr)]
+  else []
+
+def hotPathToJson (ir : ProfileIR) (totCost : Nat) (hp : HotCallPath)
+    (event : ProfileEvent := .cpu) : Json :=
   let frameNames := hp.frames.map fun fid => Json.str ((ir.symbols[fid]?.map Symbol.name).getD s!"sym_{fid}")
-  let shareBps := if totCost == 0 then 0 else divRound (hp.costNs * 10000) totCost
-  Json.mkObj [("cost_ns", toJson hp.costNs), ("share_bps", toJson shareBps), ("frames", Json.arr frameNames)]
+  let shareBps := divRoundBps hp.costNs totCost
+  Json.mkObj [(event.costKey "cost", toJson hp.costNs), ("share_bps", toJson shareBps), ("frames", Json.arr frameNames)]
 
 def fmtMcKenneySym (e : McKenneyEntry) : String :=
-  match e.file with | some f => s!"{e.symbol} ({f})" | none => e.symbol
+  fmtNameLoc e.symbol e.file
 
-def mcKenneyEntryToJson (e : McKenneyEntry) : Json :=
+def mcKenneyEntryToJson (e : McKenneyEntry) (event : ProfileEvent := .cpu) : Json :=
   let base : List (String × Json) := [
-    ("symbol", e.symbol), ("cost_a_ns", e.costA), ("cost_b_ns", e.costB), ("delta_ns", e.delta)
+    ("symbol", e.symbol),
+    (event.costKey "cost_a", e.costA),
+    (event.costKey "cost_b", e.costB),
+    (event.costKey "delta", e.delta)
   ]
   Json.mkObj (match e.file with | some f => base ++ [("file", Json.str f)] | none => base)
 
+def mcKenneyDiffJsonFields (diffs : Array McKenneyEntry) (totDelta : Int)
+    (event : ProfileEvent := .cpu) : List (String × Json) :=
+  [(event.costKey "total_delta", toJson totDelta),
+   ("diffs", Json.arr (diffs.map (mcKenneyEntryToJson · event)))]
+
 /-- Render a McKenney owned-code profile diff with empty and overflow handling. -/
 def printMcKenneyDiff (heading : String) (diffs : Array McKenneyEntry) (totDelta : Int)
-    (indent : String := "  ") : IO Unit := do
-  IO.println s!"{indent}{heading} (total delta = {fmtSignedDurationNs totDelta}):"
+    (indent : String := "  ") (event : ProfileEvent := .cpu) : IO Unit := do
+  IO.println s!"{indent}{heading} (total delta = {fmtSignedProfileCost event totDelta}):"
   if diffs.isEmpty then
     IO.println s!"{indent}  (none)"
     return
   for e in diffs.extract 0 15 do
-    IO.println s!"{indent}  {fmtMcKenneySym e}: {fmtSignedDurationNs e.delta} ({fmtDurationNs e.costA} -> {fmtDurationNs e.costB})"
+    IO.println s!"{indent}  {fmtMcKenneySym e}: {fmtSignedProfileCost event e.delta} ({fmtProfileCost event e.costA} -> {fmtProfileCost event e.costB})"
   if diffs.size > 15 then
     IO.println s!"{indent}  ... and {diffs.size - 15} more"
+
+def fmtHotFrameNames (frames : Array String) (anchorSym? : Option String := none) : String :=
+  let anchor? := anchorSym?.bind fun sym => Id.run do
+    let mut last : Option Nat := none
+    for i in [0:frames.size] do
+      if frames[i]! == sym then last := some i
+    return last
+  fmtAnchoredFrameNames frames anchor?
+
+def emergentHotspotToJson (e : EmergentHotspot) (event : ProfileEvent := .cpu) : Json :=
+  let base : List (String × Json) := [
+    ("symbol", Json.str e.symbol),
+    ("kind", Json.str e.kind.asStr),
+    (event.costKey "cost_min", toJson e.costMin),
+    (event.costKey "cost_max", toJson e.costMax),
+    ("share_min_bps", toJson e.shareMinBps),
+    ("share_max_bps", toJson e.shareMaxBps),
+    ("share_delta_bps", toJson e.shareDeltaBps)
+  ]
+  let fs :=
+    base ++
+    (match e.file with | some f => [("file", Json.str f)] | none => []) ++
+    (match e.line with | some l => [("line", toJson l)] | none => []) ++
+    (match e.hotPathMax? with | some hp => [("hot_path_max", Json.arr (hp.map Json.str))] | none => [])
+  Json.mkObj fs
+
+structure CaseProfileSummary where
+  caseId       : String
+  perIterNs    : Nat
+  profilerUsed : String
+  steadyScoped : Bool
+  note?        : Option String := none
+  ir?          : Option ProfileIR := none
+  deriving Repr, BEq
+
+structure ScaleEmergentReport where
+  targetId?        : Option String := none
+  nMin             : Nat
+  nMax             : Nat
+  profilerUsed     : String
+  event            : ProfileEvent := .cpu
+  steadyScoped     : Bool := false
+  note?            : Option String := none
+  totalMin         : Nat := 0
+  totalMax         : Nat := 0
+  extMaxBps        : Nat := 0
+  hotspots         : Array EmergentHotspot := #[]
+  externalHotspots : Array EmergentHotspot := #[]
+  topMaxOwned      : Array (String × Option String × Nat × Nat) := #[]
+  deriving Repr, BEq
+
+def profileHeadingForEvent (event : ProfileEvent) : String :=
+  match event with
+  | .cpu   => "Top Owned Hotspots"
+  | .wall  => "Top Owned Wall Hotspots"
+  | .lock  => "Top Owned Lock Contention"
+  | .alloc => "Top Owned Allocations"
+
+def fmtProfilerTag (profilerUsed : String) (event : ProfileEvent) : String :=
+  match profilerUsed == "file", event == .cpu with
+  | true, true   => ""
+  | true, false  => s!" [{event.asStr}]"
+  | false, true  => s!" [{profilerUsed}]"
+  | false, false => s!" [{profilerUsed}, {event.asStr}]"
+
+/-- Compute a sound wall-time Amdahl ceiling for `event`:
+    - `cpu`: delegates to `wallTimeAmdahlCeiling` unless steady-scoped (rusage is whole-process).
+    - `wall`: only emits a finite ceiling when demonstrably single-threaded (`totalCost <= 1.25 * effWallNs`),
+      avoiding invalid single-thread bounds when wall samples sum across multiple threads. -/
+def wallAmdahlForEvent (event : ProfileEvent) (bd : WallTimeBreakdown)
+    (profileSteadyScoped : Bool) (steadyWallNs? : Option Nat)
+    (totalCost cost : Nat) : AmdahlCeiling :=
+  match event with
+  | .cpu =>
+    if profileSteadyScoped then .unavailable "steady-state profile (whole-process rusage)"
+    else wallTimeAmdahlCeiling bd.wallNs (bd.userNs + bd.sysNs) totalCost cost
+  | .wall =>
+    if totalCost == 0 then .unavailable "no samples"
+    else
+      let effWallNs := if profileSteadyScoped then steadyWallNs?.getD 0 else bd.wallNs
+      if effWallNs == 0 then .unavailable "no wall-time measurement"
+      else if totalCost > effWallNs * 5 / 4 then .unavailable "multi-threaded wall profile"
+      else amdahlCeiling totalCost cost
+  | .lock | .alloc =>
+    .unavailable s!"not applicable to {event.asStr} profile"
+
+def profileTargetsToJson (ir : ProfileIR) (attr : OwnedAttribution)
+    (pathsByOwner : Std.HashMap Nat (Array HotCallPath)) (event : ProfileEvent)
+    (wallCeilFor : Nat → Nat → AmdahlCeiling) (limit : Nat := 10) : Array Json := Id.run do
+  let mut targetsJson : Array Json := #[]
+  for (sid, cost) in attr.ownedCosts.extract 0 limit do
+    let sym? := ir.symbols[sid]?
+    let nm := (sym?.map Symbol.name).getD s!"sym_{sid}"
+    let shareBps := divRoundBps cost attr.totalCost
+    let hps := (pathsByOwner.getD sid #[]).map (hotPathToJson ir attr.totalCost · event)
+    let mut tf : List (String × Json) := [
+      ("symbol", nm), (event.costKey "attributed", toJson cost), ("share_bps", toJson shareBps)
+    ]
+    match event with
+    | .cpu =>
+      let onCpu := amdahlCeiling attr.totalCost cost
+      let wallC := wallCeilFor attr.totalCost cost
+      tf := tf ++ [("on_cpu_amdahl", ceilToJson onCpu), ("wall_amdahl", ceilToJson wallC)]
+    | .wall =>
+      let wallC := wallCeilFor attr.totalCost cost
+      tf := tf ++ [("wall_amdahl", ceilToJson wallC)]
+    | .lock | .alloc => pure ()
+    tf := tf ++ [("hot_paths", Json.arr hps)]
+    if let some f := sym?.bind Symbol.file then tf := tf ++ [("file", Json.str f)]
+    if let some l := sym?.bind Symbol.line then tf := tf ++ [("line", toJson l)]
+    targetsJson := targetsJson.push (Json.mkObj tf)
+  return targetsJson
+
+def printProfileHotspotsText (indent : String) (ir : ProfileIR)
+    (attr : OwnedAttribution) (pathsByOwner : Std.HashMap Nat (Array HotCallPath))
+    (extPaths : Array HotCallPath)
+    (profilerUsed : String) (event : ProfileEvent) (profileSteadyScoped : Bool)
+    (bd : WallTimeBreakdown) (steadyWallNs? : Option Nat := none)
+    (limit : Nat := 10) (maxPathsPerOwner : Nat := 2) : IO Unit := do
+  let cpuTotal := bd.userNs + bd.sysNs
+  let wallCeilFor := wallAmdahlForEvent event bd profileSteadyScoped steadyWallNs?
+  let srcTag := fmtProfilerTag profilerUsed event
+  let extBps := divRoundBps attr.externalCost attr.totalCost
+  let omitWallCeil := event != .cpu || profileSteadyScoped || bd.wallNs == 0 || cpuTotal > bd.wallNs
+  let effWallNs := if profileSteadyScoped then steadyWallNs?.getD 0 else bd.wallNs
+  let wallMultiThread := event == .wall && effWallNs > 0 && attr.totalCost > effWallNs * 5 / 4
+  let wallOmitNote :=
+    if event == .cpu && !profileSteadyScoped && bd.wallNs > 0 && cpuTotal > bd.wallNs then
+      ", wall ceiling n/a: multi-threaded CPU > wall"
+    else if wallMultiThread then
+      ", wall ceiling n/a: multi-threaded wall profile"
+    else ""
+  let totNote :=
+    if event == .alloc || event == .lock then s!", total={fmtProfileCost event attr.totalCost}"
+    else ""
+  IO.println s!"{indent}{profileHeadingForEvent event}{srcTag} (external={fmtFixed2 extBps}%{totNote}{wallOmitNote}):"
+  if attr.ownedCosts.isEmpty then
+    IO.println s!"{indent}  {if extPaths.isEmpty then "(no samples)" else "(none)"}"
+  for (sid, cost) in attr.ownedCosts.extract 0 limit do
+    let pct := divRoundBps cost attr.totalCost
+    let suffix :=
+      match event with
+      | .cpu =>
+        let onCpu := amdahlCeiling attr.totalCost cost
+        let wallC := wallCeilFor attr.totalCost cost
+        s!" ({fmtAmdahlSummary wallC onCpu omitWallCeil})"
+      | .wall =>
+        match wallCeilFor attr.totalCost cost with
+        | .unavailable _ => s!" ({fmtProfileCost event cost})"
+        | wallC          => s!" (max wall speedup {fmtCeil wallC})"
+      | .lock | .alloc =>
+        s!" ({fmtProfileCost event cost})"
+    IO.println s!"{indent}  {fmtSymLoc ir.symbols[sid]? sid}: {fmtFixed2 pct}%{suffix}"
+    for hp in (pathsByOwner.getD sid #[]).extract 0 maxPathsPerOwner do
+      let pPct := divRoundBps hp.costNs attr.totalCost
+      IO.println s!"{indent}    path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames (some sid)}"
+  if !extPaths.isEmpty && (attr.ownedCosts.isEmpty || (attr.totalCost > 0 && attr.externalCost * 5 >= attr.totalCost)) then
+    let extHeader :=
+      if attr.ownedCosts.isEmpty then
+        s!"{indent}Top External Call Paths (check owned_prefixes if unexpected):"
+      else
+        s!"{indent}Top External Call Paths (external={fmtFixed2 extBps}%):"
+    IO.println extHeader
+    for hp in extPaths.extract 0 3 do
+      let pPct := divRoundBps hp.costNs attr.totalCost
+      IO.println s!"{indent}  path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames none}"
+
+def scaleEmergentReportToJson (r : ScaleEmergentReport) : Json :=
+  let topMaxJson := r.topMaxOwned.map fun (sym, f?, cost, shareBps) =>
+    let base : List (String × Json) := [
+      ("symbol", Json.str sym), (r.event.costKey "cost_max", toJson cost), ("share_max_bps", toJson shareBps)
+    ]
+    Json.mkObj (match f? with | some f => base ++ [("file", Json.str f)] | none => base)
+  let headF : List (String × Json) := match r.targetId? with
+    | some tid => [("case_id", Json.str tid)]
+    | none     => []
+  let baseF : List (String × Json) := [
+    ("n_min", toJson r.nMin),
+    ("n_max", toJson r.nMax),
+    ("profiler", Json.str r.profilerUsed),
+    ("steady_scoped", Json.bool r.steadyScoped),
+    (r.event.costKey "total_min", toJson r.totalMin),
+    (r.event.costKey "total_max", toJson r.totalMax),
+    ("emergent_hotspots", Json.arr (r.hotspots.map (emergentHotspotToJson · r.event)))
+  ]
+  let extEmF : List (String × Json) :=
+    if !r.externalHotspots.isEmpty then
+      [("external_emergent_hotspots", Json.arr (r.externalHotspots.map (emergentHotspotToJson · r.event)))]
+    else []
+  let evF := profileEventJsonFields r.event (r.profilerUsed != "none")
+  let topF : List (String × Json) :=
+    if !topMaxJson.isEmpty then [("top_n_max_owned", Json.arr topMaxJson)] else []
+  let noteF : List (String × Json) := match r.note? with
+    | some n => [("profile_note", Json.str n)]
+    | none   => []
+  Json.mkObj (headF ++ baseF ++ extEmF ++ evF ++ topF ++ noteF)
+
+def printEmergentHotspotItems (items : Array EmergentHotspot) (nMax : Nat)
+    (indent : String) (limit : Nat := 8) (anchorOwned : Bool := true) : IO Unit := do
+  for e in items.extract 0 limit do
+    let loc := fmtNameLoc e.symbol e.file e.line
+    IO.println s!"{indent}[{e.kind.asStr}] {loc}: {fmtFixed2 e.shareMinBps}% -> {fmtFixed2 e.shareMaxBps}% ({fmtDeltaBps e.shareDeltaBps}pt)"
+    if let some hp := e.hotPathMax? then
+      let anchor? := if anchorOwned then some e.symbol else none
+      IO.println s!"{indent}  path at N={nMax}: {fmtHotFrameNames hp anchor?}"
+
+def printScaleEmergentReportText (r : ScaleEmergentReport) (indent : String := "  ") : IO Unit := do
+  let tgt := match r.targetId? with | some cid => s!" [{cid}]" | none => ""
+  let srcTag := fmtProfilerTag r.profilerUsed r.event
+  IO.println s!"{indent}Emergent Hotspots{tgt}{srcTag} (N={r.nMin} -> N={r.nMax}):"
+  if let some n := r.note? then
+    IO.println s!"{indent}  Note: {n}"
+  if r.profilerUsed == "none" then
+    return
+  if r.hotspots.isEmpty then
+    if r.totalMin == 0 && r.totalMax > 0 then
+      IO.println s!"{indent}  (N={r.nMin} had 0 samples; top owned hotspots at N={r.nMax}:)"
+      if r.topMaxOwned.isEmpty then
+        IO.println s!"{indent}    (none; external={fmtFixed2 r.extMaxBps}%)"
+      else
+        for (sym, f?, _, shareBps) in r.topMaxOwned.extract 0 5 do
+          IO.println s!"{indent}    {fmtNameLoc sym f?}: {fmtFixed2 shareBps}%"
+    else if r.totalMax == 0 then
+      IO.println s!"{indent}  (no samples captured at N={r.nMax})"
+    else if r.note?.any (·.contains "emergent hotspot diff skipped") then
+      if !r.topMaxOwned.isEmpty then
+        IO.println s!"{indent}  (top owned hotspots at N={r.nMax}:)"
+        for (sym, f?, _, shareBps) in r.topMaxOwned.extract 0 5 do
+          IO.println s!"{indent}    {fmtNameLoc sym f?}: {fmtFixed2 shareBps}%"
+    else if r.externalHotspots.isEmpty then
+      IO.println s!"{indent}  (no emergent or >=+5%pt growing owned hotspots detected)"
+  else
+    printEmergentHotspotItems r.hotspots r.nMax (indent ++ "  ") 8 true
+  if !r.externalHotspots.isEmpty && (r.hotspots.isEmpty || r.extMaxBps >= 2000) then
+    IO.println s!"{indent}  Emergent External Hotspots (external={fmtFixed2 r.extMaxBps}% at N={r.nMax}):"
+    printEmergentHotspotItems r.externalHotspots r.nMax (indent ++ "    ") 5 false
 
 /-- Metadata for a local non-git runtime/extras A/B comparison (`--base-runtime`/`--cand-runtime`
     and/or `--base-extra`/`--cand-extra`). -/

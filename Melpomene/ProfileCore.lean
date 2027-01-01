@@ -9,12 +9,60 @@ open Melpomene.Exec
 /-!
 # Core Profile IR, Owned-Code Attribution, Amdahl Ceilings, McKenney Diffs & CCT Builder
 
-Pure representation of Calling Context Trees (`ProfileIR`), symbol/file ownership predicates
-(with `*`-glob matching and Rust `<crate::Type>::method` prefix normalization), exact total-cost
-conservation attribution (`computeOwnedAttribution`), exact-`Rat` Amdahl ceilings (on-CPU &
-wall-time), exact signed-`Int` McKenney diffs (`diffOwnedProfiles`), and incremental CCT
-construction/merging (`CctBuilder`, `mergeProfileIRs`, `scaleProfileIR`).
+Pure representation of Calling Context Trees (`ProfileIR`), profiling event channels
+(`ProfileEvent`), symbol/file ownership predicates (with `*`-glob matching and Rust
+`<crate::Type>::method` prefix normalization), exact total-cost conservation attribution
+(`computeOwnedAttribution`), exact-`Rat` Amdahl ceilings (on-CPU & wall-time), exact signed-`Int`
+McKenney diffs (`diffOwnedProfiles`), scaling emergent-hotspot classification
+(`computeEmergentHotspots`), and incremental CCT construction/merging (`CctBuilder`,
+`mergeProfileIRs`, `scaleProfileIR`).
 -/
+
+/-- Profiling event/sampling channel captured by live or offline profilers. -/
+inductive ProfileEvent where
+  | cpu
+  | wall
+  | lock
+  | alloc
+  deriving BEq, Repr, Inhabited, DecidableEq
+
+def ProfileEvent.asStr : ProfileEvent → String
+  | .cpu   => "cpu"
+  | .wall  => "wall"
+  | .lock  => "lock"
+  | .alloc => "alloc"
+
+def ProfileEvent.parse? : String → Option ProfileEvent
+  | "cpu"   => some .cpu
+  | "wall"  => some .wall
+  | "lock"  => some .lock
+  | "alloc" => some .alloc
+  | _       => none
+
+def ProfileEvent.isBytes : ProfileEvent → Bool
+  | .alloc => true
+  | _      => false
+
+def ProfileEvent.unitStr : ProfileEvent → String
+  | .alloc => "bytes"
+  | _      => "ns"
+
+/-- Build a unit-suffixed JSON field key (e.g. `costKey "attributed"` → `"attributed_bytes"` or `"attributed_ns"`). -/
+def ProfileEvent.costKey (e : ProfileEvent) (stem : String) : String :=
+  s!"{stem}_{e.unitStr}"
+
+/-- Rounded basis-points share `round(num * 10000 / den)` (`0` when `den == 0`). -/
+def divRoundBps (num den : Nat) : Nat :=
+  if den == 0 then 0 else (num * 10000 + den / 2) / den
+
+/-- Format a basis-points integer as a two-decimal percentage string (e.g. `1234` → `"12.34%"`). -/
+def fmtBpsPct (bps : Nat) : String :=
+  s!"{bps / 100}.{if bps % 100 < 10 then "0" else ""}{bps % 100}%"
+
+/-- Join non-empty optional notes with `"; "` (`none` when all entries are `none` or empty). -/
+def joinNotes? (notes : List (Option String)) : Option String :=
+  let xs := notes.filterMap fun s? => s?.filter (!·.isEmpty)
+  if xs.isEmpty then none else some (String.intercalate "; " xs)
 
 structure WallTimeBreakdown where
   wallNs       : Nat
@@ -422,9 +470,19 @@ termination_by ir.cctNodes.size - i
 def collectHotCallPaths (ir : ProfileIR) : Array HotCallPath :=
   collectHotCallPathsLoop ir 0 #[]
 
-/-- All non-zero-weight call paths sorted descending by `costNs`. -/
+private def natArrayLt (a b : Array Nat) : Bool := Id.run do
+  let n := min a.size b.size
+  for i in [0:n] do
+    if a[i]! != b[i]! then return a[i]! < b[i]!
+  return a.size < b.size
+
+/-- All non-zero-weight call paths sorted descending by `costNs`, with a deterministic
+    tie-breaker on `(ownerSid, frames)`. -/
 def computeHotCallPaths (ir : ProfileIR) : Array HotCallPath :=
-  (collectHotCallPaths ir).qsort (fun a b => a.costNs > b.costNs)
+  (collectHotCallPaths ir).qsort fun a b =>
+    if a.costNs != b.costNs then a.costNs > b.costNs
+    else if a.ownerSid != b.ownerSid then a.ownerSid.getD 0 < b.ownerSid.getD 0
+    else natArrayLt a.frames b.frames
 
 inductive AmdahlCeiling where
   | bound (r : Rat)
@@ -461,10 +519,10 @@ structure McKenneyEntry where
 def mckenneyDelta (costA costB : Nat) : Int :=
   (costB : Int) - (costA : Int)
 
-private def normDiffFileRoots (roots : List String) (file? : Option String) : Option String :=
-  file?.map fun f =>
+def normDiffFileRoots (roots : List String) (file? : Option String) : Option String :=
+  file?.bind fun f =>
     let nf := normMacAliasPath f
-    match roots.findSome? fun r =>
+    let res := match roots.findSome? fun r =>
       let clean := (r.dropEndWhile (· == '/')).toString
       if clean.isEmpty then none
       else
@@ -473,6 +531,7 @@ private def normDiffFileRoots (roots : List String) (file? : Option String) : Op
     with
     | some rel => rel
     | none     => nf
+    if res.isEmpty then none else some res
 
 /-- Diff owned symbol attributions between two profiles keyed by `(isExternal, symbolName, normalizedFile)`
     so functions sharing a name (e.g. `__init__`, `<module>`, `<listcomp>`) across different files do
@@ -511,6 +570,200 @@ def diffOwnedProfiles (irA irB : ProfileIR)
     else if x.symbol != y.symbol then x.symbol < y.symbol
     else x.file.getD "" < y.file.getD ""
   return (sorted, mckenneyDelta aA.totalCost aB.totalCost)
+
+/-! ### Emergent Hotspot Detection Across Input Scales (`N_min` vs `N_max`) -/
+
+inductive EmergentKind where
+  | emergent
+  | growing
+  deriving BEq, Repr, Inhabited, DecidableEq
+
+def EmergentKind.asStr : EmergentKind → String
+  | .emergent => "emergent"
+  | .growing  => "growing"
+
+structure EmergentHotspot where
+  symbol        : String
+  file          : Option String := none
+  line          : Option Nat := none
+  kind          : EmergentKind
+  costMin       : Nat
+  costMax       : Nat
+  shareMinBps   : Nat
+  shareMaxBps   : Nat
+  shareDeltaBps : Int
+  hotPathMax?   : Option (Array String) := none
+  deriving Repr, BEq, Inhabited
+
+private def buildOwnedEmergentMap (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String) :
+    Std.HashMap (String × Option String) (Nat × Option Nat) := Id.run do
+  let mut m : Std.HashMap (String × Option String) (Nat × Option Nat) := {}
+  let roots := root?.toList
+  -- `a.ownedCosts` is sorted descending by cost, so the first non-none line seen per bucket
+  -- belongs to the hottest symbol in that `(symbol, normalizedFile)` bucket.
+  for (sid, c) in a.ownedCosts do
+    let sym? := ir.symbols[sid]?
+    let nm := (sym?.map Symbol.name).getD s!"sym_{sid}"
+    let f? := normDiffFileRoots roots (sym?.bind Symbol.file)
+    let l? := sym?.bind Symbol.line
+    let key := (nm, f?)
+    match m.get? key with
+    | some (prevC, prevL?) => m := m.insert key (prevC + c, prevL?.orElse fun _ => l?)
+    | none                 => m := m.insert key (c, l?)
+  return m
+
+private def buildExtEmergentMap (ir : ProfileIR) (root? : Option String) :
+    Std.HashMap (String × Option String) (Nat × Option Nat) := Id.run do
+  let mut raw : Std.HashMap (String × Option String) (Nat × Nat × Option Nat) := {}
+  let roots := root?.toList
+  for i in [0:ir.cctNodes.size] do
+    let nd := ir.cctNodes[i]!
+    if nd.selfNs == 0 then continue
+    if (deepestOwnedAncestor ir i).isSome then continue
+    let sym? := ir.symbols[nd.symbolId]?
+    let nm := (sym?.map Symbol.name).getD s!"sym_{nd.symbolId}"
+    let f? := normDiffFileRoots roots (sym?.bind Symbol.file)
+    let l? := sym?.bind Symbol.line
+    let key := (nm, f?)
+    match raw.get? key with
+    | some (prevC, bestC, bestL?) =>
+      let (nextBestC, nextBestL?) :=
+        if l?.isSome && (bestL?.isNone || nd.selfNs > bestC) then (nd.selfNs, l?)
+        else (bestC, bestL?)
+      raw := raw.insert key (prevC + nd.selfNs, nextBestC, nextBestL?)
+    | none =>
+      raw := raw.insert key (nd.selfNs, if l?.isSome then nd.selfNs else 0, l?)
+  let mut out : Std.HashMap (String × Option String) (Nat × Option Nat) := {}
+  for (key, (totC, _, bestL?)) in raw do
+    out := out.insert key (totC, bestL?)
+  return out
+
+private def indexTopHotPaths (irMax : ProfileIR) (hotPaths : Array HotCallPath)
+    (rootsMax : List String) (selectSid : HotCallPath → Option Nat) :
+    Std.HashMap (String × Option String) (Array String) := Id.run do
+  let mut topPathByKey : Std.HashMap (String × Option String) (Array String) := {}
+  for hp in hotPaths do
+    if let some sid := selectSid hp then
+      let sym? := irMax.symbols[sid]?
+      let nm := (sym?.map Symbol.name).getD s!"sym_{sid}"
+      let f? := normDiffFileRoots rootsMax (sym?.bind Symbol.file)
+      let key := (nm, f?)
+      if !topPathByKey.contains key then
+        let frames := hp.frames.map fun fid => (irMax.symbols[fid]?.map Symbol.name).getD s!"sym_{fid}"
+        topPathByKey := topPathByKey.insert key frames
+  return topPathByKey
+
+private def classifyEmergentHotspots (totMin totMax : Nat)
+    (mapMin mapMax : Std.HashMap (String × Option String) (Nat × Option Nat))
+    (topPathByKey : Std.HashMap (String × Option String) (Array String))
+    (minShareBps minDeltaBps : Nat) : Array EmergentHotspot := Id.run do
+  if totMin == 0 || totMax == 0 then
+    return #[]
+  let mut out : Array EmergentHotspot := #[]
+  for (key, (costMax, lineMax?)) in mapMax do
+    let costMin := (mapMin.get? key).map Prod.fst |>.getD 0
+    let shareMinBps := divRoundBps costMin totMin
+    let shareMaxBps := divRoundBps costMax totMax
+    let shareDeltaBps : Int := (shareMaxBps : Int) - (shareMinBps : Int)
+    let kind? : Option EmergentKind :=
+      if shareMaxBps >= minShareBps && costMin == 0 then
+        some .emergent
+      else if shareMaxBps >= minShareBps &&
+              shareDeltaBps >= (minDeltaBps : Int) &&
+              shareMaxBps * 2 >= shareMinBps * 3 then
+        some .growing
+      else none
+    if let some kind := kind? then
+      out := out.push {
+        symbol := key.1, file := key.2, line := lineMax?, kind,
+        costMin, costMax, shareMinBps, shareMaxBps, shareDeltaBps,
+        hotPathMax? := topPathByKey.get? key
+      }
+  return out.qsort fun x y =>
+    let xEm := x.kind == .emergent
+    let yEm := y.kind == .emergent
+    if xEm != yEm then xEm
+    else if x.shareDeltaBps != y.shareDeltaBps then x.shareDeltaBps > y.shareDeltaBps
+    else if x.shareMaxBps != y.shareMaxBps then x.shareMaxBps > y.shareMaxBps
+    else if x.symbol != y.symbol then x.symbol < y.symbol
+    else x.file.getD "" < y.file.getD ""
+
+/-- Summarize the top `limit` owned `(symbol, normalizedFile, cost, shareBps)` buckets in `ir`
+    using precomputed attribution `a`, merging duplicate normalized-file buckets. -/
+def topOwnedSummary (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String := none)
+    (limit : Nat := 5) : Array (String × Option String × Nat × Nat) := Id.run do
+  let m := buildOwnedEmergentMap ir a root?
+  let mut rows : Array (String × Option String × Nat × Nat) := Array.mkEmpty m.size
+  for ((sym, f?), (cost, _)) in m do
+    rows := rows.push (sym, f?, cost, divRoundBps cost a.totalCost)
+  let sorted := rows.qsort fun x y =>
+    if x.2.2.1 != y.2.2.1 then x.2.2.1 > y.2.2.1
+    else if x.1 != y.1 then x.1 < y.1
+    else x.2.1.getD "" < y.2.1.getD ""
+  return sorted.extract 0 limit
+
+/-- Compute both owned and external emergent hotspots in a single pass, reusing precomputed
+    attributions `aMin`/`aMax` and a single `computeHotCallPaths irMax` sort. -/
+def computeEmergentHotspotsPair (irMin irMax : ProfileIR)
+    (aMin aMax : OwnedAttribution)
+    (minShareBps : Nat := 500) (minDeltaBps : Nat := 500)
+    (rootMin? : Option String := none) (rootMax? : Option String := none) :
+    Array EmergentHotspot × Array EmergentHotspot :=
+  if aMin.totalCost == 0 || aMax.totalCost == 0 then
+    (#[], #[])
+  else
+    let hotPaths := computeHotCallPaths irMax
+    let rootsMax := rootMax?.toList
+    let ownedMapMin := buildOwnedEmergentMap irMin aMin rootMin?
+    let ownedMapMax := buildOwnedEmergentMap irMax aMax rootMax?
+    let ownedPaths := indexTopHotPaths irMax hotPaths rootsMax (·.ownerSid)
+    let owned := classifyEmergentHotspots aMin.totalCost aMax.totalCost
+      ownedMapMin ownedMapMax ownedPaths minShareBps minDeltaBps
+    let extMapMin := buildExtEmergentMap irMin rootMin?
+    let extMapMax := buildExtEmergentMap irMax rootMax?
+    let extPaths := indexTopHotPaths irMax hotPaths rootsMax fun hp =>
+      if hp.ownerSid.isNone && !hp.frames.isEmpty then some hp.frames[hp.frames.size - 1]! else none
+    let ext := classifyEmergentHotspots aMin.totalCost aMax.totalCost
+      extMapMin extMapMax extPaths minShareBps minDeltaBps
+    (owned, ext)
+
+/-- Identify owned symbols whose share grows sharply between `irMin` (`N_min`) and `irMax` (`N_max`):
+    - `emergent`: `costMin == 0` at `N_min` and `shareMaxBps ≥ minShareBps` (default 5%) at `N_max`.
+    - `growing`: present at `N_min`, `shareMaxBps ≥ minShareBps`, absolute jump
+      `shareDeltaBps ≥ minDeltaBps` (default +5%pt), and relative growth ≥ 1.5× (`2 * max ≥ 3 * min`).
+    Requires non-empty baselines on both sides (`totalCost > 0`) so an unsampled `N_min` never
+    misclassifies every `N_max` symbol as emergent. -/
+def computeEmergentHotspots (irMin irMax : ProfileIR)
+    (minShareBps : Nat := 500) (minDeltaBps : Nat := 500)
+    (rootMin? : Option String := none) (rootMax? : Option String := none) :
+    Array EmergentHotspot :=
+  let aMin := computeOwnedAttribution irMin
+  let aMax := computeOwnedAttribution irMax
+  if aMin.totalCost == 0 || aMax.totalCost == 0 then #[]
+  else
+    let ownedMapMin := buildOwnedEmergentMap irMin aMin rootMin?
+    let ownedMapMax := buildOwnedEmergentMap irMax aMax rootMax?
+    let ownedPaths := indexTopHotPaths irMax (computeHotCallPaths irMax) rootMax?.toList (·.ownerSid)
+    classifyEmergentHotspots aMin.totalCost aMax.totalCost
+      ownedMapMin ownedMapMax ownedPaths minShareBps minDeltaBps
+
+/-- Identify leaf symbols of unowned/external call stacks (where `deepestOwnedAncestor == none`,
+    e.g. background SQLite/Tokio worker threads or native libraries) whose share of total profile
+    cost grows sharply from `irMin` (`N_min`) to `irMax` (`N_max`). Uses the same exact-integer
+    `emergent` / `growing` thresholds as `computeEmergentHotspots`. -/
+def computeEmergentExternalHotspots (irMin irMax : ProfileIR)
+    (minShareBps : Nat := 500) (minDeltaBps : Nat := 500)
+    (rootMin? : Option String := none) (rootMax? : Option String := none) :
+    Array EmergentHotspot :=
+  let totMin := totalSelfNs irMin.cctNodes
+  let totMax := totalSelfNs irMax.cctNodes
+  if totMin == 0 || totMax == 0 then #[]
+  else
+    let extMapMin := buildExtEmergentMap irMin rootMin?
+    let extMapMax := buildExtEmergentMap irMax rootMax?
+    let extPaths := indexTopHotPaths irMax (computeHotCallPaths irMax) rootMax?.toList fun hp =>
+      if hp.ownerSid.isNone && !hp.frames.isEmpty then some hp.frames[hp.frames.size - 1]! else none
+    classifyEmergentHotspots totMin totMax extMapMin extMapMax extPaths minShareBps minDeltaBps
 
 /-! ### Incremental CCT Builder & Aggregation -/
 

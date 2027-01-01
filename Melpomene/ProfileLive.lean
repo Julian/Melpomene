@@ -63,6 +63,14 @@ def ProfilerSubBackend.lockOpt : ProfilerSubBackend → ProfilerOpt
   | .pyTachyon | .pyItimer => .python
   | .jvmAsprof | .jvmJfr   => .jvm
 
+/-- Lock a flexible backend request (`auto`, `python`, `jvm`) to the captured backend or
+    sub-backend family for subsequent captures (multi-rep, per-case, paired probe, scaling). -/
+def ProfilerOpt.lockAfterCapture (requested captured : ProfilerOpt)
+    (sub? : Option ProfilerSubBackend) : ProfilerOpt :=
+  if requested == .auto || requested == .python || requested == .jvm then
+    (sub?.map ProfilerSubBackend.lockOpt).getD captured
+  else captured
+
 inductive LiveCaptureResult where
   | captured (profiler : ProfilerOpt) (ir : ProfileIR) (note? : Option String := none)
       (subBackend? : Option ProfilerSubBackend := none) (steadyScoped : Bool := false)
@@ -534,7 +542,7 @@ private def fileHasNonZeroBytes (p : String) : IO Bool := do
 
 private abbrev LiveCaptureFn :=
   String → Array String → (String → Option String → Bool) → Nat → String →
-    Array (String × String) → Array String → Bool → Nat → Option String →
+    Array (String × String) → Array String → Bool → Nat → Option String → ProfileEvent →
     IO CaptureOutcome
 
 /-- Fast (~40 ms) probe checking whether CPython 3.15 Tachyon (`profiling.sampling`) is both
@@ -542,7 +550,7 @@ private abbrev LiveCaptureFn :=
     unprivileged macOS where `task_for_pid` is denied, and letting us distinguish target crashes
     from profiler unavailability). Runs in the target `cwd` so relative interpreter paths resolve
     identically to the benchmark command. -/
-private def probeTachyonPermitted (pyExe : String) (tmpAbs : System.FilePath)
+def probeTachyonPermitted (pyExe : String) (tmpAbs : System.FilePath)
     (cwd : String) (env : Array (String × String)) (unsetEnv : Array String) : IO Bool := do
   let probeScript := (tmpAbs / "tach_probe.py").toString
   let probeOut := (tmpAbs / "tach_probe.json").toString
@@ -560,7 +568,9 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
     (timeoutMs : Nat) (cwd : String) (env : Array (String × String))
     (subLock? : Option ProfilerSubBackend := none) (timingScope : Bool := false)
     (unsetEnv : Array String := #[]) (minStackBytes : Nat := 0)
-    (stdinFile? : Option String := none) : IO CaptureOutcome := do
+    (stdinFile? : Option String := none) (event : ProfileEvent := .cpu) : IO CaptureOutcome := do
+  if event != .cpu then
+    return .unavailable s!"python profiler only supports --profile-event cpu (got '{event.asStr}')"
   let pyLock? : Option Bool ← match subLock? with
     | none            => pure none
     | some .pyTachyon => pure (some true)
@@ -671,33 +681,60 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
   catch e =>
     return .unavailable s!"python profiler workspace error: {e}"
 
+private def mkJfrConfigXml (desc : String)
+    (events : List (String × List (String × String))) : String :=
+  let evXml := events.map fun (evName, settings) =>
+    let stXml := settings.map fun (k, v) => s!"    <setting name=\"{k}\">{v}</setting>\n"
+    s!"  <event name=\"{evName}\">\n{String.join stXml}  </event>\n"
+  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" ++
+  s!"<configuration version=\"2.0\" label=\"Melpomene\" description=\"{desc}\" provider=\"Melpomene\">\n" ++
+  String.join evXml ++
+  "</configuration>\n"
+
 /-- Minimal JFC configuration enabling 1 ms `jdk.ExecutionSample` and `jdk.NativeMethodSample`
     without `jdk.CPUTimeSample` (avoiding macOS VM warnings on unsupported Linux-only events). -/
 private def melJfrConfigXml : String :=
-  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" ++
-  "<configuration version=\"2.0\" label=\"Melpomene\" description=\"Melpomene 1ms CPU sampling\" provider=\"Melpomene\">\n" ++
-  "  <event name=\"jdk.ExecutionSample\">\n" ++
-  "    <setting name=\"enabled\">true</setting>\n" ++
-  "    <setting name=\"period\">1 ms</setting>\n" ++
-  "  </event>\n" ++
-  "  <event name=\"jdk.NativeMethodSample\">\n" ++
-  "    <setting name=\"enabled\">true</setting>\n" ++
-  "    <setting name=\"period\">1 ms</setting>\n" ++
-  "  </event>\n" ++
-  "</configuration>\n"
+  mkJfrConfigXml "Melpomene 1ms CPU sampling" [
+    ("jdk.ExecutionSample", [("enabled", "true"), ("period", "1 ms")]),
+    ("jdk.NativeMethodSample", [("enabled", "true"), ("period", "1 ms")])
+  ]
 
 /-- Minimal JFC configuration enabling ONLY Linux JDK 25+ `jdk.CPUTimeSample` (JEP 509,
     1ms throttle with stack traces), omitting `jdk.ExecutionSample` so samples are never
     double-counted. -/
 private def melJfrCpuTimeConfigXml : String :=
-  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" ++
-  "<configuration version=\"2.0\" label=\"Melpomene\" description=\"Melpomene 1ms CPU-time sampling\">\n" ++
-  "  <event name=\"jdk.CPUTimeSample\">\n" ++
-  "    <setting name=\"enabled\">true</setting>\n" ++
-  "    <setting name=\"stackTrace\">true</setting>\n" ++
-  "    <setting name=\"throttle\">1ms</setting>\n" ++
-  "  </event>\n" ++
-  "</configuration>\n"
+  mkJfrConfigXml "Melpomene 1ms CPU-time sampling" [
+    ("jdk.CPUTimeSample", [("enabled", "true"), ("stackTrace", "true"), ("throttle", "1ms")])
+  ]
+
+/-- Minimal JFC configuration enabling lock-contention events (`jdk.JavaMonitorEnter` and
+    `jdk.ThreadPark`, threshold 10 us). -/
+private def melJfrLockConfigXml : String :=
+  mkJfrConfigXml "Melpomene lock contention profiling" [
+    ("jdk.JavaMonitorEnter", [("enabled", "true"), ("stackTrace", "true"), ("threshold", "10 us")]),
+    ("jdk.ThreadPark", [("enabled", "true"), ("stackTrace", "true"), ("threshold", "10 us")])
+  ]
+
+/-- Minimal JFC configuration enabling throttled heap allocation sampling (`jdk.ObjectAllocationSample`,
+    available on JDK 16+). -/
+private def melJfrAllocConfigXml : String :=
+  mkJfrConfigXml "Melpomene allocation profiling" [
+    ("jdk.ObjectAllocationSample", [("enabled", "true"), ("stackTrace", "true"), ("throttle", "1000/s")])
+  ]
+
+/-- Build `-agentpath:libasyncProfiler=<opts>` option string for `event` and output `jfrPath`. -/
+def asprofAgentOpts (event : ProfileEvent) (jfrPath : String) : String :=
+  match event with
+  | .cpu   => s!"start,event=cpu,interval=1ms,file={jfrPath}"
+  | .wall  => s!"start,event=wall,interval=1ms,file={jfrPath}"
+  | .lock  => s!"start,event=lock,lock=10us,file={jfrPath}"
+  | .alloc => s!"start,event=alloc,alloc=512k,file={jfrPath}"
+
+private def sanitizeJvmProbeEnv (env : Array (String × String)) (unsetEnv : Array String) :
+    Array (String × String) × Array String :=
+  (env.filter fun (k, _) =>
+      k != "JAVA_TOOL_OPTIONS" && k != "_JAVA_OPTIONS" && k != "JDK_JAVA_OPTIONS",
+   unsetEnv ++ #["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"])
 
 private def melCpuProbeJavaSource : String :=
   "public class MelCpuProbe {\n" ++
@@ -744,16 +781,20 @@ private def isAsprofInitError (r : ExecResult) : Bool :=
   msg.contains "Agent_OnLoad"
 
 /-- Fast (~80 ms) probe verifying that `libasyncProfiler` and `-XX:+DebugNonSafepoints` load
-    cleanly on this JVM/arch/OS and write a non-empty `.jfr` file BEFORE launching the user
-    benchmark (avoiding double-running a crashing Java benchmark during fallback). -/
-private def probeAsprofAgent (javaExe agentLib : String) (tmpAbs : System.FilePath)
-    (cwd : String) (env : Array (String × String)) (unsetEnv : Array String) : IO Bool := do
+    cleanly on this JVM/arch/OS for `event` and write a non-empty `.jfr` file BEFORE launching
+    the user benchmark (avoiding double-running a crashing Java benchmark during fallback).
+    Strips `JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS`/`JDK_JAVA_OPTIONS` so target agent flags cannot
+    poison the probe. -/
+def probeAsprofAgent (javaExe agentLib : String) (tmpAbs : System.FilePath)
+    (cwd : String) (env : Array (String × String)) (unsetEnv : Array String)
+    (event : ProfileEvent := .cpu) : IO Bool := do
   let probeJfr := (tmpAbs / "asprof_probe.jfr").toString
   if hasJvmtiSpecialChars probeJfr true || hasJvmtiSpecialChars agentLib true then
     return false
+  let (probeEnv, probeUnset) := sanitizeJvmProbeEnv env unsetEnv
   let r ← execTimed #[javaExe, "-XX:+UnlockDiagnosticVMOptions", "-XX:+DebugNonSafepoints",
-                      s!"-agentpath:{agentLib}=start,event=cpu,interval=1ms,file={probeJfr}",
-                      "-version"] cwd 10000 env unsetEnv
+                      s!"-agentpath:{agentLib}={asprofAgentOpts event probeJfr}",
+                      "-version"] cwd 10000 probeEnv probeUnset
   return r.succeeded && (← fileHasNonZeroBytes probeJfr)
 
 private initialize jfrCpuTimeProbeCacheRef :
@@ -766,13 +807,11 @@ private initialize jfrCpuTimeProbeCacheRef :
     `_JAVA_OPTIONS` / `JDK_JAVA_OPTIONS` so target agent/debugger flags cannot poison the probe,
     caches per `(javaExe, cwd, jfrBin, probeEnv, probeUnset)`, and returns `false` immediately
     on macOS/Windows (0 ms). -/
-private def probeJfrCpuTimeSample (javaExe jfrBin : String) (tmpAbs : System.FilePath)
+def probeJfrCpuTimeSample (javaExe jfrBin : String) (tmpAbs : System.FilePath)
     (cwd : String) (env : Array (String × String)) (unsetEnv : Array String) : IO Bool := do
   if System.Platform.isOSX || System.Platform.isWindows then
     return false
-  let probeEnv := env.filter fun (k, _) =>
-    k != "JAVA_TOOL_OPTIONS" && k != "_JAVA_OPTIONS" && k != "JDK_JAVA_OPTIONS"
-  let probeUnset := unsetEnv ++ #["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"]
+  let (probeEnv, probeUnset) := sanitizeJvmProbeEnv env unsetEnv
   let cacheKey := (javaExe, cwd, jfrBin, probeEnv, probeUnset)
   if let some cached := (← jfrCpuTimeProbeCacheRef.get).get? cacheKey then
     return cached
@@ -797,16 +836,17 @@ private def probeJfrCpuTimeSample (javaExe jfrBin : String) (tmpAbs : System.Fil
   jfrCpuTimeProbeCacheRef.modify (·.insert cacheKey supported)
   return supported
 
-/-- Live JVM profiling supporting `async-profiler` (`-agentpath:libasyncProfiler` with
-    `DebugNonSafepoints` and an upfront load probe) and built-in JDK Flight Recorder
-    (`-XX:StartFlightRecording`, automatically selecting `jdk.CPUTimeSample` on Linux JDK 25+
-    when supported), both exporting JFR decoded via `decodeJfrFile` and scoped to `[READY, DONE]`
-    windows via `execTimedMaybeFifo` when `timingScope = true`. -/
+/-- Live JVM profiling supporting `async-profiler` (`cpu`, `wall`, `lock`, `alloc` with
+    `-agentpath:libasyncProfiler`, `DebugNonSafepoints`, and an upfront load probe) and built-in
+    JDK Flight Recorder (`cpu`, `lock`, `alloc`, auto-selecting `jdk.CPUTimeSample` on Linux
+    JDK 25+ for `cpu`), both exporting JFR decoded via `decodeJfrFileWithMeta` and scoped to
+    `[READY, DONE]` windows via `execTimedMaybeFifo` when `timingScope = true`. Emits an explicit
+    note whenever JFR fallback hides native JNI/FFI frames (`jdk.NativeMethodSample`). -/
 private def captureWithJvm (cmdArgv : Array String) (isOwnedFn : String → Option String → Bool)
     (timeoutMs : Nat) (cwd : String) (env : Array (String × String))
     (subLock? : Option ProfilerSubBackend := none) (timingScope : Bool := false)
     (unsetEnv : Array String := #[]) (minStackBytes : Nat := 0)
-    (stdinFile? : Option String := none) : IO CaptureOutcome := do
+    (stdinFile? : Option String := none) (event : ProfileEvent := .cpu) : IO CaptureOutcome := do
   if !isJavaCommand cmdArgv || cmdArgv.isEmpty then
     return .unavailable "jvm profiler requires a java command"
   let (forceAsprof, forceJfr) ← match subLock? with
@@ -823,7 +863,7 @@ private def captureWithJvm (cmdArgv : Array String) (isOwnedFn : String → Opti
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
-      let runOneJvm (useAsprof : Bool) (agentLib : String) : IO CaptureOutcome := do
+      let runOneJvm (useAsprof : Bool) (agentLib : String) (fallbackReason? : Option String) : IO CaptureOutcome := do
         let jfrPath := (tmpAbs / (if useAsprof then "asprof.jfr" else "jfr.jfr")).toString
         let jfcPath := (tmpAbs / "mel.jfc").toString
         if hasJvmtiSpecialChars jfrPath useAsprof then
@@ -835,10 +875,17 @@ private def captureWithJvm (cmdArgv : Array String) (isOwnedFn : String → Opti
         let flags : Array String ←
           if useAsprof then
             pure #["-XX:+UnlockDiagnosticVMOptions", "-XX:+DebugNonSafepoints",
-                   s!"-agentpath:{agentLib}=start,event=cpu,interval=1ms,file={jfrPath}"]
+                   s!"-agentpath:{agentLib}={asprofAgentOpts event jfrPath}"]
           else
-            let useCpuTime ← probeJfrCpuTimeSample cmdArgv[0]! jfrBin tmpAbs cwd env unsetEnv
-            IO.FS.writeFile ⟨jfcPath⟩ (if useCpuTime then melJfrCpuTimeConfigXml else melJfrConfigXml)
+            let jfcXml ← match event with
+              | .wall =>
+                return .unavailable "JDK JFR does not support --profile-event wall (off-CPU/wall sampling); install async-profiler"
+              | .cpu =>
+                let useCpuTime ← probeJfrCpuTimeSample cmdArgv[0]! jfrBin tmpAbs cwd env unsetEnv
+                pure (if useCpuTime then melJfrCpuTimeConfigXml else melJfrConfigXml)
+              | .lock  => pure melJfrLockConfigXml
+              | .alloc => pure melJfrAllocConfigXml
+            IO.FS.writeFile ⟨jfcPath⟩ jfcXml
             pure #["-Xlog:jfr+startup=error",
                    s!"-XX:StartFlightRecording=filename={jfrPath},dumponexit=true,settings={jfcPath}"]
         let jvmArgv := #[cmdArgv[0]!] ++ flags ++ cmdArgv.extract 1 cmdArgv.size
@@ -857,39 +904,52 @@ private def captureWithJvm (cmdArgv : Array String) (isOwnedFn : String → Opti
             return .unavailable s!"async-profiler exited cleanly but did not write '{jfrPath}'"
           return .targetFailed s!"jfr exited cleanly but did not write '{jfrPath}'"
         let epochWs? := TimingWindow.toEpochIntervals? windows
-        let ir ← match ← decodeJfrFile jfrBin jfrPath isOwnedFn timeoutMs env unsetEnv epochWs? with
-          | .ok ir   => pure ir
+        let (ir, nativeW) ← match ← decodeJfrFileWithMeta jfrBin jfrPath isOwnedFn timeoutMs env unsetEnv epochWs? event with
+          | .ok x    => pure x
           | .error e => return .targetFailed e
         let wasScoped := epochWs?.isSome
         let label := if useAsprof then "asprof" else "jfr"
-        let note? :=
-          if totalSelfNs ir.cctNodes == 0 then
+        let totW := totalSelfNs ir.cctNodes
+        let zeroNote? :=
+          if totW == 0 then
             if wasScoped then
-              some s!"{label} captured 0 samples in [READY, DONE] window"
+              some s!"{label} captured 0 {event.asStr} samples in [READY, DONE] window"
             else
-              some s!"{label} captured 0 samples (command may have exited faster than the 1 ms sampling interval)"
+              some s!"{label} captured 0 {event.asStr} samples"
           else none
+        let jfrNativeNote? : Option String :=
+          if useAsprof || event != .cpu then none
+          else if nativeW > 0 && totW > 0 then
+            let natBps := divRoundBps nativeW totW
+            let pfx := match fallbackReason? with
+              | some reason => s!"{reason} (using JFR fallback); "
+              | none        => "JFR: "
+            some s!"{pfx}{fmtBpsPct natBps} of samples were in native JNI/FFI frames invisible to JFR (install async-profiler for mixed Java+native stacks)"
+          else match fallbackReason? with
+            | some reason => some s!"{reason} (using JFR fallback; native JNI/FFI frames are invisible to JFR)"
+            | none        => none
+        let note? := joinNotes? [zeroNote?, jfrNativeNote?]
         return .captured (if useAsprof then .asprof else .jfr) ir note?
           (some (if useAsprof then .jvmAsprof else .jvmJfr)) wasScoped
       if forceAsprof then
         let some agentLib := agentLib?
           | return .unavailable "async-profiler native agent (libasyncProfiler) not found"
-        if !(← probeAsprofAgent cmdArgv[0]! agentLib tmpAbs cwd env unsetEnv) then
+        if !(← probeAsprofAgent cmdArgv[0]! agentLib tmpAbs cwd env unsetEnv event) then
           return .unavailable s!"async-profiler agent '{agentLib}' failed initialization probe on this JVM/host"
-        runOneJvm true agentLib
+        runOneJvm true agentLib none
       else if forceJfr then
-        runOneJvm false ""
+        runOneJvm false "" none
       else
         match agentLib? with
         | some agentLib =>
-          if ← probeAsprofAgent cmdArgv[0]! agentLib tmpAbs cwd env unsetEnv then
-            match ← runOneJvm true agentLib with
-            | .unavailable _ => runOneJvm false ""
+          if ← probeAsprofAgent cmdArgv[0]! agentLib tmpAbs cwd env unsetEnv event then
+            match ← runOneJvm true agentLib none with
+            | .unavailable r => runOneJvm false "" (some s!"async-profiler unavailable ({r})")
             | other          => return other
           else
-            runOneJvm false ""
+            runOneJvm false "" (some "async-profiler initialization probe failed")
         | none =>
-          runOneJvm false ""
+          runOneJvm false "" (some "async-profiler not found")
   catch e =>
     return .unavailable s!"jvm profiler workspace error: {e}"
 
@@ -910,7 +970,11 @@ def isSamplyUnavailableErr (r : ExecResult) (wroteProfile : Bool) : Bool :=
     msg.contains "DYLD_INSERT_LIBRARIES" ||
     msg.contains "Unexpected Shutdown message for root task"
 
-private def captureWithSamply : LiveCaptureFn := fun samplyBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile? => do
+private def captureWithSamply : LiveCaptureFn := fun samplyBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile? event => do
+  if event != .cpu && !(event == .wall && System.Platform.isOSX) then
+    return .unavailable (if event == .wall then
+      "samply wall-clock sampling is only supported on macOS (Linux samply captures on-CPU samples; use JVM async-profiler for wall sampling on Linux)"
+      else s!"samply does not support --profile-event {event.asStr}")
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
@@ -948,7 +1012,7 @@ private def captureWithSamply : LiveCaptureFn := fun samplyBin cmdArgv isOwnedFn
       if !wroteProfile then
         return .unavailable s!"samply exited cleanly but did not write '{profPath}'"
       let epochWs? := TimingWindow.toEpochIntervals? windows
-      match ← loadFirefoxProfileWithSidecar profPath isOwnedFn epochWs? with
+      match ← loadFirefoxProfileWithSidecar profPath isOwnedFn epochWs? none event with
       | .error e => return .targetFailed s!"failed to load samply profile: {e}"
       | .ok (ir0, wasScoped) =>
         let ir ← demangleProfileIR ir0 isOwnedFn unsetEnv env
@@ -989,7 +1053,9 @@ private def isPerfUnavailableErr (r : ExecResult) (wroteData : Bool) : Bool :=
     msg.contains "Access to performance monitoring" || msg.contains "not supported" ||
     msg.contains "You may not have permission"
 
-private def captureWithPerf : LiveCaptureFn := fun perfBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile? => do
+private def captureWithPerf : LiveCaptureFn := fun perfBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile? event => do
+  if event != .cpu then
+    return .unavailable s!"perf backend currently only supports --profile-event cpu (got '{event.asStr}')"
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
@@ -1065,7 +1131,9 @@ private def dedupTargetEnv (env : Array (String × String)) :
         out := out.push (k, v)
   return out
 
-private def captureWithXctrace : LiveCaptureFn := fun xctraceBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile? => do
+private def captureWithXctrace : LiveCaptureFn := fun xctraceBin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile? event => do
+  if event != .cpu then
+    return .unavailable s!"xctrace backend currently only supports --profile-event cpu (got '{event.asStr}')"
   -- Fail fast on older Xcode (< 26) or CLT-only macOS where `xctrace show` is absent.
   let probe ← execTimed #[xctraceBin, "help", "show"] "" 10000 #[] unsetEnv
   if !probe.succeeded then
@@ -1201,11 +1269,11 @@ private def captureNativeAuto (cmdArgv : Array String) (isOwnedFn : String → O
     (unsetEnv : Array String := #[]) (timingScope : Bool := false)
     (priorErrs : Array String := #[])
     (offlineFlagHint : String := "--profile <file>") (minStackBytes : Nat := 0)
-    (stdinFile? : Option String := none) : IO LiveCaptureResult := do
+    (stdinFile? : Option String := none) (event : ProfileEvent := .cpu) : IO LiveCaptureResult := do
   let mut errs := priorErrs
   for (opt, fn) in liveBackends do
     if let some bin ← findInEnvPath opt.asStr "" #[] unsetEnv then
-      match ← fn bin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile? with
+      match ← fn bin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile? event with
       | .captured p ir note? sub? isScoped => return .captured p ir note? sub? isScoped
       | .targetFailed err                  => return .failed err
       | .unavailable reason                => errs := errs.push reason
@@ -1214,7 +1282,8 @@ private def captureNativeAuto (cmdArgv : Array String) (isOwnedFn : String → O
     return .unavailable s!"live capture skipped ({joined}; pass --profiler samply|perf|xctrace|python|jvm|jfr|asprof to fail hard or {offlineFlagHint})"
   return .unavailable s!"neither 'samply', 'perf', nor 'xctrace' found in PATH; install samply or pass {offlineFlagHint}"
 
-/-- Live-profile `cmdArgv` with `python`, `jvm` (`asprof`/`jfr`), `samply`, `perf`, or `xctrace`.
+/-- Live-profile `cmdArgv` with `python`, `jvm` (`asprof`/`jfr`), `samply`, `perf`, or `xctrace`
+    for profiling channel `event` (`cpu`, `wall`, `lock`, `alloc`).
     In `.auto` mode (when `allowLangAuto = true`), Python commands prefer the Python profiler
     (Tachyon `--gecko` with unprivileged `ITIMER_PROF` fallback) and Java commands prefer the JVM
     profiler (`async-profiler` with built-in JDK `jfr` fallback) before native profilers; passing
@@ -1228,7 +1297,7 @@ def captureLiveProfile (cmdArgv : Array String)
     (timingScope : Bool := false) (unsetEnv : Array String := #[])
     (offlineFlagHint : String := "--profile <file>") (minStackBytes : Nat := 0)
     (stdinFile? : Option String := none) (allowLangAuto : Bool := true)
-    (failOnUnavailable : Bool := true) : IO LiveCaptureResult := do
+    (failOnUnavailable : Bool := true) (event : ProfileEvent := .cpu) : IO LiveCaptureResult := do
   if cmdArgv.isEmpty then
     return .failed "cannot profile empty command"
   let runOne (opt : ProfilerOpt) (fn : LiveCaptureFn) : IO LiveCaptureResult := do
@@ -1240,28 +1309,28 @@ def captureLiveProfile (cmdArgv : Array String)
       let msg := s!"profiler '{name}' not found in PATH"
       return if failOnUnavailable then .failed msg else .unavailable msg
     | some bin =>
-      let out ← fn bin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile?
+      let out ← fn bin cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope minStackBytes stdinFile? event
       return out.toLiveResult failOnUnavailable
   let allowSubFallback := (subLock?.bind ProfilerSubBackend.fallback?).isSome
   match backend with
   | .none => return .unavailable "live profiling disabled"
   | .python =>
-    let out ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env subLock? timingScope unsetEnv minStackBytes stdinFile?
+    let out ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env subLock? timingScope unsetEnv minStackBytes stdinFile? event
     return out.toLiveResult (failOnUnavailable && !allowSubFallback)
   | .jvm =>
-    let out ← captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env subLock? timingScope unsetEnv minStackBytes stdinFile?
+    let out ← captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env subLock? timingScope unsetEnv minStackBytes stdinFile? event
     return out.toLiveResult (failOnUnavailable && !allowSubFallback)
   | .jfr =>
     match subLock? with
     | none | some .jvmJfr =>
-      let out ← captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env (some .jvmJfr) timingScope unsetEnv minStackBytes stdinFile?
+      let out ← captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env (some .jvmJfr) timingScope unsetEnv minStackBytes stdinFile? event
       return out.toLiveResult failOnUnavailable
     | some other =>
       return .failed s!"profiler 'jfr' cannot satisfy sub-backend '{other.asStr}'"
   | .asprof =>
     match subLock? with
     | none | some .jvmAsprof =>
-      let out ← captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env (some .jvmAsprof) timingScope unsetEnv minStackBytes stdinFile?
+      let out ← captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env (some .jvmAsprof) timingScope unsetEnv minStackBytes stdinFile? event
       return out.toLiveResult failOnUnavailable
     | some other =>
       return .failed s!"profiler 'asprof' cannot satisfy sub-backend '{other.asStr}'"
@@ -1274,26 +1343,77 @@ def captureLiveProfile (cmdArgv : Array String)
     if let some sub := subLock? then
       let out ← match sub with
         | .pyTachyon | .pyItimer =>
-          captureWithPython cmdArgv isOwnedFn timeoutMs cwd env (some sub) timingScope unsetEnv minStackBytes stdinFile?
+          captureWithPython cmdArgv isOwnedFn timeoutMs cwd env (some sub) timingScope unsetEnv minStackBytes stdinFile? event
         | .jvmAsprof | .jvmJfr =>
-          captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env (some sub) timingScope unsetEnv minStackBytes stdinFile?
+          captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env (some sub) timingScope unsetEnv minStackBytes stdinFile? event
       return out.toLiveResult false
     let mut errs : Array String := #[]
     if allowLangAuto then
       if isPythonCommand cmdArgv then
-        match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env none timingScope unsetEnv minStackBytes stdinFile? with
+        match ← captureWithPython cmdArgv isOwnedFn timeoutMs cwd env none timingScope unsetEnv minStackBytes stdinFile? event with
         | .captured p ir note? sub? isScoped => return .captured p ir note? sub? isScoped
         | .targetFailed err                  => return .failed err
         | .unavailable err                   => errs := errs.push err
+        -- Never silently fall through from `python` to native profilers (e.g. macOS `samply`
+        -- capturing CPython C frames) when a non-CPU event was requested and unavailable on Python.
+        if event != .cpu then
+          return .unavailable (String.intercalate "; " errs.toList)
       else if isJavaCommand cmdArgv then
-        match ← captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env none timingScope unsetEnv minStackBytes stdinFile? with
+        match ← captureWithJvm cmdArgv isOwnedFn timeoutMs cwd env none timingScope unsetEnv minStackBytes stdinFile? event with
         | .captured p ir note? sub? isScoped => return .captured p ir note? sub? isScoped
         | .targetFailed err                  => return .failed err
         | .unavailable err                   => errs := errs.push err
-    captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope errs offlineFlagHint minStackBytes stdinFile?
+        -- Never silently fall through from `java` to native CPU profilers when a JVM-specific
+        -- non-CPU event (`wall`/`lock`/`alloc`) was explicitly requested and unavailable on JVM.
+        if event != .cpu then
+          return .unavailable (String.intercalate "; " errs.toList)
+    captureNativeAuto cmdArgv isOwnedFn timeoutMs cwd env unsetEnv timingScope errs offlineFlagHint minStackBytes stdinFile? event
 
-private def filterMergedNote (merged : ProfileIR) (note? : Option String) : Option String :=
-  note?.filter fun msg => totalSelfNs merged.cctNodes == 0 || !msg.contains "captured 0 samples"
+/-- True when a single semicolon-delimited profiler note clause reports 0 captured samples. -/
+def isZeroSampleNoteClause (clause : String) : Bool :=
+  clause.contains "captured 0 samples" ||
+  (clause.contains "captured 0 " && clause.contains " samples")
+
+/-- Drop stale zero-sample note clauses when the merged multi-rep profile captured samples,
+    preserving any other diagnostic clauses (such as JFR fallback / native-FFI warnings). -/
+def filterMergedNote (merged : ProfileIR) (note? : Option String) : Option String :=
+  match note? with
+  | none => none
+  | some msg =>
+    if totalSelfNs merged.cctNodes == 0 then some msg
+    else
+      let kept := (msg.splitOn "; ").filter fun c =>
+        let t := c.trimAscii.toString
+        !t.isEmpty && !isZeroSampleNoteClause t
+      if kept.isEmpty then none else some (String.intercalate "; " kept)
+
+/-- Merge rep notes across a multi-rep capture without losing an earlier JFR fallback prefix
+    when later locked reps emit plain `"JFR: ..."` native-visibility notes or zero-sample notes. -/
+def mergeRepNotes (prev? next? : Option String) : Option String :=
+  match prev?, next? with
+  | none, n => n
+  | p, none => p
+  | some p, some n =>
+    let pClauses := (p.splitOn "; ").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+    let nClauses := (n.splitOn "; ").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+    let fallbackPfx? := pClauses.find? fun c => c.contains "using JFR fallback"
+    let nHasFallback := nClauses.any fun c => c.contains "using JFR fallback"
+    let nAllZero := !nClauses.isEmpty && nClauses.all isZeroSampleNoteClause
+    let pHasNonZero := pClauses.any (!isZeroSampleNoteClause ·)
+    if nAllZero && pHasNonZero then
+      some p
+    else match fallbackPfx? with
+      | some fb =>
+        if nHasFallback then some n
+        else
+          let fbShort :=
+            match fb.splitOn " (using JFR fallback" with
+            | head :: _ => s!"{head} (using JFR fallback)"
+            | []        => fb
+          let rewritten := nClauses.map fun c =>
+            if c.startsWith "JFR: " then (c.drop 5).toString else c
+          some (String.intercalate "; " (fbShort :: rewritten))
+      | none => some n
 
 /-- Capture `reps` (≥ 1) live profiles with the same backend and locked sub-backend,
     merge their CCTs via `mergeProfileIRs`, and normalize back to per-run nanoseconds.
@@ -1306,9 +1426,9 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     (unsetEnv : Array String := #[])
     (offlineFlagHint : String := "--profile <file>") (minStackBytes : Nat := 0)
     (stdinFile? : Option String := none) (allowLangAuto : Bool := true)
-    (failOnUnavailable : Bool := true) : IO LiveCaptureResult := do
+    (failOnUnavailable : Bool := true) (event : ProfileEvent := .cpu) : IO LiveCaptureResult := do
   let n := max 1 reps
-  let firstRes ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env subLock? timingScope unsetEnv offlineFlagHint minStackBytes stdinFile? allowLangAuto failOnUnavailable
+  let firstRes ← captureLiveProfile cmdArgv isOwnedFn backend timeoutMs cwd env subLock? timingScope unsetEnv offlineFlagHint minStackBytes stdinFile? allowLangAuto failOnUnavailable event
   if n == 1 then return firstRes
   match firstRes with
   | .unavailable r => return .unavailable r
@@ -1316,14 +1436,10 @@ def captureLiveProfileMulti (cmdArgv : Array String)
   | .captured opt ir0 note0 sub0? scoped0 =>
     let mut irs : Array ProfileIR := #[ir0]
     let mut lastNote := note0
-    let repBackend : ProfilerOpt :=
-      if backend == .asprof then .asprof
-      else match sub0? with
-        | some sb => sb.lockOpt
-        | none    => opt
+    let repBackend : ProfilerOpt := backend.lockAfterCapture opt sub0?
     let repFailOnUnavail := failOnUnavailable && backend != .auto
     for _ in [1:n] do
-      let nextRes ← captureLiveProfile cmdArgv isOwnedFn repBackend timeoutMs cwd env sub0? timingScope unsetEnv offlineFlagHint minStackBytes stdinFile? allowLangAuto repFailOnUnavail
+      let nextRes ← captureLiveProfile cmdArgv isOwnedFn repBackend timeoutMs cwd env sub0? timingScope unsetEnv offlineFlagHint minStackBytes stdinFile? allowLangAuto repFailOnUnavail event
       match nextRes with
       | .captured _ irK noteK _ scopedK =>
         if scopedK != scoped0 then
@@ -1333,7 +1449,7 @@ def captureLiveProfileMulti (cmdArgv : Array String)
           else
             return .failed s!"capture {irs.size + 1}/{n} had inconsistent [READY, DONE] scoping"
         irs := irs.push irK
-        if noteK.isSome then lastNote := noteK
+        lastNote := mergeRepNotes lastNote noteK
       | .failed err =>
         return .failed err
       | .unavailable r =>

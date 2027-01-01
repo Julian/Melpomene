@@ -295,6 +295,17 @@ def normalizeOffsetWindows (ws : Array OffsetWindow) : Array OffsetWindow :=
 @[inline] def inEpochWindows (tNs : Int) (ws : Array (Int × Int)) : Bool :=
   ws.any fun (s, e) => decide (s ≤ tNs) && decide (tNs ≤ e)
 
+/-- Exact total overlap length (in nanoseconds) between `[startNs, endNs]` and a normalized list
+    of valid, pairwise-disjoint UTC epoch-nanosecond windows `normWs`. Returns `0` when
+    `startNs >= endNs` or no window overlaps. -/
+def intervalOverlapEpochWindows (startNs endNs : Int) (normWs : Array (Int × Int)) : Nat :=
+  if startNs >= endNs then 0
+  else
+    normWs.foldl (fun acc (wS, wE) =>
+      let lo := max startNs wS
+      let hi := min endNs wE
+      if lo < hi then acc + (hi - lo).toNat else acc) 0
+
 /-- True iff `tNs` lies in any closed relative offset window `[startNs, endNs]`. -/
 @[inline] def inOffsetWindows (tNs : Nat) (ws : Array OffsetWindow) : Bool :=
   ws.any fun w => decide (w.startNs ≤ tNs) && decide (tNs ≤ w.endNs)

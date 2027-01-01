@@ -203,4 +203,18 @@ def splitArgv (template : String) : Array String :=
 def findInPath (cmd : String) : IO (Option String) :=
   return (← Process.Env.findInPath cmd).map System.FilePath.toString
 
+/-- Query `uname -s` / `uname -m` once for host OS and architecture metadata. -/
+def captureHostMeta : IO (String × String) := do
+  let osR ← execTimed #["uname", "-s"] "" 5000
+  let archR ← execTimed #["uname", "-m"] "" 5000
+  let firstTrim (s : String) : String :=
+    match s.splitOn "\n" with
+    | l :: _ => l.trimAscii.toString
+    | []     => ""
+  let os := if osR.succeeded then firstTrim osR.stdout else ""
+  let arch := if archR.succeeded then firstTrim archR.stdout else ""
+  let osOut := if os.isEmpty then (if System.Platform.isOSX then "Darwin" else "Linux") else os
+  let archOut := if arch.isEmpty then "unknown" else arch
+  return (osOut, archOut)
+
 end Melpomene.Exec

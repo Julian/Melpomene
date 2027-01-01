@@ -9,10 +9,11 @@ import Melpomene.Suite
 import Melpomene.Format
 import Melpomene.Store
 import Melpomene.Runtime
+import Melpomene.Doctor
 import Melpomene.Cli
 import MelSuite
 
-open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.ProfileTiming Melpomene.Profile Melpomene.Scaling Melpomene.Git Melpomene.Suite Melpomene.Format Melpomene.Store Melpomene.Runtime
+open Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.ProfileTiming Melpomene.Profile Melpomene.Scaling Melpomene.Git Melpomene.Suite Melpomene.Format Melpomene.Store Melpomene.Runtime Melpomene.Doctor
 
 /-- Dynamic-linker env vars set by `lake test` (`DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` pointing
     at Lean's bundled `libLLVM` / `libuv`) that must be stripped when invoking external toolchains
@@ -8785,9 +8786,8 @@ private def testCliSimplification : IO Unit := do
           if !name.isEmpty then subs := subs.push name
     return subs.toList
 
-  -- 1. Removed top-level subcommands return exit 1, and `mel --help` lists strictly the 4 verbs (+ help)
+  -- 1. Removed top-level subcommands return exit 1, and `mel --help` lists strictly the 5 verbs (+ help)
   let removedCases : List (List String) := [
-    ["doctor"],
     ["diff-profiles"],
     ["diff-profiles", "/tmp/a.folded", "/tmp/b.folded"],
     ["scale"],
@@ -8807,11 +8807,11 @@ private def testCliSimplification : IO Unit := do
     if ← isExecutable melBin then
       let rHelp ← execTimed #[melBin, "--help"] "" 10000
       let subs := parseHelpSubcommands rHelp.stdout
-      let removedNames := ["doctor", "diff-profiles", "scale", "history", "cache"]
+      let removedNames := ["diff-profiles", "scale", "history", "cache"]
       let hOk :=
         rHelp.succeeded &&
-        subs == ["diagnose", "probe", "compare", "store", "help"] &&
-        ["diagnose", "probe", "compare", "store"].all (subs.contains ·) &&
+        subs == ["doctor", "diagnose", "probe", "compare", "store", "help"] &&
+        ["doctor", "diagnose", "probe", "compare", "store"].all (subs.contains ·) &&
         removedNames.all (!subs.contains ·)
       if !hOk then
         IO.eprintln s!"  cliSimp fail: mel --help rc={rHelp.exitCode} subs={repr subs}"
@@ -8837,7 +8837,7 @@ private def testCliSimplification : IO Unit := do
       pure (hOk, shOk, vOk)
     else
       throw <| IO.userError s!"expected executable '{melBin}' (build 'mel' before running 'lake test')"
-  check "CLI 4-verb surface: removed subcommands rejected (exit 1), mel --help lists strictly diagnose/probe/compare/store, mel store --help documents (default: list) & (--clean), and mel --version matches Melpomene.buildVersion"
+  check "CLI 5-verb surface: removed subcommands rejected (exit 1), mel --help lists strictly doctor/diagnose/probe/compare/store, mel store --help documents (default: list) & (--clean), and mel --version matches Melpomene.buildVersion"
     (allRemovedFail && helpOk && storeHelpOk && versionOk)
 
   let some pyBin ← findInPath "python3" | return
@@ -9004,7 +9004,10 @@ private def testCliSimplification : IO Unit := do
       ("cmd+bench", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--cmd", "/bin/echo {input}", "--scales", "10,20,40"], "cannot be combined"),
       ("--profile", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--profile", fA], "cannot be combined"),
       ("--syms", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--syms", fA], "cannot be combined"),
-      ("--profiler", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--profiler", "none"], "cannot be combined"),
+      ("--profile-event without --profiler", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--profile-event", "wall"], "requires --profiler"),
+      ("--profile-cases without --profiler", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_suite", "--runtime", "py", "--profile-cases", "1"], "requires --profiler"),
+      ("--profile-cases=0 on scale", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_suite", "--runtime", "py", "--profiler", "python", "--profile-cases", "0"], "at least 1"),
+      ("--profile-cases non-suite scale", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--profiler", "python", "--profile-cases", "1"], "requires a suite"),
       ("--input", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--input", "10"], "cannot be combined"),
       ("--suite on non-suite script", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--suite", "--reps", "1"], "scale suite failed"),
       ("-k", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "-k", "foo"], "requires a suite"),
@@ -9013,10 +9016,9 @@ private def testCliSimplification : IO Unit := do
       ("--smoke", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--smoke"], "cannot be combined"),
       ("--save", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--save", "snap1"], "cannot be combined"),
       ("--overwrite", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--overwrite"], "cannot be combined"),
-      ("--owned-prefix", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--owned-prefix", "app::"], "cannot be combined"),
       ("-v", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "-v"], "non-suite"),
       ("-- passthrough", ["diagnose", "--scale", "--config", cfgPath, "--bench", "sc_toml", "--runtime", "py", "--", "--extra-arg"], "require a suite"),
-      ("--scales + --profiler", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--profiler", "none"], "cannot be combined"),
+      ("--scales + --profile-event + --profiler none", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--profiler", "none", "--profile-event", "wall"], "requires --profiler"),
       ("--scales + --save", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--save", "snap1"], "cannot be combined"),
       ("--scales + --", ["diagnose", "--scales", "10,20,40", "--cmd", s!"{pyBin} {scScript} \{input}", "--", "--extra-arg"], "require a suite")
     ]
@@ -12122,6 +12124,571 @@ private def testPolyglotAndWarmWorktrees : IO Unit := do
       IO.eprintln s!"  poly_e2e fail: A={polyAOk}(v={verdictA}|{rPolyA.exitCode}|{rPolyA.stderr}|{logA}) B={polyBOk}(v={verdictB}|ov={verdictBOv}|{rPolyB.exitCode}|{logB}|hasA={baseHasSharedA}) allK={polyAllKOk}({rPolyAllK.exitCode}|rtFail={rPolyAllKRtFail.exitCode}|noW={rProbeNoWarm.exitCode}|fW={rProbeForceWarm.exitCode}) diag={diagBuildOk}(nb={rDiagNoBuild.exitCode} sm={rDiagBuildSmoke.exitCode}|abs={diagHarnessAbs} ls={rDiagBuildList.exitCode} sc={rDiagBuildScale.exitCode}|{rDiagBuildScale.stderr} dis={rDiagBuildDisabled.exitCode} oA={ownAOk} oB={ownBOk} rtV={rtPairVerifyOk} c1={rBuildProfConflict.exitCode} c2={rProfArgsConflict.exitCode} c3={rWarmConflict.exitCode} c4={rWarmCmdConflict.exitCode} c5={rWarmRtConflict.exitCode} c6={rWarmProfConflict.exitCode})"
     check "Polyglot monorepo E2E: per-benchmark build/share/owned/layout_floor verdicts, [vars]/{harness_root}, deferred scoped [[verify]], runtime-pair --verify, probe/warm flags & diagnose --build" polyOk
 
+private def testDoctorAndDeepProfiling : IO Unit := do
+  IO.println "\n=== Doctor, Multi-Event Profiling, Per-Case & Scaling Emergent Hotspot Tests ==="
+
+  -- 1. ProfileEvent parsing/units, interval overlap, Firefox wall/alloc/lock validation & steady-state clamping
+  let evOk :=
+    ProfileEvent.parse? "cpu" == some .cpu &&
+    ProfileEvent.parse? "wall" == some .wall &&
+    ProfileEvent.parse? "lock" == some .lock &&
+    ProfileEvent.parse? "alloc" == some .alloc &&
+    ProfileEvent.parse? "bogus" == none &&
+    !ProfileEvent.cpu.isBytes && !ProfileEvent.wall.isBytes && !ProfileEvent.lock.isBytes &&
+    ProfileEvent.alloc.isBytes && ProfileEvent.alloc.unitStr == "bytes" && ProfileEvent.lock.unitStr == "ns" &&
+    ProfileEvent.alloc.costKey "attributed" == "attributed_bytes" &&
+    ProfileEvent.cpu.costKey "attributed" == "attributed_ns"
+  let ovWs := normalizeEpochWindows #[(1000, 1050), (1100, 1150)]
+  let overlapOk :=
+    intervalOverlapEpochWindows 501 1001 ovWs == 1 &&
+    intervalOverlapEpochWindows 1005 1060 ovWs == 45 &&
+    intervalOverlapEpochWindows 1040 1120 ovWs == 30 &&
+    intervalOverlapEpochWindows 1050 1050 ovWs == 0 &&
+    intervalOverlapEpochWindows 1060 1040 ovWs == 0
+  let ffWallJson :=
+    "{\"meta\":{\"interval\":1.0,\"startTime\":0,\"sampleUnits\":{\"threadCPUDelta\":\"us\"}}," ++
+    "\"threads\":[{\"stringArray\":[\"app::active\",\"app::blocked\",\"semaphore_wait_trap\"]," ++
+    "\"funcTable\":{\"name\":[0,1,2]},\"frameTable\":{\"func\":[0,1,2]}," ++
+    "\"stackTable\":{\"frame\":[0,1,2],\"prefix\":[null,null,1]}," ++
+    "\"samples\":{\"stack\":[0,2,2,2],\"threadCPUDelta\":[1000,0,0,0]}}]}"
+  let ffWallWindowJson :=
+    "{\"meta\":{\"interval\":1.0,\"startTime\":1000000,\"sampleUnits\":{\"threadCPUDelta\":\"us\"}}," ++
+    "\"threads\":[{\"stringArray\":[\"app::wait_pre\",\"app::wait_post\"]," ++
+    "\"funcTable\":{\"name\":[0,1]},\"frameTable\":{\"func\":[0,1]}," ++
+    "\"stackTable\":{\"frame\":[0,1],\"prefix\":[null,null]}," ++
+    "\"samples\":{\"stack\":[0,1],\"weight\":[500,55],\"time\":[1001.0,1060.0],\"threadCPUDelta\":[0,0]}}]}"
+  let ffBytesJson :=
+    "{\"meta\":{\"interval\":1.0},\"threads\":[" ++
+    "{\"stringArray\":[\"app::cpu_only\"],\"funcTable\":{\"name\":[0]},\"frameTable\":{\"func\":[0]}," ++
+    "\"stackTable\":{\"frame\":[0],\"prefix\":[null]},\"samples\":{\"weightType\":\"samples\",\"stack\":[0],\"weight\":[10]}}," ++
+    "{\"stringArray\":[\"app::alloc_th\"],\"funcTable\":{\"name\":[0]},\"frameTable\":{\"func\":[0]}," ++
+    "\"stackTable\":{\"frame\":[0],\"prefix\":[null]},\"samples\":{\"weightType\":\"bytes\",\"stack\":[0],\"weight\":[4096]}}]}"
+  let ffRoot := (Lean.Json.parse ffWallJson).toOption.get!
+  let ownApp := makeOwnershipFn ["app::"]
+  let ffCpuIr := (importFirefoxProfilerJsonValue ffRoot ownApp none none .cpu).toOption.getD emptyProfileIR
+  let ffWallIr := (importFirefoxProfilerJson ffWallJson ownApp none none .wall).toOption.getD emptyProfileIR
+  let ffCpuAttr := computeOwnedAttribution ffCpuIr
+  let ffWallAttr := computeOwnedAttribution ffWallIr
+  let ffWallWinIr := (importFirefoxProfilerJson ffWallWindowJson ownApp none (some #[(1001000000000, 1001050000000)]) .wall).toOption.getD emptyProfileIR
+  let ffLockErr := (importFirefoxProfilerJson ffWallJson ownApp none none .lock).isOk == false
+  let ffAllocNonBytesErr := (importFirefoxProfilerJson ffWallJson ownApp none none .alloc).isOk == false
+  let ffAllocBytesIr := (importFirefoxProfilerJson ffBytesJson ownApp none none .alloc).toOption.getD emptyProfileIR
+  let ffWallOk :=
+    ffCpuAttr.totalCost == 1000000 &&
+    ffCpuAttr.ownedCosts.size == 1 &&
+    ffWallAttr.totalCost == 4000000 &&
+    ffWallIr.symbols.any (fun s => s.name == "app::blocked" && s.isOwned) &&
+    totalSelfNs ffWallWinIr.cctNodes == 46000000 &&
+    ffLockErr && ffAllocNonBytesErr &&
+    totalSelfNs ffAllocBytesIr.cctNodes == 4096 &&
+    ffAllocBytesIr.symbols.any (fun s => s.name == "app::alloc_th") &&
+    !ffAllocBytesIr.symbols.any (fun s => s.name == "app::cpu_only")
+  check "ProfileEvent metadata, interval overlap clamping, & Firefox Profiler JSON wall/alloc/lock validation"
+    (evOk && overlapOk && ffWallOk)
+
+  -- 2. JFR multi-event importer (cpu + Linux JDK 25+ nativeWeight, asprof 4.x WallClockSample,
+  --    lock interval overlap & runWorker preservation, alloc TLAB stack/size guard)
+  let jfrMultiJson :=
+    "{\"recording\":{\"events\":[" ++
+    "{\"type\":\"jdk.ExecutionSample\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.000Z\",\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/Hot\"},\"name\":\"run\"},\"lineNumber\":12}]}}}," ++
+    "{\"type\":\"jdk.NativeMethodSample\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.001Z\",\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/Db\"},\"name\":\"nativeStep\"},\"lineNumber\":0}]}}}," ++
+    "{\"type\":\"jdk.JavaMonitorEnter\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.002Z\",\"duration\":\"PT0.005S\",\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/LockOwner\"},\"name\":\"syncWrite\"},\"lineNumber\":44}]}}}," ++
+    "{\"type\":\"jdk.ThreadPark\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.003Z\",\"duration\":\"PT0.003S\",\"parkedClass\":{\"name\":\"java/util/concurrent/locks/ReentrantLock$NonfairSync\"},\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/LockOwner\"},\"name\":\"parkWrite\"},\"lineNumber\":55}]}}}," ++
+    "{\"type\":\"jdk.ThreadPark\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.0035Z\",\"duration\":\"PT0.004S\",\"parkedClass\":null,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"jdk/internal/misc/Unsafe\"},\"name\":\"park\"},\"lineNumber\":1},{\"method\":{\"type\":{\"name\":\"java/util/concurrent/locks/LockSupport\"},\"name\":\"park\"},\"lineNumber\":1},{\"method\":{\"type\":{\"name\":\"java/util/concurrent/locks/AbstractQueuedSynchronizer\"},\"name\":\"acquire\"},\"lineNumber\":1},{\"method\":{\"type\":{\"name\":\"com/app/UserMutex\"},\"name\":\"lock\"},\"lineNumber\":9},{\"method\":{\"type\":{\"name\":\"kotlinx/coroutines/scheduling/CoroutineScheduler$Worker\"},\"name\":\"runWorker\"},\"lineNumber\":1}]}}}," ++
+    "{\"type\":\"jdk.ThreadPark\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.004Z\",\"duration\":\"PT0.500S\",\"parkedClass\":{\"name\":\"kotlinx/coroutines/scheduling/CoroutineScheduler$Worker\"},\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"kotlinx/coroutines/scheduling/CoroutineScheduler$Worker\"},\"name\":\"park\"},\"lineNumber\":1}]}}}," ++
+    "{\"type\":\"jdk.ThreadPark\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.004Z\",\"duration\":\"PT0.900S\",\"parkedClass\":null,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"java/util/concurrent/locks/LockSupport\"},\"name\":\"parkNanos\"},\"lineNumber\":1},{\"method\":{\"type\":{\"name\":\"kotlinx/coroutines/scheduling/CoroutineScheduler$Worker\"},\"name\":\"tryPark\"},\"lineNumber\":1}]}}}," ++
+    "{\"type\":\"jdk.ThreadPark\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.004Z\",\"duration\":\"PT0.700S\",\"parkedClass\":null,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"jdk/internal/misc/Unsafe\"},\"name\":\"park\"},\"lineNumber\":1},{\"method\":{\"type\":{\"name\":\"java/util/concurrent/locks/LockSupport\"},\"name\":\"parkNanos\"},\"lineNumber\":1},{\"method\":{\"type\":{\"name\":\"kotlinx/coroutines/scheduling/CoroutineScheduler$Worker\"},\"name\":\"runWorker\"},\"lineNumber\":1}]}}}," ++
+    "{\"type\":\"jdk.ObjectAllocationSample\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.005Z\",\"weight\":65536,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/Alloc\"},\"name\":\"makeList\"},\"lineNumber\":88}]}}}" ++
+    "]}}"
+  let jfrRoot := (Lean.Json.parse jfrMultiJson).toOption.get!
+  let ownJava := makeOwnershipFn ["com.app."]
+  let (jfrCpuIr, jfrNatW) := (importJfrJsonValueWithMeta jfrRoot 1000000 ownJava none .cpu).toOption.getD (emptyProfileIR, 0)
+  let jfrLockIr := (importJfrJsonValue jfrRoot 1000000 ownJava none .lock).toOption.getD emptyProfileIR
+  let jfrAllocIr := (importJfrJsonValue jfrRoot 1000000 ownJava none .alloc).toOption.getD emptyProfileIR
+  -- Verify async-profiler 4.x `profiler.WallClockSample` (timeSpan + batched samples + interval clamping)
+  -- and that `event == .wall` never selects `jdk.CPUTimeSample`, while `jdk.CPUTimeSample` tracks nativeWeight.
+  let t1000 := (parseIso8601EpochNs? "2026-12-30T10:00:01.000Z").get!
+  let t1050 := (parseIso8601EpochNs? "2026-12-30T10:00:01.050Z").get!
+  let jfrWall4xJson :=
+    "{\"recording\":{\"events\":[" ++
+    "{\"type\":\"jdk.CPUTimeSample\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.010Z\",\"samplingPeriod\":\"PT0.002S\",\"failed\":false,\"stackTrace\":{\"frames\":[{\"type\":\"Native\",\"method\":{\"type\":{\"name\":\"com/app/Jni\"},\"name\":\"step\"},\"lineNumber\":0}]}}}," ++
+    "{\"type\":\"jdk.CPUTimeSample\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.012Z\",\"samplingPeriod\":\"PT0.003S\",\"failed\":true,\"stackTrace\":{\"frames\":[]}}}," ++
+    "{\"type\":\"profiler.WallClockSample\",\"values\":{\"startTime\":\"2026-12-30T10:00:00.995Z\",\"timeSpan\":\"PT0.020S\",\"samples\":20,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/Wall4\"},\"name\":\"sleepA\"},\"lineNumber\":7}]}}}," ++
+    "{\"type\":\"profiler.WallClockSample\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.045Z\",\"samples\":10,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/Wall4\"},\"name\":\"sleepB\"},\"lineNumber\":8}]}}}," ++
+    "{\"type\":\"jdk.JavaMonitorEnter\",\"values\":{\"startTime\":\"2026-12-30T10:00:00.995Z\",\"duration\":\"PT0.012S\",\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/LockWin\"},\"name\":\"early\"},\"lineNumber\":1}]}}}," ++
+    "{\"type\":\"jdk.ThreadPark\",\"values\":{\"startTime\":\"2026-12-30T10:00:01.048Z\",\"duration\":\"PT5.000S\",\"parkedClass\":{\"name\":\"java/util/concurrent/locks/ReentrantLock\"},\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/LockWin\"},\"name\":\"late\"},\"lineNumber\":2}]}}}" ++
+    "]}}"
+  let jfrWall4xRoot := (Lean.Json.parse jfrWall4xJson).toOption.get!
+  let (jfrWall4xIr, _) := (importJfrJsonValueWithMeta jfrWall4xRoot 1000000 ownJava (some #[(t1000, t1050)]) .wall).toOption.getD (emptyProfileIR, 0)
+  let (jfrCpu25Ir, jfrCpu25NatW) := (importJfrJsonValueWithMeta jfrWall4xRoot 1000000 ownJava (some #[(t1000, t1050)]) .cpu).toOption.getD (emptyProfileIR, 0)
+  let jfrLockWinIr := (importJfrJsonValue jfrWall4xRoot 1000000 ownJava (some #[(t1000, t1050)]) .lock).toOption.getD emptyProfileIR
+  -- Verify TLAB events supersede ObjectAllocationSample ONLY when TLAB events have valid frames & size
+  let jfrTlabJson :=
+    "{\"recording\":{\"events\":[" ++
+    "{\"type\":\"jdk.ObjectAllocationInNewTLAB\",\"values\":{\"tlabSize\":524288,\"allocationSize\":128,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/Alloc\"},\"name\":\"tlabHot\"},\"lineNumber\":10}]}}}," ++
+    "{\"type\":\"jdk.ObjectAllocationOutsideTLAB\",\"values\":{\"allocationSize\":1048576,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/Alloc\"},\"name\":\"humongous\"},\"lineNumber\":20}]}}}," ++
+    "{\"type\":\"jdk.ObjectAllocationSample\",\"values\":{\"weight\":999999,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/Alloc\"},\"name\":\"dupSample\"},\"lineNumber\":30}]}}}" ++
+    "]}}"
+  let jfrStacklessTlabJson :=
+    "{\"recording\":{\"events\":[" ++
+    "{\"type\":\"jdk.ObjectAllocationInNewTLAB\",\"values\":{\"tlabSize\":524288,\"stackTrace\":{\"frames\":[]}}}," ++
+    "{\"type\":\"jdk.ObjectAllocationSample\",\"values\":{\"weight\":4096,\"stackTrace\":{\"frames\":[{\"method\":{\"type\":{\"name\":\"com/app/Alloc\"},\"name\":\"keptSample\"},\"lineNumber\":31}]}}}" ++
+    "]}}"
+  let jfrTlabIr := (importJfrJson jfrTlabJson 1000000 ownJava none .alloc).toOption.getD emptyProfileIR
+  let jfrStacklessTlabIr := (importJfrJson jfrStacklessTlabJson 1000000 ownJava none .alloc).toOption.getD emptyProfileIR
+  let jfrOk :=
+    totalSelfNs jfrCpuIr.cctNodes == 2000000 && jfrNatW == 1000000 &&
+    -- 5ms monitor + 3ms ReentrantLock + 4ms UserMutex inside runWorker = 12ms; idle parks filtered
+    totalSelfNs jfrLockIr.cctNodes == 12000000 &&
+    jfrLockIr.symbols.any (·.name == "com.app.UserMutex.lock") &&
+    !jfrLockIr.symbols.any (·.name.contains "tryPark") &&
+    totalSelfNs jfrAllocIr.cctNodes == 65536 &&
+    totalSelfNs jfrTlabIr.cctNodes == (524288 + 1048576) &&
+    !jfrTlabIr.symbols.any (·.name.contains "dupSample") &&
+    totalSelfNs jfrStacklessTlabIr.cctNodes == 4096 &&
+    jfrStacklessTlabIr.symbols.any (·.name == "com.app.Alloc.keptSample") &&
+    -- WallClockSample: 15ms overlap + 5ms overlap = 20ms, never CPUTimeSample
+    totalSelfNs jfrWall4xIr.cctNodes == 20000000 &&
+    jfrWall4xIr.symbols.any (·.name == "com.app.Wall4.sleepA") &&
+    !jfrWall4xIr.symbols.any (·.name == "com.app.Jni.step") &&
+    -- Linux JDK 25+ CPUTimeSample nativeWeight: 2ms Native leaf + 3ms failed = 5ms
+    totalSelfNs jfrCpu25Ir.cctNodes == 5000000 && jfrCpu25NatW == 5000000 &&
+    -- Lock interval overlap: 7ms early + 2ms late = 9ms
+    totalSelfNs jfrLockWinIr.cctNodes == 9000000
+  check "JFR importer: cpu/nativeWeight (incl. JDK 25+), asprof 4.x WallClockSample, lock interval overlap & runWorker preservation, TLAB guard" jfrOk
+
+  -- 3. Emergent hotspots (pair + topOwnedSummary + normDiffFileRoots), ProfileLive helpers, .wall Amdahl & fmtHotFrameNames
+  let irMin := importFoldedStacks "main;app::linear 80\nmain;app::grow 10\nworker;sqlite3_step;sqlite3BtreeInit 10\n" 1000000 ownApp
+  let irMax := importFoldedStacks "main;app::linear 10\nmain;app::quad 40\nmain;app::grow 20\nworker;sqlite3_step;sqlite3BtreeScan 30\n" 1000000 ownApp
+  let emOwned := computeEmergentHotspots irMin irMax
+  let emExt := computeEmergentExternalHotspots irMin irMax
+  let (emPairOwned, emPairExt) := computeEmergentHotspotsPair irMin irMax
+    (computeOwnedAttribution irMin) (computeOwnedAttribution irMax)
+  let emEmptyMin := computeEmergentHotspots emptyProfileIR irMax
+  let topMax := topOwnedSummary irMax (computeOwnedAttribution irMax) none 5
+  let liveHelpersOk :=
+    asprofAgentOpts .cpu "/tmp/a.jfr" == "start,event=cpu,interval=1ms,file=/tmp/a.jfr" &&
+    asprofAgentOpts .wall "/tmp/a.jfr" == "start,event=wall,interval=1ms,file=/tmp/a.jfr" &&
+    asprofAgentOpts .lock "/tmp/a.jfr" == "start,event=lock,lock=10us,file=/tmp/a.jfr" &&
+    asprofAgentOpts .alloc "/tmp/a.jfr" == "start,event=alloc,alloc=512k,file=/tmp/a.jfr" &&
+    filterMergedNote irMax (some "jfr captured 0 cpu samples; async-profiler not found (using JFR fallback; native JNI/FFI frames are invisible to JFR)") ==
+      some "async-profiler not found (using JFR fallback; native JNI/FFI frames are invisible to JFR)" &&
+    filterMergedNote irMax (some "jfr captured 0 alloc samples in [READY, DONE] window") == none &&
+    filterMergedNote emptyProfileIR (some "jfr captured 0 cpu samples") == some "jfr captured 0 cpu samples" &&
+    mergeRepNotes
+      (some "async-profiler not found (using JFR fallback; native JNI/FFI frames are invisible to JFR)")
+      (some "JFR: 85.00% of samples were in native JNI/FFI frames invisible to JFR") ==
+      some "async-profiler not found (using JFR fallback); 85.00% of samples were in native JNI/FFI frames invisible to JFR" &&
+    ProfilerOpt.lockAfterCapture .auto .jfr (some .jvmJfr) == .jvm &&
+    ProfilerOpt.lockAfterCapture .asprof .asprof (some .jvmAsprof) == .asprof
+  let wallBdSingle : WallTimeBreakdown := { wallNs := 100000000, userNs := 20000000, sysNs := 0, offCpuWaitNs := 80000000 }
+  let wallSingleCeil := wallAmdahlForEvent .wall wallBdSingle false none 100000000 50000000
+  let wallMultiCeil := wallAmdahlForEvent .wall wallBdSingle false none 400000000 100000000
+  let wallJsonArr := profileTargetsToJson irMax (computeOwnedAttribution irMax) (groupTopHotPaths irMax 3).1 .wall
+    (wallAmdahlForEvent .wall wallBdSingle false none) 5
+  let wallJsonOk :=
+    (match wallSingleCeil with | .bound _ => true | _ => false) &&
+    wallMultiCeil == .unavailable "multi-threaded wall profile" &&
+    !wallJsonArr.isEmpty &&
+    !wallJsonArr[0]!.compress.contains "on_cpu_amdahl" &&
+    wallJsonArr[0]!.compress.contains "wall_amdahl"
+  let deepFrames : Array String := #["f0", "f1", "f2", "owned_mid", "f4", "f5", "f6", "f7", "f8", "f9"]
+  let anchoredStr := fmtHotFrameNames deepFrames (some "owned_mid")
+  let emOk :=
+    emEmptyMin.isEmpty &&
+    emOwned == emPairOwned && emExt == emPairExt &&
+    emOwned.size == 2 &&
+    emOwned[0]!.symbol == "app::quad" && emOwned[0]!.kind == EmergentKind.emergent &&
+    emOwned[0]!.shareMinBps == 0 && emOwned[0]!.shareMaxBps == 4000 && emOwned[0]!.hotPathMax?.isSome &&
+    emOwned[1]!.symbol == "app::grow" && emOwned[1]!.kind == EmergentKind.growing &&
+    emOwned[1]!.shareMinBps == 1000 && emOwned[1]!.shareMaxBps == 2000 &&
+    emExt.size == 1 &&
+    emExt[0]!.symbol == "sqlite3BtreeScan" && emExt[0]!.kind == EmergentKind.emergent && emExt[0]!.shareMaxBps == 3000 &&
+    !topMax.isEmpty && topMax[0]!.1 == "app::quad" &&
+    normDiffFileRoots ["/root"] (some "/root/") == none &&
+    anchoredStr.contains "owned_mid" && anchoredStr.startsWith "... ->" && anchoredStr.endsWith "-> ..."
+  check "Emergent hotspots pair/anchoring, ProfileLive note/lock helpers, & sound .wall Amdahl ceilings"
+    (emOk && liveHelpersOk && wallJsonOk)
+
+  -- 4. Doctor pure helpers (power/thermal/paranoid, isNativeOwnedPattern positive & negative,
+  --    matrix/alias java/python/uv detectors, checkProjectManifest priority)
+  let bJvm : BenchmarkSpec := {
+    id := "jvm_ffi", command := "{runtime} -jar app.jar", runtimes := ["jbr25"],
+    ownedPrefixes? := some ["com.example.", "Java_com_example_Native", "crates/core/"]
+  }
+  let bPy : BenchmarkSpec := { id := "py_mat", command := "{runtime} bench.py" }
+  let mockCfg : Config := {
+    runtimeAliases := [("jbr25", "/opt/jbr/bin/java"), ("py314", "python3.14")],
+    matrix? := some { runtimes := ["uv:3.14"] },
+    benchmarks := [bJvm, bPy]
+  }
+  let manifestNoJdk := checkProjectManifest mockCfg false false
+  let manifestJfrOnly := checkProjectManifest mockCfg true false
+  let docHelpersOk :=
+    parseMacOsAcPower? "Now drawing from 'AC Power'\n -InternalBattery-0 100%" == some true &&
+    parseMacOsAcPower? "Now drawing from 'Battery Power'\n" == some false &&
+    parseMacOsCpuSpeedLimit? "CPU_Scheduler_Limit = 100\nCPU_Speed_Limit = 80\n" == some 80 &&
+    parsePerfEventParanoid? "  2\n" == some 2 &&
+    parsePerfEventParanoid? "-1\n" == some (-1) &&
+    classifyNoiseFloor 100 == "low" && classifyNoiseFloor 250 == "moderate" && classifyNoiseFloor 500 == "high" &&
+    -- Positive native patterns
+    isNativeOwnedPattern "roche_core::" && isNativeOwnedPattern "core-ffi/src/" &&
+    isNativeOwnedPattern "Java_com_app_Db_open" && isNativeOwnedPattern "crates/sql/" &&
+    isNativeOwnedPattern "native/bridge.c" && isNativeOwnedPattern "foo.hpp" &&
+    -- Negative (non-native / JVM source) patterns
+    !isNativeOwnedPattern "com.grayvines.roche." && !isNativeOwnedPattern "!roche_server::bench::" &&
+    !isNativeOwnedPattern "src/jvmMain/kotlin/Foo.kt" && !isNativeOwnedPattern "src/commonMain/kotlin/" &&
+    !isNativeOwnedPattern "src/test/java/Bar.java" && !isNativeOwnedPattern "src/main/java/com/app/jni/Bridge.java" &&
+    !isNativeOwnedPattern "com/example/" && !isNativeOwnedPattern "benchmarks/" &&
+    -- Matrix/alias detectors & manifest check ordering
+    benchUsesJava mockCfg bJvm &&
+    !benchUsesJava mockCfg bPy &&
+    benchUsesPython mockCfg bPy &&
+    projectUsesUv mockCfg &&
+    manifestNoJdk.any (fun c => c.name == "bench:jvm_ffi" && c.detail.contains "neither async-profiler nor JDK jfr") &&
+    manifestJfrOnly.any (fun c => c.name == "bench:jvm_ffi" && c.detail.contains "0% attribution under JFR fallback") &&
+    fmtSignedBytes (-2048) == "-2.00 KiB" && fmtSignedBytes 0 == "0 B"
+  check "Doctor pure parsers, isNativeOwnedPattern precision, matrix/alias detectors & manifest warning priority" docHelpersOk
+
+  -- 5. CLI E2E: mel doctor, offline --profile-event validation, --profile-cases,
+  --    --scale --profiler (single & suite), and multi-cell probe fail-closed
+  let melBin := (← IO.FS.realPath ⟨".lake/build/bin/mel"⟩).toString
+  let pyAdapter := (← IO.FS.realPath ⟨"adapters/python/mel_suite.py"⟩).toString
+  IO.FS.withTempDir fun dir => do
+    let dirAbs ← IO.FS.realPath dir
+    -- 5a. mel doctor (JSON + text, noise_probe, polyglot Java/native FFI manifest check, bad & malformed config, subdir discovery)
+    let rDocFast ← execClean #[melBin, "doctor", "--no-noise", "--json"] dirAbs.toString 20000
+    let rDocTxt ← execClean #[melBin, "doctor", "--no-noise"] dirAbs.toString 20000
+    let rDocNoise ← execClean #[melBin, "doctor", "--json"] dirAbs.toString 20000
+    let rDocBadCfg ← execClean #[melBin, "doctor", "--config", (dirAbs / "nope.toml").toString] dirAbs.toString 10000
+    let badToml := (dirAbs / "broken.toml").toString
+    IO.FS.writeFile ⟨badToml⟩ "[[benchmarks]\nid = broken\n"
+    let rDocBrokenCfg ← execClean #[melBin, "doctor", "--config", badToml, "--no-noise"] dirAbs.toString 10000
+    let polyDir := dirAbs / "poly_proj"
+    let polySub := polyDir / "sub"
+    IO.FS.createDirAll polySub
+    let _ ← execClean #["git", "init", "-q"] polyDir.toString 10000
+    IO.FS.writeFile (polyDir / "melpomene.toml") (
+      "build_cmd = false\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"jvm_ffi\"\n" ++
+      "command = \"java -cp . Main\"\n" ++
+      "owned_prefixes = [\"com.example.\", \"my_ffi::\", \"core-ffi/src/\"]\n")
+    let rDocJava ← execClean #[melBin, "doctor", "--no-noise", "--json"] polySub.toString 20000
+    let docFastOk := rDocFast.succeeded && match Lean.Json.parse rDocFast.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "doctor" &&
+        !(j.getObjVal? "noise_probe").isOk &&
+        (match j.getObjValAs? (Array Lean.Json) "checks" with | .ok xs => !xs.isEmpty | .error _ => false)
+      | .error _ => false
+    let docTxtOk := rDocTxt.succeeded && rDocTxt.stdout.contains "Melpomene Doctor" && rDocTxt.stdout.contains "Summary:"
+    let docNoiseOk := rDocNoise.succeeded && match Lean.Json.parse rDocNoise.stdout with
+      | .ok j =>
+        match j.getObjVal? "noise_probe" with
+        | .ok np => (np.getObjValAs? Nat "samples").toOption == some 11 &&
+                    (np.getObjValAs? Nat "median_ns").toOption.any (· > 0)
+        | .error _ => false
+      | .error _ => false
+    let docJavaOk := rDocJava.succeeded && match Lean.Json.parse rDocJava.stdout with
+      | .ok j =>
+        match j.getObjValAs? (Array Lean.Json) "checks" with
+        | .ok chks =>
+          let hasManifest := chks.any fun c => (c.getObjValAs? String "name").toOption == some "manifest"
+          let asprofOk := chks.any fun c =>
+            (c.getObjValAs? String "name").toOption == some "async-profiler" &&
+            (c.getObjValAs? String "status").toOption == some "ok"
+          let hasJvmWarn := chks.any fun c =>
+            (c.getObjValAs? String "name").toOption == some "bench:jvm_ffi" &&
+            (c.getObjValAs? String "status").toOption == some "warn"
+          hasManifest && (asprofOk || hasJvmWarn)
+        | .error _ => false
+      | .error _ => false
+    check "CLI mel doctor (text & JSON, noise_probe, subdir manifest FFI warning, bad/malformed config exit 1)"
+      (docFastOk && docTxtOk && docNoiseOk && docJavaOk && rDocBadCfg.exitCode == 1 && rDocBrokenCfg.exitCode == 1)
+
+    -- 5b. Offline --profile-event alloc/lock/wall & fail-closed format validation
+    let jfrA := (dirAbs / "alloc_a.json").toString
+    let jfrB := (dirAbs / "alloc_b.json").toString
+    let jfrLockF := (dirAbs / "lock_a.json").toString
+    let foldedF := (dirAbs / "cpu.folded").toString
+    let ffCpuF := (dirAbs / "samply_cpu.json").toString
+    IO.FS.writeFile ⟨jfrA⟩ jfrTlabJson
+    IO.FS.writeFile ⟨jfrB⟩ (jfrTlabJson.replace "1048576" "262144")
+    IO.FS.writeFile ⟨jfrLockF⟩ jfrMultiJson
+    IO.FS.writeFile ⟨foldedF⟩ "main;app::hot 42\n"
+    IO.FS.writeFile ⟨ffCpuF⟩ ffWallJson
+    let rOffDiag ← execClean #[melBin, "diagnose", "--profile", jfrA, "--profile-event", "alloc",
+      "--owned-prefix", "com.app.", "--json"] dirAbs.toString 15000
+    let rOffDiagTxt ← execClean #[melBin, "diagnose", "--profile", jfrA, "--profile-event", "alloc",
+      "--owned-prefix", "com.app."] dirAbs.toString 15000
+    let rOffLockDiag ← execClean #[melBin, "diagnose", "--profile", jfrLockF, "--profile-event", "lock",
+      "--owned-prefix", "com.app.", "--json"] dirAbs.toString 15000
+    let rOffWallFf ← execClean #[melBin, "diagnose", "--profile", ffCpuF, "--profile-event", "wall",
+      "--owned-prefix", "app::", "--json"] dirAbs.toString 15000
+    let rOffFoldedAlloc ← execClean #[melBin, "diagnose", "--profile", foldedF, "--profile-event", "alloc"] dirAbs.toString 10000
+    let rOffFfAlloc ← execClean #[melBin, "diagnose", "--profile", ffCpuF, "--profile-event", "alloc"] dirAbs.toString 10000
+    let rOffFfLock ← execClean #[melBin, "diagnose", "--profile", ffCpuF, "--profile-event", "lock"] dirAbs.toString 10000
+    let rOffProbe ← execClean #[melBin, "probe", "--profile-base", jfrA, "--profile-cand", jfrB,
+      "--profile-event", "alloc", "--owned-prefix", "com.app.", "--json"] dirAbs.toString 15000
+    let rOffProbeTxt ← execClean #[melBin, "probe", "--profile-base", jfrA, "--profile-cand", jfrB,
+      "--profile-event", "alloc", "--owned-prefix", "com.app."] dirAbs.toString 15000
+    let rEvNoneConflict ← execClean #[melBin, "diagnose", "--cmd", "/bin/echo hi", "--profiler", "none", "--profile-event", "alloc"] dirAbs.toString 10000
+    let rProbeEvNoneConflict ← execClean #[melBin, "probe", "--cmd-base", "/bin/echo a", "--cmd-cand", "/bin/echo b", "--profiler", "none", "--profile-event", "alloc"] dirAbs.toString 10000
+    let rScaleOwnNoProf ← execClean #[melBin, "diagnose", "--scales", "10,20,40", "--cmd", "/bin/echo {input}", "--owned-prefix", "foo::"] dirAbs.toString 10000
+    let offAllocOk :=
+      rOffDiag.succeeded && rOffDiag.stdout.contains "\"profile_event\": \"alloc\"" &&
+      rOffDiag.stdout.contains "\"profile_unit\": \"bytes\"" &&
+      rOffDiag.stdout.contains "\"attributed_bytes\": 1048576" &&
+      rOffDiagTxt.succeeded && rOffDiagTxt.stdout.contains "Top Owned Allocations [alloc]" &&
+      rOffDiagTxt.stdout.contains "1.00 MiB" &&
+      rOffLockDiag.succeeded && rOffLockDiag.stdout.contains "\"profile_event\": \"lock\"" &&
+      rOffLockDiag.stdout.contains "com.app.UserMutex.lock" &&
+      rOffWallFf.succeeded && rOffWallFf.stdout.contains "\"profile_event\": \"wall\"" &&
+      !rOffWallFf.stdout.contains "on_cpu_amdahl" &&
+      rOffFoldedAlloc.exitCode == 1 && rOffFfAlloc.exitCode == 1 && rOffFfLock.exitCode == 1 &&
+      rOffProbe.succeeded && rOffProbe.stdout.contains "\"total_delta_bytes\": -786432" &&
+      rOffProbeTxt.succeeded && rOffProbeTxt.stdout.contains "-768.00 KiB" &&
+      rEvNoneConflict.exitCode == 1 && rProbeEvNoneConflict.exitCode == 1 && rScaleOwnNoProf.exitCode == 1
+    check "CLI offline --profile-event alloc/lock/wall, fail-closed format rejection, & flag conflicts" offAllocOk
+
+    -- 5c. Multi-cell probe --profile-event without --profiler fails closed fast + --list --profile-event conflict
+    let multiProbeCfg := (dirAbs / "multi_probe.toml").toString
+    IO.FS.writeFile ⟨multiProbeCfg⟩ (
+      "build_cmd = false\n" ++
+      "[[benchmarks]]\nid = \"b1\"\ncommand = \"{runtime} one\"\n" ++
+      "[[benchmarks]]\nid = \"b2\"\ncommand = \"{runtime} two\"\n")
+    let rMultiProbeEv ← execClean #[melBin, "probe", "--config", multiProbeCfg, "--all",
+      "--base-runtime", "/bin/echo", "--cand-runtime", "/bin/echo",
+      "--profile-event", "alloc"] dirAbs.toString 10000
+    let rProbeListEv ← execClean #[melBin, "probe", "--suite",
+      "--cmd-base", "/bin/echo a", "--cmd-cand", "/bin/echo b",
+      "--list", "--profile-event", "alloc"] dirAbs.toString 10000
+    check "CLI multi-cell probe --profile-event without --profiler & probe --list --profile-event fail closed"
+      (rMultiProbeEv.exitCode == 1 && rMultiProbeEv.stderr.contains "--profiler" && rProbeListEv.exitCode == 1)
+
+    -- 5d. Per-case suite profiling (`--profile-cases 2` JSON/text & conflicts) & scaling emergent hotspots (single + suite)
+    if let some pyBin ← findInPath "python3" then
+      let multiBench := (dirAbs / "per_case_bench.py").toString
+      IO.FS.writeFile ⟨multiBench⟩ (
+        "def slow_fn():\n" ++
+        "    return sum(i * i for i in range(80000))\n" ++
+        "def mid_fn():\n" ++
+        "    return sum(i * i for i in range(30000))\n" ++
+        "def fast_fn():\n" ++
+        "    return sum(range(200))\n" ++
+        "def bench_cases(b):\n" ++
+        "    b.case('case_slow', slow_fn, iters=3, warmup=1)\n" ++
+        "    b.case('case_mid', mid_fn, iters=3, warmup=1)\n" ++
+        "    b.case('case_fast', fast_fn, iters=5, warmup=1)\n")
+      let suiteCmd := s!"{pyBin} {pyAdapter} {multiBench}"
+      let rPerCase ← execClean #[melBin, "diagnose", "--suite", "--cmd", suiteCmd,
+        "--profiler", "python", "--profile-cases", "2",
+        "--owned-prefix", "per_case_bench.py", "--reps", "1", "--json"] dirAbs.toString 45000
+      let rPerCaseTxt ← execClean #[melBin, "diagnose", "--suite", "--cmd", suiteCmd,
+        "--profiler", "python", "--profile-cases", "2",
+        "--owned-prefix", "per_case_bench.py", "--reps", "1"] dirAbs.toString 45000
+      let rPerCaseBadNonSuite ← execClean #[melBin, "diagnose", "--cmd", "/bin/echo hi", "--profile-cases", "1"] dirAbs.toString 10000
+      let rPerCaseBadZero ← execClean #[melBin, "diagnose", "--suite", "--cmd", suiteCmd, "--profile-cases", "0"] dirAbs.toString 10000
+      let rPerCaseProfConflict ← execClean #[melBin, "diagnose", "--suite", "--cmd", suiteCmd, "--profile", foldedF, "--profile-cases", "1"] dirAbs.toString 10000
+      let rPerCaseNoneConflict ← execClean #[melBin, "diagnose", "--suite", "--cmd", suiteCmd, "--profiler", "none", "--profile-cases", "1"] dirAbs.toString 10000
+      let rPerCaseListConflict ← execClean #[melBin, "diagnose", "--suite", "--cmd", suiteCmd, "--list", "--profile-cases", "1"] dirAbs.toString 10000
+      let rPerCaseSmokeConflict ← execClean #[melBin, "diagnose", "--suite", "--cmd", suiteCmd, "--smoke", "--profile-cases", "1"] dirAbs.toString 10000
+      let rEvListConflict ← execClean #[melBin, "diagnose", "--suite", "--cmd", suiteCmd, "--list", "--profile-event", "wall"] dirAbs.toString 10000
+      let rEvSmokeConflict ← execClean #[melBin, "diagnose", "--suite", "--cmd", suiteCmd, "--smoke", "--profile-event", "wall"] dirAbs.toString 10000
+      let perCaseOk :=
+        rPerCase.succeeded && rPerCaseTxt.succeeded &&
+        rPerCaseTxt.stdout.contains "Per-Case Profiles (top 2 slowest):" &&
+        rPerCaseTxt.stdout.contains "bench_cases[case_slow]" &&
+        rPerCaseBadNonSuite.exitCode == 1 && rPerCaseBadZero.exitCode == 1 &&
+        rPerCaseProfConflict.exitCode == 1 && rPerCaseNoneConflict.exitCode == 1 &&
+        rPerCaseListConflict.exitCode == 1 && rPerCaseSmokeConflict.exitCode == 1 &&
+        rEvListConflict.exitCode == 1 && rEvSmokeConflict.exitCode == 1 &&
+        match Lean.Json.parse rPerCase.stdout with
+        | .ok j =>
+          (j.getObjValAs? String "profile_mode").toOption == some "per_case" &&
+          !(j.getObjVal? "owned_targets").isOk &&
+          !(j.getObjVal? "total_profile_ns").isOk &&
+          match j.getObjValAs? (Array Lean.Json) "case_profiles" with
+          | .ok arr =>
+            arr.size == 2 &&
+            (arr[0]!.getObjValAs? String "id").toOption == some "bench_cases[case_slow]" &&
+            (arr[0]!.compress).contains "slow_fn" &&
+            !(arr[0]!.compress).contains "mid_fn" &&
+            (arr[1]!.getObjValAs? String "id").toOption == some "bench_cases[case_mid]" &&
+            (arr[1]!.compress).contains "mid_fn" &&
+            !(arr[1]!.compress).contains "slow_fn"
+          | .error _ => false
+        | .error _ => false
+      check "CLI diagnose --profile-cases N (per_case JSON, text output, isolation, & conflict guards)" perCaseOk
+
+      -- Scaling emergent hotspot profiling: non-suite Python script (JSON + text)
+      let scaleEmergentPy := (dirAbs / "scale_emergent.py").toString
+      IO.FS.writeFile ⟨scaleEmergentPy⟩ (
+        "import os, sys\n" ++
+        "n = int(sys.argv[1])\n" ++
+        "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
+        "def base_linear(k):\n" ++
+        "    acc = 0\n" ++
+        "    for _ in range(8000):\n" ++
+        "        for i in range(400):\n" ++
+        "            acc += i\n" ++
+        "    return acc + k\n" ++
+        "def quad_blowup(k):\n" ++
+        "    acc = 0\n" ++
+        "    for i in range(k):\n" ++
+        "        for j in range(k):\n" ++
+        "            acc += i ^ j\n" ++
+        "    return acc\n" ++
+        "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
+        "out = base_linear(n) + quad_blowup(n)\n" ++
+        "if fd >= 0: os.write(fd, b'DONE\\n')\n" ++
+        "print(out)\n")
+      let rScEm ← execClean #[melBin, "diagnose", "--scales", "50,800,2000",
+        "--cmd", s!"{pyBin} {scaleEmergentPy} \{input}",
+        "--profiler", "python", "--owned-prefix", "scale_emergent.py",
+        "--reps", "1", "--json"] dirAbs.toString 60000
+      let rScEmTxt ← execClean #[melBin, "diagnose", "--scales", "50,800,2000",
+        "--cmd", s!"{pyBin} {scaleEmergentPy} \{input}",
+        "--profiler", "python", "--owned-prefix", "scale_emergent.py",
+        "--reps", "1"] dirAbs.toString 60000
+      let scEmOk := rScEm.succeeded && rScEmTxt.succeeded &&
+        rScEmTxt.stdout.contains "Emergent Hotspots [python] (N=50 -> N=2000):" &&
+        rScEmTxt.stdout.contains "quad_blowup" &&
+        match Lean.Json.parse rScEm.stdout with
+        | .ok j =>
+          match j.getObjVal? "scale_profile" with
+          | .ok sp =>
+            (sp.getObjValAs? Nat "n_min").toOption == some 50 &&
+            (sp.getObjValAs? Nat "n_max").toOption == some 2000 &&
+            (sp.getObjValAs? String "profiler").toOption == some "python" &&
+            (match sp.getObjVal? "emergent_hotspots" with
+             | .ok eh => eh.compress.contains "quad_blowup"
+             | .error _ => false)
+          | .error _ => false
+        | .error _ => false
+      check "CLI diagnose --scales --profiler (single-command JSON & text) detects emergent hotspots" scEmOk
+
+      -- Scaling emergent hotspot profiling: multi-case suite (alert targeting, scale_profiles JSON & text, --profile-cases)
+      let scaleSuitePy := (dirAbs / "scale_suite_bench.py").toString
+      IO.FS.writeFile ⟨scaleSuitePy⟩ (
+        "import os\n" ++
+        "N = int(os.environ.get('MEL_TEST_N', '50'))\n" ++
+        "def lin_work():\n" ++
+        "    return sum(range(N * 50))\n" ++
+        "def base_pad():\n" ++
+        "    acc = 0\n" ++
+        "    for i in range(40000):\n" ++
+        "        acc += i\n" ++
+        "    return acc\n" ++
+        "def quad_work():\n" ++
+        "    acc = base_pad()\n" ++
+        "    for i in range(N):\n" ++
+        "        for j in range(N):\n" ++
+        "            acc += i ^ j\n" ++
+        "    return acc\n" ++
+        "def bench_cases(b):\n" ++
+        "    b.case('case_lin', lin_work, iters=2, warmup=1)\n" ++
+        "    b.case('case_quad', quad_work, iters=1, warmup=1)\n")
+      -- Use a small python wrapper so `isPythonCommand` recognizes `cmdArgv[0]` directly as python.
+      let scaleSuiteWrap := (dirAbs / "scale_suite_wrap.py").toString
+      IO.FS.writeFile ⟨scaleSuiteWrap⟩ (
+        "import os, sys, runpy\n" ++
+        "os.environ['MEL_TEST_N'] = sys.argv[1]\n" ++
+        "sys.argv = [sys.argv[2], sys.argv[3]] + sys.argv[4:]\n" ++
+        "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+      let scaleSuiteCmd := s!"{pyBin} {scaleSuiteWrap} \{input} {pyAdapter} {scaleSuitePy}"
+      let rScSuiteJson ← execClean #[melBin, "diagnose", "--suite", "--scales", "50,450,1200",
+        "--cmd", scaleSuiteCmd, "--profiler", "python", "--profile-cases", "1",
+        "--owned-prefix", "scale_suite_bench.py", "--reps", "1", "--json"] dirAbs.toString 60000
+      let rScSuiteTxt ← execClean #[melBin, "diagnose", "--suite", "--scales", "50,450,1200",
+        "--cmd", scaleSuiteCmd, "--profiler", "python", "--profile-cases", "1",
+        "--owned-prefix", "scale_suite_bench.py", "--reps", "1"] dirAbs.toString 60000
+      let scSuiteOk := rScSuiteJson.succeeded && rScSuiteTxt.succeeded &&
+        rScSuiteTxt.stdout.contains "Emergent Hotspots [bench_cases[case_quad]] [python]" &&
+        match Lean.Json.parse rScSuiteJson.stdout with
+        | .ok j =>
+          match j.getObjValAs? (Array Lean.Json) "scale_profiles" with
+          | .ok arr =>
+            arr.size == 1 &&
+            (arr[0]!.getObjValAs? String "case_id").toOption == some "bench_cases[case_quad]" &&
+            (arr[0]!.getObjValAs? Nat "n_min").toOption == some 50 &&
+            (arr[0]!.getObjValAs? Nat "n_max").toOption == some 1200 &&
+            (arr[0]!.compress).contains "quad_work"
+          | .error _ => false
+        | .error _ => false
+      if !scSuiteOk then
+        IO.eprintln s!"  scSuite fail: json={rScSuiteJson.exitCode}|{rScSuiteJson.stderr}|{rScSuiteJson.stdout}\n  txt={rScSuiteTxt.exitCode}|{rScSuiteTxt.stderr}|{rScSuiteTxt.stdout}"
+      check "CLI diagnose --suite --scales --profiler --profile-cases (JSON scale_profiles & text alert targeting)" scSuiteOk
+
+    -- 5e. Live JDK JFR --profile-event alloc/lock/wall & capturePairedProbeProfiles non-CPU (when JDK present)
+    if let (some javaBin, some javacBin, some _) := (← findJdkTool none "java", ← findJdkTool none "javac", ← findJdkTool none "jfr") then
+      let srcPath := (dirAbs / "MelEventJvmTest.java").toString
+      IO.FS.writeFile ⟨srcPath⟩ (
+        "public class MelEventJvmTest {\n" ++
+        "    static volatile long sink;\n" ++
+        "    static final Object LOCK = new Object();\n" ++
+        "    static void allocBurst(int n) {\n" ++
+        "        long s = 0;\n" ++
+        "        for (int i = 0; i < n; i++) {\n" ++
+        "            byte[] buf = new byte[16384];\n" ++
+        "            buf[0] = (byte) i;\n" ++
+        "            s += buf[0];\n" ++
+        "        }\n" ++
+        "        sink ^= s;\n" ++
+        "    }\n" ++
+        "    static void contendLock() throws Exception {\n" ++
+        "        Thread t = new Thread(() -> {\n" ++
+        "            synchronized (LOCK) {\n" ++
+        "                try { Thread.sleep(40); } catch (InterruptedException ignored) {}\n" ++
+        "            }\n" ++
+        "        });\n" ++
+        "        t.start();\n" ++
+        "        Thread.sleep(5);\n" ++
+        "        synchronized (LOCK) {\n" ++
+        "            sink ^= 1;\n" ++
+        "        }\n" ++
+        "        t.join();\n" ++
+        "    }\n" ++
+        "    public static void main(String[] args) throws Exception {\n" ++
+        "        if (args.length > 0 && args[0].equals(\"lock\")) {\n" ++
+        "            for (int i = 0; i < 3; i++) contendLock();\n" ++
+        "        } else {\n" ++
+        "            int n = args.length > 1 ? Integer.parseInt(args[1]) : 4000;\n" ++
+        "            allocBurst(n);\n" ++
+        "        }\n" ++
+        "        System.out.println(sink);\n" ++
+        "    }\n" ++
+        "}\n")
+      let jc ← execClean #[javacBin, "-d", dirAbs.toString, srcPath] "" 30000
+      if jc.succeeded then
+        let ownJvm := makeOwnershipFn ["MelEventJvmTest."]
+        let allocArgvB := #[javaBin, "-cp", dirAbs.toString, "MelEventJvmTest", "alloc", "5000"]
+        let allocArgvC := #[javaBin, "-cp", dirAbs.toString, "MelEventJvmTest", "alloc", "1500"]
+        let allocOk ← match ← captureLiveProfile allocArgvB
+            ownJvm .jfr 30000 "" #[] none false extToolchainUnset (event := .alloc) with
+          | .captured .jfr ir _ _ _ =>
+            pure (totalSelfNs ir.cctNodes > 0 && ir.symbols.any (fun s => s.name == "MelEventJvmTest.allocBurst" && s.isOwned))
+          | _ => pure false
+        let lockOk ← match ← captureLiveProfile #[javaBin, "-cp", dirAbs.toString, "MelEventJvmTest", "lock"]
+            ownJvm .jfr 30000 "" #[] none false extToolchainUnset (event := .lock) with
+          | .captured .jfr ir _ _ _ =>
+            pure (totalSelfNs ir.cctNodes > 0 && ir.symbols.any (fun s => s.name == "MelEventJvmTest.contendLock" && s.isOwned))
+          | _ => pure false
+        let wallRejOk ← match ← captureLiveProfile allocArgvB
+            ownJvm .jfr 30000 "" #[] none false extToolchainUnset (event := .wall) with
+          | .failed msg => pure (msg.contains "async-profiler")
+          | _           => pure false
+        let pairedAllocOk ← match ← Melpomene.Cli.capturePairedProbeProfiles
+            .jfr 1 30000 0 "base" "cand"
+            allocArgvB "" #[] extToolchainUnset ownJvm
+            allocArgvC "" #[] extToolchainUnset ownJvm
+            false false none none [] [] none none .alloc with
+          | .ok ("jfr", _, some (diffs, _)) =>
+            pure (diffs.any fun e => e.symbol == "MelEventJvmTest.allocBurst")
+          | _ => pure false
+        check "live JDK JFR supports --profile-event alloc & lock, paired probe alloc diff, & wall rejection"
+          (allocOk && lockOk && wallRejOk && pairedAllocOk)
+
 def main : IO Unit := do
   testExec
   testConfig
@@ -12138,4 +12705,5 @@ def main : IO Unit := do
   testMultiCellProbeAndOverrides
   testLanguageAgnosticWorkerProtocol
   testPolyglotAndWarmWorktrees
+  testDoctorAndDeepProfiling
   IO.println "\nALL TESTS PASSED!"

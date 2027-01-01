@@ -11,13 +11,14 @@ import Melpomene.Suite
 import Melpomene.Format
 import Melpomene.Store
 import Melpomene.Runtime
+import Melpomene.Doctor
 
 open _root_.Cli
 
 namespace Melpomene.Cli
 
 open Lean Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Scaling Melpomene.Git
-open Melpomene.Suite Melpomene.Format Melpomene.Store Melpomene.Runtime
+open Melpomene.Suite Melpomene.Format Melpomene.Store Melpomene.Runtime Melpomene.Doctor
 
 /-- Extra arguments forwarded after `--` in `runCli` for suite benchmarks. -/
 private initialize suitePassArgsRef : IO.Ref (Array String) ← IO.mkRef #[]
@@ -49,6 +50,10 @@ instance : ParseableType ProfilerOpt where
     | "asprof"  => some .asprof
     | "none"    => some .none
     | _         => Option.none
+
+instance : ParseableType ProfileEvent where
+  name := "cpu|wall|lock|alloc"
+  parse? := ProfileEvent.parse?
 
 /-- Decimal percentage string (e.g. `"0.5"`, `"1.5"`, `"3"`) parsed to basis points (`50`, `150`, `300`). -/
 private structure PercentBps where
@@ -645,6 +650,39 @@ private def resolveCwdReal? : IO (Option String) := do
   try pure (some (← IO.FS.realPath (← IO.currentDir)).toString)
   catch _ => pure none
 
+private def resolveOptRealDir (d : String) : IO (Option String) := do
+  if d.isEmpty then return none
+  try return some (← IO.FS.realPath ⟨d⟩).toString catch _ => return some d
+
+/-- Resolve `(isOwned, normRoot?, normExtras)` for local commands (`diagnose`, `diagnose --scale`,
+    and offline `probe`) from `cfg.repoRoot`, optional execution `cwd`, and current working directory. -/
+private def resolveLocalOwnership (p : Parsed) (cfg : Config) (cwd : String)
+    (benchOwned? : Option (List String) := none) :
+    IO ((String → Option String → Bool) × Option String × List String) := do
+  let cwdDirReal? ← resolveOptRealDir cwd
+  let repoRoot? : Option String := if cfg.repoRoot.isEmpty then none else some cfg.repoRoot
+  let cwdReal? ← resolveCwdReal?
+  let ownedRoots : List String :=
+    (repoRoot?.toList ++ cwdDirReal?.toList ++ cwdReal?.toList).foldl
+      (fun acc r => if acc.contains r then acc else acc ++ [r]) []
+  let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg benchOwned?) ownedRoots
+  let normRoot? := repoRoot? <|> cwdDirReal? <|> cwdReal?
+  let normExtras : List String :=
+    ownedRoots.filter fun r => normRoot? != some r
+  return (isOwned, normRoot?, normExtras)
+
+/-- Write a Worker Protocol v1 profile replay script for `cases` into `dir / fileName` and return its path. -/
+private def writeProfileReplayFile (dir : System.FilePath) (fileName : String)
+    (cases : Array SuiteProfileCase) (filter? : Option String)
+    (effIsJit hasGc : Bool) (seed : Nat)
+    (maxCycleNs? : Option (Array Nat) := none) (allCold? : Option Bool := none) : IO String := do
+  let cycleNs := maxCycleNs?.getD (cases.map (·.estCycleNs))
+  let allCold := allCold?.getD (cases.all (·.cold))
+  let measRounds := chooseReplayMeasureRounds cycleNs allCold
+  let path := (dir / fileName).toString
+  IO.FS.writeFile ⟨path⟩ (buildProfileReplayScript cases filter? effIsJit hasGc seed measRounds)
+  return path
+
 private inductive SaveOutcome where
   | saved (name path : String)
   | refused (name reason : String)
@@ -863,12 +901,11 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
     (suiteCases? : Option (Array (String × String × Nat × Nat × Nat × Option DiagnosticsEntries) × Array SuiteCaseSample) := none)
     (verbose : Bool := false) (saveOutcome? : Option SaveOutcome := none)
     (diagExtras? : Option MatrixExtrasOpt := none)
-    (minCasePCore? : Option (String × Nat) := none) :
+    (minCasePCore? : Option (String × Nat) := none)
+    (profileEvent : ProfileEvent := .cpu)
+    (caseProfiles : Array CaseProfileSummary := #[]) :
     IO Unit := do
-  let cpuTotal := bd.userNs + bd.sysNs
-  let wallCeilFor (totalCost cost : Nat) : AmdahlCeiling :=
-    if profileSteadyScoped then .unavailable "steady-state profile (whole-process rusage)"
-    else wallTimeAmdahlCeiling bd.wallNs cpuTotal totalCost cost
+  let wallCeilFor := wallAmdahlForEvent profileEvent bd profileSteadyScoped steadyWallNs?
   let attr? := prof?.map fun ir =>
     let attr := computeOwnedAttribution ir
     let (pathsByOwner, extPaths) := groupTopHotPaths ir 3
@@ -880,28 +917,49 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
     let mut totCost : Nat := 0
     if let some (ir, attr, pathsByOwner, extPaths) := attr? then
       extCost := attr.externalCost; totCost := attr.totalCost
-      extPathsJson := extPaths.map (hotPathToJson ir attr.totalCost)
-      for (sid, cost) in attr.ownedCosts.extract 0 10 do
-        let sym? := ir.symbols[sid]?
-        let nm := (sym?.map Symbol.name).getD s!"sym_{sid}"
-        let onCpu := amdahlCeiling attr.totalCost cost
-        let wallC := wallCeilFor attr.totalCost cost
-        let shareBps := if attr.totalCost == 0 then 0 else divRound (cost * 10000) attr.totalCost
-        let hps := (pathsByOwner.getD sid #[]).map (hotPathToJson ir attr.totalCost)
-        let mut tf : List (String × Json) := [
-          ("symbol", nm), ("attributed_ns", cost), ("share_bps", shareBps),
-          ("on_cpu_amdahl", ceilToJson onCpu), ("wall_amdahl", ceilToJson wallC),
-          ("hot_paths", Json.arr hps)
-        ]
-        if let some f := sym?.bind Symbol.file then tf := tf ++ [("file", Json.str f)]
-        if let some l := sym?.bind Symbol.line then tf := tf ++ [("line", toJson l)]
-        targetsJson := targetsJson.push (Json.mkObj tf)
-    let mut fields : List (String × Json) := [
+      extPathsJson := extPaths.map (hotPathToJson ir attr.totalCost · profileEvent)
+      targetsJson := profileTargetsToJson ir attr pathsByOwner profileEvent wallCeilFor 10
+    let extKey := profileEvent.costKey "external"
+    let totKey := profileEvent.costKey "total_profile"
+    let baseFields : List (String × Json) := [
       ("command", "diagnose"), ("profiler", profilerUsed),
       ("wall_ns", bd.wallNs), ("user_ns", bd.userNs), ("sys_ns", bd.sysNs),
-      ("off_cpu_wait_ns", bd.offCpuWaitNs), ("peak_mem_bytes", peakMem),
-      ("owned_targets", Json.arr targetsJson), ("external_ns", extCost), ("total_profile_ns", totCost)
+      ("off_cpu_wait_ns", bd.offCpuWaitNs), ("peak_mem_bytes", peakMem)
     ]
+    let topProfFields : List (String × Json) :=
+      if !caseProfiles.isEmpty then
+        [("profile_mode", Json.str "per_case")]
+      else
+        [("owned_targets", Json.arr targetsJson), (extKey, toJson extCost), (totKey, toJson totCost)]
+    let mut fields : List (String × Json) :=
+      baseFields ++ topProfFields ++ profileEventJsonFields profileEvent (profilerUsed != "none")
+    if !caseProfiles.isEmpty then
+      let cpArr := caseProfiles.map fun cp =>
+        let baseF : List (String × Json) := [
+          ("id", Json.str cp.caseId),
+          ("ns_per_iter", toJson cp.perIterNs),
+          ("profiler", Json.str cp.profilerUsed),
+          ("steady_scoped", Json.bool cp.steadyScoped)
+        ]
+        let evF := profileEventJsonFields profileEvent (cp.profilerUsed != "none")
+        let bodyF : List (String × Json) := match cp.ir? with
+          | some cir =>
+            let cattr := computeOwnedAttribution cir
+            let (cPaths, cExtPaths) := groupTopHotPaths cir 3
+            let cTargets := profileTargetsToJson cir cattr cPaths profileEvent
+              (fun _ _ => .unavailable "per-case suite profile") 10
+            let cExtJson := cExtPaths.map (hotPathToJson cir cattr.totalCost · profileEvent)
+            [("owned_targets", Json.arr cTargets),
+             (extKey, toJson cattr.externalCost),
+             (totKey, toJson cattr.totalCost)] ++
+            (if !cExtJson.isEmpty then [("external_hot_paths", Json.arr cExtJson)] else [])
+          | none =>
+            [("owned_targets", Json.arr #[]), (extKey, toJson (0 : Nat)), (totKey, toJson (0 : Nat))]
+        let noteF : List (String × Json) := match cp.note? with
+          | some cn => [("profile_note", Json.str cn)]
+          | none    => []
+        Json.mkObj (baseF ++ evF ++ bodyF ++ noteF)
+      fields := fields ++ [("case_profiles", Json.arr cpArr)]
     if let some (sortedCases, skippedCases) := suiteCases? then
       let casesJson := sortedCases.map fun (cid, grp, iters, medTot, perIter, diag?) =>
         let diagField : List (String × Json) := match diag? with
@@ -993,34 +1051,21 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
     if let some note := profileNote? then
       IO.println s!"  Note: {note}"
     if let some (ir, attr, pathsByOwner, extPaths) := attr? then
-      let srcTag := if profilerUsed == "file" then "" else s!" [{profilerUsed}]"
-      let extBps := if attr.totalCost == 0 then 0 else divRound (attr.externalCost * 10000) attr.totalCost
-      let omitWallCeil := profileSteadyScoped || bd.wallNs == 0 || cpuTotal > bd.wallNs
-      let wallOmitNote :=
-        if !profileSteadyScoped && bd.wallNs > 0 && cpuTotal > bd.wallNs then
-          ", wall ceiling n/a: multi-threaded CPU > wall"
-        else ""
-      IO.println s!"  Top Owned Hotspots{srcTag} (external={fmtFixed2 extBps}%{wallOmitNote}):"
-      if attr.ownedCosts.isEmpty then
-        IO.println (if extPaths.isEmpty then "    (no samples)" else "    (none)")
-      for (sid, cost) in attr.ownedCosts.extract 0 10 do
-        let onCpu := amdahlCeiling attr.totalCost cost
-        let wallC := wallCeilFor attr.totalCost cost
-        let pct := if attr.totalCost == 0 then 0 else divRound (cost * 10000) attr.totalCost
-        IO.println s!"    {fmtSymLoc ir.symbols[sid]? sid}: {fmtFixed2 pct}% ({fmtAmdahlSummary wallC onCpu omitWallCeil})"
-        for hp in (pathsByOwner.getD sid #[]).extract 0 2 do
-          let pPct := if attr.totalCost == 0 then 0 else divRound (hp.costNs * 10000) attr.totalCost
-          IO.println s!"      path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames (some sid)}"
-      if !extPaths.isEmpty && (attr.ownedCosts.isEmpty || (attr.totalCost > 0 && attr.externalCost * 5 >= attr.totalCost)) then
-        let extHeader :=
-          if attr.ownedCosts.isEmpty then
-            "  Top External Call Paths (check owned_prefixes if unexpected):"
-          else
-            s!"  Top External Call Paths (external={fmtFixed2 extBps}%):"
-        IO.println extHeader
-        for hp in extPaths.extract 0 3 do
-          let pPct := if attr.totalCost == 0 then 0 else divRound (hp.costNs * 10000) attr.totalCost
-          IO.println s!"    path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames none}"
+      printProfileHotspotsText "  " ir attr pathsByOwner extPaths profilerUsed profileEvent
+        profileSteadyScoped bd steadyWallNs? 10 2
+    if !caseProfiles.isEmpty then
+      let evTag := if profileEvent == .cpu then "" else s!", {profileEvent.asStr}"
+      IO.println s!"  Per-Case Profiles (top {caseProfiles.size} slowest{evTag}):"
+      for cp in caseProfiles do
+        let scopeLbl := if cp.steadyScoped then "steady-scoped [READY, DONE]" else "whole-process"
+        IO.println s!"    [{cp.caseId}] ({fmtDurationNs cp.perIterNs}/iter, {scopeLbl}):"
+        if let some cn := cp.note? then
+          IO.println s!"      Note: {cn}"
+        if let some cir := cp.ir? then
+          let cattr := computeOwnedAttribution cir
+          let (cPaths, cExtPaths) := groupTopHotPaths cir 3
+          printProfileHotspotsText "      " cir cattr cPaths cExtPaths cp.profilerUsed profileEvent
+            cp.steadyScoped { wallNs := 0, userNs := 0, sysNs := 0, offCpuWaitNs := 0 } none 5 1
     if let some (sortedCases, skippedCases) := suiteCases? then
       IO.println s!"  Suite Cases ({sortedCases.size} active, slowest per-iter first):"
       if sortedCases.isEmpty then
@@ -1053,13 +1098,97 @@ private structure SuiteScaleCaseSummary where
   diag  : ScalingDiagnosis
   cells : Array SuiteScaleCell
 
+private structure ScaleProfileEndpoint where
+  n        : Nat
+  argv     : Array String
+  env      : Array (String × String)
+  unset    : Array String := #[]
+  stdin?   : Option String := none
+  reps     : Nat := 1
+
+private structure ScaleProfileConfig where
+  profilerOpt?   : Option ProfilerOpt := none
+  event          : ProfileEvent := .cpu
+  isOwned        : String → Option String → Bool := defaultSymbolIsOwned
+  profileCasesN? : Option Nat := none
+  root?          : Option String := none
+
+/-- Capture paired profiles at `epMin` (`N_min`) and `epMax` (`N_max`) with locked backend/sub-backend
+    and compute emergent/growing owned & external hotspots in a single pass. Guards against comparing
+    mismatched `[READY, DONE]` vs whole-process scopes across endpoints. -/
+private def captureScalePairProfile
+    (profilerOpt : ProfilerOpt) (event : ProfileEvent)
+    (timeoutMs minStackBytes : Nat)
+    (epMin epMax : ScaleProfileEndpoint)
+    (cwd : String) (isOwned : String → Option String → Bool) (timingScope : Bool)
+    (targetId? : Option String := none) (root? : Option String := none) :
+    IO (Except String ScaleEmergentReport) := do
+  let failOnUnavail := profilerOpt != .auto
+  match ← captureLiveProfileMulti epMax.argv isOwned profilerOpt epMax.reps timeoutMs cwd epMax.env none timingScope epMax.unset
+      (minStackBytes := minStackBytes) (stdinFile? := epMax.stdin?) (failOnUnavailable := failOnUnavail) (event := event) with
+  | .unavailable r =>
+    return .ok { targetId?, nMin := epMin.n, nMax := epMax.n, profilerUsed := "none", event, note? := some r }
+  | .failed e =>
+    return .error s!"N={epMax.n} profile capture failed: {e}"
+  | .captured pMax irMax nMaxNote? sub? scopedMax =>
+    let aMax := computeOwnedAttribution irMax
+    let extMaxBps := divRoundBps aMax.externalCost aMax.totalCost
+    let topMax := topOwnedSummary irMax aMax root? 5
+    let minOpt := profilerOpt.lockAfterCapture pMax sub?
+    match ← captureLiveProfileMulti epMin.argv isOwned minOpt epMin.reps timeoutMs cwd epMin.env sub? timingScope epMin.unset
+        (minStackBytes := minStackBytes) (stdinFile? := epMin.stdin?) (failOnUnavailable := false) (event := event) with
+    | .failed e =>
+      return .error s!"N={epMin.n} profile capture failed: {e}"
+    | .unavailable r =>
+      let note? := joinNotes? [
+        nMaxNote?.map (s!"N={epMax.n}: " ++ ·),
+        some s!"N={epMin.n} profile unavailable: {r}"
+      ]
+      return .ok {
+        targetId?, nMin := epMin.n, nMax := epMax.n, profilerUsed := pMax.asStr, event,
+        steadyScoped := scopedMax, note?,
+        totalMin := 0, totalMax := aMax.totalCost, extMaxBps,
+        hotspots := #[], externalHotspots := #[], topMaxOwned := topMax
+      }
+    | .captured _ irMin nMinNote? _ scopedMin =>
+      let aMin := computeOwnedAttribution irMin
+      if scopedMin != scopedMax then
+        let sMinLbl := if scopedMin then "steady" else "whole-process"
+        let sMaxLbl := if scopedMax then "steady" else "whole-process"
+        let mismatchNote :=
+          s!"[READY, DONE] scoping differed between N={epMin.n} ({sMinLbl}) and N={epMax.n} ({sMaxLbl}); emergent hotspot diff skipped"
+        let note? := joinNotes? [
+          nMinNote?.map (s!"N={epMin.n}: " ++ ·),
+          nMaxNote?.map (s!"N={epMax.n}: " ++ ·),
+          some mismatchNote
+        ]
+        return .ok {
+          targetId?, nMin := epMin.n, nMax := epMax.n, profilerUsed := pMax.asStr, event,
+          steadyScoped := false, note?,
+          totalMin := aMin.totalCost, totalMax := aMax.totalCost, extMaxBps,
+          hotspots := #[], externalHotspots := #[], topMaxOwned := topMax
+        }
+      let (hotspots, externalHotspots) :=
+        computeEmergentHotspotsPair irMin irMax aMin aMax 500 500 root? root?
+      let note? := joinNotes? [
+        nMinNote?.map (s!"N={epMin.n}: " ++ ·),
+        nMaxNote?.map (s!"N={epMax.n}: " ++ ·)
+      ]
+      return .ok {
+        targetId?, nMin := epMin.n, nMax := epMax.n, profilerUsed := pMax.asStr, event,
+        steadyScoped := scopedMin && scopedMax, note?,
+        totalMin := aMin.totalCost, totalMax := aMax.totalCost, extMaxBps,
+        hotspots, externalHotspots, topMaxOwned := topMax
+      }
+
 private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
     (buildScaleArgv : String → IO (Array String)) (suiteArgs : Array String)
     (scaleCwd : String) (filter? : Option String) (scaleEnv : Array (String × String))
     (scaleReps scaleTimeoutMs : Nat) (scaleIsJit : Bool) (scaleStackBytes : Nat)
     (scaleExplicitJit? : Option Bool) (scaleSeedEnv? : Option (Array String))
     (benchId? resolvedRt? : Option String) (scaleExtras? : Option MatrixExtrasOpt)
-    (jsonMode verbose : Bool) : IO UInt32 := do
+    (jsonMode verbose : Bool)
+    (profCfg : ScaleProfileConfig := {}) : IO UInt32 := do
   let mut scaleRuns : Array (Nat × SuiteSingleResult) := Array.mkEmpty parsedScales.size
   for (n, s) in parsedScales do
     let argv := (← buildScaleArgv s) ++ suiteArgs
@@ -1130,6 +1259,83 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
         cells := cells.push (.absent n)
     summaries := summaries.push { id := cid, group := grp, diag := classifyScaling pts.toList, cells }
   let alerts := summaries.filter fun s => isScalingAlert s.diag.cls
+  let mut scaleProfiles : Array ScaleEmergentReport := #[]
+  if let some pOpt := profCfg.profilerOpt? then
+    if pOpt != .none && parsedScales.size >= 2 then
+      -- Sort by N ascending to identify true `N_min` and `N_max` endpoints regardless of input order.
+      let indexed := (parsedScales.zip scaleRuns).qsort (fun a b => a.1.1 < b.1.1)
+      if let (some ((nMin, sMin), (_, srMin)), some ((nMax, sMax), (_, srMax))) :=
+          (indexed[0]?, indexed[indexed.size - 1]?) then
+        if !srMin.profileCases.isEmpty && !srMax.profileCases.isEmpty then
+          let argvMin := (← buildScaleArgv sMin) ++ suiteArgs
+          let argvMax := (← buildScaleArgv sMax) ++ suiteArgs
+          let timingScope := srMin.hasTimingFd && srMax.hasTimingFd
+          let (pEnvMin, pUnsetMin) ← buildWorkerEnv scaleEnv srMin.seed (effectiveSeedEnvKeys argvMin scaleSeedEnv?) filter? srMin.effIsJit "bench" (keepTimingFd := timingScope)
+          let (pEnvMax, pUnsetMax) ← buildWorkerEnv scaleEnv srMax.seed (effectiveSeedEnvKeys argvMax scaleSeedEnv?) filter? srMax.effIsJit "bench" (keepTimingFd := timingScope)
+          let minProfMap : Std.HashMap String SuiteProfileCase :=
+            srMin.profileCases.foldl (fun m c => m.insert c.id c) {}
+          let maxProfMap : Std.HashMap String SuiteProfileCase :=
+            srMax.profileCases.foldl (fun m c => m.insert c.id c) {}
+          let nsAtMax (sm : SuiteScaleCaseSummary) : Nat :=
+            (sm.cells.findSome? fun
+              | SuiteScaleCell.active n mt it => if n == nMax then some (divRound mt (max 1 it)) else none
+              | _ => none).getD 0
+          -- Choose target cases: alert cases sorted by (quadShareBps desc, nsAtMax desc) up to
+          -- `--profile-cases` or 3; if no alerts and `--profile-cases N` was requested, profile
+          -- top N slowest at N_max; else profile single case or whole suite.
+          let alertScored := alerts.filterMap fun a =>
+            if minProfMap.contains a.id && maxProfMap.contains a.id then
+              some (a.id, a.diag.quadShareBps, nsAtMax a)
+            else none
+          let sortedAlertIds := (alertScored.qsort fun x y =>
+            if x.2.1 != y.2.1 then x.2.1 > y.2.1
+            else if x.2.2 != y.2.2 then x.2.2 > y.2.2
+            else x.1 < y.1).map Prod.fst
+          let singleId? : Option String :=
+            if summaries.size == 1 then
+              summaries[0]?.bind fun s0 =>
+                if minProfMap.contains s0.id && maxProfMap.contains s0.id then some s0.id else none
+            else none
+          let targetCaseIds : Array String :=
+            if !sortedAlertIds.isEmpty then
+              sortedAlertIds.extract 0 (profCfg.profileCasesN?.getD 3)
+            else if let some cap := profCfg.profileCasesN? then
+              let scored := summaries.filterMap fun s =>
+                if minProfMap.contains s.id && maxProfMap.contains s.id then some (s.id, nsAtMax s)
+                else none
+              let byMaxSlowest := scored.qsort fun x y =>
+                if x.2 != y.2 then x.2 > y.2 else x.1 < y.1
+              (byMaxSlowest.map Prod.fst).extract 0 cap
+            else match singleId? with
+              | some sid => #[sid]
+              | none     => #[]
+          let profRes : Except String (Array ScaleEmergentReport) ← IO.FS.withTempDir fun tmpDir => do
+            let mut repsOut : Array ScaleEmergentReport := #[]
+            if !targetCaseIds.isEmpty then
+              for hIdx : i in [0:targetCaseIds.size] do
+                let cid := targetCaseIds[i]
+                if let (some pcMin, some pcMax) := (minProfMap.get? cid, maxProfMap.get? cid) then
+                  let pMin ← writeProfileReplayFile tmpDir s!"scale_min_{i}.jsonl" #[pcMin] filter? srMin.effIsJit srMin.hasGc srMin.seed
+                  let pMax ← writeProfileReplayFile tmpDir s!"scale_max_{i}.jsonl" #[pcMax] filter? srMax.effIsJit srMax.hasGc srMax.seed
+                  let epMin : ScaleProfileEndpoint := { n := nMin, argv := argvMin, env := pEnvMin, unset := pUnsetMin, stdin? := some pMin }
+                  let epMax : ScaleProfileEndpoint := { n := nMax, argv := argvMax, env := pEnvMax, unset := pUnsetMax, stdin? := some pMax }
+                  match ← captureScalePairProfile pOpt profCfg.event scaleTimeoutMs scaleStackBytes
+                      epMin epMax scaleCwd profCfg.isOwned timingScope (some cid) profCfg.root? with
+                  | .ok rep  => repsOut := repsOut.push rep
+                  | .error e => return .error e
+            else
+              let pMin ← writeProfileReplayFile tmpDir "scale_min_all.jsonl" srMin.profileCases filter? srMin.effIsJit srMin.hasGc srMin.seed
+              let pMax ← writeProfileReplayFile tmpDir "scale_max_all.jsonl" srMax.profileCases filter? srMax.effIsJit srMax.hasGc srMax.seed
+              let epMin : ScaleProfileEndpoint := { n := nMin, argv := argvMin, env := pEnvMin, unset := pUnsetMin, stdin? := some pMin }
+              let epMax : ScaleProfileEndpoint := { n := nMax, argv := argvMax, env := pEnvMax, unset := pUnsetMax, stdin? := some pMax }
+              match ← captureScalePairProfile pOpt profCfg.event scaleTimeoutMs scaleStackBytes
+                  epMin epMax scaleCwd profCfg.isOwned timingScope none profCfg.root? with
+              | .ok rep  => repsOut := repsOut.push rep
+              | .error e => return .error e
+            return .ok repsOut
+          match profRes with
+          | .ok rs   => scaleProfiles := rs
+          | .error e => IO.eprintln s!"error: {e}"; return 1
   if jsonMode then
     let casesJson := summaries.map fun s =>
       let obsJson := s.cells.filterMap fun
@@ -1163,6 +1369,8 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
     if let some bid := benchId? then fields := fields ++ [("benchmark_id", Json.str bid)]
     if let some rt := resolvedRt? then fields := fields ++ [("runtime", Json.str rt)]
     fields := fields ++ extrasJsonFields "" scaleExtras?
+    if !scaleProfiles.isEmpty then
+      fields := fields ++ [("scale_profiles", Json.arr (scaleProfiles.map scaleEmergentReportToJson))]
     IO.println <| (Json.mkObj fields).pretty
   else
     let scaleLabels := String.intercalate ", " (parsedScales.toList.map fun (n, _) => toString n)
@@ -1209,6 +1417,8 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
     if !partialSkips.isEmpty then
       IO.println s!"  Partial skips ({partialSkips.size}): {fmtTruncatedList partialSkips (if verbose then partialSkips.size else 5)}"
     printSkippedCases skippedTriples verbose
+    for sp in scaleProfiles do
+      printScaleEmergentReportText sp "  "
   return 0
 
 /-- Run the effective `build_cmd` locally for `diagnose --build` (including `--scale --build`).
@@ -1249,6 +1459,22 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
   let cmdFlag? := p.flag? "cmd" |>.map (·.as! String)
   let benchFlag? := p.flag? "bench" |>.map (·.as! String)
   let runtimeFlag? := parseRuntimeFlag p
+  let profilerFlag? := p.flag? "profiler" |>.map (·.as! ProfilerOpt)
+  let profileEventFlag? := p.flag? "profile-event" |>.map (·.as! ProfileEvent)
+  let profileEvent := profileEventFlag?.getD .cpu
+  let profileCasesN? := p.flag? "profile-cases" |>.map (·.as! Nat)
+  if profileCasesN? == some 0 then
+    IO.eprintln "error: --profile-cases must be at least 1"
+    return 1
+  if profileEventFlag?.isSome && (profilerFlag?.isNone || profilerFlag? == some .none) then
+    IO.eprintln "error: --profile-event with --scale requires --profiler <backend> (other than 'none')"
+    return 1
+  if profileCasesN?.isSome && (profilerFlag?.isNone || profilerFlag? == some .none) then
+    IO.eprintln "error: --profile-cases with --scale requires --profiler <backend> (other than 'none')"
+    return 1
+  if p.hasFlag "owned-prefix" && (profilerFlag?.isNone || profilerFlag? == some .none) then
+    IO.eprintln "error: --owned-prefix with --scale requires --profiler <backend> (other than 'none')"
+    return 1
   let filter? ← match parseFilterFlag p with
     | .ok f    => pure f
     | .error e => IO.eprintln s!"error: {e}"; return 1
@@ -1280,6 +1506,9 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
   if !scaleIsSuite then
     if filter?.isSome then
       IO.eprintln "error: --filter requires a suite benchmark (suite = true or --suite)"
+      return 1
+    if profileCasesN?.isSome then
+      IO.eprintln "error: --profile-cases requires a suite benchmark (suite = true or --suite)"
       return 1
     if verbose then
       IO.eprintln "error: --verbose cannot be combined with non-suite --scale/--scales"
@@ -1349,13 +1578,18 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
   let scaleCwd := if benchId?.isSome && scaleAnchor != "." then scaleAnchor else ""
   let (_, scaleEnvH) := expandHarnessRootArgvEnv #[] scaleEnv0 scaleHarnessRoot
   let scaleEnv ← ensureUvProjectPythonPath scaleUvSpec? cfg.repoRoot (if scaleCwd.isEmpty then scaleAnchor else scaleCwd) scaleEnvH probeArgv
+  let (scaleOwned, normRoot?, _) ← resolveLocalOwnership p cfg scaleCwd (bOpt?.bind (·.ownedPrefixes?))
   let scaleReps : Nat := repsFlag?.getD 3
   if scaleIsSuite then
     let (scaleExplicitJit?, scaleIsJit) ←
       detectUvRuntimeIsJit scaleBenchJit? scaleUvSpec? resolvedRt? resolvedExe? probeArgv scaleAnchor
+    let profCfg : ScaleProfileConfig := {
+      profilerOpt? := profilerFlag?, event := profileEvent, isOwned := scaleOwned,
+      profileCasesN?, root? := normRoot?
+    }
     return ← runDiagnoseScaleSuite parsedScales buildScaleArgv suiteArgs scaleCwd filter?
       scaleEnv scaleReps scaleTimeoutMs scaleIsJit scaleStackBytes scaleExplicitJit?
-      scaleSeedEnv benchId? resolvedRt? scaleExtras? jsonMode verbose
+      scaleSeedEnv benchId? resolvedRt? scaleExtras? jsonMode verbose profCfg
   let doWarmup : Bool := repsFlag? != some 1
   -- Discard one warmup run at the first scale so freshly built binaries start warm
   -- (skipped for single-shot `--reps 1`).
@@ -1369,6 +1603,7 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
         return 1
       expectedSteady? := some warmRes.phaseTiming.isSome
   let mut pts : Array (Nat × Rat) := Array.mkEmpty parsedScales.size
+  let mut wallByScale : Array (Nat × String × Nat) := Array.mkEmpty parsedScales.size
   let mut obsJson : Array Json := Array.mkEmpty parsedScales.size
   for (n, s) in parsedScales do
     let argv ← buildScaleArgv s
@@ -1388,9 +1623,26 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
       reps := reps.push res.effectiveWallNs
     let med := medianNat reps
     pts := pts.push (n, (med : Rat))
+    wallByScale := wallByScale.push (n, s, med)
     obsJson := obsJson.push <| Json.mkObj [("n", n), ("wall_ns", med)]
   let useSteady := expectedSteady? == some true
   let diag := classifyScaling pts.toList
+  let mut scaleProfile? : Option ScaleEmergentReport := none
+  if let some pOpt := profilerFlag? then
+    if pOpt != .none && wallByScale.size >= 2 then
+      let sortedW := wallByScale.qsort (fun a b => a.1 < b.1)
+      let (nMin, sMin, wMin) := sortedW[0]!
+      let (nMax, sMax, wMax) := sortedW[sortedW.size - 1]!
+      let argvMin ← buildScaleArgv sMin
+      let argvMax ← buildScaleArgv sMax
+      let repsMin := chooseProfileReps wMin false pOpt (isPythonCommand argvMin)
+      let repsMax := chooseProfileReps wMax false pOpt (isPythonCommand argvMax)
+      let epMin : ScaleProfileEndpoint := { n := nMin, argv := argvMin, env := scaleEnv, reps := repsMin }
+      let epMax : ScaleProfileEndpoint := { n := nMax, argv := argvMax, env := scaleEnv, reps := repsMax }
+      match ← captureScalePairProfile pOpt profileEvent scaleTimeoutMs scaleStackBytes
+          epMin epMax scaleCwd scaleOwned useSteady none normRoot? with
+      | .ok rep  => scaleProfile? := some rep
+      | .error e => IO.eprintln s!"error: {e}"; return 1
   if jsonMode then
     let mut fields : List (String × Json) := [
       ("command", "diagnose"), ("scale", Json.bool true),
@@ -1401,6 +1653,8 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     if let some bid := benchId? then fields := fields ++ [("benchmark_id", Json.str bid)]
     if let some rt := resolvedRt? then fields := fields ++ [("runtime", Json.str rt)]
     fields := fields ++ extrasJsonFields "" scaleExtras?
+    if let some sp := scaleProfile? then
+      fields := fields ++ [("scale_profile", scaleEmergentReportToJson sp)]
     IO.println <| (Json.mkObj fields).pretty
   else
     let stTag := if useSteady then " (steady-state)" else ""
@@ -1411,6 +1665,8 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     let tW := colWidth 1 tStrs
     for i in [0:pts.size] do
       IO.println s!"  N={padLeft nStrs[i]! nW}: {padLeft tStrs[i]! tW}"
+    if let some sp := scaleProfile? then
+      printScaleEmergentReportText sp "  "
   return 0
 
 private def saveDiagnoseBaseline (anchor : String) (saveName? : Option String) (overwrite : Bool)
@@ -1473,11 +1729,11 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let scaleMode := p.hasFlag "scale" || p.hasFlag "scales"
   if scaleMode then
     let hasScaleConflict :=
-      p.hasFlag "profile" || p.hasFlag "syms" || p.hasFlag "profiler" ||
+      p.hasFlag "profile" || p.hasFlag "syms" ||
       p.hasFlag "input" || p.hasFlag "list" || p.hasFlag "smoke" ||
-      p.hasFlag "save" || p.hasFlag "overwrite" || p.hasFlag "owned-prefix"
+      p.hasFlag "save" || p.hasFlag "overwrite"
     if hasScaleConflict then
-      IO.eprintln "error: --scale/--scales cannot be combined with --profile, --syms, --profiler, --input, --list, --smoke, --save, --overwrite, or --owned-prefix"
+      IO.eprintln "error: --scale/--scales cannot be combined with --profile, --syms, --input, --list, --smoke, --save, or --overwrite"
       return 1
     if repsFlag? == some 0 then
       IO.eprintln "error: --reps must be at least 1"
@@ -1488,11 +1744,23 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let symsPath? := p.flag? "syms" |>.map (·.as! String)
   let profilerFlag? := p.flag? "profiler" |>.map (·.as! ProfilerOpt)
   let profilerOpt := profilerFlag?.getD .auto
+  let profileEventFlag? := p.flag? "profile-event" |>.map (·.as! ProfileEvent)
+  let profileEvent := profileEventFlag?.getD .cpu
+  let profileCasesN? := p.flag? "profile-cases" |>.map (·.as! Nat)
+  if profileCasesN? == some 0 then
+    IO.eprintln "error: --profile-cases must be at least 1"
+    return 1
   if symsPath?.isSome && profilePath?.isNone then
     IO.eprintln "error: --syms requires --profile <file>"
     return 1
   if profilePath?.isSome && profilerFlag?.isSome then
     IO.eprintln "error: --profiler cannot be combined with --profile"
+    return 1
+  if profileEventFlag?.isSome && profilerOpt == .none then
+    IO.eprintln "error: --profile-event cannot be combined with --profiler none"
+    return 1
+  if profileCasesN?.isSome && (profilePath?.isSome || profilerOpt == .none) then
+    IO.eprintln "error: --profile-cases cannot be combined with --profile or --profiler none"
     return 1
   let cmdFlag? := p.flag? "cmd" |>.map (·.as! String)
   let benchFlag? := p.flag? "bench" |>.map (·.as! String)
@@ -1589,6 +1857,15 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   if filter?.isSome && !diagIsSuite then
     IO.eprintln "error: --filter requires a suite benchmark (suite = true or --suite)"
     return 1
+  if profileCasesN?.isSome && !diagIsSuite then
+    IO.eprintln "error: --profile-cases requires a suite benchmark (suite = true or --suite)"
+    return 1
+  if profileCasesN?.isSome && (listMode || smokeMode) then
+    IO.eprintln "error: --profile-cases cannot be combined with --list or --smoke"
+    return 1
+  if profileEventFlag?.isSome && (listMode || smokeMode) then
+    IO.eprintln "error: --profile-event cannot be combined with --list or --smoke"
+    return 1
   if !hasValidExe cmdArgvRaw && profilePath?.isNone then
     IO.eprintln s!"error: diagnose requires --cmd <command>, --profile <file>, or a [[benchmarks]] entry in {cfgLabelFor p}"
     return 1
@@ -1615,15 +1892,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let diagCwd := if diagBenchId?.isSome && diagAnchor != "." then diagAnchor else ""
   let diagEnv ← ensureUvProjectPythonPath diagUvSpec? cfg.repoRoot (if diagCwd.isEmpty then diagAnchor else diagCwd) diagEnv0 cmdArgv
   let diagSeedKeys := diagSeedEnv
-  let diagCwdReal? ←
-    if diagCwd.isEmpty then pure none
-    else try pure (some (← IO.FS.realPath ⟨diagCwd⟩).toString) catch _ => pure (some diagCwd)
-  let repoRoot? : Option String := if cfg.repoRoot.isEmpty then none else some cfg.repoRoot
-  let cwdReal? ← resolveCwdReal?
-  let ownedRoots : List String :=
-    (repoRoot?.toList ++ diagCwdReal?.toList ++ cwdReal?.toList).foldl
-      (fun acc r => if acc.contains r then acc else acc ++ [r]) []
-  let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg diagOwnedPrefixes?) ownedRoots
+  let (isOwned, _, _) ← resolveLocalOwnership p cfg diagCwd diagOwnedPrefixes?
   let diagLbl : String :=
     (formatCellLabel diagBenchId? diagRuntime? diagExtras?).getD "suite"
   if listMode then
@@ -1660,33 +1929,6 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       let medExec? : Option ExecResult := some medExec
       let bd := WallTimeBreakdown.fromExec medExec
       let peakMem := medExec.peakMemBytes
-      let mut prof? : Option ProfileIR := none
-      let mut profilerUsed : String := "none"
-      let mut profileNote? : Option String := none
-      let mut profileSteadyScoped : Bool := false
-      match profilePath? with
-      | some fp =>
-        match ← loadProfileFile fp isOwned symsPath? with
-        | .ok ir   => prof? := some ir; profilerUsed := "file"
-        | .error e => IO.eprintln s!"error: {e}"; return 1
-      | none =>
-        if profilerOpt != .none then
-          let replayPath := (tmpDir / "diag_replay.jsonl").toString
-          let measRounds := chooseReplayMeasureRounds (sr.profileCases.map (·.estCycleNs)) (sr.profileCases.all (·.cold))
-          let script := buildProfileReplayScript sr.profileCases filter? sr.effIsJit sr.hasGc sr.seed measRounds
-          IO.FS.writeFile ⟨replayPath⟩ script
-          let (profEnv, profUnset) ← buildWorkerEnv diagEnv sr.seed (effectiveSeedEnvKeys cmdArgv diagSeedKeys) filter? sr.effIsJit "bench" (keepTimingFd := sr.hasTimingFd)
-          let capRes ← captureLiveProfileMulti cmdArgv isOwned profilerOpt 1 diagTimeoutMs diagCwd profEnv none sr.hasTimingFd profUnset (minStackBytes := diagStackBytes) (stdinFile? := some replayPath)
-          match capRes with
-          | .captured backend ir note? _ steadyScoped =>
-            prof? := some ir; profilerUsed := backend.asStr; profileSteadyScoped := steadyScoped
-            let steadyNote? :=
-              if steadyScoped then some "live profile scoped to suite window [READY, DONE]"
-              else some "live profile captures whole-process suite execution"
-            let notes := [note?, steadyNote?].filterMap id
-            if !notes.isEmpty then profileNote? := some (String.intercalate "; " notes)
-          | .unavailable reason => profileNote? := some reason
-          | .failed err         => IO.eprintln s!"error: {err}"; return 1
       let mut caseSummaries : Array (String × String × Nat × Nat × Nat × Option DiagnosticsEntries) := Array.mkEmpty refActive.size
       let mut savedCases : Array SavedCaseStat := Array.mkEmpty refActive.size
       for idx in [0:refActive.size] do
@@ -1705,6 +1947,71 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
           diagnostics? := c.diagnostics?
         }
       let sortedCases := caseSummaries.qsort (fun a b => a.2.2.2.2.1 > b.2.2.2.2.1)
+      let mut prof? : Option ProfileIR := none
+      let mut profilerUsed : String := "none"
+      let mut profileNote? : Option String := none
+      let mut profileSteadyScoped : Bool := false
+      let mut caseProfiles : Array CaseProfileSummary := #[]
+      match profilePath? with
+      | some fp =>
+        match ← loadProfileFile fp isOwned symsPath? (event := profileEvent) with
+        | .ok ir   => prof? := some ir; profilerUsed := "file"
+        | .error e => IO.eprintln s!"error: {e}"; return 1
+      | none =>
+        if profilerOpt != .none then
+          let (profEnv, profUnset) ← buildWorkerEnv diagEnv sr.seed (effectiveSeedEnvKeys cmdArgv diagSeedKeys) filter? sr.effIsJit "bench" (keepTimingFd := sr.hasTimingFd)
+          match profileCasesN? with
+          | some topN =>
+            let targets := sortedCases.extract 0 topN
+            let profCaseMap : Std.HashMap String SuiteProfileCase :=
+              sr.profileCases.foldl (fun m c => m.insert c.id c) {}
+            let mut lockedOpt := profilerOpt
+            let mut lockedSub? : Option ProfilerSubBackend := none
+            let mut firstCaptured := false
+            for hIdx : ti in [0:targets.size] do
+              let (cid, _, _, _, perIter, _) := targets[ti]
+              if let some pc := profCaseMap.get? cid then
+                let replayPath ← writeProfileReplayFile tmpDir s!"diag_replay_case_{ti}.jsonl"
+                  #[pc] filter? sr.effIsJit sr.hasGc sr.seed
+                let capRes ← captureLiveProfileMulti cmdArgv isOwned lockedOpt 1 diagTimeoutMs diagCwd profEnv
+                  lockedSub? sr.hasTimingFd profUnset (minStackBytes := diagStackBytes)
+                  (stdinFile? := some replayPath) (failOnUnavailable := !firstCaptured && profilerOpt != .auto)
+                  (event := profileEvent)
+                match capRes with
+                | .captured backend ir note? sub? steadyScoped =>
+                  if !firstCaptured then
+                    firstCaptured := true
+                    profilerUsed := backend.asStr
+                    profileSteadyScoped := steadyScoped
+                    lockedSub? := sub?
+                    lockedOpt := profilerOpt.lockAfterCapture backend sub?
+                  caseProfiles := caseProfiles.push {
+                    caseId := cid, perIterNs := perIter, profilerUsed := backend.asStr,
+                    steadyScoped, note?, ir? := some ir
+                  }
+                | .unavailable reason =>
+                  if !firstCaptured then
+                    profileNote? := some reason
+                    break
+                  caseProfiles := caseProfiles.push {
+                    caseId := cid, perIterNs := perIter, profilerUsed := "none",
+                    steadyScoped := false, note? := some reason, ir? := none
+                  }
+                | .failed err =>
+                  IO.eprintln s!"error: {err}"; return 1
+          | none =>
+            let replayPath ← writeProfileReplayFile tmpDir "diag_replay.jsonl"
+              sr.profileCases filter? sr.effIsJit sr.hasGc sr.seed
+            let capRes ← captureLiveProfileMulti cmdArgv isOwned profilerOpt 1 diagTimeoutMs diagCwd profEnv none sr.hasTimingFd profUnset (minStackBytes := diagStackBytes) (stdinFile? := some replayPath) (event := profileEvent)
+            match capRes with
+            | .captured backend ir note? _ steadyScoped =>
+              prof? := some ir; profilerUsed := backend.asStr; profileSteadyScoped := steadyScoped
+              let steadyNote? :=
+                if steadyScoped then some "live profile scoped to suite window [READY, DONE]"
+                else some "live profile captures whole-process suite execution"
+              profileNote? := joinNotes? [note?, steadyNote?]
+            | .unavailable reason => profileNote? := some reason
+            | .failed err         => IO.eprintln s!"error: {err}"; return 1
       let diagMinCasePCore? : Option (String × Nat) :=
         findWorstLowPCoreCase (refActive.map (·.id)) diagCasePCoreDeltas 2000000
       -- Save BEFORE emitting JSON/stdout so a save failure exits 1 without printing partial output.
@@ -1719,7 +2026,8 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       renderDiagnoseOutput jsonMode diagBenchId? diagRuntime? bd peakMem medExec? none none
         prof? profilerUsed profileNote? profileSteadyScoped (some (sortedCases, skippedCases))
         (verbose := p.hasFlag "verbose") (saveOutcome? := saveOut?) (diagExtras? := diagExtras?)
-        (minCasePCore? := diagMinCasePCore?)
+        (minCasePCore? := diagMinCasePCore?) (profileEvent := profileEvent)
+        (caseProfiles := caseProfiles)
       if !jsonMode then
         if let some (.saved sn dst) := saveOut? then
           IO.println s!"  Saved baseline '{sn}' -> {dst}"
@@ -1782,13 +2090,13 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let mut profileSteadyScoped : Bool := false
   match profilePath? with
   | some fp =>
-    match ← loadProfileFile fp isOwned symsPath? with
+    match ← loadProfileFile fp isOwned symsPath? (event := profileEvent) with
     | .ok ir   => prof? := some ir; profilerUsed := "file"
     | .error e => IO.eprintln s!"error: {e}"; return 1
   | none =>
     if !cmdArgv.isEmpty && profilerOpt != .none then
       let profReps := chooseProfileReps bd.wallNs (repsFlag? == some 1) profilerOpt (isPythonCommand cmdArgv)
-      match ← captureLiveProfileMulti cmdArgv isOwned profilerOpt profReps diagTimeoutMs diagCwd diagEnv none steadyWallNs?.isSome (minStackBytes := diagStackBytes) with
+      match ← captureLiveProfileMulti cmdArgv isOwned profilerOpt profReps diagTimeoutMs diagCwd diagEnv none steadyWallNs?.isSome (minStackBytes := diagStackBytes) (event := profileEvent) with
       | .captured backend ir note? _ steadyScoped =>
         prof? := some ir; profilerUsed := backend.asStr; profileSteadyScoped := steadyScoped
         let steadyNote? :=
@@ -1798,8 +2106,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
             else
               some "live profile captures whole-process execution (startup/teardown included)"
           else none
-        let notes := [note?, steadyNote?].filterMap id
-        if !notes.isEmpty then profileNote? := some (String.intercalate "; " notes)
+        profileNote? := joinNotes? [note?, steadyNote?]
       | .unavailable reason          => profileNote? := some reason
       | .failed err                  => IO.eprintln s!"error: {err}"; return 1
   let saveOut? ← match ← saveDiagnoseBaseline diagAnchor saveName? saveOverwrite medExec?
@@ -1811,6 +2118,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     | .error e => IO.eprintln s!"error: {e}"; return 1
   renderDiagnoseOutput jsonMode diagBenchId? diagRuntime? bd peakMem medExec? steadyWallNs? startupWallNs?
     prof? profilerUsed profileNote? profileSteadyScoped none (saveOutcome? := saveOut?) (diagExtras? := diagExtras?)
+    (profileEvent := profileEvent)
   if !jsonMode then
     if let some (.saved sn dst) := saveOut? then
       IO.println s!"  Saved baseline '{sn}' -> {dst}"
@@ -3995,10 +4303,6 @@ private def emitMultiCellProbeOutcomes (outcomes : Array ProbeOutcome)
       IO.println s!"Probe Verdict ({outcomes.size} {plural outcomes.size "cell" "cells"}): {Verdict.parityMismatch.name}"
   return if anyMismatch then Verdict.parityMismatch.exitCode else 0
 
-private def resolveOptRealDir (d : String) : IO (Option String) := do
-  if d.isEmpty then return none
-  try return some (← IO.FS.realPath ⟨d⟩).toString catch _ => return some d
-
 /-- Capture paired live profiles on baseline and candidate with a locked backend/sub-backend,
     retrying both sides symmetrically under the sub-backend's portable fallback (e.g.
     `python/tachyon -> python/itimer`, `jvm/asprof -> jvm/jfr`) when allowed and the primary
@@ -4013,7 +4317,8 @@ def capturePairedProbeProfiles
     (isOwnedC : String → Option String → Bool)
     (timingScope isSuite : Bool)
     (rootB? rootC? : Option String) (extraRootsB extraRootsC : List String := [])
-    (stdinFileB? : Option String := none) (stdinFileC? : Option String := none) :
+    (stdinFileB? : Option String := none) (stdinFileC? : Option String := none)
+    (event : ProfileEvent := .cpu) :
     IO (Except String (String × Option String × Option (Array McKenneyEntry × Int))) := do
   if profilerOpt == .none then return .ok ("none", none, none)
   let mkDiff (pUsed : ProfilerOpt) (irB irC : ProfileIR) (nB nC : Option String) (scopedB scopedC : Bool) :
@@ -4028,8 +4333,7 @@ def capturePairedProbeProfiles
         else if scopedB != scopedC then some "live profile steady-state scoping differed between baseline and candidate"
         else some "live profile captures whole-process execution (startup/teardown included)"
       else none
-    let notes := [nB.map (s!"baseline: " ++ ·), nC.map (s!"candidate: " ++ ·), steadyNote?].filterMap id
-    let noteOut? := if !notes.isEmpty then some (String.intercalate "; " notes) else none
+    let noteOut? := joinNotes? [nB.map (s!"baseline: " ++ ·), nC.map (s!"candidate: " ++ ·), steadyNote?]
     (pUsed.asStr, noteOut?, some (diffOwnedProfiles irB irC rootB? rootC? extraRootsB extraRootsC))
   let degradeOrFail (msg : String) :
       Except String (String × Option String × Option (Array McKenneyEntry × Int)) :=
@@ -4043,16 +4347,18 @@ def capturePairedProbeProfiles
     captureLiveProfileMulti argvB isOwnedB opt profReps timeoutMs cwdB envB lock? timingScope unsetB
       (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes)
       (stdinFile? := stdinFileB?) (allowLangAuto := allowLangAuto) (failOnUnavailable := failOnUnavail)
+      (event := event)
   let capC (opt : ProfilerOpt) (lock? : Option ProfilerSubBackend) :=
     captureLiveProfileMulti argvC isOwnedC opt profReps timeoutMs cwdC envC lock? timingScope unsetC
       (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes)
       (stdinFile? := stdinFileC?) (allowLangAuto := allowLangAuto) (failOnUnavailable := failOnUnavail)
+      (event := event)
   match ← capB profilerOpt none with
   | .unavailable reason => return .ok ("none", some reason, none)
   | .failed err         => return .error s!"{baseTag} profile capture failed: {err}"
   | .captured pB irB nB subB? scopedB =>
     let allowFallback := profilerOpt == .auto || profilerOpt == .python || profilerOpt == .jvm
-    let candOpt := if allowFallback then (subB?.map ProfilerSubBackend.lockOpt).getD pB else pB
+    let candOpt := profilerOpt.lockAfterCapture pB subB?
     match ← capC candOpt subB? with
     | .captured _ irC nC _ scopedC => return .ok (mkDiff pB irB irC nB nC scopedB scopedC)
     | .failed err =>
@@ -4062,7 +4368,8 @@ def capturePairedProbeProfiles
         if allowFallback then
           (subB?.bind ProfilerSubBackend.fallback?).filter fun fb =>
             (fb.lockOpt != .python || isPythonCommand argvC) &&
-            (fb.lockOpt != .jvm || isJavaCommand argvC)
+            (fb.lockOpt != .jvm || isJavaCommand argvC) &&
+            !(fb == .jvmJfr && event == .wall)
         else none
       match fb? with
       | some fb =>
@@ -4153,23 +4460,27 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
   let deltaBps : Int := relDeltaBps medBWall medCWall
   let factor : Float := speedupRatio medBWall medCWall
 
+  let profileEvent := (p.flag? "profile-event" |>.map (·.as! ProfileEvent)).getD .cpu
   let profReps := chooseProfileReps (max medBFull medCFull) (reps == 1) profilerOpt
     (isPythonCommand argvB || isPythonCommand argvC)
   let (profilerUsed, profileNote?, diffs?) ← match ← capturePairedProbeProfiles
       profilerOpt profReps timeoutMs minStackBytes baseTag candTag
       argvB cwdB envB #[] isOwnedB argvC cwdC envC #[] isOwnedC
       useSteady (isSuite := false)
-      (gitMeta?.map (·.1.baseRoot) <|> cwdBReal?) (gitMeta?.map (·.1.candRoot) <|> cwdCReal?) with
+      (gitMeta?.map (·.1.baseRoot) <|> cwdBReal?) (gitMeta?.map (·.1.candRoot) <|> cwdCReal?)
+      (event := profileEvent) with
     | .ok x    => pure x
     | .error e => return .error e
 
-  let coreFields : List (String × Json) := [
+  let coreFieldsBase : List (String × Json) := [
     ("command", "probe"), ("reps", reps),
     ("base_wall_ns", medBWall), ("cand_wall_ns", medCWall),
     ("delta_bps", deltaBps), ("factor", jsonFloat factor),
     ("base_peak_mem_bytes", ts.basePeakMem), ("cand_peak_mem_bytes", ts.candPeakMem), ("mem_delta_bps", ts.memDeltaBps),
     ("profiler", profilerUsed)
   ]
+  let coreFields : List (String × Json) :=
+    coreFieldsBase ++ profileEventJsonFields profileEvent (profilerOpt != .none)
   let steadyFields : List (String × Json) :=
     if useSteady then
       [("timing_mode", "steady_state"),
@@ -4180,8 +4491,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     coreFields ++ steadyFields ++ ts.jsonFields ++ pCoreJsonFields ts.basePCore? ts.candPCore? ts.pCoreWarning? ++ gitJsonFields
   if let some note := profileNote? then fields := fields ++ [("profile_note", Json.str note)]
   if let some (diffs, totDelta) := diffs? then
-    let arr := diffs.map mcKenneyEntryToJson
-    fields := fields ++ [("total_delta_ns", toJson totDelta), ("diffs", Json.arr arr)]
+    fields := fields ++ mcKenneyDiffJsonFields diffs totDelta profileEvent
   let renderText : IO Unit := do
     IO.println s!"{headerPrefix} ({reps} {plural reps "rep" "reps"})"
     let lblW := if useSteady then 22 else 14
@@ -4201,7 +4511,8 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     if let some note := profileNote? then
       IO.println s!"  Note: {note}"
     if let some (diffs, totDelta) := diffs? then
-      printMcKenneyDiff s!"Owned-Code McKenney Diff [{profilerUsed}]" diffs totDelta
+      let evTag := fmtProfilerTag profilerUsed profileEvent
+      printMcKenneyDiff s!"Owned-Code McKenney Diff{evTag}" diffs totDelta (event := profileEvent)
   return .ok {
     parityMismatch := false, isSuite := false, benchGroup?, cellLabel, headerPrefix,
     baseWallNs := medBWall, candWallNs := medCWall,
@@ -4326,15 +4637,13 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
     let extraRootsC := match gitMeta?, harnessFrom? with
       | some (pair, _), some .base => [pair.baseRoot]
       | _, _                       => []
+    let profileEvent := (p.flag? "profile-event" |>.map (·.as! ProfileEvent)).getD .cpu
     let (profilerUsed, profileNote?, diffs?) ←
       if profilerOpt == .none then pure ("none", none, none)
       else
         let allCold := cal.profileCasesB.all (·.cold) && cal.profileCasesC.all (·.cold)
-        let measRounds := chooseReplayMeasureRounds cal.maxCaseCycleNs allCold
-        let replayPathB := (tmpDir / "probe_replay_b.jsonl").toString
-        let replayPathC := (tmpDir / "probe_replay_c.jsonl").toString
-        IO.FS.writeFile ⟨replayPathB⟩ (buildProfileReplayScript cal.profileCasesB filter? cal.effIsJitB cal.hasGcB cal.seed measRounds)
-        IO.FS.writeFile ⟨replayPathC⟩ (buildProfileReplayScript cal.profileCasesC filter? cal.effIsJitC cal.hasGcC cal.seed measRounds)
+        let replayPathB ← writeProfileReplayFile tmpDir "probe_replay_b.jsonl" cal.profileCasesB filter? cal.effIsJitB cal.hasGcB cal.seed (some cal.maxCaseCycleNs) (some allCold)
+        let replayPathC ← writeProfileReplayFile tmpDir "probe_replay_c.jsonl" cal.profileCasesC filter? cal.effIsJitC cal.hasGcC cal.seed (some cal.maxCaseCycleNs) (some allCold)
         let timingScope := cal.hasTimingFdB && cal.hasTimingFdC
         let (pEnvB, pUnsetB) ← buildWorkerEnv envB cal.seed (effectiveSeedEnvKeys argvB seedEnvKeys?) filter? cal.effIsJitB "bench" (keepTimingFd := timingScope)
         let (pEnvC, pUnsetC) ← buildWorkerEnv envC cal.seed (effectiveSeedEnvKeys argvC seedEnvKeys?) filter? cal.effIsJitC "bench" (keepTimingFd := timingScope)
@@ -4343,7 +4652,8 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
             argvB cwdB pEnvB pUnsetB isOwnedB argvC cwdC pEnvC pUnsetC isOwnedC
             (timingScope := timingScope) (isSuite := true)
             (gitMeta?.map (·.1.baseRoot) <|> cwdBReal?) (gitMeta?.map (·.1.candRoot) <|> cwdCReal?)
-            extraRootsB extraRootsC (stdinFileB? := some replayPathB) (stdinFileC? := some replayPathC) with
+            extraRootsB extraRootsC (stdinFileB? := some replayPathB) (stdinFileC? := some replayPathC)
+            (event := profileEvent) with
         | .ok x    => pure x
         | .error e => return .error e
 
@@ -4358,7 +4668,7 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
                     ("overall_geo_mean_delta_bps", toJson overallDelta)]
       | none    => []
     let skippedJson := skippedTriples.map fun (sid, grp, rsn) => suiteSkippedToJson sid grp rsn
-    let coreFields : List (String × Json) := [
+    let coreFieldsBase : List (String × Json) := [
       ("command", "probe"), ("suite_mode", Json.bool true), ("reps", reps),
       ("active_cases", toJson m),
       ("base_wall_ns", medBWall), ("cand_wall_ns", medCWall),
@@ -4368,12 +4678,14 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       ("groups", Json.arr (groups.map suiteGroupToJson)),
       ("cases", Json.arr (caseReports.map (suiteCaseReportToJson · false)))
     ]
+    let coreFields : List (String × Json) :=
+      coreFieldsBase ++ profileEventJsonFields profileEvent (profilerOpt != .none)
     let mut fields : List (String × Json) :=
       coreFields ++ geoFields ++ pCoreJsonFields basePCore? candPCore? pCoreWarn? ++ gitJsonFields
     if !skippedJson.isEmpty then fields := fields ++ [("skipped", Json.arr skippedJson)]
     if let some note := profileNote? then fields := fields ++ [("profile_note", Json.str note)]
     if let some (diffs, totDelta) := diffs? then
-      fields := fields ++ [("total_delta_ns", toJson totDelta), ("diffs", Json.arr (diffs.map mcKenneyEntryToJson))]
+      fields := fields ++ mcKenneyDiffJsonFields diffs totDelta profileEvent
     let verbose := p.hasFlag "verbose"
     let renderText : IO Unit := do
       IO.println s!"{headerPrefix} ({reps} {plural reps "rep" "reps"}, suite: {m} {plural m "case" "cases"})"
@@ -4382,7 +4694,8 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       if let some w := pCoreWarn? then IO.println s!"  Warning: {w}"
       if let some note := profileNote? then IO.println s!"  Note: {note}"
       if let some (diffs, totDelta) := diffs? then
-        printMcKenneyDiff s!"Owned-Code McKenney Diff [{profilerUsed}]" diffs totDelta
+        let evTag := fmtProfilerTag profilerUsed profileEvent
+        printMcKenneyDiff s!"Owned-Code McKenney Diff{evTag}" diffs totDelta (event := profileEvent)
     return .ok {
       parityMismatch := false, isSuite := true, benchGroup?, cellLabel, headerPrefix,
       baseWallNs := medBWall, candWallNs := medCWall,
@@ -4403,29 +4716,20 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     let cfg ← match ← loadCfgFor p with
       | .ok c    => pure c
       | .error e => IO.eprintln s!"error: {e}"; return 1
-    let cwdReal? ← resolveCwdReal?
-    let repoRoot? : Option String := if cfg.repoRoot.isEmpty then none else some cfg.repoRoot
-    let extraCwd : List String := match cwdReal?, repoRoot? with
-      | some c, some r => if c == r then [] else [c]
-      | some c, none   => [c]
-      | none, _        => []
-    let ownedRoots : List String := repoRoot?.toList ++ extraCwd
-    let isOwned := makeOwnershipFn (parseOwnedPrefixes p cfg) ownedRoots
-    let irA ← match ← loadProfileFile pA isOwned with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
-    let irB ← match ← loadProfileFile pB isOwned with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
-    let normRoot? := repoRoot? <|> cwdReal?
-    let normExtras : List String := match normRoot?, cwdReal? with
-      | some r, some c => if c == r then [] else [c]
-      | _, _           => []
+    let profileEvent := (p.flag? "profile-event" |>.map (·.as! ProfileEvent)).getD .cpu
+    let (isOwned, normRoot?, normExtras) ← resolveLocalOwnership p cfg ""
+    let irA ← match ← loadProfileFile pA isOwned (event := profileEvent) with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
+    let irB ← match ← loadProfileFile pB isOwned (event := profileEvent) with | .ok x => pure x | .error e => IO.eprintln s!"error: {e}"; return 1
     let (diffs, totDelta) := diffOwnedProfiles irA irB normRoot? normRoot? normExtras normExtras
     if jsonMode then
-      let arr := diffs.map mcKenneyEntryToJson
-      IO.println <| (Json.mkObj [
-        ("command", "probe"), ("profiler", "file"),
-        ("total_delta_ns", totDelta), ("diffs", Json.arr arr)
-      ]).pretty
+      let fs : List (String × Json) :=
+        [("command", Json.str "probe"), ("profiler", Json.str "file")] ++
+        mcKenneyDiffJsonFields diffs totDelta profileEvent ++
+        profileEventJsonFields profileEvent
+      IO.println <| (Json.mkObj fs).pretty
     else
-      printMcKenneyDiff "Owned-Code McKenney Profile Diff" diffs totDelta (indent := "")
+      let evTag := fmtProfilerTag "file" profileEvent
+      printMcKenneyDiff s!"Owned-Code McKenney Profile Diff{evTag}" diffs totDelta (indent := "") (event := profileEvent)
     return 0
   | .ok none => pure ()
 
@@ -4437,12 +4741,18 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     IO.eprintln "error: --warm-worktrees and --no-warm-worktrees cannot be combined"
     return 1
   let explicitProfiler? := p.flag? "profiler" |>.map (·.as! ProfilerOpt)
+  if p.hasFlag "profile-event" && explicitProfiler? == some .none then
+    IO.eprintln "error: --profile-event cannot be combined with --profiler none"
+    return 1
   let cliStackMb? ← match parseMinStackMbFlag p with
     | .ok x    => pure x
     | .error e => IO.eprintln s!"error: {e}"; return 1
   let allMode := p.hasFlag "all"
   let suiteFlag := p.hasFlag "suite"
   let listMode := p.hasFlag "list"
+  if p.hasFlag "profile-event" && listMode then
+    IO.eprintln "error: --profile-event cannot be combined with --list"
+    return 1
   let harnessFrom? := p.flag? "harness-from" |>.map (·.as! HarnessFrom)
   let filter? ← match parseFilterFlag p with
     | .ok f    => pure f
@@ -4479,6 +4789,9 @@ private def runProbe (p : Parsed) : IO UInt32 := do
       | .error e => IO.eprintln s!"error: {e}"; return 1
     if listMode then
       return ← listRuntimePairSuites "probe" pairs jsonMode
+    if isMultiCell && p.hasFlag "profile-event" && explicitProfiler?.isNone then
+      IO.eprintln "error: --profile-event in multi-cell probe requires --profiler <backend> (other than 'none')"
+      return 1
     let activePairs ← match ← narrowRuntimePairSuites pairs allMode filter? cfgLabel with
       | .ok ps   => pure ps
       | .error e => IO.eprintln s!"error: {e}"; return 1
@@ -4547,6 +4860,10 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   if listMode then
     return ← listSuiteCellsInRef "probe" cfg anchorDir shareCaches (p.hasFlag "no-build") buildAtRoot
       baseRef candRef (p.hasFlag "base") harnessFrom? cells jsonMode cliStackMb? warmWorktrees
+
+  if isMultiCell && p.hasFlag "profile-event" && explicitProfiler?.isNone then
+    IO.eprintln "error: --profile-event in multi-cell probe requires --profiler <backend> (other than 'none')"
+    return 1
 
   let buildTasks ← match resolveBuildTasks cfg cells (p.hasFlag "no-build") buildAtRoot cliStackMb? with
     | .ok ts   => pure ts
@@ -4738,10 +5055,12 @@ private def diagnoseCmd : Cmd := `[Cli|
     overwrite;               "Replace an existing saved baseline when combined with --save."
     reps : Nat;              "Timing repetitions (default: warmup + 3; pass 1 for single-shot)."
     "min-stack-mb" : Nat;    "Minimum child stack size in MiB (RLIMIT_STACK, clamped to rlim_max)."
-    profile : String;        "Offline profile file (.folded, .json, .json.gz, .jfr, JFR JSON, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
-    syms : String;           "Explicit .syms.json sidecar for a Firefox Profiler JSON profile."
-    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, jvm, jfr, asprof, or none)."
-    "owned-prefix" : String; "Comma-separated symbol/file ownership patterns (prefix, * globs, and ! exclusions)."
+    profile : String;            "Offline profile file (.folded, .json, .json.gz, .jfr, JFR JSON, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
+    syms : String;               "Explicit .syms.json sidecar for a Firefox Profiler JSON profile."
+    profiler : ProfilerOpt;      "Live capture backend (auto, samply, perf, xctrace, python, jvm, jfr, asprof, or none)."
+    "profile-event" : ProfileEvent; "Profiling channel (cpu, wall, lock, or alloc; default: cpu)."
+    "profile-cases" : Nat;       "Profile the top N slowest suite cases individually (or up to N alert/slowest cases with --scale --profiler)."
+    "owned-prefix" : String;     "Comma-separated symbol/file ownership patterns (prefix, * globs, and ! exclusions)."
     v, verbose;              "Print all suite cases and skip reasons without truncation."
     format : OutputFormat;   "Output format (text or json)."
     json;                    "Shorthand for --format json."
@@ -4831,10 +5150,11 @@ private def probeCmd : Cmd := `[Cli|
     "cmd-cand" : String;     "Explicit candidate command (bypasses git-ref mode)."
     "profile-base" : String; "Offline baseline profile file (.folded, .json, .json.gz, .jfr, JFR JSON, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
     "profile-cand" : String; "Offline candidate profile file (.folded, .json, .json.gz, .jfr, JFR JSON, perf script, or xctrace JSON; auto-loads adjacent .syms.json)."
-    reps : Nat;              "Paired timing repetitions after warmup (default: 3)."
-    "min-stack-mb" : Nat;    "Minimum child stack size in MiB (RLIMIT_STACK, clamped to rlim_max)."
-    profiler : ProfilerOpt;  "Live capture backend (auto, samply, perf, xctrace, python, jvm, jfr, asprof, or none)."
-    "owned-prefix" : String; "Comma-separated symbol/file ownership patterns (prefix, * globs, and ! exclusions)."
+    reps : Nat;                  "Paired timing repetitions after warmup (default: 3)."
+    "min-stack-mb" : Nat;        "Minimum child stack size in MiB (RLIMIT_STACK, clamped to rlim_max)."
+    profiler : ProfilerOpt;      "Live capture backend (auto, samply, perf, xctrace, python, jvm, jfr, asprof, or none)."
+    "profile-event" : ProfileEvent; "Profiling channel (cpu, wall, lock, or alloc; default: cpu)."
+    "owned-prefix" : String;     "Comma-separated symbol/file ownership patterns (prefix, * globs, and ! exclusions)."
     v, verbose;              "Print all suite cases and skip reasons without truncation."
     format : OutputFormat;   "Output format (text or json)."
     json;                    "Shorthand for --format json."
@@ -4912,6 +5232,35 @@ private def storeCmd : Cmd := `[Cli|
     storeCacheCmd
 ]
 
+private def runDoctor (p : Parsed) : IO UInt32 := do
+  if let .error e := ← checkExplicitConfigExists p then
+    IO.eprintln s!"error: {e}"
+    return 1
+  let explicitCfg? := p.flag? "config" |>.map (·.as! String)
+  let (anchor, cfgPath?, _) ← resolveConfigAnchorAndPath explicitCfg?
+  let hasCfgFile ← match cfgPath? with
+    | some _ => pure true
+    | none   => (System.FilePath.mk anchor / "melpomene.toml").pathExists
+  let cfg? : Option Config ←
+    if !hasCfgFile then pure none
+    else
+      match ← loadConfig cfgPath? anchor with
+      | .ok c    => pure (some c)
+      | .error e => IO.eprintln s!"error: {e}"; return 1
+  let rep ← runDoctorReport cfg? anchor (!p.hasFlag "no-noise")
+  renderDoctorReport rep (isJsonMode p)
+  return 0
+
+private def doctorCmd : Cmd := `[Cli|
+  doctor VIA runDoctor;
+  "Inspect host environment, installed profilers/demanglers, manifest FFI coverage, and machine noise floor."
+  FLAGS:
+    "no-noise";            "Skip the ~200 ms CPU jitter noise-floor probe."
+    format : OutputFormat; "Output format (text or json)."
+    json;                  "Shorthand for --format json."
+    config : String;       "Path to melpomene.toml (auto-discovered if present)."
+]
+
 private def runRoot (p : Parsed) : IO UInt32 := do
   p.printHelp
   return 0
@@ -4928,6 +5277,7 @@ def mkMelCmd (version : String) : Cmd := `[Cli|
   mel VIA runRoot; ["0.0.0-dev"]
   "Formally grounded performance advisor & verification CLI."
   SUBCOMMANDS:
+    doctorCmd;
     diagnoseCmd;
     probeCmd;
     compareCmd;

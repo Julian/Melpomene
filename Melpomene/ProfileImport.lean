@@ -314,9 +314,12 @@ def firefoxJsonHasSampleTimestamps (root : Json) : Bool :=
 def importFirefoxProfilerJsonValue (root : Json)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
     (syms? : Option SymsSidecar := none)
-    (epochWindows? : Option (Array (Int × Int)) := none) : Except String ProfileIR := do
+    (epochWindows? : Option (Array (Int × Int)) := none)
+    (event : ProfileEvent := .cpu) : Except String ProfileIR := do
   let rawInterval := (jField? root "meta" >>= (jField? · "interval") >>= jFloat?).getD 1.0
   let intervalMs := if rawInterval > 0.0 && rawInterval.isFinite then rawInterval else 1.0
+  if event == .lock then
+    throw "Firefox Profiler JSON does not support --profile-event lock (only cpu, wall, or byte-weighted alloc profiles are supported)"
   let some threadsVal := jField? root "threads"
     | throw "Firefox Profiler JSON has no threads"
   let .arr threads := threadsVal
@@ -327,6 +330,23 @@ def importFirefoxProfilerJsonValue (root : Json)
     if (jField? root "meta").isSome then
       return emptyProfileIR
     throw "Firefox Profiler JSON has no threads"
+  let hasAnyNonEmptySamples := threads.any fun th =>
+    !(jArr (jField? th "samples" >>= (jField? · "stack"))).isEmpty
+  if hasAnyNonEmptySamples then
+    if event == .alloc then
+      let hasBytesThread := threads.any fun th =>
+        let s := jField? th "samples"
+        !(jArr (s >>= (jField? · "stack"))).isEmpty &&
+        (s >>= (jField? · "weightType") >>= jStr?).getD "samples" == "bytes"
+      if !hasBytesThread then
+        throw "Firefox Profiler JSON has no byte-weighted allocation threads (weightType='bytes') for --profile-event alloc"
+    else if event == .wall then
+      let allBytesThreads := threads.all fun th =>
+        let s := jField? th "samples"
+        (jArr (s >>= (jField? · "stack"))).isEmpty ||
+        (s >>= (jField? · "weightType") >>= jStr?).getD "samples" == "bytes"
+      if allBytesThreads then
+        throw "Firefox Profiler JSON contains only byte-weighted samples (use --profile-event alloc)"
   let normWs? := epochWindows?.map normalizeEpochWindows
   let startEpochNs? := firefoxMetaStartEpochNs? root
   let cpuDeltaUnitStr? : Option String :=
@@ -347,6 +367,10 @@ def importFirefoxProfilerJsonValue (root : Json)
   let sharedSourceFiles := jArr (shared? >>= (jField? · "sources") >>= (jField? · "filename"))
   let mut b : CctBuilder := {}
   for th in threads do
+    let samples := jField? th "samples"
+    let weightType := (samples >>= (jField? · "weightType") >>= jStr?).getD "samples"
+    if (event == .alloc && weightType != "bytes") || (event == .wall && weightType == "bytes") then
+      continue
     let thStrs := (jArr (jField? th "stringArray")).map fun v => (jStr? v).getD ""
     let strs := if thStrs.isEmpty then sharedStrs else thStrs
     let thSourceFiles := jArr (jField? th "sources" >>= (jField? · "filename"))
@@ -408,8 +432,6 @@ def importFirefoxProfilerJsonValue (root : Json)
     let stackTbl := tableField? th shared? "stackTable"
     let stackFrames := jArr (stackTbl >>= (jField? · "frame"))
     let stackPrefixes := jArr (stackTbl >>= (jField? · "prefix"))
-    let samples := jField? th "samples"
-    let weightType := (samples >>= (jField? · "weightType") >>= jStr?).getD "samples"
     let nsPerUnit :=
       if weightType == "tracing-ms" then 1000000.0
       else if weightType == "samples" then intervalMs * 1000000.0
@@ -424,6 +446,7 @@ def importFirefoxProfilerJsonValue (root : Json)
       cpuDeltas.size == sampleStacks.size &&
       cpuDeltas.any fun v => match v with | .num _ => true | _ => false
     let filterIdleCpu :=
+      event == .cpu &&
       weightType == "samples" &&
       threadHasNumericCpuDelta &&
       (anyThreadHasCpuDelta || hasCpuDeltaUnit)
@@ -446,25 +469,20 @@ def importFirefoxProfilerJsonValue (root : Json)
       let mut cumDeltaNs : Int := 0
       for hIdx : idx in [0:nSamples] do
         -- Always advance cumulative `timeDeltas` before skipping null/idle samples.
-        let mut inWindow : Bool := true
-        if let some ws := normWs? then
-          match startEpochNs? with
-          | none => inWindow := false
-          | some startEpochNs =>
+        let mut sampleEndEpochNs? : Option Int := none
+        if normWs?.isSome then
+          if let some startEpochNs := startEpochNs? then
             if useAbsTimes then
-              match sampleTimes[idx]? >>= jNum? >>= jsonMsToEpochNs? with
-              | some offNs => inWindow := inEpochWindows (startEpochNs + offNs) ws
-              | none       => inWindow := false
+              sampleEndEpochNs? := (sampleTimes[idx]? >>= jNum? >>= jsonMsToEpochNs?).map (startEpochNs + ·)
             else if useTimeDeltas then
-              match sampleTimeDeltas[idx]? >>= jNum? >>= jsonMsToEpochNs? with
-              | some deltaNs =>
+              if let some deltaNs := sampleTimeDeltas[idx]? >>= jNum? >>= jsonMsToEpochNs? then
                 cumDeltaNs := cumDeltaNs + deltaNs
-                inWindow := inEpochWindows (startEpochNs + cumDeltaNs) ws
-              | none =>
-                inWindow := false
-            else
-              inWindow := false
-        if !inWindow then continue
+                sampleEndEpochNs? := some (startEpochNs + cumDeltaNs)
+        if event != .wall then
+          if let some ws := normWs? then
+            match sampleEndEpochNs? with
+            | some tEnd => if !inEpochWindows tEnd ws then continue
+            | none      => continue
         match sampleStacks[idx] with
         | .num sn =>
           if sn.exponent == 0 && sn.mantissa >= 0 then
@@ -489,7 +507,18 @@ def importFirefoxProfilerJsonValue (root : Json)
                   else 0
                 else defaultWeightNs
               if hasWeightArr && baseWeightNs == 0 then continue
-              let wNs : Nat := cpuWeightNs?.getD baseWeightNs
+              let wNs : Nat :=
+                if event == .wall then
+                  -- Coalesced wall/idle samples represent `[tEnd - baseWeightNs, tEnd]`;
+                  -- clamp by exact interval overlap when steady-state windows are active.
+                  match normWs? with
+                  | none => baseWeightNs
+                  | some ws =>
+                    match sampleEndEpochNs? with
+                    | some tEnd => intervalOverlapEpochWindows (tEnd - (baseWeightNs : Int)) tEnd ws
+                    | none      => 0
+                else
+                  cpuWeightNs?.getD baseWeightNs
               if wNs > 0 then
                 stackWeights := stackWeights.set stId (stackWeights[stId] + wNs) hSt
         | _ => pure ()
@@ -516,9 +545,10 @@ def importFirefoxProfilerJsonValue (root : Json)
 def importFirefoxProfilerJson (text : String)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
     (syms? : Option SymsSidecar := none)
-    (epochWindows? : Option (Array (Int × Int)) := none) : Except String ProfileIR := do
+    (epochWindows? : Option (Array (Int × Int)) := none)
+    (event : ProfileEvent := .cpu) : Except String ProfileIR := do
   let root ← Json.parse text
-  importFirefoxProfilerJsonValue root isOwnedFn syms? epochWindows?
+  importFirefoxProfilerJsonValue root isOwnedFn syms? epochWindows? event
 
 private def isAsciiHex (c : Char) : Bool :=
   (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
@@ -786,75 +816,275 @@ private def jfrEventInWindow (vals : Json) (normWs? : Option (Array (Int × Int)
     | some tNs => inEpochWindows tNs ws
     | none     => false
 
-/-- Parse a `jfr print --json` value (`{"recording": {"events": [...]}}`) into `ProfileIR`.
-    Prefers `jdk.CPUTimeSample` exclusively when valid in-window `CPUTimeSample` events with
-    non-empty stack traces are present (weighting by `samplingPeriod` and attributing failed or
-    stackless samples to external `[unknown]` so owned percentages are never inflated), otherwise
-    selects `jdk.ExecutionSample` and `jdk.NativeMethodSample`. -/
-def importJfrJsonValue (root : Json) (nsPerSample : Nat := 1000000)
+private def isParkPrimitiveFrame (fr : Json) : Bool :=
+  let method? := jField? fr "method"
+  let cls := (method? >>= (jField? · "type") >>= (jField? · "name") >>= jStr?).getD ""
+  let mName := (method? >>= (jField? · "name") >>= jStr?).getD ""
+  mName.startsWith "park" &&
+  (cls.endsWith "/Unsafe" || cls.endsWith ".Unsafe" ||
+   cls.endsWith "/LockSupport" || cls.endsWith ".LockSupport")
+
+private def isIdleThreadPoolPark (vals : Json) (rawFrames : Array Json) : Bool :=
+  let blockerIdle := match jField? vals "parkedClass" >>= (jField? · "name") >>= jStr? with
+    | none     => false
+    | some cls =>
+      cls.contains "ForkJoinPool" ||
+      cls.contains "ThreadPoolExecutor" ||
+      cls.contains "CoroutineScheduler" ||
+      cls.contains "kotlinx/coroutines/DefaultExecutor" ||
+      cls.contains "kotlinx.coroutines.DefaultExecutor" ||
+      cls.contains "kotlinx/coroutines/EventLoopImplBase" ||
+      cls.contains "kotlinx.coroutines.EventLoopImplBase" ||
+      (cls.contains "io/netty/" && cls.contains "EventLoop") ||
+      (cls.contains "io.netty." && cls.contains "EventLoop") ||
+      cls.contains "java/lang/ref/ReferenceQueue" ||
+      cls.contains "java.lang.ref.ReferenceQueue" ||
+      cls.contains "java/lang/ref/Finalizer" ||
+      cls.contains "java.lang.ref.Finalizer"
+  if blockerIdle then true
+  else Id.run do
+    -- Idle coroutine/thread-pool workers often call `LockSupport.parkNanos(t)` with
+    -- `parkedClass = null`. Match explicit idle-park methods in top 8 frames, and match
+    -- worker loop frames (`CoroutineScheduler$Worker.runWorker`, `DefaultExecutor.run`)
+    -- ONLY when invoked directly beneath `Unsafe.park` / `LockSupport.park*` (depth <= 2)
+    -- so real user lock contention inside a coroutine worker is never suppressed.
+    let lim := min 8 rawFrames.size
+    for idx in [0:lim] do
+      let fr := rawFrames[idx]!
+      let method? := jField? fr "method"
+      let cls := (method? >>= (jField? · "type") >>= (jField? · "name") >>= jStr?).getD ""
+      let mName := (method? >>= (jField? · "name") >>= jStr?).getD ""
+      let directPark := idx <= 2 && (rawFrames.extract 0 idx).all isParkPrimitiveFrame
+      if (cls.contains "CoroutineScheduler$Worker" &&
+            (mName == "park" || mName == "tryPark" || (mName == "runWorker" && directPark))) ||
+         (cls.contains "ForkJoinPool" && (mName == "awaitWork" || mName == "scan")) ||
+         (cls.contains "ThreadPoolExecutor" && mName == "getTask") ||
+         (cls.contains "BlockingCoroutine" && mName == "joinBlocking") ||
+         ((cls.contains "kotlinx/coroutines/DefaultExecutor" || cls.contains "kotlinx.coroutines.DefaultExecutor") &&
+            mName == "run" && directPark) ||
+         cls.contains "java/lang/ref/ReferenceQueue" ||
+         cls.contains "java.lang.ref.ReferenceQueue" ||
+         cls.contains "java/lang/ref/Finalizer" ||
+         cls.contains "java.lang.ref.Finalizer" then
+        return true
+    return false
+
+private def jfrWallClockWeight? (vals : Json) (nsPerSample : Nat)
+    (normWs? : Option (Array (Int × Int))) : Option Nat :=
+  let spanOpt := (jField? vals "timeSpan" >>= parseJfrTimespanNs?).filter (· > 0)
+  let samplesCnt := (jField? vals "samples" >>= jNat?).filter (· > 0) |>.getD 1
+  let rawW := spanOpt.getD (samplesCnt * nsPerSample)
+  if rawW == 0 then none
+  else match normWs? with
+    | none => some rawW
+    | some ws =>
+      match jField? vals "startTime" >>= jStr? >>= parseIso8601EpochNs? with
+      | none => none
+      | some tStart =>
+        let w :=
+          if spanOpt.isSome || samplesCnt > 1 then
+            intervalOverlapEpochWindows tStart (tStart + (rawW : Int)) ws
+          else if inEpochWindows tStart ws then rawW else 0
+        if w > 0 then some w else none
+
+private def isRelevantJfrEventType (event : ProfileEvent)
+    (hasCpuTimeSample hasWallClockSample hasTlabAlloc : Bool) (evType : String) : Bool :=
+  match event with
+  | .cpu =>
+    if hasCpuTimeSample then evType == "jdk.CPUTimeSample"
+    else evType == "jdk.ExecutionSample" || evType == "jdk.NativeMethodSample"
+  | .wall =>
+    if hasWallClockSample then evType == "profiler.WallClockSample"
+    else evType == "jdk.ExecutionSample" || evType == "jdk.NativeMethodSample"
+  | .lock =>
+    evType == "jdk.JavaMonitorEnter" || evType == "jdk.ThreadPark"
+  | .alloc =>
+    if hasTlabAlloc then
+      evType == "jdk.ObjectAllocationInNewTLAB" || evType == "jdk.ObjectAllocationOutsideTLAB"
+    else evType == "jdk.ObjectAllocationSample"
+
+private inductive JfrEventAction where
+  | skip
+  | failed (weight : Nat) (isNative : Bool)
+  | sample (weight : Nat) (isNative : Bool)
+
+/-- Parse a `jfr print --json` value (`{"recording": {"events": [...]}}`) into `(ir, nativeSampleWeight)`
+    for `event` (`cpu`, `wall`, `lock`, `alloc`), where `nativeSampleWeight` tracks native JNI/FFI
+    sample weight (`jdk.NativeMethodSample`, or failed/native-leaf `jdk.CPUTimeSample` on Linux JDK 25+)
+    so callers can warn when JFR fallback hides native frames.
+    - `cpu`: prefers `jdk.CPUTimeSample` exclusively when valid in-window `CPUTimeSample` events
+      with non-empty stack traces are present (weighting by `samplingPeriod` and attributing failed
+      or stackless samples to external `[unknown]`), otherwise selects `jdk.ExecutionSample` and
+      `jdk.NativeMethodSample`.
+    - `wall`: prefers async-profiler 4.x `profiler.WallClockSample` (`timeSpan`, else
+      `samples * nsPerSample`, clamped by interval overlap when `epochWindows?` is set), falling back
+      to `jdk.ExecutionSample` and `jdk.NativeMethodSample` for async-profiler ≤ 3.x recordings.
+    - `lock`: aggregates `jdk.JavaMonitorEnter` and non-idle-pool `jdk.ThreadPark` weighted by
+      `duration` (clamped by exact interval overlap `[startTime, startTime + duration]` when
+      `epochWindows?` is set).
+    - `alloc`: prefers `jdk.ObjectAllocationInNewTLAB` (`tlabSize`) +
+      `jdk.ObjectAllocationOutsideTLAB` (`allocationSize`) when in-window non-empty-stack TLAB events
+      with positive size are present (e.g. `async-profiler`), otherwise aggregates
+      `jdk.ObjectAllocationSample` (`weight` bytes) without double-counting. -/
+def importJfrJsonValueWithMeta (root : Json) (nsPerSample : Nat := 1000000)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
-    (epochWindows? : Option (Array (Int × Int)) := none) : Except String ProfileIR := do
+    (epochWindows? : Option (Array (Int × Int)) := none)
+    (event : ProfileEvent := .cpu) : Except String (ProfileIR × Nat) := do
   let some recObj := jField? root "recording"
     | throw "JFR JSON missing 'recording' object"
   let some (.arr events) := jField? recObj "events"
     | throw "JFR JSON missing 'recording.events' array"
   let normWs? := epochWindows?.map normalizeEpochWindows
-  let hasCpuTimeSample := events.any fun ev =>
-    if (jField? ev "type" >>= jStr?) != some "jdk.CPUTimeSample" then false
-    else
-      match jField? ev "values" with
-      | none => false
-      | some vals =>
-        jfrEventInWindow vals normWs? &&
-        jField? vals "failed" != some (.bool true) &&
-        !(jArr (jField? vals "stackTrace" >>= (jField? · "frames"))).isEmpty
+  let hasCpuTimeSample :=
+    event == .cpu &&
+    events.any fun ev =>
+      if (jField? ev "type" >>= jStr?) != some "jdk.CPUTimeSample" then false
+      else
+        match jField? ev "values" with
+        | none => false
+        | some vals =>
+          jfrEventInWindow vals normWs? &&
+          jField? vals "failed" != some (.bool true) &&
+          !(jArr (jField? vals "stackTrace" >>= (jField? · "frames"))).isEmpty
+  let hasWallClockSample :=
+    event == .wall &&
+    events.any fun ev =>
+      if (jField? ev "type" >>= jStr?) != some "profiler.WallClockSample" then false
+      else
+        match jField? ev "values" with
+        | none => false
+        | some vals =>
+          (jfrWallClockWeight? vals nsPerSample normWs?).isSome &&
+          !(jArr (jField? vals "stackTrace" >>= (jField? · "frames"))).isEmpty
+  let hasTlabAlloc :=
+    event == .alloc &&
+    events.any fun ev =>
+      match jField? ev "type" >>= jStr? with
+      | some "jdk.ObjectAllocationInNewTLAB" =>
+        match jField? ev "values" with
+        | some vals =>
+          let sz := ((jField? vals "tlabSize" >>= jNat?).filter (· > 0)).orElse
+            (fun _ => jField? vals "allocationSize" >>= jNat?) |>.getD 0
+          sz > 0 && jfrEventInWindow vals normWs? &&
+          !(jArr (jField? vals "stackTrace" >>= (jField? · "frames"))).isEmpty
+        | none => false
+      | some "jdk.ObjectAllocationOutsideTLAB" =>
+        match jField? ev "values" with
+        | some vals =>
+          let sz := (jField? vals "allocationSize" >>= jNat?).getD 0
+          sz > 0 && jfrEventInWindow vals normWs? &&
+          !(jArr (jField? vals "stackTrace" >>= (jField? · "frames"))).isEmpty
+        | none => false
+      | _ => false
   let mut b : CctBuilder := {}
+  let mut nativeWeight : Nat := 0
   for ev in events do
     let some evType := jField? ev "type" >>= jStr? | continue
-    let keepType :=
-      if hasCpuTimeSample then evType == "jdk.CPUTimeSample"
-      else evType == "jdk.ExecutionSample" || evType == "jdk.NativeMethodSample"
-    if !keepType then continue
-    let some vals := jField? ev "values" | continue
-    if !jfrEventInWindow vals normWs? then continue
-    let weight :=
-      if hasCpuTimeSample then
-        (jField? vals "samplingPeriod" >>= parseJfrTimespanNs?).filter (· > 0) |>.getD nsPerSample
-      else
-        nsPerSample
-    let isFailed := hasCpuTimeSample && jField? vals "failed" == some (.bool true)
-    let rawFrames := jArr (jField? vals "stackTrace" >>= (jField? · "frames"))
-    if isFailed || rawFrames.isEmpty then
-      if hasCpuTimeSample then
-        b := b.addPath [("[unknown]", none, none, false)] weight
+    if !isRelevantJfrEventType event hasCpuTimeSample hasWallClockSample hasTlabAlloc evType then
       continue
-    -- JFR `stackTrace.frames` is leaf-to-root; prepending produces root-to-leaf order.
-    let mut frames : List (String × Option String × Option Nat × Bool) := []
-    for fr in rawFrames do
-      let method? := jField? fr "method"
-      let clsRaw := (method? >>= (jField? · "type") >>= (jField? · "name") >>= jStr?).getD ""
-      let clsDot := clsRaw.replace "/" "."
-      let mName := (method? >>= (jField? · "name") >>= jStr?).getD ""
-      if clsDot.isEmpty && mName.isEmpty then continue
-      let fullName :=
-        if clsDot.isEmpty then mName
-        else if mName.isEmpty then clsDot
-        else s!"{clsDot}.{mName}"
-      let lineOpt := (jField? fr "lineNumber" >>= jNat?).filter (· > 0)
-      frames := (fullName, none, lineOpt, isOwnedFn fullName none) :: frames
-    if frames.isEmpty then
-      if hasCpuTimeSample then
-        b := b.addPath [("[unknown]", none, none, false)] weight
-    else
-      b := b.addPath frames weight
-  return b.toIR
+    let some vals := jField? ev "values" | continue
+    let (action, rawFrames) : JfrEventAction × Array Json :=
+      match event with
+      | .cpu =>
+        if !jfrEventInWindow vals normWs? then (.skip, #[])
+        else
+          let rf := jArr (jField? vals "stackTrace" >>= (jField? · "frames"))
+          if hasCpuTimeSample then
+            let w := (jField? vals "samplingPeriod" >>= parseJfrTimespanNs?).filter (· > 0) |>.getD nsPerSample
+            if jField? vals "failed" == some (.bool true) then
+              (.failed w true, rf)
+            else
+              let leafNative := (rf[0]? >>= (jField? · "type") >>= jStr?) == some "Native"
+              (.sample w leafNative, rf)
+          else
+            (.sample nsPerSample (evType == "jdk.NativeMethodSample"), rf)
+      | .wall =>
+        if hasWallClockSample then
+          match jfrWallClockWeight? vals nsPerSample normWs? with
+          | some w => (.sample w false, jArr (jField? vals "stackTrace" >>= (jField? · "frames")))
+          | none   => (.skip, #[])
+        else if !jfrEventInWindow vals normWs? then (.skip, #[])
+        else
+          (.sample nsPerSample (evType == "jdk.NativeMethodSample"),
+           jArr (jField? vals "stackTrace" >>= (jField? · "frames")))
+      | .lock =>
+        let dur := (jField? vals "duration" >>= parseJfrTimespanNs?).getD 0
+        if dur == 0 then (.skip, #[])
+        else
+          let w := match normWs? with
+            | none => dur
+            | some ws =>
+              match jField? vals "startTime" >>= jStr? >>= parseIso8601EpochNs? with
+              | some tStart => intervalOverlapEpochWindows tStart (tStart + (dur : Int)) ws
+              | none        => 0
+          if w == 0 then (.skip, #[])
+          else
+            let rf := jArr (jField? vals "stackTrace" >>= (jField? · "frames"))
+            if evType == "jdk.ThreadPark" && isIdleThreadPoolPark vals rf then (.skip, #[])
+            else (.sample w false, rf)
+      | .alloc =>
+        let sz :=
+          if hasTlabAlloc then
+            if evType == "jdk.ObjectAllocationInNewTLAB" then
+              ((jField? vals "tlabSize" >>= jNat?).filter (· > 0)).orElse
+                (fun _ => jField? vals "allocationSize" >>= jNat?) |>.getD 0
+            else
+              (jField? vals "allocationSize" >>= jNat?).getD 0
+          else
+            ((jField? vals "weight" >>= jNat?).filter (· > 0)).orElse
+              (fun _ => jField? vals "allocationSize" >>= jNat?) |>.getD 0
+        if sz == 0 || !jfrEventInWindow vals normWs? then (.skip, #[])
+        else (.sample sz false, jArr (jField? vals "stackTrace" >>= (jField? · "frames")))
+    match action with
+    | .skip => continue
+    | .failed weight countAsNative =>
+      if weight == 0 then continue
+      if countAsNative then nativeWeight := nativeWeight + weight
+      b := b.addPath [("[unknown]", none, none, false)] weight
+    | .sample weight countAsNative =>
+      if weight == 0 then continue
+      if rawFrames.isEmpty then
+        if hasCpuTimeSample then
+          if countAsNative then nativeWeight := nativeWeight + weight
+          b := b.addPath [("[unknown]", none, none, false)] weight
+        continue
+      -- JFR `stackTrace.frames` is leaf-to-root; prepending produces root-to-leaf order.
+      let mut frames : List (String × Option String × Option Nat × Bool) := []
+      for fr in rawFrames do
+        let method? := jField? fr "method"
+        let clsRaw := (method? >>= (jField? · "type") >>= (jField? · "name") >>= jStr?).getD ""
+        let clsDot := clsRaw.replace "/" "."
+        let mName := (method? >>= (jField? · "name") >>= jStr?).getD ""
+        if clsDot.isEmpty && mName.isEmpty then continue
+        let fullName :=
+          if clsDot.isEmpty then mName
+          else if mName.isEmpty then clsDot
+          else s!"{clsDot}.{mName}"
+        let lineOpt := (jField? fr "lineNumber" >>= jNat?).filter (· > 0)
+        frames := (fullName, none, lineOpt, isOwnedFn fullName none) :: frames
+      if frames.isEmpty then
+        if hasCpuTimeSample then
+          if countAsNative then nativeWeight := nativeWeight + weight
+          b := b.addPath [("[unknown]", none, none, false)] weight
+      else
+        if countAsNative then nativeWeight := nativeWeight + weight
+        b := b.addPath frames weight
+  return (b.toIR, nativeWeight)
+
+/-- Parse a `jfr print --json` value (`{"recording": {"events": [...]}}`) into `ProfileIR`. -/
+def importJfrJsonValue (root : Json) (nsPerSample : Nat := 1000000)
+    (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
+    (epochWindows? : Option (Array (Int × Int)) := none)
+    (event : ProfileEvent := .cpu) : Except String ProfileIR :=
+  (importJfrJsonValueWithMeta root nsPerSample isOwnedFn epochWindows? event).map Prod.fst
 
 /-- Parse `jfr print --json` text into `ProfileIR` with optional `[READY, DONE]` epoch-window filtering. -/
 def importJfrJson (text : String) (nsPerSample : Nat := 1000000)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
-    (epochWindows? : Option (Array (Int × Int)) := none) : Except String ProfileIR := do
+    (epochWindows? : Option (Array (Int × Int)) := none)
+    (event : ProfileEvent := .cpu) : Except String ProfileIR := do
   let root ← Json.parse text
-  importJfrJsonValue root nsPerSample isOwnedFn epochWindows?
+  importJfrJsonValue root nsPerSample isOwnedFn epochWindows? event
 
 /-! ### Environment, JDK / async-profiler Discovery & Symbol Demangling -/
 
@@ -1177,31 +1407,51 @@ def sanitizeJfrEnv (env : Array (String × String)) (unsetEnv : Array String) :
   (env.filter fun (k, _) => k == "JAVA_HOME" || k == "PATH",
    unsetEnv ++ #["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"])
 
+private def jfrEventsArg : ProfileEvent → String
+  | .cpu   => "jdk.CPUTimeSample,jdk.ExecutionSample,jdk.NativeMethodSample"
+  | .wall  => "profiler.WallClockSample,jdk.ExecutionSample,jdk.NativeMethodSample"
+  | .lock  => "jdk.JavaMonitorEnter,jdk.ThreadPark"
+  | .alloc => "jdk.ObjectAllocationInNewTLAB,jdk.ObjectAllocationOutsideTLAB,jdk.ObjectAllocationSample"
+
 /-- Decode a binary `.jfr` file via `jfr print --json --stack-depth 256`, parse into `ProfileIR`
-    with optional `[READY, DONE]` epoch-window scoping, and demangle native frames. Only
-    `JAVA_HOME` and `PATH` are forwarded so target JVM option vars never affect `jfr print`. -/
-def decodeJfrFile (jfrBin jfrPath : String)
+    for `event` with optional `[READY, DONE]` epoch-window scoping, demangle native frames, and
+    return `(ir, nativeMethodSampleWeight)`. Only `JAVA_HOME` and `PATH` are forwarded so target
+    JVM option vars never affect `jfr print`. -/
+def decodeJfrFileWithMeta (jfrBin jfrPath : String)
     (isOwnedFn : String → Option String → Bool)
     (timeoutMs : Nat := 120000)
     (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
-    (epochWindows? : Option (Array (Int × Int)) := none) : IO (Except String ProfileIR) := do
+    (epochWindows? : Option (Array (Int × Int)) := none)
+    (event : ProfileEvent := .cpu) : IO (Except String (ProfileIR × Nat)) := do
   let (jfrEnv, jfrUnset) := sanitizeJfrEnv env unsetEnv
   try
     IO.FS.withTempDir fun tmpDir => do
       let tmpAbs ← IO.FS.realPath tmpDir
       let jfrJsonPath := (tmpAbs / "jfr.json").toString
       let r ← execTimedToFile #[jfrBin, "print", "--json", "--stack-depth", "256",
-                                "--events", "jdk.CPUTimeSample,jdk.ExecutionSample,jdk.NativeMethodSample",
+                                "--events", jfrEventsArg event,
                                 jfrPath] jfrJsonPath "" timeoutMs jfrEnv jfrUnset
       if !r.succeeded then
         return .error s!"jfr print failed {r.errSummary}"
       let jsonBytes ← try IO.FS.readBinFile ⟨jfrJsonPath⟩
         catch e => return .error s!"failed to read jfr JSON output: {e}"
-      match importJfrJson (String.fromUTF8Lossy jsonBytes) 1000000 isOwnedFn epochWindows? with
-      | .ok ir   => return .ok (← demangleProfileIR ir isOwnedFn unsetEnv jfrEnv)
+      match Json.parse (String.fromUTF8Lossy jsonBytes) with
       | .error e => return .error s!"failed to parse jfr JSON: {e}"
+      | .ok root =>
+        match importJfrJsonValueWithMeta root 1000000 isOwnedFn epochWindows? event with
+        | .ok (ir, natW) => return .ok (← demangleProfileIR ir isOwnedFn unsetEnv jfrEnv, natW)
+        | .error e       => return .error s!"failed to parse jfr JSON: {e}"
   catch e =>
     return .error s!"JFR workspace error: {e}"
+
+/-- Decode a binary `.jfr` file via `jfr print --json --stack-depth 256` into `ProfileIR`. -/
+def decodeJfrFile (jfrBin jfrPath : String)
+    (isOwnedFn : String → Option String → Bool)
+    (timeoutMs : Nat := 120000)
+    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
+    (epochWindows? : Option (Array (Int × Int)) := none)
+    (event : ProfileEvent := .cpu) : IO (Except String ProfileIR) := do
+  return (← decodeJfrFileWithMeta jfrBin jfrPath isOwnedFn timeoutMs env unsetEnv epochWindows? event).map Prod.fst
 
 private def looksLikePerfScript (text : String) : Bool :=
   let lines := (text.splitOn "\n").take 64
@@ -1278,7 +1528,8 @@ private def loadSidecarForPath (profPath : String) (symsPath? : Option String) :
 def loadFirefoxProfileWithSidecar (profPath : String)
     (isOwnedFn : String → Option String → Bool)
     (epochWindows? : Option (Array (Int × Int)) := none)
-    (symsPath? : Option String := none) : IO (Except String (ProfileIR × Bool)) := do
+    (symsPath? : Option String := none)
+    (event : ProfileEvent := .cpu) : IO (Except String (ProfileIR × Bool)) := do
   let text ← match ← readTextMaybeGz profPath with
     | .ok t    => pure t
     | .error e => return .error e
@@ -1293,7 +1544,7 @@ def loadFirefoxProfileWithSidecar (profPath : String)
       if firefoxJsonHasSampleTimestamps root then (some ws, true)
       else (none, false)
     | none => (none, false)
-  match importFirefoxProfilerJsonValue root isOwnedFn syms? effWs? with
+  match importFirefoxProfilerJsonValue root isOwnedFn syms? effWs? event with
   | .ok ir   => return .ok (ir, wasScoped)
   | .error e => return .error e
 
@@ -1304,7 +1555,8 @@ def loadProfileFile (path : String)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned)
     (symsPath? : Option String := none)
     (unsetEnv : Array String := #[])
-    (env : Array (String × String) := #[]) : IO (Except String ProfileIR) := do
+    (env : Array (String × String) := #[])
+    (event : ProfileEvent := .cpu) : IO (Except String ProfileIR) := do
   let (data, wasGz) ← match ← readBytesMaybeGz path "profile file" with
     | .ok x    => pure x
     | .error e => return .error e
@@ -1319,11 +1571,11 @@ def loadProfileFile (path : String)
           let tmpAbs ← IO.FS.realPath tmpDir
           let tmpJfr := (tmpAbs / "decompressed.jfr").toString
           IO.FS.writeBinFile ⟨tmpJfr⟩ data
-          decodeJfrFile jfrBin tmpJfr isOwnedFn (env := env) (unsetEnv := unsetEnv)
+          decodeJfrFile jfrBin tmpJfr isOwnedFn (env := env) (unsetEnv := unsetEnv) (event := event)
       catch e =>
         return .error s!"JFR workspace error: {e}"
     else
-      return ← decodeJfrFile jfrBin path isOwnedFn (env := env) (unsetEnv := unsetEnv)
+      return ← decodeJfrFile jfrBin path isOwnedFn (env := env) (unsetEnv := unsetEnv) (event := event)
   let text := String.fromUTF8Lossy data
   let isJson := path.endsWith ".json" || path.endsWith ".json.gz" || text.trimAsciiStart.startsWith "{"
   let irHintsRes : Except String (ProfileIR × Option (Array (Option String))) ←
@@ -1334,23 +1586,30 @@ def loadProfileFile (path : String)
         if (jField? root "threads").isNone && (jField? root "nodes").isSome && (jField? root "columns").isSome then
           if let some sp := symsPath? then
             pure (.error s!"--syms '{sp}' is only supported for Firefox Profiler JSON profiles")
+          else if event != .cpu then
+            pure (.error s!"xctrace JSON profiles only support --profile-event cpu (got '{event.asStr}')")
           else
             pure ((importXctraceShowJsonValue root isOwnedFn).map (·, none))
         else if (jField? root "recording" >>= (jField? · "events")).isSome then
           if let some sp := symsPath? then
             pure (.error s!"--syms '{sp}' is only supported for Firefox Profiler JSON profiles")
           else
-            pure ((importJfrJsonValue root 1000000 isOwnedFn).map (·, none))
+            pure ((importJfrJsonValue root 1000000 isOwnedFn none event).map (·, none))
         else
           match ← loadSidecarForPath path symsPath? with
           | .error e   => pure (.error e)
-          | .ok syms?  => pure ((importFirefoxProfilerJsonValue root isOwnedFn syms?).map (·, none))
+          | .ok syms?  => pure ((importFirefoxProfilerJsonValue root isOwnedFn syms? none event).map (·, none))
     else
       if let some sp := symsPath? then
         pure (.error s!"--syms '{sp}' is only supported for Firefox Profiler JSON profiles")
       else if looksLikePerfScript text then
-        let (ir, dsoHints) := importPerfScriptWithDsos text 1000000 isOwnedFn
-        pure (.ok (ir, some dsoHints))
+        if event != .cpu then
+          pure (.error s!"perf script profiles only support --profile-event cpu (got '{event.asStr}')")
+        else
+          let (ir, dsoHints) := importPerfScriptWithDsos text 1000000 isOwnedFn
+          pure (.ok (ir, some dsoHints))
+      else if event != .cpu then
+        pure (.error s!"folded stack profiles only support --profile-event cpu (got '{event.asStr}')")
       else
         pure (.ok (importFoldedStacks text 1000000 isOwnedFn, none))
   match irHintsRes with

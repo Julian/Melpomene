@@ -131,12 +131,6 @@ def currentEpochSeconds : IO Int := do
   let ts ← Std.Time.Timestamp.now
   return ts.toSecondsSinceUnixEpoch.toInt
 
-/-- Query `uname -s` / `uname -m` once for snapshot environment metadata. -/
-def captureHostMeta : IO (String × String) := do
-  let osR ← execTimed #["uname", "-s"] "" 5000
-  let archR ← execTimed #["uname", "-m"] "" 5000
-  return (osR.stdout.trimAscii.toString, archR.stdout.trimAscii.toString)
-
 /-- Query current git `HEAD` SHA and dirty working-tree flag under `dir` (returns `(none, none)`
     outside a git repository). -/
 def captureGitSnapshotMeta (dir : String) : IO (Option String × Option Bool) := do

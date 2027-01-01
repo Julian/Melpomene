@@ -47,6 +47,7 @@ roots = [
   "Melpomene.Format",
   "Melpomene.Store",
   "Melpomene.Runtime",
+  "Melpomene.Doctor",
   "Melpomene.Cli",
 ]
 
