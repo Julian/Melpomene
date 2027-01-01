@@ -75,7 +75,7 @@ Melpomene appends arguments after `--` to the suite command (`mel compare -- --s
 
 ## Versioning
 
-`mel-suite` is versioned in lockstep with [Melpomene](https://github.com/Julian/Melpomene) (`vYYYY.MM.PATCH`), normalized to SemVer 2.0.0 for January–September releases (`v2027.01.0` → `2027.1.0`).
+`mel-suite` is versioned in lockstep with [Melpomene](https://github.com/Julian/Melpomene) (`vYYYY.M.PATCH`, e.g. `v2027.1.1` → `2027.1.1`).
 
 ## License
 

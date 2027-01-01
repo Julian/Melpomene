@@ -17,7 +17,7 @@ Add `mel-suite` from crates.io:
 cargo add mel-suite
 ```
 
-`mel-suite` is published in lockstep with Melpomene releases, with January–September `YYYY.0M.PATCH` versions normalized to SemVer 2.0.0 `YYYY.M.PATCH` (for example, Melpomene `2027.01.0` publishes as `mel-suite = "2027.1.0"`).
+`mel-suite` is published in lockstep with Melpomene releases (`vYYYY.M.PATCH`, e.g. `v2027.1.1` publishes as `mel-suite = "2027.1.1"`).
 
 Or depend on a local Melpomene checkout in `Cargo.toml`:
 

@@ -4,8 +4,10 @@ on:
   push:
     branches: [main]
     tags:
-      - "v[0-9][0-9][0-9][0-9].[0-9][0-9].*"
-      - "[0-9][0-9][0-9][0-9].[0-9][0-9].*"
+      - "v[1-9][0-9][0-9][0-9].[1-9].*"
+      - "v[1-9][0-9][0-9][0-9].1[0-2].*"
+      - "[1-9][0-9][0-9][0-9].[1-9].*"
+      - "[1-9][0-9][0-9][0-9].1[0-2].*"
   pull_request:
   workflow_dispatch:
 
@@ -46,8 +48,8 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$REF_TYPE" = "tag" ]; then
-            if [[ ! "$REF_NAME" =~ ^v?[0-9]{4}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
-              echo "::error::Release tag '$REF_NAME' must match YYYY.MM.PATCH (with optional leading 'v')."
+            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tag '$REF_NAME' must match YYYY.M.PATCH without zero-padded months (with optional leading 'v')."
               exit 1
             fi
             VERSION="${REF_NAME#v}"
@@ -216,8 +218,8 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$REF_TYPE" = "tag" ]; then
-            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
-              echo "::error::Release tag '$REF_NAME' must match YYYY.MM.PATCH (with optional leading 'v')."
+            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tag '$REF_NAME' must match YYYY.M.PATCH without zero-padded months (with optional leading 'v')."
               exit 1
             fi
             MEL_VERSION="${REF_NAME#v}"
@@ -256,20 +258,18 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$REF_TYPE" = "tag" ]; then
-            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
-              echo "::error::Release tag '$REF_NAME' must match YYYY.MM.PATCH (with optional leading 'v')."
+            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tag '$REF_NAME' must match YYYY.M.PATCH without zero-padded months (with optional leading 'v')."
               exit 1
             fi
-            VERSION="${REF_NAME#v}"
-            # PEP 440 canonical form strips leading zero on month (e.g. 2027.01.0 -> 2027.1.0).
-            PY_VERSION="$(printf '%s' "$VERSION" | sed -E 's/^([0-9]{4})\.0([1-9]\.)/\1.\2/')"
+            PY_VERSION="${REF_NAME#v}"
             uv version --directory adapters/python --frozen "$PY_VERSION"
           else
             RAW_VERSION="$(tr -d '[:space:]' < VERSION)"
             if [ "$RAW_VERSION" = "0.0.0-dev" ]; then
               PY_VERSION="0.0.0.dev0"
             else
-              PY_VERSION="$(printf '%s' "$RAW_VERSION" | sed -E 's/^([0-9]{4})\.0([1-9]\.)/\1.\2/')"
+              PY_VERSION="$RAW_VERSION"
             fi
             actual_py_version="$(uv version --directory adapters/python --short)"
             if [ "$actual_py_version" != "$PY_VERSION" ]; then
@@ -359,13 +359,11 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           if [ "$REF_TYPE" = "tag" ]; then
-            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
-              echo "::error::Release tag '$REF_NAME' must match YYYY.MM.PATCH (with optional leading 'v')."
+            if [[ ! "$REF_NAME" =~ ^v?[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Release tag '$REF_NAME' must match YYYY.M.PATCH without zero-padded months (with optional leading 'v')."
               exit 1
             fi
-            VERSION="${REF_NAME#v}"
-            # npm enforces SemVer 2.0.0 (no leading zeroes on numeric components).
-            NPM_VERSION="$(printf '%s' "$VERSION" | sed -E 's/^([0-9]{4})\.0([1-9]\.)/\1.\2/')"
+            NPM_VERSION="${REF_NAME#v}"
           else
             RAW_VERSION="$(tr -d '[:space:]' < VERSION)"
             actual_js_version="$(node -p 'require("./adapters/js/package.json").version')"
@@ -479,8 +477,8 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          if [[ ! "$TAG" =~ ^v?[0-9]{4}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Release tag '$TAG' must match YYYY.MM.PATCH (with optional leading 'v')."
+          if [[ ! "$TAG" =~ ^v?[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tag '$TAG' must match YYYY.M.PATCH without zero-padded months (with optional leading 'v')."
             exit 1
           fi
           VERSION="${TAG#v}"
@@ -595,8 +593,8 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          if [[ ! "$TAG" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Release tag '$TAG' must match YYYY.MM.PATCH (with optional leading 'v')."
+          if [[ ! "$TAG" =~ ^v?[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tag '$TAG' must match YYYY.M.PATCH without zero-padded months (with optional leading 'v')."
             exit 1
           fi
           MEL_VERSION="${TAG#v}"
@@ -692,12 +690,11 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          if [[ ! "$TAG" =~ ^v?[1-9][0-9]{3}\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Release tag '$TAG' must match YYYY.MM.PATCH (with optional leading 'v')."
+          if [[ ! "$TAG" =~ ^v?[1-9][0-9]{3}\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Release tag '$TAG' must match YYYY.M.PATCH without zero-padded months (with optional leading 'v')."
             exit 1
           fi
-          VERSION="${TAG#v}"
-          NPM_VERSION="$(printf '%s' "$VERSION" | sed -E 's/^([0-9]{4})\.0([1-9]\.)/\1.\2/')"
+          NPM_VERSION="${TAG#v}"
           printf 'NPM_VERSION=%s\n' "$NPM_VERSION" >> "$GITHUB_ENV"
 
       - name: Publish to npm

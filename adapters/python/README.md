@@ -82,7 +82,7 @@ Melpomene automatically mirrors each paired wave's `MEL_SUITE_SEED` into `PYTHON
 
 ## Versioning
 
-`mel-suite` is versioned in lockstep with [Melpomene](https://github.com/Julian/Melpomene) (`vYYYY.MM.PATCH`), using canonical PEP 440 normalization for January–September releases (`v2027.01.0` → `2027.1.0`).
+`mel-suite` is versioned in lockstep with [Melpomene](https://github.com/Julian/Melpomene) (`vYYYY.M.PATCH`, e.g. `v2027.1.1` → `2027.1.1`).
 
 ## License
 

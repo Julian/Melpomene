@@ -5,10 +5,9 @@
 # ///
 """Validate and stamp lockstep versions for adapters/rust/Cargo.toml.
 
-Melpomene releases use CalVer tags `vYYYY.MM.PATCH` (or `YYYY.MM.PATCH`).
-Cargo strictly enforces SemVer 2.0.0 (no leading zeroes on numeric components),
-so January-September months `01`..`09` are normalized to `1`..`9`
-(e.g. `v2027.01.0` -> `2027.1.0`).
+Melpomene releases use CalVer tags `vYYYY.M.PATCH` (or `YYYY.M.PATCH`) with
+unpadded months (`1`..`12`), which are directly valid SemVer 2.0.0 crate
+versions (e.g. `v2027.1.0` -> `2027.1.0`).
 """
 
 import argparse
@@ -19,7 +18,7 @@ import subprocess
 import sys
 import tomllib
 
-TAG_RE = re.compile(r"^v?([1-9][0-9]{3})\.(0[1-9]|1[0-2])\.(0|[1-9][0-9]*)$")
+TAG_RE = re.compile(r"^v?([1-9][0-9]{3})\.([1-9]|1[0-2])\.(0|[1-9][0-9]*)$")
 TABLE_HEADER_RE = re.compile(r"^\s*\[(?:\[)?\s*[A-Za-z0-9_.-]")
 PACKAGE_HEADER_RE = re.compile(r"^\s*\[\s*package\s*\]\s*(?:#.*)?$")
 VERSION_LINE_RE = re.compile(
@@ -31,10 +30,10 @@ def tag_to_crate_version(tag: str) -> str:
     match = TAG_RE.match(tag.strip())
     if not match:
         raise ValueError(
-            f"Release tag {tag!r} must match YYYY.MM.PATCH (with optional leading 'v')."
+            f"Release tag {tag!r} must match YYYY.M.PATCH without zero-padded months (with optional leading 'v')."
         )
     year, month, patch = match.groups()
-    return f"{year}.{int(month)}.{patch}"
+    return f"{year}.{month}.{patch}"
 
 
 def read_package_version_text(toml_text: str, source: str) -> str:
@@ -128,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
         "--tag",
-        help="Release tag (e.g. v2026.12.8 or v2027.01.0) to normalize and stamp",
+        help="Release tag (e.g. v2026.12.8 or v2027.1.0) to validate and stamp",
     )
     mode.add_argument(
         "--check-version-file",
