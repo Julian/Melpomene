@@ -24,9 +24,9 @@ def importFoldedStacks (text : String) (nsPerSample : Nat := 1000000)
     (isOwnedFn : String → Option String → Bool := defaultSymbolIsOwned) : ProfileIR := Id.run do
   let mut b : CctBuilder := {}
   for raw in text.splitOn "\n" do
-    let line := raw.trimAscii.toString
-    if line.isEmpty then continue
-    let parts := line.splitOn " "
+    let lineSlice := raw.trimAscii
+    if lineSlice.isEmpty then continue
+    let parts := lineSlice.copy.splitOn " "
     match parts.reverse with
     | cntStr :: revStack =>
       match cntStr.toNat? with
@@ -184,7 +184,7 @@ def parseSymsJson (text : String) : Except String SymsSidecar := do
       | some rva =>
         let size := jField? row "size" >>= jNat?
         let sym := (resolveStr (jField? row "symbol")).getD s!"0x{String.ofList (Nat.toDigits 16 rva)}"
-        let framesJson := (jField? row "frames").orElse fun _ => jField? row "inline_frames"
+        let framesJson := jField? row "frames" <|> jField? row "inline_frames"
         let frames := parseFrames framesJson
         rawEntries := rawEntries.push (some { rva, size, symbol := sym, frames })
     let mut known : Std.HashMap Nat (Option SymsEntry) := {}
@@ -250,19 +250,17 @@ private def matchProfileLib (syms : SymsSidecar) (libObj : Json) : Option LibSym
   let codeNorm := normDebugId ((jField? libObj "codeId" >>= jStr?).getD "")
   let byIdx (i? : Option Nat) : Option LibSyms := i?.bind fun i => syms.libs[i]?
   let idMatch :=
-    (if !debugName.isEmpty && !idNorm.isEmpty then byIdx (syms.byDebugKey.get? (debugName, idNorm)) else none)
-    |>.orElse (fun _ => if !codeNorm.isEmpty then byIdx (syms.byCodeId.get? codeNorm) else none)
-    |>.orElse (fun _ => if !idNorm.isEmpty then byIdx (syms.byDebugId.get? idNorm) else none)
-  idMatch.orElse fun _ =>
-    let nameCand :=
-      (if !debugName.isEmpty then byIdx (syms.byName.get? debugName) else none)
-      |>.orElse (fun _ => if !name.isEmpty then byIdx (syms.byName.get? name) else none)
-    -- Never match by name when non-empty debug/code IDs disagree (prevents stale sidecar corruption).
-    nameCand.filter fun ls =>
-      (idNorm.isEmpty || ls.debugIdNorm.isEmpty) && (codeNorm.isEmpty || ls.codeIdNorm.isEmpty)
+    (if !debugName.isEmpty && !idNorm.isEmpty then byIdx (syms.byDebugKey.get? (debugName, idNorm)) else none) <|>
+    (if !codeNorm.isEmpty then byIdx (syms.byCodeId.get? codeNorm) else none) <|>
+    (if !idNorm.isEmpty then byIdx (syms.byDebugId.get? idNorm) else none)
+  -- Never match by name when non-empty debug/code IDs disagree (prevents stale sidecar corruption).
+  idMatch <|>
+    (((if !debugName.isEmpty then byIdx (syms.byName.get? debugName) else none) <|>
+      (if !name.isEmpty then byIdx (syms.byName.get? name) else none)).filter fun ls =>
+        (idNorm.isEmpty || ls.debugIdNorm.isEmpty) && (codeNorm.isEmpty || ls.codeIdNorm.isEmpty))
 
 private def tableField? (th : Json) (shared? : Option Json) (k : String) : Option Json :=
-  (jField? th k).orElse fun _ => shared? >>= (jField? · k)
+  jField? th k <|> (shared? >>= (jField? · k))
 
 private def isHexPlaceholder (s : String) : Bool :=
   s.startsWith "0x" && s.length > 2
@@ -394,8 +392,8 @@ def importFirefoxProfilerJsonValue (root : Json)
     let alreadyInlined := frameInlineDepths.any fun v => (jNat? v).getD 0 > 0
     -- Pre-intern unique frames once per thread into symbol ID arrays (outermost-to-innermost).
     let nFrames := max frameFuncs.size frameAddrs.size
-    let mut frameSymIds : Array (Array Nat) := Array.mkEmpty nFrames
-    for fid in [0:nFrames] do
+    let mut frameSymIds : Array (Array Nat) := Array.emptyWithCapacity nFrames
+    for fid in 0...<nFrames do
       let fnId? := frameFuncs[fid]? >>= jNat?
       let baseNm :=
         (fnId?.bind fun fnId => (funcNames[fnId]? >>= jNat?).bind fun i => strs[i]?).getD s!"frame_{fid}"
@@ -403,17 +401,17 @@ def importFirefoxProfilerJsonValue (root : Json)
         let legacy := (funcFiles[fnId]? >>= jNat?).bind fun i => strs[i]?
         let modern := (funcSources[fnId]? >>= jNat?).bind fun srcId =>
           (sourceFiles[srcId]? >>= jNat?).bind fun i => strs[i]?
-        legacy.orElse fun _ => modern).filter (!·.isEmpty)
+        legacy <|> modern).filter (!·.isEmpty)
       let baseLine :=
-        (frameLines[fid]? >>= jNat?).orElse fun _ => fnId?.bind fun fnId => funcLines[fnId]? >>= jNat?
+        (frameLines[fid]? >>= jNat?) <|> (fnId?.bind fun fnId => funcLines[fnId]? >>= jNat?)
       let fromSyms? : Option (List ResolvedFrame) :=
         if matchedLibs.isEmpty then none
         else do
           let nid? := frameNativeSyms[fid]? >>= jNat?
-          let rva ← (frameAddrs[fid]? >>= jNat?).orElse fun _ => nid?.bind fun nid => nativeSymAddrs[nid]? >>= jNat?
+          let rva ← (frameAddrs[fid]? >>= jNat?) <|> (nid?.bind fun nid => nativeSymAddrs[nid]? >>= jNat?)
           let libIdx ←
-            (fnId?.bind fun fnId => (funcResources[fnId]? >>= jNat?).bind fun rid => resLibs[rid]? >>= jNat?).orElse
-              fun _ => nid?.bind fun nid => nativeSymLibs[nid]? >>= jNat?
+            (fnId?.bind fun fnId => (funcResources[fnId]? >>= jNat?).bind fun rid => resLibs[rid]? >>= jNat?) <|>
+            (nid?.bind fun nid => nativeSymLibs[nid]? >>= jNat?)
           let libSyms ← (matchedLibs[libIdx]?).join
           let entry ← libSyms.lookupRva rva
           if !alreadyInlined && !entry.frames.isEmpty then
@@ -423,7 +421,7 @@ def importFirefoxProfilerJsonValue (root : Json)
           else
             none
       let frames := fromSyms?.getD [(baseNm, baseFile, baseLine)]
-      let mut sids : Array Nat := Array.mkEmpty frames.length
+      let mut sids : Array Nat := Array.emptyWithCapacity frames.length
       for (nm, fOpt, lOpt) in frames do
         let cleanF := fOpt.filter (!·.isEmpty)
         let (b', sid) := b.internSym nm cleanF lOpt (isOwnedFn nm cleanF)
@@ -467,7 +465,7 @@ def importFirefoxProfilerJsonValue (root : Json)
       let useAbsTimes := sampleTimes.size == nSamples
       let useTimeDeltas := !useAbsTimes && sampleTimeDeltas.size == nSamples
       let mut cumDeltaNs : Int := 0
-      for hIdx : idx in [0:nSamples] do
+      for hIdx : idx in 0...<nSamples do
         -- Always advance cumulative `timeDeltas` before skipping null/idle samples.
         let mut sampleEndEpochNs? : Option Int := none
         if normWs?.isSome then
@@ -483,7 +481,7 @@ def importFirefoxProfilerJsonValue (root : Json)
             match sampleEndEpochNs? with
             | some tEnd => if !inSortedEpochWindows tEnd ws then continue
             | none      => continue
-        match sampleStacks[idx] with
+        match sampleStacks[idx]'((Std.Rco.mem_iff.mp hIdx).2) with
         | .num sn =>
           if sn.exponent == 0 && sn.mantissa >= 0 then
             let stId := sn.mantissa.natAbs
@@ -525,7 +523,7 @@ def importFirefoxProfilerJsonValue (root : Json)
     -- Pass 2 (`O(stackTable)`): memoize `stackId -> cctNodeId` so each unique stack is inserted once.
     let mut stackCct : Array (Option Nat) := Array.replicate nStacks none
     let mut seenStamp : Array Nat := Array.replicate nStacks 0
-    for stId in [0:nStacks] do
+    for stId in 0...<nStacks do
       let wNs := stackWeights[stId]!
       if wNs == 0 then continue
       let (pending, baseCct, stamps') :=
@@ -568,8 +566,8 @@ private def splitTrailingParenTag (s : String) : String × Option String :=
         depth := depth - 1
         if depth == 0 then
           if idx > 0 && cs[idx - 1]! == ' ' then
-            let head := (String.ofList (cs.extract 0 (idx - 1)).toList).trimAscii.toString
-            let tag := (String.ofList (cs.extract (idx + 1) (cs.size - 1)).toList).trimAscii.toString
+            let head := (String.ofList (cs.extract 0 (idx - 1)).toList).trimAscii.copy
+            let tag := (String.ofList (cs.extract (idx + 1) (cs.size - 1)).toList).trimAscii.copy
             let dso? := if tag.isEmpty || tag == "inlined" then none else some tag
             return (head, dso?)
           else return (s, none)
@@ -579,21 +577,22 @@ private def stripHexOffset (sym : String) : String :=
   match (sym.splitOn "+0x").reverse with
   | hexPart :: revHead =>
     if !revHead.isEmpty && !hexPart.isEmpty && hexPart.all isAsciiHex then
-      (String.intercalate "+0x" revHead.reverse).trimAscii.toString
+      (String.intercalate "+0x" revHead.reverse).trimAscii.copy
     else sym
   | _ => sym
 
 private def isPerfIpToken (tok : String) : Bool :=
-  if tok.startsWith "0x" then tok.length > 2 && (tok.drop 2).toString.all isAsciiHex
+  if tok.startsWith "0x" then tok.length > 2 && (tok.drop 2).all isAsciiHex
   else tok.length >= 6 && tok.all isAsciiHex
 
 private def parsePerfFrameLine (raw : String) : Option (String × Option String) :=
-  let s := raw.trimAscii.toString
-  if s.isEmpty then none
+  let sSlice := raw.trimAscii
+  if sSlice.isEmpty then none
   else
+    let s := sSlice.copy
     let cs := s.toList
     let tok0 := String.ofList (cs.takeWhile fun c => c != ' ' && c != '\t')
-    let tail := (String.ofList (cs.dropWhile fun c => c != ' ' && c != '\t')).trimAscii.toString
+    let tail := (String.ofList (cs.dropWhile fun c => c != ' ' && c != '\t')).trimAscii.copy
     let afterIp := if isPerfIpToken tok0 && !tail.isEmpty then tail else s
     let (rawSym, dso?) := splitTrailingParenTag afterIp
     let sym := stripHexOffset rawSym
@@ -602,7 +601,7 @@ private def parsePerfFrameLine (raw : String) : Option (String × Option String)
 private def isPerfTimestampTok (tok : String) : Bool :=
   if !tok.endsWith ":" then false
   else
-    let body := (tok.dropEnd 1).toString
+    let body := (tok.dropEnd 1).copy
     match body.splitOn "." with
     | [s, frac] => !s.isEmpty && frac.length >= 6 && s.all Char.isDigit && frac.all Char.isDigit
     | _ => false
@@ -625,7 +624,7 @@ def parsePerfHeaderTimestampNs? (trimmed : String) : Option Nat :=
   let toks := (trimmed.splitOn " ").flatMap (·.splitOn "\t") |>.filter (!·.isEmpty)
   toks.reverse.findSome? fun tok =>
     if !isPerfTimestampTok tok then none
-    else parseDecimalSecondsToNs? (tok.dropEnd 1).toString
+    else parseDecimalSecondsToNs? (tok.dropEnd 1).copy
 
 /-- Parse `perf script` call-graph output into `ProfileIR` alongside a symbol-indexed array of
     DSO paths (leaving `Symbol.file := none` so DSO paths never pollute source-file locations,
@@ -647,7 +646,7 @@ def importPerfScriptWithDsos (text : String) (nsPerSample : Nat := 1000000)
     else
       let keep := match normWs? with
         | none    => true
-        | some ws => (ts?.map (inSortedOffsetWindows · ws)).getD false
+        | some ws => ts?.any (inSortedOffsetWindows · ws)
       if !keep then (b, hints)
       else Id.run do
         let mut st := b
@@ -664,12 +663,12 @@ def importPerfScriptWithDsos (text : String) (nsPerSample : Nat := 1000000)
           st := st2; cur := nid
         return (st.addSelfNs cur w, hs)
   for raw in text.splitOn "\n" do
-    let trimmed := raw.trimAscii.toString
-    if trimmed.isEmpty then
+    let trimmedSlice := raw.trimAscii
+    if trimmedSlice.isEmpty then
       let (b', hs') := flush b dsoHints curFrames curWeight curTimestampNs?
       b := b'; dsoHints := hs'
       curFrames := []; curWeight := nsPerSample; curTimestampNs? := none
-    else if trimmed.startsWith "#" then
+    else if trimmedSlice.startsWith "#" then
       continue
     else if raw.startsWith "\t" then
       if let some (fnNm, dso?) := parsePerfFrameLine raw then
@@ -679,6 +678,7 @@ def importPerfScriptWithDsos (text : String) (nsPerSample : Nat := 1000000)
       let (b', hs') := flush b dsoHints curFrames curWeight curTimestampNs?
       b := b'; dsoHints := hs'
       curFrames := []
+      let trimmed := trimmedSlice.copy
       curWeight := (parsePerfHeaderPeriod trimmed).getD nsPerSample
       curTimestampNs? := parsePerfHeaderTimestampNs? trimmed
   let (b', hs') := flush b dsoHints curFrames curWeight curTimestampNs?
@@ -704,10 +704,10 @@ private def looksLikeSourceFile (s : String) : Bool :=
 /-- Parse `xctrace show --include-source-info` node names (`sym (file:line) [disassembly]`).
     Returns `(name, fileOpt, lineOpt, hadDisasmTag)`. -/
 private def parseXctraceNodeName (raw : String) : String × Option String × Option Nat × Bool :=
-  let trimmed := raw.trimAscii.toString
+  let trimmed := raw.trimAscii
   let (noDisasm, hadDisasm) :=
-    if trimmed.endsWith " [disassembly]" then ((trimmed.dropEnd 14).toString.trimAscii.toString, true)
-    else (trimmed, false)
+    if trimmed.endsWith " [disassembly]" then ((trimmed.dropEnd 14).trimAscii.copy, true)
+    else (trimmed.copy, false)
   let (head, tag?) := splitTrailingParenTag noDisasm
   if head.isEmpty then (noDisasm, none, none, hadDisasm)
   else match tag? with
@@ -744,7 +744,7 @@ private def isXctraceWrapperName (nm : String) : Bool :=
     match tag? with
     | some tag =>
       (!tag.isEmpty && tag.all Char.isDigit) ||
-      (tag.startsWith "0x" && tag.length > 2 && (tag.drop 2).toString.all isAsciiHex)
+      (tag.startsWith "0x" && tag.length > 2 && (tag.drop 2).all isAsciiHex)
     | none => false
 
 private def importXctraceShowJsonValue (root : Json)
@@ -759,10 +759,10 @@ private def importXctraceShowJsonValue (root : Json)
   let some unitMul := xctraceUnitToNs? unit
     | throw s!"xctrace show JSON has unsupported Self Weight unit '{unit}'"
   let nNodes := nodesArr.size
-  let mut parents : Array (Option Nat) := Array.mkEmpty nNodes
-  let mut names : Array String := Array.mkEmpty nNodes
-  let mut selfWeights : Array Nat := Array.mkEmpty nNodes
-  for idx in [0:nNodes] do
+  let mut parents : Array (Option Nat) := Array.emptyWithCapacity nNodes
+  let mut names : Array String := Array.emptyWithCapacity nNodes
+  let mut selfWeights : Array Nat := Array.emptyWithCapacity nNodes
+  for idx in 0...<nNodes do
     let nd := nodesArr[idx]!
     parents := parents.push (jField? nd "parentIndex" >>= jNat?)
     names := names.push ((jField? nd "name" >>= jStr?).getD s!"node_{idx}")
@@ -772,7 +772,7 @@ private def importXctraceShowJsonValue (root : Json)
   let mut b : CctBuilder := {}
   let mut nodeCct : Array (Option Nat) := Array.replicate nNodes none
   let mut seenStamp : Array Nat := Array.replicate nNodes 0
-  for idx in [0:nNodes] do
+  for idx in 0...<nNodes do
     let wNs := selfWeights[idx]!
     if wNs == 0 then continue
     let (pending, baseCct, stamps') :=
@@ -849,7 +849,7 @@ private def isIdleThreadPoolPark (vals : Json) (rawFrames : Array Json) : Bool :
     -- ONLY when invoked directly beneath `Unsafe.park` / `LockSupport.park*` (depth <= 2)
     -- so real user lock contention inside a coroutine worker is never suppressed.
     let lim := min 8 rawFrames.size
-    for idx in [0:lim] do
+    for idx in 0...<lim do
       let fr := rawFrames[idx]!
       let method? := jField? fr "method"
       let cls := (method? >>= (jField? · "type") >>= (jField? · "name") >>= jStr?).getD ""
@@ -893,7 +893,7 @@ private def isJfrNativeLibraryTypeName (clsRaw : String) : Bool :=
     let base := ((clsRaw.splitOn "/").getLast?.getD clsRaw).toLower
     let hasVersionedSo : Bool :=
       match base.splitOn ".so." with
-      | stem :: rest :: _ => !stem.isEmpty && (rest.toList.head?.map Char.isDigit).getD false
+      | stem :: rest :: _ => !stem.isEmpty && rest.toSlice.front?.any Char.isDigit
       | _                 => false
     base.endsWith ".dylib" || base.endsWith ".so" || base.endsWith ".jnilib" ||
     base.endsWith ".bundle" || base.endsWith ".dll" || base.endsWith ".tmp" ||
@@ -960,8 +960,8 @@ def importJfrJsonValueWithMetaAndDsos (root : Json) (nsPerSample : Nat := 100000
       | some "jdk.ObjectAllocationInNewTLAB" =>
         match jField? ev "values" with
         | some vals =>
-          let sz := ((jField? vals "tlabSize" >>= jNat?).filter (· > 0)).orElse
-            (fun _ => jField? vals "allocationSize" >>= jNat?) |>.getD 0
+          let sz := (((jField? vals "tlabSize" >>= jNat?).filter (· > 0)) <|>
+            (jField? vals "allocationSize" >>= jNat?)).getD 0
           sz > 0 && jfrEventInWindow vals normWs? &&
           !(jArr (jField? vals "stackTrace" >>= (jField? · "frames"))).isEmpty
         | none => false
@@ -1034,13 +1034,13 @@ def importJfrJsonValueWithMetaAndDsos (root : Json) (nsPerSample : Nat := 100000
         let sz :=
           if hasTlabAlloc then
             if evType == "jdk.ObjectAllocationInNewTLAB" then
-              ((jField? vals "tlabSize" >>= jNat?).filter (· > 0)).orElse
-                (fun _ => jField? vals "allocationSize" >>= jNat?) |>.getD 0
+              (((jField? vals "tlabSize" >>= jNat?).filter (· > 0)) <|>
+                (jField? vals "allocationSize" >>= jNat?)).getD 0
             else
               (jField? vals "allocationSize" >>= jNat?).getD 0
           else
-            ((jField? vals "weight" >>= jNat?).filter (· > 0)).orElse
-              (fun _ => jField? vals "allocationSize" >>= jNat?) |>.getD 0
+            (((jField? vals "weight" >>= jNat?).filter (· > 0)) <|>
+              (jField? vals "allocationSize" >>= jNat?)).getD 0
         if sz == 0 || !jfrEventInWindow vals normWs? then (.skip, #[])
         else (.sample sz false, jArr (jField? vals "stackTrace" >>= (jField? · "frames")))
     match action with
@@ -1177,9 +1177,9 @@ def findJdkTool (javaExe? : Option String) (toolName : String) (cwd : String := 
   let checkBinDir (binDir : System.FilePath) : IO (Option String) :=
     checkExec (binDir / toolName)
   let checkHomeDir (homeDir : String) : IO (Option String) := do
-    let t := homeDir.trimAscii.toString
+    let t := homeDir.trimAscii
     if t.isEmpty then return none
-    checkExec (System.FilePath.mk t / "bin" / toolName)
+    checkExec (System.FilePath.mk t.copy / "bin" / toolName)
   -- 1. Sibling of `javaExe?` (skipping macOS `/usr/bin/java` stub)
   if let some jExe := javaExe? then
     let resolvedJava? : Option System.FilePath ←
@@ -1213,9 +1213,9 @@ def findJdkTool (javaExe? : Option String) (toolName : String) (cwd : String := 
   let rProp ← execTimed #[probeJava, "-XshowSettings:properties", "-version"] cwd 5000 env unsetEnv
   if rProp.spawnErrno == 0 then
     for line in rProp.stderr.splitOn "\n" do
-      let t := line.trimAscii.toString
+      let t := line.trimAscii
       if t.startsWith "java.home =" then
-        let dir := (t.drop 11).trimAscii.toString
+        let dir := (t.drop 11).trimAscii.copy
         if let some hit ← checkHomeDir dir then return some hit
   -- 5. PATH fallback (rejecting macOS `/usr/bin/*` stubs)
   if let some hit ← findInEnvPath toolName cwd env unsetEnv then
@@ -1266,7 +1266,7 @@ private def needsDemangle (name : String) : Bool :=
    name.startsWith "__R" || name.startsWith "__Z")
 
 private def toDemangleInput (name : String) : String :=
-  if name.startsWith "__R" || name.startsWith "__Z" then (name.drop 1).toString
+  if name.startsWith "__R" || name.startsWith "__Z" then (name.drop 1).copy
   else name
 
 /-- Candidate symbol demanglers in priority order: GNU/Apple `c++filt`, unversioned and
@@ -1347,16 +1347,16 @@ private def runDemanglerBatch (demangler : String) (demFlags : Array String)
     return demMap
   let rawOut := String.fromUTF8Lossy r.stdoutBytes
   let trimmedOut :=
-    if rawOut.endsWith "\r\n" then (rawOut.dropEnd 2).toString
-    else if rawOut.endsWith "\n" then (rawOut.dropEnd 1).toString
+    if rawOut.endsWith "\r\n" then (rawOut.dropEnd 2).copy
+    else if rawOut.endsWith "\n" then (rawOut.dropEnd 1).copy
     else rawOut
   let outLines := (trimmedOut.splitOn "\n").toArray.map fun l =>
-    (l.dropEndWhile (· == '\r')).toString
+    (l.dropEndWhile (· == '\r')).copy
   if outLines.size != chunk.size then
     return demMap
   let mut acc := demMap
-  for h : i in [0:chunk.size] do
-    let orig := chunk[i]
+  for h : i in 0...<chunk.size do
+    let orig := chunk[i]'((Std.Rco.mem_iff.mp h).2)
     let inp := inputs[i]!
     let dem := outLines[i]!
     if !dem.isEmpty && dem != inp && dem != orig then
@@ -1420,7 +1420,7 @@ def demangleProfileIRWithHints (ir : ProfileIR) (isOwnedFn : String → Option S
     match demMap.get? sym.name with
     | some dem =>
       let keepWrapper := !sym.isOwned && isXctraceWrapperName sym.name
-      let fileCtx := sym.file.orElse fun _ => fileHints?.bind fun hs => (hs[idx]?).join
+      let fileCtx := sym.file <|> (fileHints?.bind fun hs => (hs[idx]?).join)
       let newOwned := if keepWrapper then false else isOwnedFn dem fileCtx
       { sym with name := dem, isOwned := newOwned }
     | none => sym
@@ -1498,7 +1498,7 @@ private def looksLikePerfScript (text : String) : Bool :=
   let lines := (text.splitOn "\n").take 64
   lines.any (·.startsWith "\t") &&
   lines.any fun l =>
-    let t := l.trimAscii.toString
+    let t := l.trimAscii
     !l.startsWith "\t" && !t.isEmpty && !t.startsWith "#" && t.endsWith ":"
 
 /-- Read a file as raw bytes, inflating gzip streams in-process via `Zip.Native.GzipDecode`.
@@ -1530,13 +1530,13 @@ def findSidecarSymsPath (profilePath : String) : IO (Option String) := do
   let stemOk (s : String) : Bool := !s.isEmpty && !s.endsWith "/"
   let rawCandidates : List String :=
     if profilePath.endsWith ".json.gz" && baseName != ".json.gz" then
-      let noGz := (profilePath.dropEnd 3).toString
-      let noJsonGz := (profilePath.dropEnd 8).toString
+      let noGz := (profilePath.dropEnd 3).copy
+      let noJsonGz := (profilePath.dropEnd 8).copy
       [noGz ++ ".syms.json", noGz ++ ".syms.json.gz"] ++
       (if stemOk noJsonGz then [noJsonGz ++ ".syms.json", noJsonGz ++ ".syms.json.gz"] else []) ++
       [profilePath ++ ".syms.json"]
     else if profilePath.endsWith ".json" && baseName != ".json" then
-      let noJson := (profilePath.dropEnd 5).toString
+      let noJson := (profilePath.dropEnd 5).copy
       [profilePath ++ ".syms.json", profilePath ++ ".syms.json.gz"] ++
       (if stemOk noJson then [noJson ++ ".syms.json", noJson ++ ".syms.json.gz"] else [])
     else

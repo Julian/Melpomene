@@ -701,7 +701,7 @@ private def captureWithPython (cmdArgv : Array String) (isOwnedFn : String → O
                 if ← System.FilePath.pathExists ⟨statusPath⟩ then
                   try IO.FS.readFile ⟨statusPath⟩ catch _ => pure ""
                 else pure ""
-              let statusTrim := statusStr.trimAscii.toString
+              let statusTrim := statusStr.trimAscii.copy
               if rt.timedOut || statusTrim.startsWith "child_failed:" then
                 return .targetFailed s!"python profile capture failed {rt.errSummary}"
               if statusTrim == "attach_failed" || statusTrim == "no_ready" then
@@ -846,8 +846,11 @@ def jfrProbeSupportsCpuTimeSample (javaOut sumOut : String) : Bool :=
     false
   else
     (sumOut.splitOn "\n").any fun line =>
-      let toks := ((line.trimAscii.toString.splitOn " ").flatMap (·.splitOn "\t")).filter (!·.isEmpty)
-      toks[0]? == some "jdk.CPUTimeSample" && (toks[1]?.bind String.toNat?).getD 0 > 0
+      let trimmed := line.trimAscii
+      if !trimmed.startsWith "jdk.CPUTimeSample" then false
+      else
+        let toks := ((trimmed.copy.splitOn " ").flatMap (·.splitOn "\t")).filter (!·.isEmpty)
+        toks[0]? == some "jdk.CPUTimeSample" && (toks[1]?.bind String.toNat?).getD 0 > 0
 
 private def hasJvmtiSpecialChars (s : String) (forAsprof : Bool := false) : Bool :=
   s.any fun c =>
@@ -1105,11 +1108,7 @@ private def captureWithSamply : LiveCaptureFn := fun samplyBin cmdArgv isOwnedFn
           if wasScoped && totalSelfNs ir.cctNodes == 0 then
             some "samply captured 0 samples in [READY, DONE] window"
           else none
-        let note? := match presymNote?, zeroNote? with
-          | some a, some b => some s!"{a}; {b}"
-          | some a, none   => some a
-          | none, some b   => some b
-          | none, none     => none
+        let note? := joinNotes? [presymNote?, zeroNote?]
         return .captured .samply ir note? none wasScoped
   catch e =>
     return .unavailable s!"samply workspace error: {e}"
@@ -1175,12 +1174,10 @@ private def captureWithPerf : LiveCaptureFn := fun perfBin cmdArgv isOwnedFn tim
       let (ir0, dsoHints) := importPerfScriptWithDsos (String.fromUTF8Lossy raw) 1000000 isOwnedFn monoWs?
       let ir ← demangleProfileIRWithHints ir0 isOwnedFn (some dsoHints) unsetEnv env
       let wasScoped := monoWs?.isSome
-      let note? := match clockFallbackNote? with
-        | some n => some n
-        | none   =>
-          if wasScoped && totalSelfNs ir.cctNodes == 0 then
-            some "perf captured 0 samples in [READY, DONE] window"
-          else none
+      let note? := clockFallbackNote? <|>
+        (if wasScoped && totalSelfNs ir.cctNodes == 0 then
+          some "perf captured 0 samples in [READY, DONE] window"
+        else none)
       return .captured .perf ir note? none wasScoped
   catch e =>
     return .unavailable s!"perf workspace error: {e}"
@@ -1312,9 +1309,9 @@ private def captureWithXctrace : LiveCaptureFn := fun xctraceBin cmdArgv isOwned
           return .captured .xctrace emptyProfileIR
             (some "xctrace captured 0 samples in [READY, DONE] window") none true
         let (showOffsets, bridgedGaps) := coalesceOffsetWindowsForXctrace posOffsets 1_000_000 32
-        let mut irs : Array ProfileIR := Array.mkEmpty showOffsets.size
-        for h : idx in [0:showOffsets.size] do
-          match ← runShow (some showOffsets[idx]) idx with
+        let mut irs : Array ProfileIR := Array.emptyWithCapacity showOffsets.size
+        for h : idx in 0...<showOffsets.size do
+          match ← runShow (some (showOffsets[idx]'((Std.Rco.mem_iff.mp h).2))) idx with
           | .ok ir   => irs := irs.push ir
           | .error e => return .targetFailed e
         let merged := match irs.toList with
@@ -1345,11 +1342,7 @@ private def captureWithXctrace : LiveCaptureFn := fun xctraceBin cmdArgv isOwned
           if totalSelfNs ir.cctNodes == 0 then
             some "xctrace captured 0 samples in [READY, DONE] window"
           else none
-        let note? := match coalesceNote?, emptyNote? with
-          | some a, some b => some s!"{a}; {b}"
-          | some a, none   => some a
-          | none, some b   => some b
-          | none, none     => none
+        let note? := joinNotes? [coalesceNote?, emptyNote?]
         return .captured .xctrace ir note? none true
       | none =>
         let ir0 ← match ← runShow none 0 with
@@ -1491,8 +1484,8 @@ def filterMergedNote (merged : ProfileIR) (note? : Option String) : Option Strin
     if totalSelfNs merged.cctNodes == 0 then some msg
     else
       let kept := (msg.splitOn "; ").filter fun c =>
-        let t := c.trimAscii.toString
-        !t.isEmpty && !isZeroSampleNoteClause t
+        let t := c.trimAscii
+        !t.isEmpty && !isZeroSampleNoteClause t.copy
       if kept.isEmpty then none else some (String.intercalate "; " kept)
 
 /-- Merge rep notes across a multi-rep capture without losing an earlier JFR fallback prefix
@@ -1502,8 +1495,12 @@ def mergeRepNotes (prev? next? : Option String) : Option String :=
   | none, n => n
   | p, none => p
   | some p, some n =>
-    let pClauses := (p.splitOn "; ").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
-    let nClauses := (n.splitOn "; ").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+    let splitClauses (s : String) : List String :=
+      (s.splitOn "; ").filterMap fun c =>
+        let t := c.trimAscii
+        if t.isEmpty then none else some t.copy
+    let pClauses := splitClauses p
+    let nClauses := splitClauses n
     let fallbackPfx? := pClauses.find? fun c => c.contains "using JFR fallback"
     let nHasFallback := nClauses.any fun c => c.contains "using JFR fallback"
     let nAllZero := !nClauses.isEmpty && nClauses.all isZeroSampleNoteClause
@@ -1519,7 +1516,7 @@ def mergeRepNotes (prev? next? : Option String) : Option String :=
             | head :: _ => s!"{head} (using JFR fallback)"
             | []        => fb
           let rewritten := nClauses.map fun c =>
-            if c.startsWith "JFR: " then (c.drop 5).toString else c
+            if c.startsWith "JFR: " then (c.drop 5).copy else c
           some (String.intercalate "; " (fbShort :: rewritten))
       | none => some n
 
@@ -1546,7 +1543,7 @@ def captureLiveProfileMulti (cmdArgv : Array String)
     let mut lastNote := note0
     let repBackend : ProfilerOpt := backend.lockAfterCapture opt sub0?
     let repFailOnUnavail := failOnUnavailable && backend != .auto
-    for _ in [1:n] do
+    for _ in 1...<n do
       let nextRes ← captureLiveProfile cmdArgv isOwnedFn repBackend timeoutMs cwd env sub0? timingScope unsetEnv offlineFlagHint minStackBytes stdinFile? allowLangAuto repFailOnUnavail event
       match nextRes with
       | .captured _ irK noteK _ scopedK =>
