@@ -1,8 +1,10 @@
-import Lean.Data.Json
-import Std.Data.HashMap
+module
+
+public import Lean.Data.Json
+public import Std.Data.HashMap
 import Std.Data.HashSet
-import Melpomene.Exec
-import Melpomene.Format
+public import Melpomene.Exec
+public import Melpomene.Format
 
 namespace Melpomene.Suite
 
@@ -12,45 +14,49 @@ open Lean Melpomene.Exec Melpomene.Format
     Commas separate OR clauses, `+` within a positive clause requires ALL subterms (AND),
     and a leading `!` excludes any target containing that substring.
     Examples: `"fhir"`, `"is_valid,contains"`, `"is_valid+openapi,!zuora"`, `"!sourcemeta"`. -/
-def parseFilterClauses (pattern : String) : List (List String) × List String :=
-  let parts := (pattern.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+public def parseFilterClauses (pattern : String) : List (List String) × List String :=
+  let parts := (pattern.splitOn ",").filterMap fun s =>
+    let t := s.trimAscii
+    if t.isEmpty then none else some t
   let neg := parts.filterMap fun p =>
     if p.startsWith "!" then
-      let rest := (p.drop 1).trimAscii.toString.toLower
-      if rest.isEmpty then none else some rest
+      let rest := (p.drop 1).trimAscii
+      if rest.isEmpty then none else some rest.copy.toLower
     else none
   let pos := parts.filterMap fun p =>
     if p.startsWith "!" then none
     else
-      let subs := (p.splitOn "+").map (·.trimAscii.toString.toLower) |>.filter (!·.isEmpty)
+      let subs := (p.copy.splitOn "+").filterMap fun s =>
+        let t := s.trimAscii
+        if t.isEmpty then none else some t.copy.toLower
       if subs.isEmpty then none else some subs
   (pos, neg)
 
-def hasEffectiveFilterTerms (pattern : String) : Bool :=
+public def hasEffectiveFilterTerms (pattern : String) : Bool :=
   let (pos, neg) := parseFilterClauses pattern
   !pos.isEmpty || !neg.isEmpty
 
 /-- Match `target` against a comma-separated OR / `+`-AND / `!`-NOT case-insensitive substring filter. -/
-def matchesFilter (pattern target : String) : Bool :=
+public def matchesFilter (pattern target : String) : Bool :=
   let tLow := target.toLower
   let (pos, neg) := parseFilterClauses pattern
   (pos.isEmpty || pos.any (fun clause => clause.all (fun term => tLow.contains term))) &&
   neg.all (fun n => !tLow.contains n)
 
 /-- Derive a default group name from a case id (`foo[bar]` -> `foo`, `mod::fn` -> `mod`). -/
-def deriveCaseGroup (caseId : String) : String :=
+public def deriveCaseGroup (caseId : String) : String :=
   match caseId.splitOn "[" with
   | pfx :: _ :: _ =>
-    let t := pfx.trimAscii.toString
-    if t.isEmpty then caseId else t
+    let t := pfx.trimAscii
+    if t.isEmpty then caseId else t.copy
   | _ =>
     match caseId.splitOn "::" with
     | pfx :: _ :: _ =>
-      let t := pfx.trimAscii.toString
-      if t.isEmpty then caseId else t
+      let t := pfx.trimAscii
+      if t.isEmpty then caseId else t.copy
     | _ => caseId
 
-structure SuiteCaseSample where
+public structure SuiteCaseSample where
   id           : String
   group        : String
   totalNs      : Nat
@@ -61,22 +67,22 @@ structure SuiteCaseSample where
   skipped      : Option String := none
   deriving Repr, BEq, Inhabited
 
-def SuiteCaseSample.isActive (c : SuiteCaseSample) : Bool :=
+public def SuiteCaseSample.isActive (c : SuiteCaseSample) : Bool :=
   c.skipped.isNone
 
-structure SuiteRunResult where
+public structure SuiteRunResult where
   cases : Array SuiteCaseSample
   deriving Repr, BEq
 
-private def jsonAsNatStrict? : Json → Option Nat
+def jsonAsNatStrict? : Json → Option Nat
   | Json.num jn =>
     if jn.exponent == 0 && jn.mantissa >= 0 then some jn.mantissa.toNat else none
   | _ => none
 
-private def jsonObjField? (j : Json) (key : String) : Option Json :=
+def jsonObjField? (j : Json) (key : String) : Option Json :=
   (j.getObjVal? key).toOption
 
-private def parseOptPosNatField (j : Json) (key ctx : String) : Except String (Option Nat) :=
+def parseOptPosNatField (j : Json) (key ctx : String) : Except String (Option Nat) :=
   match jsonObjField? j key with
   | none | some Json.null => .ok none
   | some v =>
@@ -86,7 +92,7 @@ private def parseOptPosNatField (j : Json) (key ctx : String) : Except String (O
       else .error s!"{ctx}: '{key}' must be a positive integer"
     | none => .error s!"{ctx}: '{key}' must be a positive integer"
 
-private def parseOptNatField (j : Json) (key ctx : String) : Except String (Option Nat) :=
+def parseOptNatField (j : Json) (key ctx : String) : Except String (Option Nat) :=
   match jsonObjField? j key with
   | none | some Json.null => .ok none
   | some v =>
@@ -94,24 +100,24 @@ private def parseOptNatField (j : Json) (key ctx : String) : Except String (Opti
     | some n => .ok (some n)
     | none   => .error s!"{ctx}: '{key}' must be a non-negative integer"
 
-private def parseOptBoolField (j : Json) (key ctx : String) : Except String (Option Bool) :=
+def parseOptBoolField (j : Json) (key ctx : String) : Except String (Option Bool) :=
   match jsonObjField? j key with
   | none | some Json.null => .ok none
   | some (Json.bool b)    => .ok (some b)
   | some _                => .error s!"{ctx}: '{key}' must be a boolean or null"
 
-private def parseOptScalarJsonField (j : Json) (key : String) : Option String :=
+def parseOptScalarJsonField (j : Json) (key : String) : Option String :=
   match jsonObjField? j key with
   | none | some Json.null => none
   | some other            => some other.compress
 
-private def parseOptDiagnosticsField (j : Json) (ctx : String) :
+def parseOptDiagnosticsField (j : Json) (ctx : String) :
     Except String (Option DiagnosticsEntries) :=
   match jsonObjField? j "diagnostics" with
   | none   => .ok none
   | some v => parseDiagnosticsJson ctx v
 
-private def parseOptStdoutDigest (doc : Json) (ctx : String) :
+def parseOptStdoutDigest (doc : Json) (ctx : String) :
     Except String (Option (String × Nat)) := do
   let hashVal := jsonObjField? doc "stdout_sha256"
   let lenVal := jsonObjField? doc "stdout_len"
@@ -126,35 +132,35 @@ private def parseOptStdoutDigest (doc : Json) (ctx : String) :
     | throw s!"{ctx}: 'stdout_len' must be a non-negative integer"
   return some (h, l)
 
-private def parseCaseMetaFields (cj : Json) (idx : Nat) :
+def parseCaseMetaFields (cj : Json) (idx : Nat) :
     Except String (String × String × Option String) := do
   let Json.obj _ := cj
     | throw s!"suite case #{idx}: expected JSON object"
   let id ← match jsonObjField? cj "id" with
     | some (Json.str s) =>
-      let t := s.trimAscii.toString
+      let t := s.trimAscii
       if t.isEmpty then throw s!"suite case #{idx}: 'id' must be non-empty"
-      else .ok t
+      else .ok t.copy
     | _ => throw s!"suite case #{idx}: missing string 'id'"
   let group ← match jsonObjField? cj "group" with
     | none | some Json.null => .ok (deriveCaseGroup id)
     | some (Json.str s) =>
-      let t := s.trimAscii.toString
-      .ok (if t.isEmpty then deriveCaseGroup id else t)
+      let t := s.trimAscii
+      .ok (if t.isEmpty then deriveCaseGroup id else t.copy)
     | some _ => throw s!"suite case '{id}': 'group' must be a string or null"
   let skipped ← match jsonObjField? cj "skipped" with
     | none | some Json.null | some (Json.bool false) => .ok none
     | some (Json.bool true) => .ok (some "skipped")
     | some (Json.str s) =>
-      let t := s.trimAscii.toString
-      .ok (some (if t.isEmpty then "skipped" else t))
+      let t := s.trimAscii
+      .ok (some (if t.isEmpty then "skipped" else t.copy))
     | some _ => throw s!"suite case '{id}': 'skipped' must be boolean, string, or null"
   return (id, group, skipped)
 
 /-- Verify skip-status parity (and cross-block skip-status / skip-side stability against `tmpl?`)
     between baseline and candidate. Returns `.ok none` when both sides are active, or
     `.ok (some reason)` when skipped (or intersected out when `allowSkipIntersection = true`). -/
-private def checkSkipParityAndReason (cid : String) (bSkipped cSkipped : Option String)
+def checkSkipParityAndReason (cid : String) (bSkipped cSkipped : Option String)
     (tmpl? : Option (Bool × Option String)) (allowSkipIntersection : Bool) :
     Except String (Option String) := do
   let bActive := bSkipped.isNone
@@ -194,7 +200,7 @@ private def checkSkipParityAndReason (cid : String) (bSkipped cSkipped : Option 
 
 /-- Generic pair alignment by `id` shared by `checkSuitePairParity` and `alignWorkerInitCases`,
     verifying count, membership, group parity, across-block count/group drift, and skip parity. -/
-private def alignSuiteItemsById {α β : Type}
+def alignSuiteItemsById {α β : Type}
     (baseItems candItems : Array α)
     (getId getGroup : α → String) (getSkip : α → Option String)
     (template? : Option SuiteRunResult) (allowSkipIntersection : Bool)
@@ -216,7 +222,7 @@ private def alignSuiteItemsById {α β : Type}
   let tmplMap : Std.HashMap String SuiteCaseSample := match template? with
     | none   => {}
     | some t => t.cases.foldl (fun m c => m.insert c.id c) {}
-  let mut act : Array β := Array.mkEmpty orderIds.size
+  let mut act : Array β := Array.emptyWithCapacity orderIds.size
   let mut skipped : Array SuiteCaseSample := #[]
   for cid in orderIds do
     let some b := bMap.get? cid
@@ -244,7 +250,7 @@ private def alignSuiteItemsById {α β : Type}
     parity between baseline and candidate suite runs (and against Block 0 `template?` when set).
     Non-gating `diagnostics` are intentionally NOT parity-checked.
     Returns `(alignedBaseActive, alignedCandActive, alignedSkipped)` in canonical case order. -/
-def checkSuitePairParity (base cand : SuiteRunResult)
+public def checkSuitePairParity (base cand : SuiteRunResult)
     (template? : Option SuiteRunResult := none)
     (allowSkipIntersection : Bool := false) :
     Except String (Array SuiteCaseSample × Array SuiteCaseSample × Array SuiteCaseSample) := do
@@ -271,29 +277,29 @@ def checkSuitePairParity (base cand : SuiteRunResult)
 /-- Environment keys managed by the suite protocol, scrubbed from user env overrides so Melpomene
     retains authoritative control (`MEL_SUITE_SEED` is intentionally preserved here so user `[env]`
     seed pins work, and scrubbed separately for `build_cmd` and `[[verify]]`). -/
-def scrubSuiteEnvKeys : Array String :=
+public def scrubSuiteEnvKeys : Array String :=
   #["MEL_SUITE_FILTER", "MEL_SUITE_WORKER", "MEL_SUITE_PROTOCOL", "MEL_SUITE_JIT", "MEL_SUITE_LIST",
     "MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_SMOKE", "MEL_SUITE_ACTIVE_ONLY"]
 
 /-- Suite env keys scrubbed from `build_cmd` and `[[verify]]` (also includes `MEL_SUITE_SEED`). -/
-def scrubBuildAndVerifySuiteEnvKeys : Array String :=
+public def scrubBuildAndVerifySuiteEnvKeys : Array String :=
   scrubSuiteEnvKeys.push "MEL_SUITE_SEED"
 
 /-- Strip Melpomene-managed suite keys from a user/config env array so `[env]` entries cannot
     override `unsetEnv` or Melpomene-injected suite keys. -/
-def stripSuiteEnv (env : Array (String × String)) : Array (String × String) :=
+public def stripSuiteEnv (env : Array (String × String)) : Array (String × String) :=
   env.filter fun (k, _) => !scrubSuiteEnvKeys.contains k
 
 /-- Strip Melpomene-managed suite keys including `MEL_SUITE_SEED` for `build_cmd` / `[[verify]]`. -/
-def stripBuildAndVerifySuiteEnv (env : Array (String × String)) : Array (String × String) :=
+public def stripBuildAndVerifySuiteEnv (env : Array (String × String)) : Array (String × String) :=
   env.filter fun (k, _) => !scrubBuildAndVerifySuiteEnvKeys.contains k
 
 /-! ### Language-Agnostic Suite Worker Protocol v1 -/
 
-def suiteProtocolVersion : Nat := 1
+public def suiteProtocolVersion : Nat := 1
 
 /-- Optional runtime hints reported by a worker in its `init` reply. -/
-structure SuiteRuntimeHints where
+public structure SuiteRuntimeHints where
   jit?          : Option Bool := none
   jitMinIters?  : Option Nat := none
   jitLoopIters? : Option Nat := none
@@ -302,7 +308,7 @@ structure SuiteRuntimeHints where
   deriving Repr, BEq, Inhabited
 
 /-- Optional per-case execution hints declared by a worker in `init.cases[*]`. -/
-structure SuiteCaseHints where
+public structure SuiteCaseHints where
   cold         : Bool := false
   iters?       : Option Nat := none
   minIters?    : Option Nat := none
@@ -313,7 +319,7 @@ structure SuiteCaseHints where
   targetMs?    : Option Nat := none
   deriving Repr, BEq, Inhabited
 
-structure SuiteWorkerCaseMeta where
+public structure SuiteWorkerCaseMeta where
   workerIdx    : Nat := 0
   id           : String
   group        : String
@@ -324,7 +330,7 @@ structure SuiteWorkerCaseMeta where
   deriving Repr, BEq, Inhabited
 
 /-- Per-case replay metadata retained after timing for deterministic JSONL live profiling. -/
-structure SuiteProfileCase where
+public structure SuiteProfileCase where
   workerIdx  : Nat
   id         : String
   iters      : Nat
@@ -334,13 +340,13 @@ structure SuiteProfileCase where
   estCycleNs : Nat := 0
   deriving Repr, BEq, Inhabited
 
-private structure PendingSuiteWorker where
+structure PendingSuiteWorker where
   handle    : WorkerHandle
   tag       : String
   timeoutMs : Nat
   seed      : Nat
 
-structure SuiteWorker where
+public structure SuiteWorker where
   handle           : WorkerHandle
   pid              : UInt32
   tag              : String
@@ -353,7 +359,7 @@ structure SuiteWorker where
   initCases        : Array SuiteWorkerCaseMeta
   initStdoutDigest : Option (String × Nat) := none
 
-private structure SuiteRunReply where
+structure SuiteRunReply where
   totalNs      : Nat
   iters        : Nat
   rpcWallNs    : Nat
@@ -366,12 +372,12 @@ private structure SuiteRunReply where
   peakMem?     : Option Nat := none
   stdoutDigest : Option (String × Nat) := none
 
-private structure WarmResult where
+structure WarmResult where
   warmRateNs?    : Option Float := none
   totalWarmIters : Nat := 0
   lastJitEpoch?  : Option Nat := none
 
-structure SuiteWaveCal where
+public structure SuiteWaveCal where
   itersById         : Std.HashMap String Nat
   roundsById        : Std.HashMap String Nat
   weightBaseNs      : Array Nat
@@ -389,7 +395,7 @@ structure SuiteWaveCal where
   profileCasesC     : Array SuiteProfileCase := #[]
   maxCaseCycleNs    : Array Nat := #[]
 
-structure SuiteWaveResult where
+public structure SuiteWaveResult where
   baseSuite           : SuiteRunResult
   candSuite           : SuiteRunResult
   baseWall            : Nat
@@ -404,7 +410,7 @@ structure SuiteWaveResult where
   baseRoundNs         : Array (Array Nat)
   candRoundNs         : Array (Array Nat)
 
-structure SuiteSingleResult where
+public structure SuiteSingleResult where
   active             : Array SuiteCaseSample
   skipped            : Array SuiteCaseSample
   caseTotals         : Array (Array Nat)
@@ -425,7 +431,7 @@ structure SuiteSingleResult where
   profileCases       : Array SuiteProfileCase := #[]
 
 /-- Lookup `key` in a benchmark env overlay (last entry wins), falling back to parent `IO.getEnv`. -/
-private def lookupEnvOverlay (env : Array (String × String)) (key : String) : IO (Option String) := do
+def lookupEnvOverlay (env : Array (String × String)) (key : String) : IO (Option String) := do
   let mut found : Option String := none
   for (k, v) in env do
     if k == key then found := some v
@@ -433,8 +439,8 @@ private def lookupEnvOverlay (env : Array (String × String)) (key : String) : I
   | some v => return some v
   | none   => IO.getEnv key
 
-private def parseSeedString (raw ctx : String) : Except String Nat := do
-  let t := raw.trimAscii.toString
+def parseSeedString (raw ctx : String) : Except String Nat :=
+  let t := raw.trimAscii.copy
   match t.toNat? with
   | some n =>
     if n >= 1 && n <= 2147483647 then .ok n
@@ -443,12 +449,12 @@ private def parseSeedString (raw ctx : String) : Except String Nat := do
 
 /-- Resolve the per-wave positive 31-bit suite seed (`MEL_SUITE_SEED`) across `(envB, envC)` and
     parent environment, validating any pinned value fail-closed or generating a fresh random seed. -/
-def resolvePairedSuiteSeed (envB envC : Array (String × String)) : IO (Except String Nat) := do
+public def resolvePairedSuiteSeed (envB envC : Array (String × String)) : IO (Except String Nat) := do
   let lastNonEmpty (env : Array (String × String)) : Option String :=
     env.foldl (fun acc (k, v) =>
       if k == "MEL_SUITE_SEED" then
-        let t := v.trimAscii.toString
-        if t.isEmpty then none else some t
+        let t := v.trimAscii
+        if t.isEmpty then none else some t.copy
       else acc) none
   let pinB := lastNonEmpty envB
   let pinC := lastNonEmpty envC
@@ -464,20 +470,20 @@ def resolvePairedSuiteSeed (envB envC : Array (String × String)) : IO (Except S
   | none, none =>
     match ← IO.getEnv "MEL_SUITE_SEED" with
     | some p =>
-      let t := p.trimAscii.toString
+      let t := p.trimAscii
       if t.isEmpty then return .ok (← IO.rand 1 2147483647)
-      else return parseSeedString t "environment"
+      else return parseSeedString t.copy "environment"
     | none => return .ok (← IO.rand 1 2147483647)
 
-def resolveSingleSuiteSeed (env : Array (String × String)) : IO (Except String Nat) :=
+public def resolveSingleSuiteSeed (env : Array (String × String)) : IO (Except String Nat) :=
   resolvePairedSuiteSeed env env
 
 /-- Peel a leading POSIX `env` wrapper (`env`, `/usr/bin/env`, flags like `-i`/`-u VAR`/`-C DIR`,
     `--`, and `KEY=VAL` assignments) to inspect the effective executable and remaining args. -/
-private def unwrapEnvWrapper (argv : Array String) : Array String := Id.run do
+def unwrapEnvWrapper (argv : Array String) : Array String := Id.run do
   let some exe := argv[0]? | return argv
   let base0 := ((exe.splitOn "/").getLast?.getD exe).toLower
-  let base := if base0.endsWith ".exe" then (base0.dropEnd 4).toString else base0
+  let base := if base0.endsWith ".exe" then (base0.dropEnd 4).copy else base0
   if base != "env" then return argv
   let mut i : Nat := 1
   while i < argv.size do
@@ -498,21 +504,21 @@ private def unwrapEnvWrapper (argv : Array String) : Array String := Id.run do
 /-- True when `argv` invokes a Python interpreter or `mel-suite` CLI (including via `env` or
     `uv run`), so Melpomene automatically mirrors `MEL_SUITE_SEED` into `PYTHONHASHSEED` unless
     the benchmark explicitly overrides `seed_env` (e.g. `seed_env = []`) or pins `PYTHONHASHSEED`. -/
-def isPythonSuiteArgv (argv : Array String) : Bool :=
+public def isPythonSuiteArgv (argv : Array String) : Bool :=
   let eff := unwrapEnvWrapper argv
   match eff[0]? with
   | none => false
   | some exe =>
     let isPyName (tok : String) : Bool :=
       let base0 := ((tok.splitOn "/").getLast?.getD tok).toLower
-      let base := if base0.endsWith ".exe" then (base0.dropEnd 4).toString else base0
+      let base := if base0.endsWith ".exe" then (base0.dropEnd 4).copy else base0
       base == "python" || base == "python3" || base == "python3t" ||
       base == "python3-dbg" || base == "python3d" || base.startsWith "python3." ||
       base == "pypy" || base == "pypy3" || base.startsWith "pypy3." ||
       base == "graalpy" || base.startsWith "graalpy3" || base == "mel-suite"
     let isUvPy : Bool :=
       let base0 := ((exe.splitOn "/").getLast?.getD exe).toLower
-      let base := if base0.endsWith ".exe" then (base0.dropEnd 4).toString else base0
+      let base := if base0.endsWith ".exe" then (base0.dropEnd 4).copy else base0
       base == "uv" && (eff.extract 1 eff.size).any fun a =>
         isPyName a || a == "mel_suite" || a.endsWith ".py"
     isPyName exe || isUvPy
@@ -520,14 +526,14 @@ def isPythonSuiteArgv (argv : Array String) : Bool :=
 /-- Resolve effective `seed_env` keys for a suite worker: explicit `seed_env` overrides (including
     `some #[]` opt-out) take precedence; when omitted (`none`), Python workers default to
     `#["PYTHONHASHSEED"]`. -/
-def effectiveSeedEnvKeys (argv : Array String) (seedEnvKeys? : Option (Array String)) : Array String :=
+public def effectiveSeedEnvKeys (argv : Array String) (seedEnvKeys? : Option (Array String)) : Array String :=
   match seedEnvKeys? with
   | some keys => keys
   | none      => if isPythonSuiteArgv argv then #["PYTHONHASHSEED"] else #[]
 
 /-- Build `(setEnv, unsetEnv)` for a Worker Protocol v1 process (used identically by worker runs,
     `--list`, `--smoke`, and deterministic JSONL replay live profiling). -/
-def buildWorkerEnv (baseEnv : Array (String × String)) (seed : Nat)
+public def buildWorkerEnv (baseEnv : Array (String × String)) (seed : Nat)
     (seedEnvKeys : Array String) (filter? : Option String) (isJit : Bool)
     (mode : String := "bench") (keepTimingFd : Bool := false) :
     IO (Array (String × String) × Array String) := do
@@ -559,12 +565,12 @@ def buildWorkerEnv (baseEnv : Array (String × String)) (seed : Nat)
 
 /-- Parse a non-negative decimal millisecond string (e.g. `"5"`, `"2.5"`, `"2000"`) into nanoseconds,
     clamped to `[loMs, hiMs]`. -/
-private def parseMsToClampedNs? (raw : String) (loMs hiMs : Nat) : Option Nat :=
-  let t := raw.trimAscii.toString
+def parseMsToClampedNs? (raw : String) (loMs hiMs : Nat) : Option Nat :=
+  let t := raw.trimAscii
   if t.isEmpty then none
   else
     let clamp (ns : Nat) : Nat := max (loMs * 1_000_000) (min (hiMs * 1_000_000) ns)
-    match t.splitOn "." with
+    match t.copy.splitOn "." with
     | [whole] => whole.toNat?.map fun w => clamp (w * 1_000_000)
     | [whole, frac] =>
       let w? := if whole.isEmpty then some 0 else whole.toNat?
@@ -573,23 +579,23 @@ private def parseMsToClampedNs? (raw : String) (loMs hiMs : Nat) : Option Nat :=
       | some w =>
         if !frac.all Char.isDigit then none
         else
-          let frac6 := ((frac ++ "000000").take 6).toString
+          let frac6 := ((frac ++ "000000").take 6).copy
           frac6.toNat?.map fun f => clamp (w * 1_000_000 + f)
     | _ => none
 
-private def resolveSuiteTargetNs (env : Array (String × String)) : IO Nat := do
+def resolveSuiteTargetNs (env : Array (String × String)) : IO Nat := do
   match ← lookupEnvOverlay env "MEL_SUITE_TARGET_MS" with
   | some raw => return (parseMsToClampedNs? raw 1 60000).getD 5_000_000
   | none     => return 5_000_000
 
-private def resolveSuiteWarmupNs (env : Array (String × String)) : IO Nat := do
+def resolveSuiteWarmupNs (env : Array (String × String)) : IO Nat := do
   match ← lookupEnvOverlay env "MEL_SUITE_WARMUP_MS" with
   | some raw => return (parseMsToClampedNs? raw 50 30000).getD 2_000_000_000
   | none     => return 2_000_000_000
 
 /-- Best-effort Linux `/proc/<pid>/status` `VmHWM` reader (returns bytes; no-op on macOS or when
     `/proc` is unavailable) so zero-unsafe Linux workers get `peak_mem_bytes` automatically. -/
-private def readProcVmHwmBytes? (pid : UInt32) : IO (Option Nat) := do
+def readProcVmHwmBytes? (pid : UInt32) : IO (Option Nat) := do
   if pid == 0 then return none
   let path : System.FilePath := ⟨s!"/proc/{pid}/status"⟩
   if !(← path.pathExists) then return none
@@ -597,41 +603,44 @@ private def readProcVmHwmBytes? (pid : UInt32) : IO (Option Nat) := do
     let content ← IO.FS.readFile path
     for line in content.splitOn "\n" do
       if line.startsWith "VmHWM:" then
-        let rest := (line.drop 6).trimAscii.toString
-        let numStr := (rest.takeWhile Char.isDigit).toString
+        let rest := (line.drop 6).trimAscii.copy
+        let numStr := (rest.takeWhile Char.isDigit).copy
         if let some kb := numStr.toNat? then
           return some (kb * 1024)
     return none
   catch _ => return none
 
-private def effectivePeakMemBytes (pid : UInt32) (ru : PidRusage) (workerPeak? : Option Nat) : IO Nat := do
+def effectivePeakMemBytes (pid : UInt32) (ru : PidRusage) (workerPeak? : Option Nat) : IO Nat := do
   let basePeak := max (workerPeak?.getD 0) ru.peakMemBytes
   if basePeak > 0 then return basePeak
   return (← readProcVmHwmBytes? pid).getD 0
 
-private def formatCloseTail (rc : Int) (errTxt : String) : String :=
-  let cleaned := errTxt.trimAscii.toString
-  let tail := if cleaned.length <= 1200 then cleaned else "...\n" ++ (cleaned.drop (cleaned.length - 1200)).toString
-  if tail.isEmpty then s!"(exit={rc})" else s!"(exit={rc}): {tail}"
+def formatCloseTail (rc : Int) (errTxt : String) : String :=
+  let cleaned := errTxt.trimAscii
+  if cleaned.isEmpty then s!"(exit={rc})"
+  else
+    let cleanedStr := cleaned.copy
+    let tail := if cleanedStr.length <= 1200 then cleanedStr else "...\n" ++ (cleanedStr.drop (cleanedStr.length - 1200)).copy
+    s!"(exit={rc}): {tail}"
 
-private def PendingSuiteWorker.abort (p : PendingSuiteWorker) : IO Unit := do
+def PendingSuiteWorker.abort (p : PendingSuiteWorker) : IO Unit := do
   let _ ← workerClose p.handle 0
 
-def SuiteWorker.abort (w : SuiteWorker) : IO Unit := do
+public def SuiteWorker.abort (w : SuiteWorker) : IO Unit := do
   let _ ← workerClose w.handle 0
 
-def SuiteWorker.close (w : SuiteWorker) (graceMs : Nat := 1000) : IO Unit := do
+public def SuiteWorker.close (w : SuiteWorker) (graceMs : Nat := 1000) : IO Unit := do
   let _ ← workerWriteLine w.handle "{\"cmd\":\"quit\"}" (min graceMs 2000)
   let _ ← workerClose w.handle graceMs
 
 /-- Gracefully close a pair of healthy workers concurrently (sending `quit` to both before waiting). -/
-private def closeWorkerPairGraceful (wB wC : SuiteWorker) (graceMs : Nat := 500) : IO Unit := do
+def closeWorkerPairGraceful (wB wC : SuiteWorker) (graceMs : Nat := 500) : IO Unit := do
   let _ ← workerWriteLine wB.handle "{\"cmd\":\"quit\"}" (min graceMs 2000)
   let _ ← workerWriteLine wC.handle "{\"cmd\":\"quit\"}" (min graceMs 2000)
   let _ ← workerClose wB.handle graceMs
   let _ ← workerClose wC.handle graceMs
 
-private def parseCaseHints (cj : Json) (ctx : String) : Except String SuiteCaseHints := do
+def parseCaseHints (cj : Json) (ctx : String) : Except String SuiteCaseHints := do
   let cold := (← parseOptBoolField cj "cold" ctx).getD false
   let rawIters? ← parseOptPosNatField cj "iters" ctx
   let minIters? ← parseOptPosNatField cj "min_iters" ctx
@@ -640,9 +649,9 @@ private def parseCaseHints (cj : Json) (ctx : String) : Except String SuiteCaseH
   let maxWarmupMs? ← parseOptPosNatField cj "max_warmup_ms" ctx
   let rawRounds? ← parseOptPosNatField cj "rounds" ctx
   let targetMs? ← parseOptPosNatField cj "target_ms" ctx
-  let iters? := rawIters?.orElse fun _ => if cold then some 1 else none
-  let warmupIters? := rawWarm?.orElse fun _ => if cold then some 0 else none
-  let rounds? := rawRounds?.orElse fun _ => if cold then some 1 else none
+  let iters? := rawIters? <|> (if cold then some 1 else none)
+  let warmupIters? := rawWarm? <|> (if cold then some 0 else none)
+  let rounds? := rawRounds? <|> (if cold then some 1 else none)
   if let (some lo, some hi) := (minIters?, maxIters?) then
     if lo > hi then
       throw s!"{ctx}: 'min_iters' ({lo}) cannot exceed 'max_iters' ({hi})"
@@ -655,7 +664,7 @@ private def parseCaseHints (cj : Json) (ctx : String) : Except String SuiteCaseH
         throw s!"{ctx}: 'iters' ({n}) exceeds 'max_iters' ({hi})"
   return { cold, iters?, minIters?, maxIters?, warmupIters?, maxWarmupMs?, rounds?, targetMs? }
 
-private def parseRuntimeHints (doc : Json) : Except String SuiteRuntimeHints := do
+def parseRuntimeHints (doc : Json) : Except String SuiteRuntimeHints := do
   match jsonObjField? doc "runtime" with
   | none | some Json.null => return {}
   | some rj =>
@@ -668,11 +677,11 @@ private def parseRuntimeHints (doc : Json) : Except String SuiteRuntimeHints := 
     let minWarmMs? ← parseOptNatField rj "min_warm_ms" "worker init runtime"
     return { jit?, jitMinIters?, jitLoopIters?, minWarmIters?, minWarmMs? }
 
-private def parseCapabilities (doc : Json) : Except String (Array String) := do
+def parseCapabilities (doc : Json) : Except String (Array String) := do
   match jsonObjField? doc "capabilities" with
   | none | some Json.null => return #[]
   | some (Json.arr xs) =>
-    let mut out : Array String := Array.mkEmpty xs.size
+    let mut out : Array String := Array.emptyWithCapacity xs.size
     for x in xs do
       match x with
       | Json.str s => out := out.push s
@@ -682,14 +691,14 @@ private def parseCapabilities (doc : Json) : Except String (Array String) := do
 
 /-- Parse and validate worker `init` cases, then apply `filter?` authoritatively while preserving
     each case's original 0-based `workerIdx` in the worker's own case table. -/
-def parseInitCases (doc : Json) (filter? : Option String := none) (allowEmpty : Bool := false) :
+public def parseInitCases (doc : Json) (filter? : Option String := none) (allowEmpty : Bool := false) :
     Except String (Array SuiteWorkerCaseMeta) := do
   let casesJson ← match doc.getObjVal? "cases" with
     | .ok (Json.arr xs) => .ok xs
     | _                 => .error "worker init JSON missing 'cases' array"
-  let mut allCases : Array SuiteWorkerCaseMeta := Array.mkEmpty casesJson.size
+  let mut allCases : Array SuiteWorkerCaseMeta := Array.emptyWithCapacity casesJson.size
   let mut seen : Std.HashSet String := {}
-  for i in [0:casesJson.size] do
+  for i in 0...<casesJson.size do
     let cj := casesJson[i]!
     let (id, group, skipped) ← parseCaseMetaFields cj i
     if seen.contains id then
@@ -717,7 +726,7 @@ def parseInitCases (doc : Json) (filter? : Option String := none) (allowEmpty : 
     throw s!"all {filtered.size} matched suite cases were skipped (e.g. {ex.id}: {ex.skipped.getD "skipped"})"
   return filtered
 
-private def buildInitRequest (mode : String) (filter? : Option String) (isJit : Bool) (seed : Nat) : Json :=
+def buildInitRequest (mode : String) (filter? : Option String) (isJit : Bool) (seed : Nat) : Json :=
   Json.mkObj [
     ("cmd", Json.str "init"),
     ("protocol", toJson suiteProtocolVersion),
@@ -727,7 +736,7 @@ private def buildInitRequest (mode : String) (filter? : Option String) (isJit : 
     ("seed", toJson seed)
   ]
 
-private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : Option String)
+def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : Option String)
     (baseEnv : Array (String × String)) (seed : Nat) (seedEnvKeys? : Option (Array String))
     (tag : String) (timeoutMs : Nat) (isJit : Bool := false)
     (mode : String := "bench") (minStackBytes : Nat := 0) :
@@ -746,12 +755,12 @@ private def spawnPendingWorker (argv : Array String) (cwd : String) (filter? : O
       return .error s!"{tag} worker write failed during init {formatCloseTail rc errTxt}"
     return .ok { handle, tag, timeoutMs, seed }
 
-private def fmtTimeoutMs (ms : Nat) : String :=
+def fmtTimeoutMs (ms : Nat) : String :=
   if ms >= 1000 && ms % 1000 == 0 then s!"{ms / 1000} s"
   else if ms >= 1000 then s!"{ms / 1000}.{(ms % 1000) / 100} s"
   else s!"{ms} ms"
 
-private def readWorkerJsonLine (handle : WorkerHandle) (tag : String) (timeoutMs : Nat)
+def readWorkerJsonLine (handle : WorkerHandle) (tag : String) (timeoutMs : Nat)
     (phase : String) (abortOnBadJson : Bool := false) :
     IO (Except String (String × Json)) := do
   let rawLine ← match ← workerReadLine handle timeoutMs with
@@ -765,15 +774,16 @@ private def readWorkerJsonLine (handle : WorkerHandle) (tag : String) (timeoutMs
     | .eof =>
       let (rc, errTxt) ← workerClose handle 500
       return .error s!"{tag} worker failed{phase} {formatCloseTail rc errTxt}"
-  let trimmed := rawLine.trimAscii.toString
-  if trimmed.isEmpty then
+  let trimmedSlice := rawLine.trimAscii
+  if trimmedSlice.isEmpty then
     let (rc, errTxt) ← workerClose handle 500
     return .error s!"{tag} worker failed{phase} {formatCloseTail rc errTxt}"
+  let trimmed := trimmedSlice.copy
   let doc ← match Json.parse trimmed with
     | .ok j    => pure j
     | .error e =>
       if abortOnBadJson then let _ ← workerClose handle 0
-      let snippet := if trimmed.length <= 160 then trimmed else (trimmed.take 157).toString ++ "..."
+      let snippet := if trimmed.length <= 160 then trimmed else (trimmed.take 157).copy ++ "..."
       return .error s!"{tag} worker wrote non-JSON to stdout{phase} (route logs to stderr): \"{snippet}\" ({e})"
   match doc with
   | Json.obj _ => pure ()
@@ -795,7 +805,7 @@ private def readWorkerJsonLine (handle : WorkerHandle) (tag : String) (timeoutMs
     return .error s!"{tag} worker failed{phase}: {errMsg}"
   return .ok (trimmed, doc)
 
-private def finishPendingWorker (p : PendingSuiteWorker) (filter? : Option String := none)
+def finishPendingWorker (p : PendingSuiteWorker) (filter? : Option String := none)
     (allowEmpty : Bool := false) : IO (Except String SuiteWorker) := do
   let (_, doc) ← match ← readWorkerJsonLine p.handle p.tag p.timeoutMs " during init" (abortOnBadJson := true) with
     | .ok x    => pure x
@@ -841,7 +851,7 @@ private def finishPendingWorker (p : PendingSuiteWorker) (filter? : Option Strin
     runtime, initJitEpoch?, initCases, initStdoutDigest
   }
 
-def SuiteWorker.spawn (argv : Array String) (cwd : String) (filter? : Option String)
+public def SuiteWorker.spawn (argv : Array String) (cwd : String) (filter? : Option String)
     (baseEnv : Array (String × String)) (tag : String) (timeoutMs : Nat := 300000)
     (isJit : Bool := false) (allowEmpty : Bool := false) (mode : String := "bench")
     (minStackBytes : Nat := 0) (seedEnvKeys? : Option (Array String) := none) :
@@ -853,7 +863,7 @@ def SuiteWorker.spawn (argv : Array String) (cwd : String) (filter? : Option Str
   | .error e => return .error e
   | .ok p    => finishPendingWorker p filter? allowEmpty
 
-private def SuiteWorker.writeCmd (w : SuiteWorker) (req : Json) (phase : String) :
+def SuiteWorker.writeCmd (w : SuiteWorker) (req : Json) (phase : String) :
     IO (Except String Unit) := do
   let ok ← workerWriteLine w.handle req.compress (min w.timeoutMs 30000)
   if !ok then
@@ -861,13 +871,13 @@ private def SuiteWorker.writeCmd (w : SuiteWorker) (req : Json) (phase : String)
     return .error s!"{w.tag} worker write failed{phase} {formatCloseTail rc errTxt}"
   return .ok ()
 
-private def SuiteWorker.readReplyJson (w : SuiteWorker) (phase : String) :
+def SuiteWorker.readReplyJson (w : SuiteWorker) (phase : String) :
     IO (Except String Json) := do
   match ← readWorkerJsonLine w.handle w.tag w.timeoutMs phase with
   | .ok (_, doc) => return .ok doc
   | .error e     => return .error e
 
-private def SuiteWorker.gc (w : SuiteWorker) : IO (Except String Unit) := do
+def SuiteWorker.gc (w : SuiteWorker) : IO (Except String Unit) := do
   if !w.hasGc then return .ok ()
   if let .error e := ← w.writeCmd (Json.mkObj [("cmd", Json.str "gc")]) " during gc" then
     return .error e
@@ -876,7 +886,7 @@ private def SuiteWorker.gc (w : SuiteWorker) : IO (Except String Unit) := do
     | .error e => return .error e
   return .ok ()
 
-private def buildRunRequest (workerIdx : Nat) (caseId : String) (iters : Nat)
+def buildRunRequest (workerIdx : Nat) (caseId : String) (iters : Nat)
     (phase : String) (round? : Option Nat := none) : Json :=
   let base : List (String × Json) := [
     ("cmd", Json.str "run"),
@@ -890,7 +900,7 @@ private def buildRunRequest (workerIdx : Nat) (caseId : String) (iters : Nat)
     | none   => []
   Json.mkObj (base ++ rnd)
 
-private def SuiteWorker.runCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
+def SuiteWorker.runCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
     (iters : Nat) (phase : String) (round? : Option Nat := none) :
     IO (Except String SuiteRunReply) := do
   let phaseLabel := if phase == "measure" then "" else s!" during {phase}"
@@ -920,7 +930,7 @@ private def SuiteWorker.runCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
     | none => return .error s!"{ctx}: missing integer 'iters'"
   let parity? := parseOptScalarJsonField doc "parity"
   let runExtra? := parseOptScalarJsonField doc "extra_info"
-  let extraInfo? := runExtra?.orElse fun _ => cm.extraInfo?
+  let extraInfo? := runExtra? <|> cm.extraInfo?
   let runDiag? ← match parseOptDiagnosticsField doc ctx with
     | .ok d    => pure d
     | .error e => return .error e
@@ -948,22 +958,22 @@ private def SuiteWorker.runCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
     userNs?, sysNs?, peakMem?, stdoutDigest
   }
 
-private def SuiteRunReply.toSample (cm : SuiteWorkerCaseMeta) (rep : SuiteRunReply) : SuiteCaseSample :=
+def SuiteRunReply.toSample (cm : SuiteWorkerCaseMeta) (rep : SuiteRunReply) : SuiteCaseSample :=
   { id := cm.id, group := cm.group, totalNs := rep.totalNs, iters := rep.iters,
     parity := rep.parity?, extraInfo := rep.extraInfo?, diagnostics? := rep.diagnostics?, skipped := none }
 
-private def resolveEffIsJit (explicitJit? : Option Bool) (workerJit? : Option Bool)
+def resolveEffIsJit (explicitJit? : Option Bool) (workerJit? : Option Bool)
     (detectedIsJit : Bool) : Bool :=
-  (explicitJit?.orElse (fun _ => workerJit?)).getD detectedIsJit
+  (explicitJit? <|> workerJit?).getD detectedIsJit
 
-private def effectiveCaseBounds (h : SuiteCaseHints) : Nat × Nat :=
+def effectiveCaseBounds (h : SuiteCaseHints) : Nat × Nat :=
   let lo := h.minIters?.getD 1
   let hi := h.maxIters?.getD (max 1_000_000 (h.iters?.getD 1))
   (lo, max lo hi)
 
 /-- Single-worker adaptive warmup engine (AOT & JIT), shared directly by single-worker runs and
     invoked concurrently via `IO.asTask (prio := .dedicated)` for paired waves. -/
-private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
+def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
     (effIsJit : Bool) (lockedIters? : Option Nat) (estPerIterNs? : Option Nat)
     (defaultWarmupNs : Nat) (minIters maxIters : Nat)
     (initEpoch? : Option Nat := none) : IO (Except String WarmResult) := do
@@ -980,7 +990,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
         | .ok x    => pure x
         | .error e => return .error e
       lastRate := Float.ofNat rep.totalNs / Float.ofNat step
-      lastEp := rep.jitEpoch?.orElse fun _ => lastEp
+      lastEp := rep.jitEpoch? <|> lastEp
       rem := rem - step
     return .ok { warmRateNs? := some lastRate, totalWarmIters := wTarget, lastJitEpoch? := lastEp }
 
@@ -1000,7 +1010,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
       let rate := Float.ofNat rep.totalNs / Float.ofNat nWarm
       return .ok {
         warmRateNs? := some rate, totalWarmIters := nWarm,
-        lastJitEpoch? := rep.jitEpoch?.orElse fun _ => initEpoch?
+        lastJitEpoch? := rep.jitEpoch? <|> initEpoch?
       }
     | none =>
       let rep1 ← match ← w.runCase cm minIters "warm" none with
@@ -1008,7 +1018,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
         | .error e => return .error e
       let mut totalW := minIters
       let mut lastRate := Float.ofNat rep1.totalNs / Float.ofNat minIters
-      let mut lastEp := rep1.jitEpoch?.orElse fun _ => initEpoch?
+      let mut lastEp := rep1.jitEpoch? <|> initEpoch?
       if rep1.totalNs < 1_000_000 && rep1.rpcWallNs < 5_000_000 && minWarm > minIters then
         let step2 := min maxIters minWarm
         let rep2 ← match ← w.runCase cm step2 "warm" none with
@@ -1016,7 +1026,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
           | .error e => return .error e
         totalW := totalW + step2
         lastRate := Float.ofNat rep2.totalNs / Float.ofNat step2
-        lastEp := rep2.jitEpoch?.orElse fun _ => lastEp
+        lastEp := rep2.jitEpoch? <|> lastEp
       return .ok { warmRateNs? := some lastRate, totalWarmIters := totalW, lastJitEpoch? := lastEp }
 
   -- 3. Adaptive JIT convergence warmup (HotSpot C2 / PyPy / V8 / JSC / Julia / custom JITs)
@@ -1033,7 +1043,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
   let mut sawEpochBump : Bool := match initEpoch?, rep1.jitEpoch? with
     | some p, some c => decide (c > p)
     | _, _           => false
-  let mut lastEp := rep1.jitEpoch?.orElse fun _ => initEpoch?
+  let mut lastEp := rep1.jitEpoch? <|> initEpoch?
   let mut wcalls := minIters
   let mut invocations := 1
   let mut lastRate := Float.ofNat firstDt / Float.ofNat minIters
@@ -1051,7 +1061,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
   hasOracle := hasOracle || rep2.jitEpoch?.isSome
   if (match lastEp, rep2.jitEpoch? with | some p, some c => decide (c > p) | _, _ => false) then
     sawEpochBump := true
-  lastEp := rep2.jitEpoch?.orElse fun _ => lastEp
+  lastEp := rep2.jitEpoch? <|> lastEp
   lastRate := Float.ofNat secondDt / Float.ofNat minIters
   let mut lastWallRate := max lastRate (Float.ofNat rep2.rpcWallNs / Float.ofNat minIters)
   if firstDt >= 50_000_000 && secondDt * 5 < firstDt then
@@ -1069,7 +1079,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
   let mut quiet : Nat := 0
   let mut rates : Array Float := #[]
   let mut wallRates : Array Float := #[]
-  for _ in [0:5000] do
+  for _ in 0...<5000 do
     let now ← IO.monoNanosNow
     let elapsed0 := if now > w0 then now - w0 else 0
     if elapsed0 >= maxWarmNs then break
@@ -1089,7 +1099,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
     let compiled : Bool := match lastEp, rep.jitEpoch? with
       | some p, some c => decide (c > p)
       | _, _           => false
-    lastEp := rep.jitEpoch?.orElse fun _ => lastEp
+    lastEp := rep.jitEpoch? <|> lastEp
     let rate := Float.ofNat dt / Float.ofNat batch
     let wallRate := max rate (Float.ofNat rep.rpcWallNs / Float.ofNat batch)
     lastRate := rate
@@ -1146,7 +1156,7 @@ private def warmWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
 
 /-- Calibrate measured `iters` for a single case using bounded geometric probes and a parent
     `rpcWallNs` guardrail so untimed cold-cache setup never causes round duration explosion. -/
-private def calibrateWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
+def calibrateWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
     (warm : WarmResult) (defaultTargetNs : Nat) (minIters maxIters : Nat) :
     IO (Except String (Nat × Option Nat)) := do
   if let some fixedN := cm.hints.iters? then
@@ -1165,11 +1175,11 @@ private def calibrateWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
           max 10 (minIters * 10)
       n := max minIters (min maxIters (min jumpCap est))
   let mut lastEp := warm.lastJitEpoch?
-  for _ in [0:12] do
+  for _ in 0...<12 do
     let rep ← match ← w.runCase cm n "calibrate" none with
       | .ok x    => pure x
       | .error e => return .error e
-    lastEp := rep.jitEpoch?.orElse fun _ => lastEp
+    lastEp := rep.jitEpoch? <|> lastEp
     if rep.rpcWallNs >= maxRpcWallNs then
       if rep.rpcWallNs > maxRpcWallNs && n > minIters then
         n := max minIters ((n * maxRpcWallNs) / rep.rpcWallNs)
@@ -1186,7 +1196,7 @@ private def calibrateWorkerCase (w : SuiteWorker) (cm : SuiteWorkerCaseMeta)
       n := max minIters (min maxIters (min (n * 10) (max (n * 2) est)))
   return .ok (n, lastEp)
 
-private def chooseCaseRounds (explicitRounds? : Option Nat) (effNs : Nat) : Nat :=
+def chooseCaseRounds (explicitRounds? : Option Nat) (effNs : Nat) : Nat :=
   match explicitRounds? with
   | some r => max 1 r
   | none   => if effNs <= 10_000_000 then 3 else if effNs <= 30_000_000 then 2 else 1
@@ -1195,7 +1205,7 @@ private def chooseCaseRounds (explicitRounds? : Option Nat) (effNs : Nat) : Nat 
     captures (`stdout_len = 0`) to `none` so cross-language comparisons between workers that
     capture empty stdout and workers that omit stdout fields succeed without spurious mismatches,
     while any non-empty stdout difference still fails closed. -/
-private def checkDigestParity (dA dB : Option (String × Nat)) (ctx : String := "") :
+def checkDigestParity (dA dB : Option (String × Nat)) (ctx : String := "") :
     Except String Unit :=
   let norm : Option (String × Nat) → Option (String × Nat)
     | some (_, 0) => none
@@ -1212,16 +1222,15 @@ private def checkDigestParity (dA dB : Option (String × Nat)) (ctx : String := 
 
 /-- Aligned active case pair across baseline and candidate workers, carrying both sides' original
     `SuiteWorkerCaseMeta` (preserving per-side `workerIdx` and intersected calibration bounds). -/
-private structure AlignedCasePair where
+structure AlignedCasePair where
   baseMeta  : SuiteWorkerCaseMeta
   candMeta  : SuiteWorkerCaseMeta
   minIters  : Nat
   maxIters  : Nat
-  deriving Inhabited
 
 /-- Align baseline and candidate worker case metadata by `id`, verifying group, skip-status,
     and hint parity (`iters`, `rounds`, and non-empty intersected `[min_iters, max_iters]`). -/
-private def alignWorkerInitCases (bCases cCases : Array SuiteWorkerCaseMeta)
+def alignWorkerInitCases (bCases cCases : Array SuiteWorkerCaseMeta)
     (template? : Option SuiteRunResult) (allowSkipIntersection : Bool := false) :
     Except String (Array AlignedCasePair × Array SuiteCaseSample) :=
   alignSuiteItemsById bCases cCases (·.id) (·.group) (·.skipped) template? allowSkipIntersection
@@ -1242,7 +1251,7 @@ private def alignWorkerInitCases (bCases cCases : Array SuiteWorkerCaseMeta)
       extraInfo := bMeta.extraInfo?, diagnostics? := bMeta.diagnostics?, skipped := some skReason
     })
 
-private def pCoreCycleDelta? (ru0 ru1 : PidRusage) : Option (Nat × Nat) :=
+def pCoreCycleDelta? (ru0 ru1 : PidRusage) : Option (Nat × Nat) :=
   match ru1.cycles, ru1.pCoreCycles with
   | some c1, some p1 =>
     let c0 := ru0.cycles.getD 0
@@ -1254,7 +1263,7 @@ private def pCoreCycleDelta? (ru0 ru1 : PidRusage) : Option (Nat × Nat) :=
     `MEL_SUITE_SEED` (+ optional `seedEnvKeys`), verify init stdout-digest and case-metadata
     parity, run `body`, and gracefully close both workers on normal exit OR `PARITY_MISMATCH`
     (reserving `SIGKILL` `abort` strictly for timeouts, I/O errors, and protocol failures). -/
-private def withPairedSuiteWorkers
+def withPairedSuiteWorkers
     (argvB : Array String) (cwdB : String) (envB0 : Array (String × String)) (baseTag : String)
     (argvC : Array String) (cwdC : String) (envC0 : Array (String × String)) (candTag : String)
     (filter? : Option String) (timeoutMs : Nat) (isJitB isJitC : Bool)
@@ -1301,7 +1310,7 @@ private def withPairedSuiteWorkers
       wB.abort
       wC.abort
 
-private def checkPairedCaseReply (caseId : String) (expectedIters : Nat)
+def checkPairedCaseReply (caseId : String) (expectedIters : Nat)
     (repB repC : SuiteRunReply) : Except String Unit := do
   checkDigestParity repB.stdoutDigest repC.stdoutDigest s!" in '{caseId}'"
   if repB.iters != expectedIters || repC.iters != expectedIters then
@@ -1311,7 +1320,7 @@ private def checkPairedCaseReply (caseId : String) (expectedIters : Nat)
   if repB.extraInfo? != repC.extraInfo? then
     throw s!"suite case '{caseId}' extra_info mismatch between baseline and candidate"
 
-private def checkIntraWaveDrift (caseId unitLabel : String)
+def checkIntraWaveDrift (caseId unitLabel : String)
     (first sample : SuiteCaseSample) : Except String Unit := do
   if sample.parity != first.parity then
     throw s!"suite case '{caseId}' parity drifted across {unitLabel} ({first.parity.getD "null"} vs {sample.parity.getD "null"})"
@@ -1319,7 +1328,7 @@ private def checkIntraWaveDrift (caseId unitLabel : String)
     throw s!"suite case '{caseId}' extra_info drifted across {unitLabel}"
 
 /-- Trigger optional `gc` concurrently on baseline and candidate workers. -/
-private def gcWorkerPair (wB wC : SuiteWorker) : IO (Except String Unit) := do
+def gcWorkerPair (wB wC : SuiteWorker) : IO (Except String Unit) := do
   if !wB.hasGc && !wC.hasGc then return .ok ()
   let tB ← IO.asTask (prio := .dedicated) wB.gc
   let tC ← IO.asTask (prio := .dedicated) wC.gc
@@ -1332,7 +1341,7 @@ private def gcWorkerPair (wB wC : SuiteWorker) : IO (Except String Unit) := do
 
 /-- Warm baseline, calibrate and lock `iters`, and warm candidate symmetrically for an uncalibrated
     paired case (shared between `calibratePairedSuiteWave` and Wave 0 of `runPairedSuiteWave`). -/
-private def warmAndCalibratePairedCase (wB wC : SuiteWorker) (ap : AlignedCasePair)
+def warmAndCalibratePairedCase (wB wC : SuiteWorker) (ap : AlignedCasePair)
     (effIsJitB effIsJitC : Bool) (targetNsB warmNsB warmNsC : Nat) (epB? epC? : Option Nat) :
     IO (Except String (Nat × WarmResult × WarmResult × Option Nat × Option Nat)) := do
   let warmB ← match ← warmWorkerCase wB ap.baseMeta effIsJitB none none warmNsB ap.minIters ap.maxIters epB? with
@@ -1349,7 +1358,7 @@ private def warmAndCalibratePairedCase (wB wC : SuiteWorker) (ap : AlignedCasePa
 
 /-- Warm baseline and candidate concurrently on dedicated tasks using the single `warmWorkerCase`
     state machine (zero duplicated warmup code, true parallel execution for heterogeneous runtimes). -/
-private def warmPairedCaseConcurrent
+def warmPairedCaseConcurrent
     (wB wC : SuiteWorker) (ap : AlignedCasePair)
     (effIsJitB effIsJitC : Bool) (lockedIters : Nat) (estPerIterNs? : Option Nat)
     (warmNsB warmNsC : Nat) (epB? epC? : Option Nat) :
@@ -1369,7 +1378,7 @@ private def warmPairedCaseConcurrent
     locks `iters` (with `rpcWallNs` guardrail), warms candidate symmetrically, runs optional `gc`,
     verifies full init & per-case parity, locks `rounds`, and captures per-side replay profiling
     metadata and effective JIT flags. -/
-def calibratePairedSuiteWave
+public def calibratePairedSuiteWave
     (argvB : Array String) (cwdB : String) (envB0 : Array (String × String)) (baseTag : String)
     (argvC : Array String) (cwdC : String) (envC0 : Array (String × String)) (candTag : String)
     (filter? : Option String) (timeoutMs : Nat) (isJitB : Bool := false)
@@ -1394,16 +1403,16 @@ def calibratePairedSuiteWave
       let m := actPairs.size
       let mut itersById : Std.HashMap String Nat := {}
       let mut roundsById : Std.HashMap String Nat := {}
-      let mut weightBaseNs : Array Nat := Array.mkEmpty m
-      let mut singleRoundActive : Array SuiteCaseSample := Array.mkEmpty m
-      let mut waveTemplateActive : Array SuiteCaseSample := Array.mkEmpty m
-      let mut profileCasesB : Array SuiteProfileCase := Array.mkEmpty m
-      let mut profileCasesC : Array SuiteProfileCase := Array.mkEmpty m
-      let mut maxCaseCycleNs : Array Nat := Array.mkEmpty m
+      let mut weightBaseNs : Array Nat := Array.emptyWithCapacity m
+      let mut singleRoundActive : Array SuiteCaseSample := Array.emptyWithCapacity m
+      let mut waveTemplateActive : Array SuiteCaseSample := Array.emptyWithCapacity m
+      let mut profileCasesB : Array SuiteProfileCase := Array.emptyWithCapacity m
+      let mut profileCasesC : Array SuiteProfileCase := Array.emptyWithCapacity m
+      let mut maxCaseCycleNs : Array Nat := Array.emptyWithCapacity m
       let mut epB? := wB.initJitEpoch?
       let mut epC? := wC.initJitEpoch?
-      for pos in [0:m] do
-        let ap := actPairs[pos]!
+      let mut pos : Nat := 0
+      for ap in actPairs do
         let bm := ap.baseMeta; let cm := ap.candMeta
         let (lockedN, warmB, warmC, epB1?, epC1?) ←
           match ← warmAndCalibratePairedCase wB wC ap effIsJitB effIsJitC targetNsB warmNsB warmNsC epB? epC? with
@@ -1413,8 +1422,8 @@ def calibratePairedSuiteWave
         if let .error e := ← gcWorkerPair wB wC then return .error e
         let repB ← match ← wB.runCase bm lockedN "measure" (some 0) with | .ok x => pure x | .error e => return .error e
         let repC ← match ← wC.runCase cm lockedN "measure" (some 0) with | .ok x => pure x | .error e => return .error e
-        epB? := repB.jitEpoch?.orElse fun _ => epB?
-        epC? := repC.jitEpoch?.orElse fun _ => epC?
+        epB? := repB.jitEpoch? <|> epB?
+        epC? := repC.jitEpoch? <|> epC?
         if let .error rsn := checkPairedCaseReply bm.id lockedN repB repC then
           return .ok (.error rsn)
         let sB := repB.toSample bm
@@ -1436,7 +1445,8 @@ def calibratePairedSuiteWave
           cold := cm.hints.cold, estCycleNs := max repC.totalNs repC.rpcWallNs
         }
         maxCaseCycleNs := maxCaseCycleNs.push effCycleNs
-        onCaseProgress (pos + 1) m
+        pos := pos + 1
+        onCaseProgress pos m
       let tmpl : SuiteRunResult := { cases := waveTemplateActive ++ skippedCases }
       return .ok (.ok {
         itersById, roundsById, weightBaseNs, singleRoundActive, skipped := skippedCases, template := tmpl,
@@ -1451,7 +1461,7 @@ def calibratePairedSuiteWave
     dedicated tasks, triggers optional pre-measurement `gc` before `pidRusage`, runs `K` randomized
     interleaved hot rounds per case, retains last-round non-gating `diagnostics`, accumulates exact
     unbiased wave sums and timed-only Apple Silicon P-core deltas, and closes both workers cleanly. -/
-def runPairedSuiteWave
+public def runPairedSuiteWave
     (argvB : Array String) (cwdB : String) (envB0 : Array (String × String)) (baseTag : String)
     (argvC : Array String) (cwdC : String) (envC0 : Array (String × String)) (candTag : String)
     (filter? : Option String) (timeoutMs : Nat) (isJitB : Bool := false)
@@ -1482,17 +1492,17 @@ def runPairedSuiteWave
         | none => {}
         | some pc => pc.singleRoundActive.foldl (fun acc c =>
             acc.insert c.id (if c.iters > 0 then c.totalNs / c.iters else 0)) {}
-      let mut baseActive : Array SuiteCaseSample := Array.mkEmpty m
-      let mut candActive : Array SuiteCaseSample := Array.mkEmpty m
-      let mut singleRoundActive : Array SuiteCaseSample := Array.mkEmpty m
-      let mut weightBaseNs : Array Nat := Array.mkEmpty m
-      let mut baseRoundNs : Array (Array Nat) := Array.mkEmpty m
-      let mut candRoundNs : Array (Array Nat) := Array.mkEmpty m
-      let mut baseCasePCoreDeltas : Array (Option (Nat × Nat)) := Array.mkEmpty m
-      let mut candCasePCoreDeltas : Array (Option (Nat × Nat)) := Array.mkEmpty m
-      let mut profileCasesB : Array SuiteProfileCase := Array.mkEmpty m
-      let mut profileCasesC : Array SuiteProfileCase := Array.mkEmpty m
-      let mut maxCaseCycleNs : Array Nat := Array.mkEmpty m
+      let mut baseActive : Array SuiteCaseSample := Array.emptyWithCapacity m
+      let mut candActive : Array SuiteCaseSample := Array.emptyWithCapacity m
+      let mut singleRoundActive : Array SuiteCaseSample := Array.emptyWithCapacity m
+      let mut weightBaseNs : Array Nat := Array.emptyWithCapacity m
+      let mut baseRoundNs : Array (Array Nat) := Array.emptyWithCapacity m
+      let mut candRoundNs : Array (Array Nat) := Array.emptyWithCapacity m
+      let mut baseCasePCoreDeltas : Array (Option (Nat × Nat)) := Array.emptyWithCapacity m
+      let mut candCasePCoreDeltas : Array (Option (Nat × Nat)) := Array.emptyWithCapacity m
+      let mut profileCasesB : Array SuiteProfileCase := Array.emptyWithCapacity m
+      let mut profileCasesC : Array SuiteProfileCase := Array.emptyWithCapacity m
+      let mut maxCaseCycleNs : Array Nat := Array.emptyWithCapacity m
       let mut baseWallSum : Nat := 0
       let mut candWallSum : Nat := 0
       let mut basePeakMem : Nat := 0
@@ -1502,8 +1512,8 @@ def runPairedSuiteWave
       let mut epB? := wB.initJitEpoch?
       let mut epC? := wC.initJitEpoch?
 
-      for pos in [0:m] do
-        let ap := actPairs[pos]!
+      let mut pos : Nat := 0
+      for ap in actPairs do
         let bm := ap.baseMeta; let cm := ap.candMeta
         let lockedIters? := itersById.get? bm.id
         let (lockedN, warmB, warmC) ← match lockedIters? with
@@ -1539,15 +1549,15 @@ def runPairedSuiteWave
         let ruC0 ← if wC.pid > 0 then pidRusage wC.pid else pure {}
         let mut sumNsB : Nat := 0; let mut sumNsC : Nat := 0
         let mut sumItB : Nat := 0; let mut sumItC : Nat := 0
-        let mut rNsB : Array Nat := Array.mkEmpty lockedK
-        let mut rNsC : Array Nat := Array.mkEmpty lockedK
+        let mut rNsB : Array Nat := Array.emptyWithCapacity lockedK
+        let mut rNsC : Array Nat := Array.emptyWithCapacity lockedK
         let mut firstB? : Option SuiteCaseSample := none
         let mut firstC? : Option SuiteCaseSample := none
         let mut lastDiagB? : Option DiagnosticsEntries := bm.diagnostics?
         let mut lastDiagC? : Option DiagnosticsEntries := cm.diagnostics?
         let mut lastCycleB : Nat := 0
         let mut lastCycleC : Nat := 0
-        for roundIdx in [0:lockedK] do
+        for roundIdx in 0...<lockedK do
           let flip := (← IO.rand 0 1) == 1
           let (repB, repC) ←
             if flip then
@@ -1558,8 +1568,8 @@ def runPairedSuiteWave
               let rb ← match ← wB.runCase bm lockedN "measure" (some roundIdx) with | .ok x => pure x | .error e => return .error e
               let rc ← match ← wC.runCase cm lockedN "measure" (some roundIdx) with | .ok x => pure x | .error e => return .error e
               pure (rb, rc)
-          epB? := repB.jitEpoch?.orElse fun _ => epB?
-          epC? := repC.jitEpoch?.orElse fun _ => epC?
+          epB? := repB.jitEpoch? <|> epB?
+          epC? := repC.jitEpoch? <|> epC?
           if let .error rsn := checkPairedCaseReply bm.id lockedN repB repC then
             return .ok (.error rsn)
           let sB := repB.toSample bm; let sC := repC.toSample cm
@@ -1612,7 +1622,8 @@ def runPairedSuiteWave
         candRoundNs := candRoundNs.push rNsC
         baseWallSum := baseWallSum + sumNsB
         candWallSum := candWallSum + sumNsC
-        onCaseProgress (pos + 1) m
+        pos := pos + 1
+        onCaseProgress pos m
 
       let baseSuite : SuiteRunResult := { cases := baseActive ++ skippedCases }
       let candSuite : SuiteRunResult := { cases := candActive ++ skippedCases }
@@ -1638,7 +1649,7 @@ def runPairedSuiteWave
 /-- Single-process worker session for `diagnose`: warms & calibrates each matched case, triggers
     optional pre-measurement `gc`, runs `reps` hot timed rounds per case, computes OS `pidRusage`
     fallbacks whenever worker omits `user_ns`/`sys_ns`/`peak_mem_bytes`, and retains replay metadata. -/
-def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option String)
+public def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option String)
     (env : Array (String × String)) (reps : Nat) (timeoutMs : Nat := 300000) (isJit : Bool := false)
     (minStackBytes : Nat := 0) (explicitJit? : Option Bool := none)
     (seedEnvKeys? : Option (Array String) := none) :
@@ -1659,10 +1670,10 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
         id := cm.id, group := cm.group, totalNs := 0, iters := 0,
         extraInfo := cm.extraInfo?, diagnostics? := cm.diagnostics?, skipped := cm.skipped
       }
-    let mut refActive : Array SuiteCaseSample := Array.mkEmpty activeMeta.size
-    let mut caseTotals : Array (Array Nat) := Array.mkEmpty activeMeta.size
-    let mut casePCoreDeltas : Array (Option (Nat × Nat)) := Array.mkEmpty activeMeta.size
-    let mut profileCases : Array SuiteProfileCase := Array.mkEmpty activeMeta.size
+    let mut refActive : Array SuiteCaseSample := Array.emptyWithCapacity activeMeta.size
+    let mut caseTotals : Array (Array Nat) := Array.emptyWithCapacity activeMeta.size
+    let mut casePCoreDeltas : Array (Option (Nat × Nat)) := Array.emptyWithCapacity activeMeta.size
+    let mut profileCases : Array SuiteProfileCase := Array.emptyWithCapacity activeMeta.size
     let mut userSum : Nat := 0
     let mut sysSum : Nat := 0
     let mut peakMem : Nat := 0
@@ -1682,7 +1693,7 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
       lastEp? := ep1?
       if let .error e := ← w.gc then return .error e
       let ru0 ← if w.pid > 0 then pidRusage w.pid else pure {}
-      let mut totals : Array Nat := Array.mkEmpty nReps
+      let mut totals : Array Nat := Array.emptyWithCapacity nReps
       let mut first? : Option SuiteCaseSample := none
       let mut lastDiag? : Option DiagnosticsEntries := cm.diagnostics?
       let mut workerUserCount : Nat := 0
@@ -1690,11 +1701,11 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
       let mut caseWorkerUser : Nat := 0
       let mut caseWorkerSys : Nat := 0
       let mut lastCycleNs : Nat := 0
-      for repIdx in [0:nReps] do
+      for repIdx in 0...<nReps do
         let rep ← match ← w.runCase cm lockedN "measure" (some repIdx) with
           | .ok x    => pure x
           | .error e => return .error e
-        lastEp? := rep.jitEpoch?.orElse fun _ => lastEp?
+        lastEp? := rep.jitEpoch? <|> lastEp?
         let sample := rep.toSample cm
         if let some f := first? then
           if let .error rsn := checkIntraWaveDrift cm.id "reps" f sample then
@@ -1761,7 +1772,7 @@ def runSingleSuiteWorker (argv : Array String) (cwd : String) (filter? : Option 
 
 /-- List all matched active and skipped suite cases by sending `init(mode="list")`, applying
     `matchesFilter` authoritatively, and closing gracefully with `quit`. -/
-def listSuiteWorkerCases (argv : Array String) (cwd : String) (filter? : Option String)
+public def listSuiteWorkerCases (argv : Array String) (cwd : String) (filter? : Option String)
     (env : Array (String × String)) (timeoutMs : Nat := 300000) (minStackBytes : Nat := 0)
     (seedEnvKeys? : Option (Array String) := none) :
     IO (Except String (Array SuiteWorkerCaseMeta)) := do
@@ -1774,13 +1785,13 @@ def listSuiteWorkerCases (argv : Array String) (cwd : String) (filter? : Option 
   w.close 500
   return .ok cases
 
-structure SuiteSmokeResult where
+public structure SuiteSmokeResult where
   suite : SuiteRunResult
   deriving Repr
 
 /-- Execute every matched active case once (`iters = 1`, `phase = "smoke"`, ignoring `iters` /
     `min_iters` hints) over the standard Worker Protocol v1 `run` RPC. -/
-def runSuiteSmokeSingle (argv : Array String) (cwd : String) (filter? : Option String)
+public def runSuiteSmokeSingle (argv : Array String) (cwd : String) (filter? : Option String)
     (env : Array (String × String)) (tag : String := "smoke") (timeoutMs : Nat := 300000)
     (minStackBytes : Nat := 0) (seedEnvKeys? : Option (Array String) := none) :
     IO (Except String SuiteSmokeResult) := do
@@ -1791,7 +1802,7 @@ def runSuiteSmokeSingle (argv : Array String) (cwd : String) (filter? : Option S
     | .error e => return .error e
   let gracefulExitRef ← IO.mkRef false
   try
-    let mut out : Array SuiteCaseSample := Array.mkEmpty w.initCases.size
+    let mut out : Array SuiteCaseSample := Array.emptyWithCapacity w.initCases.size
     for cm in w.initCases do
       if cm.skipped.isSome then
         out := out.push {
@@ -1811,7 +1822,7 @@ def runSuiteSmokeSingle (argv : Array String) (cwd : String) (filter? : Option S
 /-- Run paired worker smoke validation across baseline and candidate (`iters = 1`, `phase = "smoke"`
     per matched active case, verifying init & per-case parity, optional stdout digest parity, and
     gracefully closing both workers on match or `PARITY_MISMATCH`). -/
-def runSuiteSmokePaired (argvB : Array String) (cwdB : String) (envB0 : Array (String × String))
+public def runSuiteSmokePaired (argvB : Array String) (cwdB : String) (envB0 : Array (String × String))
     (tagB : String) (argvC : Array String) (cwdC : String) (envC0 : Array (String × String))
     (tagC : String) (filter? : Option String) (timeoutMs : Nat := 300000)
     (allowSkipIntersection : Bool := false) (minStackBytes : Nat := 0)
@@ -1821,7 +1832,7 @@ def runSuiteSmokePaired (argvB : Array String) (cwdB : String) (envB0 : Array (S
     filter? timeoutMs false false "smoke" none allowSkipIntersection minStackBytes
     seedEnvKeysB? seedEnvKeysC?
     fun wB wC actPairs skippedCases => do
-      let mut actOut : Array SuiteCaseSample := Array.mkEmpty actPairs.size
+      let mut actOut : Array SuiteCaseSample := Array.emptyWithCapacity actPairs.size
       for ap in actPairs do
         let repB ← match ← wB.runCase ap.baseMeta 1 "smoke" none with | .ok x => pure x | .error e => return .error e
         let repC ← match ← wC.runCase ap.candMeta 1 "smoke" none with | .ok x => pure x | .error e => return .error e
@@ -1833,7 +1844,7 @@ def runSuiteSmokePaired (argvB : Array String) (cwdB : String) (envB0 : Array (S
 /-- Choose a safe measured round count `R` for deterministic JSONL replay live profiling so one
     worker launch packs enough steady-state samples per case (~100 ms/case, floored at 1 s and
     capped at 2 s total) while keeping cold-cache fixtures smoothly bounded (1–5 rounds, ~100 ms). -/
-def chooseReplayMeasureRounds (cycleNsPerCase : Array Nat) (allCold : Bool := false) : Nat :=
+public def chooseReplayMeasureRounds (cycleNsPerCase : Array Nat) (allCold : Bool := false) : Nat :=
   let cycleSum := cycleNsPerCase.foldl (· + ·) 0
   if cycleSum == 0 then 10
   else if allCold then
@@ -1845,7 +1856,7 @@ def chooseReplayMeasureRounds (cycleNsPerCase : Array Nat) (allCold : Bool := fa
 /-- Build a deterministic JSONL stdin replay script (`init`, all warmup runs, optional `gc`,
     contiguous measured rounds, `quit`) for live profiling any Worker Protocol v1 binary under
     `samply`, `perf`, `xctrace`, `python`, `jvm`, `jfr`, or `asprof`. -/
-def buildProfileReplayScript (cases : Array SuiteProfileCase) (filter? : Option String)
+public def buildProfileReplayScript (cases : Array SuiteProfileCase) (filter? : Option String)
     (isJit hasGc : Bool) (seed measureRounds : Nat) : String := Id.run do
   let mut lines : Array String := #[]
   lines := lines.push (buildInitRequest "bench" filter? isJit seed).compress
@@ -1860,7 +1871,7 @@ def buildProfileReplayScript (cases : Array SuiteProfileCase) (filter? : Option 
     lines := lines.push (Json.mkObj [("cmd", Json.str "gc")]).compress
   let rounds := max 1 measureRounds
   for c in cases do
-    for r in [0:rounds] do
+    for r in 0...<rounds do
       lines := lines.push (buildRunRequest c.workerIdx c.id c.iters "measure" (some r)).compress
   lines := lines.push (Json.mkObj [("cmd", Json.str "quit")]).compress
   return String.intercalate "\n" lines.toList ++ "\n"

@@ -1,27 +1,29 @@
-import Lean.Data.Json
-import Std.Data.HashMap
-import Melpomene.Config
-import Melpomene.Stats
-import Melpomene.Profile
-import Melpomene.Git
+module
+
+public import Lean.Data.Json
+public import Std.Data.HashMap
+public import Melpomene.Config
+public import Melpomene.Stats
+public import Melpomene.ProfileCore
+public import Melpomene.Git
 
 namespace Melpomene.Format
 
 open Lean Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Git
 
-private def pad2 (n : Nat) : String :=
+def pad2 (n : Nat) : String :=
   if n < 10 then s!"0{n}" else toString n
 
-def divRound (n d : Nat) : Nat :=
+public def divRound (n d : Nat) : Nat :=
   if d == 0 then 0 else (n + d / 2) / d
 
-def plural (n : Nat) (sing plur : String) : String :=
+public def plural (n : Nat) (sing plur : String) : String :=
   if n == 1 then sing else plur
 
-def fmtFixed2 (hundredths : Nat) : String :=
+public def fmtFixed2 (hundredths : Nat) : String :=
   s!"{hundredths / 100}.{pad2 (hundredths % 100)}"
 
-private def fmtMetric1000 (n : Nat) (u0 u1 u2 u3 : String) : String :=
+def fmtMetric1000 (n : Nat) (u0 u1 u2 u3 : String) : String :=
   if n < 1000 then s!"{n}{u0}"
   else
     let v1 := divRound n 10
@@ -33,12 +35,12 @@ private def fmtMetric1000 (n : Nat) (u0 u1 u2 u3 : String) : String :=
 
 /-- Adaptive human-readable duration (`ns`, `us`, `ms`, `s`) rounded to nearest 0.01 unit
     with unit carry so values never display as `1000.00 us` or `1000.00 ms`. -/
-def fmtDurationNs (ns : Nat) : String :=
+public def fmtDurationNs (ns : Nat) : String :=
   fmtMetric1000 ns " ns" " us" " ms" " s"
 
 /-- Adaptive per-iteration duration preserving sub-nanosecond precision (`0.40 ns`) when
     `0 < totalNs < iters` and rounding integer nanosecond durations via `divRound`. -/
-def fmtPerIterNs (totalNs iters : Nat) : String :=
+public def fmtPerIterNs (totalNs iters : Nat) : String :=
   if iters == 0 then "0 ns"
   else if totalNs > 0 && totalNs < iters then
     let h := max 1 (divRound (totalNs * 100) iters)
@@ -47,7 +49,7 @@ def fmtPerIterNs (totalNs iters : Nat) : String :=
     fmtDurationNs (divRound totalNs iters)
 
 /-- Signed adaptive duration (`0 ns`, `-18.22 ms`, `+5.40 us`, `+1.50 s`). -/
-def fmtSignedDurationNs (ns : Int) : String :=
+public def fmtSignedDurationNs (ns : Int) : String :=
   if ns == 0 then "0 ns"
   else
     let sign := if ns < 0 then "-" else "+"
@@ -55,7 +57,7 @@ def fmtSignedDurationNs (ns : Int) : String :=
 
 /-- Human-readable binary byte size (`B`, `KiB`, `MiB`, `GiB`) rounded to nearest 0.01 unit
     with unit carry so values never display as `1024.00 KiB` or `1024.00 MiB`. -/
-def fmtBytes (b : Nat) : String :=
+public def fmtBytes (b : Nat) : String :=
   if b < 1024 then s!"{b} B"
   else
     let kib100 := divRound (b * 100) 1024
@@ -66,7 +68,7 @@ def fmtBytes (b : Nat) : String :=
       else s!"{fmtFixed2 (divRound (b * 100) (1024 * 1024 * 1024))} GiB"
 
 /-- Signed binary byte size (`0 B`, `-12.40 MiB`, `+512.00 KiB`). -/
-def fmtSignedBytes (b : Int) : String :=
+public def fmtSignedBytes (b : Int) : String :=
   if b == 0 then "0 B"
   else
     let sign := if b < 0 then "-" else "+"
@@ -74,40 +76,40 @@ def fmtSignedBytes (b : Int) : String :=
 
 /-- Format a profile sample weight according to `ProfileEvent` (bytes for `alloc`, duration for
     `cpu`/`wall`/`lock`). -/
-def fmtProfileCost (event : ProfileEvent) (v : Nat) : String :=
+public def fmtProfileCost (event : ProfileEvent) (v : Nat) : String :=
   if event.isBytes then fmtBytes v else fmtDurationNs v
 
 /-- Format a signed profile delta according to `ProfileEvent` (bytes for `alloc`, duration for
     `cpu`/`wall`/`lock`). -/
-def fmtSignedProfileCost (event : ProfileEvent) (v : Int) : String :=
+public def fmtSignedProfileCost (event : ProfileEvent) (v : Int) : String :=
   if event.isBytes then fmtSignedBytes v else fmtSignedDurationNs v
 
 /-- Short count formatter (`999`, `1.25K`, `12.34M`, `2.50B`) with rounded unit carry. -/
-def fmtCountShort (n : Nat) : String :=
+public def fmtCountShort (n : Nat) : String :=
   fmtMetric1000 n "" "K" "M" "B"
 
 /-- Format a value according to `CompareMetric` (adaptive duration for `wall`/`user`, short count
     for `instructions`/`cycles`/`minorFaults`). -/
-def fmtMetricVal (m : CompareMetric) (v : Nat) : String :=
+public def fmtMetricVal (m : CompareMetric) (v : Nat) : String :=
   if m.isDuration then fmtDurationNs v else fmtCountShort v
 
 /-- Signed relative delta in basis points (`0.00%`, `-18.22%`, `+25.00%`), following the standard
     `benchstat`/`criterion` convention where negative = reduction (faster / less memory) and
     positive = increase (slower / more memory). -/
-def fmtDeltaBps (bps : Int) : String :=
+public def fmtDeltaBps (bps : Int) : String :=
   if bps == 0 then "0.00%"
   else
     let sign := if bps < 0 then "-" else "+"
     s!"{sign}{fmtFixed2 bps.natAbs}%"
 
 /-- Relative peak RSS delta, returning `"n/a"` when baseline peak RSS is zero/unavailable. -/
-def fmtPeakRssDelta (baseBytes : Nat) (deltaBps : Int) : String :=
+public def fmtPeakRssDelta (baseBytes : Nat) (deltaBps : Int) : String :=
   if baseBytes == 0 then "n/a" else fmtDeltaBps deltaBps
 
 /-- Return a directional multiplier (`"1.22x faster"`, `"1.25x slower"`, or `"1.22x fewer"`,
     `"1.25x more"` for non-duration counts) when `f` is finite, positive, and rounds away from
     `1.00x`; otherwise `none`. -/
-private def meaningfulFactorWith? (f : Float) (lessWord moreWord : String) : Option String :=
+def meaningfulFactorWith? (f : Float) (lessWord moreWord : String) : Option String :=
   if f <= 0.0 || f.isNaN || f.isInf then none
   else
     let isLess := f >= 1.0
@@ -116,53 +118,53 @@ private def meaningfulFactorWith? (f : Float) (lessWord moreWord : String) : Opt
     if h == 100 then none
     else some s!"{fmtFixed2 h}x {if isLess then lessWord else moreWord}"
 
-private def meaningfulFactorForMetric? (m : CompareMetric) (f : Float) : Option String :=
+def meaningfulFactorForMetric? (m : CompareMetric) (f : Float) : Option String :=
   let (lessW, moreW) := if m.isDuration then ("faster", "slower") else ("fewer", "more")
   meaningfulFactorWith? f lessW moreW
 
 /-- Metric-aware directional multiplier: `faster`/`slower` for durations (`wall`, `user`),
     `fewer`/`more` for counts (`instructions`, `cycles`, `minor-faults`). -/
-def fmtFactorForMetric (m : CompareMetric) (f : Float) : String :=
+public def fmtFactorForMetric (m : CompareMetric) (f : Float) : String :=
   if f <= 0.0 || f.isNaN || f.isInf then "n/a"
   else (meaningfulFactorForMetric? m f).getD "1.00x"
 
 /-- Speedup/slowdown multiplier from ratio `base / cand` (`> 1.0` = faster, `< 1.0` = slower).
     Always prints a human-oriented multiplier (`1.22x faster`, `1.25x slower`, or `1.00x` when
     within rounding of unity; never nested `0.80x (1.25x slower)`). -/
-def fmtFactor (f : Float) : String :=
+public def fmtFactor (f : Float) : String :=
   fmtFactorForMetric .wall f
 
 /-- Pair a signed metric delta with a metric-aware parenthesized multiplier
     (`-18.22% (1.22x faster)` / `-18.22% (1.22x fewer)`, or `-0.20%` when `1.00x`). -/
-def fmtMetricDeltaParenFactor (m : CompareMetric) (deltaBps : Int) (factor : Float) : String :=
+public def fmtMetricDeltaParenFactor (m : CompareMetric) (deltaBps : Int) (factor : Float) : String :=
   match meaningfulFactorForMetric? m factor with
   | some fStr => s!"{fmtDeltaBps deltaBps} ({fStr})"
   | none      => fmtDeltaBps deltaBps
 
 /-- Pair a signed time delta with a parenthesized multiplier (`-18.22% (1.22x faster)` or `-0.20%`). -/
-def fmtDeltaParenFactor (deltaBps : Int) (factor : Float) : String :=
+public def fmtDeltaParenFactor (deltaBps : Int) (factor : Float) : String :=
   fmtMetricDeltaParenFactor .wall deltaBps factor
 
 /-- Relative timing delta, displaying `"n/a"` when timing ratio is undefined (`base == 0` with no
     positive `factor` from sub-ns per-iter totals). -/
-def fmtTimeDeltaBps (base : Nat) (deltaBps : Int) (factor : Float) : String :=
+public def fmtTimeDeltaBps (base : Nat) (deltaBps : Int) (factor : Float) : String :=
   if base == 0 && (factor <= 0.0 || factor.isNaN || factor.isInf) then "n/a"
   else fmtDeltaBps deltaBps
 
 /-- Pair a metric delta with its metric-aware multiplier (`faster`/`slower` for durations,
     `fewer`/`more` for counts), displaying `"n/a"` when ratio is undefined. -/
-def fmtMetricDeltaWithFactor (m : CompareMetric) (base : Nat) (deltaBps : Int) (factor : Float) : String :=
+public def fmtMetricDeltaWithFactor (m : CompareMetric) (base : Nat) (deltaBps : Int) (factor : Float) : String :=
   if base == 0 && (factor <= 0.0 || factor.isNaN || factor.isInf) then "n/a"
   else match meaningfulFactorForMetric? m factor with
     | some fStr => s!"{fmtDeltaBps deltaBps}, {fStr}"
     | none      => fmtDeltaBps deltaBps
 
 /-- Pair a timing delta with its multiplier, displaying `"n/a"` when timing ratio is undefined. -/
-def fmtTimeDeltaWithFactor (base : Nat) (deltaBps : Int) (factor : Float) : String :=
+public def fmtTimeDeltaWithFactor (base : Nat) (deltaBps : Int) (factor : Float) : String :=
   fmtMetricDeltaWithFactor .wall base deltaBps factor
 
 /-- Numerically ascending delta range `[range: -52.38% .. +2.04%]` from `(minFactor, maxFactor)`. -/
-def fmtDeltaRange (minFactor maxFactor : Float) : String :=
+public def fmtDeltaRange (minFactor maxFactor : Float) : String :=
   if minFactor <= 0.0 || minFactor.isNaN || minFactor.isInf ||
      maxFactor <= 0.0 || maxFactor.isNaN || maxFactor.isInf then
     "[range: n/a]"
@@ -171,14 +173,14 @@ def fmtDeltaRange (minFactor maxFactor : Float) : String :=
     let b := factorToDeltaBps minFactor
     s!"[range: {fmtDeltaBps (min a b)} .. {fmtDeltaBps (max a b)}]"
 
-def fmtCeil : AmdahlCeiling → String
+public def fmtCeil : AmdahlCeiling → String
   | .bound r            => s!"<= {fmtFixed2 (r * 100).ceil.toNat}x"
   | .unbounded          => "unbounded"
   | .unavailable reason => s!"n/a: {reason}"
 
 /-- Concise human-readable Amdahl ceiling summary without duplicate `wall`/`on-CPU` values
     or repeated boilerplate when wall ceilings are omitted run-wide. -/
-def fmtAmdahlSummary (wallC onCpu : AmdahlCeiling) (omitWall : Bool := false) : String :=
+public def fmtAmdahlSummary (wallC onCpu : AmdahlCeiling) (omitWall : Bool := false) : String :=
   let cStr := fmtCeil onCpu
   if omitWall then
     s!"max on-CPU speedup {cStr}"
@@ -193,7 +195,7 @@ def fmtAmdahlSummary (wallC onCpu : AmdahlCeiling) (omitWall : Bool := false) : 
 
 /-- Canonical machine/display reason associated with a `Verdict` across single-cell and multi-cell
     `compare` runs. -/
-def verdictReason? (v : Verdict) (multiCell : Bool := false) : Option String :=
+public def verdictReason? (v : Verdict) (multiCell : Bool := false) : Option String :=
   match v with
   | .provisionalWin  => some "below_layout_floor"
   | .inconclusive r  => some r
@@ -207,7 +209,7 @@ def verdictReason? (v : Verdict) (multiCell : Bool := false) : Option String :=
   | _                => none
 
 /-- Translate internal machine-readable verdict reason codes into readable prose for text output. -/
-def fmtVerdictReason (reason : String) (layoutFloorBps : Nat := 0) : String :=
+public def fmtVerdictReason (reason : String) (layoutFloorBps : Nat := 0) : String :=
   match reason with
   | "underpowered"              => "underpowered; try increasing --blocks"
   | "differential_drift"        => "differential drift detected, rho > 0.45"
@@ -222,20 +224,24 @@ def fmtVerdictReason (reason : String) (layoutFloorBps : Nat := 0) : String :=
     else "below layout floor"
   | other                       => other
 
-def jsonFloat (f : Float) : Json :=
+public def jsonFloat (f : Float) : Json :=
   match JsonNumber.fromFloat? f with
   | .inr jn => Json.num jn
   | .inl _  => Json.null
 
-def ceilToJson : AmdahlCeiling → Json
+def optField {α : Type} [ToJson α] (key : String) : Option α → List (String × Json)
+  | some v => [(key, toJson v)]
+  | none   => []
+
+public def ceilToJson : AmdahlCeiling → Json
   | .bound r       => jsonFloat (ratToFloat r)
   | .unbounded     => Json.str "unbounded"
   | .unavailable _ => Json.null
 
-def medianNat (xs : Array Nat) : Nat :=
+public def medianNat (xs : Array Nat) : Nat :=
   if xs.isEmpty then 0 else (xs.qsort (· < ·))[xs.size / 2]!
 
-def iqrNat (xs : Array Nat) : Nat :=
+public def iqrNat (xs : Array Nat) : Nat :=
   if xs.size < 2 then 0
   else
     let s := xs.qsort (· < ·)
@@ -243,24 +249,24 @@ def iqrNat (xs : Array Nat) : Nat :=
     let q3 := s[(s.size * 3) / 4]!
     if q3 >= q1 then q3 - q1 else 0
 
-def minNat (xs : Array Nat) : Nat :=
-  if xs.isEmpty then 0 else xs.foldl (fun a b => min a b) xs[0]!
+public def minNat (xs : Array Nat) : Nat :=
+  if xs.isEmpty then 0 else xs.foldl min xs[0]!
 
-def meanNat (xs : Array Nat) : Nat :=
+public def meanNat (xs : Array Nat) : Nat :=
   if xs.isEmpty then 0 else xs.foldl (· + ·) 0 / xs.size
 
-def fmtNameLoc (name : String) (file? : Option String) (line? : Option Nat := none) : String :=
+public def fmtNameLoc (name : String) (file? : Option String) (line? : Option Nat := none) : String :=
   match file?, line? with
   | some f, some l => s!"{name} ({f}:{l})"
   | some f, none   => s!"{name} ({f})"
   | none, _        => name
 
-def fmtSymLoc (sym? : Option Symbol) (sid : Nat) : String :=
+public def fmtSymLoc (sym? : Option Symbol) (sid : Nat) : String :=
   match sym? with
   | none   => s!"sym_{sid}"
   | some s => fmtNameLoc s.name s.file s.line
 
-private def fmtAnchoredFrameNames (names : Array String) (anchor? : Option Nat) : String :=
+def fmtAnchoredFrameNames (names : Array String) (anchor? : Option Nat) : String :=
   if names.size <= 6 then
     String.intercalate " -> " names.toList
   else
@@ -276,16 +282,17 @@ private def fmtAnchoredFrameNames (names : Array String) (anchor? : Option Nat) 
     let withPost := if hi < names.size then withPre ++ ["..."] else withPre
     String.intercalate " -> " withPost
 
-def fmtHotPath (ir : ProfileIR) (frames : Array Nat) (ownerSid? : Option Nat) : String :=
-  let names := frames.map fun fid => (ir.symbols[fid]?.map Symbol.name).getD s!"sym_{fid}"
-  let anchor? := ownerSid?.bind fun osid => Id.run do
-    let mut last : Option Nat := none
-    for i in [0:frames.size] do
-      if frames[i]! == osid then last := some i
-    return last
-  fmtAnchoredFrameNames names anchor?
+def lastIdxOf? {α : Type} [BEq α] (xs : Array α) (target : α) : Option Nat := Id.run do
+  let mut last : Option Nat := none
+  for i in 0...<xs.size do
+    if xs[i]? == some target then last := some i
+  return last
 
-def groupTopHotPaths (ir : ProfileIR) (maxPerOwner : Nat := 3) :
+public def fmtHotPath (ir : ProfileIR) (frames : Array Nat) (ownerSid? : Option Nat) : String :=
+  let names := frames.map fun fid => (ir.symbols[fid]?.map Symbol.name).getD s!"sym_{fid}"
+  fmtAnchoredFrameNames names (ownerSid?.bind (lastIdxOf? frames))
+
+public def groupTopHotPaths (ir : ProfileIR) (maxPerOwner : Nat := 3) :
     Std.HashMap Nat (Array HotCallPath) × Array HotCallPath := Id.run do
   let mut byOwner : Std.HashMap Nat (Array HotCallPath) := {}
   let mut extPaths : Array HotCallPath := #[]
@@ -300,36 +307,36 @@ def groupTopHotPaths (ir : ProfileIR) (maxPerOwner : Nat := 3) :
         extPaths := extPaths.push hp
   return (byOwner, extPaths)
 
-def profileEventJsonFields (event : ProfileEvent) (enabled : Bool := true) : List (String × Json) :=
+public def profileEventJsonFields (event : ProfileEvent) (enabled : Bool := true) : List (String × Json) :=
   if enabled && event != .cpu then
     [("profile_event", Json.str event.asStr), ("profile_unit", Json.str event.unitStr)]
   else []
 
-def hotPathToJson (ir : ProfileIR) (totCost : Nat) (hp : HotCallPath)
+public def hotPathToJson (ir : ProfileIR) (totCost : Nat) (hp : HotCallPath)
     (event : ProfileEvent := .cpu) : Json :=
   let frameNames := hp.frames.map fun fid => Json.str ((ir.symbols[fid]?.map Symbol.name).getD s!"sym_{fid}")
   let shareBps := divRoundBps hp.costNs totCost
   Json.mkObj [(event.costKey "cost", toJson hp.costNs), ("share_bps", toJson shareBps), ("frames", Json.arr frameNames)]
 
-def fmtMcKenneySym (e : McKenneyEntry) : String :=
+public def fmtMcKenneySym (e : McKenneyEntry) : String :=
   fmtNameLoc e.symbol e.file
 
-def mcKenneyEntryToJson (e : McKenneyEntry) (event : ProfileEvent := .cpu) : Json :=
+public def mcKenneyEntryToJson (e : McKenneyEntry) (event : ProfileEvent := .cpu) : Json :=
   let base : List (String × Json) := [
     ("symbol", e.symbol),
     (event.costKey "cost_a", e.costA),
     (event.costKey "cost_b", e.costB),
     (event.costKey "delta", e.delta)
   ]
-  Json.mkObj (match e.file with | some f => base ++ [("file", Json.str f)] | none => base)
+  Json.mkObj (base ++ optField "file" e.file)
 
-def mcKenneyDiffJsonFields (diffs : Array McKenneyEntry) (totDelta : Int)
+public def mcKenneyDiffJsonFields (diffs : Array McKenneyEntry) (totDelta : Int)
     (event : ProfileEvent := .cpu) : List (String × Json) :=
   [(event.costKey "total_delta", toJson totDelta),
    ("diffs", Json.arr (diffs.map (mcKenneyEntryToJson · event)))]
 
 /-- Render a McKenney owned-code profile diff with empty and overflow handling. -/
-def printMcKenneyDiff (heading : String) (diffs : Array McKenneyEntry) (totDelta : Int)
+public def printMcKenneyDiff (heading : String) (diffs : Array McKenneyEntry) (totDelta : Int)
     (indent : String := "  ") (event : ProfileEvent := .cpu) : IO Unit := do
   IO.println s!"{indent}{heading} (total delta = {fmtSignedProfileCost event totDelta}):"
   if diffs.isEmpty then
@@ -340,15 +347,10 @@ def printMcKenneyDiff (heading : String) (diffs : Array McKenneyEntry) (totDelta
   if diffs.size > 15 then
     IO.println s!"{indent}  ... and {diffs.size - 15} more"
 
-def fmtHotFrameNames (frames : Array String) (anchorSym? : Option String := none) : String :=
-  let anchor? := anchorSym?.bind fun sym => Id.run do
-    let mut last : Option Nat := none
-    for i in [0:frames.size] do
-      if frames[i]! == sym then last := some i
-    return last
-  fmtAnchoredFrameNames frames anchor?
+public def fmtHotFrameNames (frames : Array String) (anchorSym? : Option String := none) : String :=
+  fmtAnchoredFrameNames frames (anchorSym?.bind (lastIdxOf? frames))
 
-def emergentHotspotToJson (e : EmergentHotspot) (event : ProfileEvent := .cpu) : Json :=
+public def emergentHotspotToJson (e : EmergentHotspot) (event : ProfileEvent := .cpu) : Json :=
   let base : List (String × Json) := [
     ("symbol", Json.str e.symbol),
     ("kind", Json.str e.kind.asStr),
@@ -360,12 +362,12 @@ def emergentHotspotToJson (e : EmergentHotspot) (event : ProfileEvent := .cpu) :
   ]
   let fs :=
     base ++
-    (match e.file with | some f => [("file", Json.str f)] | none => []) ++
-    (match e.line with | some l => [("line", toJson l)] | none => []) ++
-    (match e.hotPathMax? with | some hp => [("hot_path_max", Json.arr (hp.map Json.str))] | none => [])
+    optField "file" e.file ++
+    optField "line" e.line ++
+    optField "hot_path_max" (e.hotPathMax?.map fun hp => Json.arr (hp.map Json.str))
   Json.mkObj fs
 
-structure CaseProfileSummary where
+public structure CaseProfileSummary where
   caseId       : String
   perIterNs    : Nat
   profilerUsed : String
@@ -374,7 +376,7 @@ structure CaseProfileSummary where
   ir?          : Option ProfileIR := none
   deriving Repr, BEq
 
-structure ScaleEmergentReport where
+public structure ScaleEmergentReport where
   targetId?        : Option String := none
   nMin             : Nat
   nMax             : Nat
@@ -390,14 +392,14 @@ structure ScaleEmergentReport where
   topMaxOwned      : Array (String × Option String × Nat × Nat) := #[]
   deriving Repr, BEq
 
-def profileHeadingForEvent (event : ProfileEvent) : String :=
+public def profileHeadingForEvent (event : ProfileEvent) : String :=
   match event with
   | .cpu   => "Top Owned Hotspots"
   | .wall  => "Top Owned Wall Hotspots"
   | .lock  => "Top Owned Lock Contention"
   | .alloc => "Top Owned Allocations"
 
-def fmtProfilerTag (profilerUsed : String) (event : ProfileEvent) : String :=
+public def fmtProfilerTag (profilerUsed : String) (event : ProfileEvent) : String :=
   match profilerUsed == "file", event == .cpu with
   | true, true   => ""
   | true, false  => s!" [{event.asStr}]"
@@ -408,7 +410,7 @@ def fmtProfilerTag (profilerUsed : String) (event : ProfileEvent) : String :=
     - `cpu`: delegates to `wallTimeAmdahlCeiling` unless steady-scoped (rusage is whole-process).
     - `wall`: only emits a finite ceiling when demonstrably single-threaded (`totalCost <= 1.25 * effWallNs`),
       avoiding invalid single-thread bounds when wall samples sum across multiple threads. -/
-def wallAmdahlForEvent (event : ProfileEvent) (bd : WallTimeBreakdown)
+public def wallAmdahlForEvent (event : ProfileEvent) (bd : WallTimeBreakdown)
     (profileSteadyScoped : Bool) (steadyWallNs? : Option Nat)
     (totalCost cost : Nat) : AmdahlCeiling :=
   match event with
@@ -425,7 +427,7 @@ def wallAmdahlForEvent (event : ProfileEvent) (bd : WallTimeBreakdown)
   | .lock | .alloc =>
     .unavailable s!"not applicable to {event.asStr} profile"
 
-def profileTargetsToJson (ir : ProfileIR) (attr : OwnedAttribution)
+public def profileTargetsToJson (ir : ProfileIR) (attr : OwnedAttribution)
     (pathsByOwner : Std.HashMap Nat (Array HotCallPath)) (event : ProfileEvent)
     (wallCeilFor : Nat → Nat → AmdahlCeiling) (limit : Nat := 10) : Array Json := Id.run do
   let mut targetsJson : Array Json := #[]
@@ -446,13 +448,13 @@ def profileTargetsToJson (ir : ProfileIR) (attr : OwnedAttribution)
       let wallC := wallCeilFor attr.totalCost cost
       tf := tf ++ [("wall_amdahl", ceilToJson wallC)]
     | .lock | .alloc => pure ()
-    tf := tf ++ [("hot_paths", Json.arr hps)]
-    if let some f := sym?.bind Symbol.file then tf := tf ++ [("file", Json.str f)]
-    if let some l := sym?.bind Symbol.line then tf := tf ++ [("line", toJson l)]
+    tf := tf ++ [("hot_paths", Json.arr hps)] ++
+      optField "file" (sym?.bind Symbol.file) ++
+      optField "line" (sym?.bind Symbol.line)
     targetsJson := targetsJson.push (Json.mkObj tf)
   return targetsJson
 
-def printProfileHotspotsText (indent : String) (ir : ProfileIR)
+public def printProfileHotspotsText (indent : String) (ir : ProfileIR)
     (attr : OwnedAttribution) (pathsByOwner : Std.HashMap Nat (Array HotCallPath))
     (extPaths : Array HotCallPath)
     (profilerUsed : String) (event : ProfileEvent) (profileSteadyScoped : Bool)
@@ -506,15 +508,13 @@ def printProfileHotspotsText (indent : String) (ir : ProfileIR)
       let pPct := divRoundBps hp.costNs attr.totalCost
       IO.println s!"{indent}  path ({fmtFixed2 pPct}%): {fmtHotPath ir hp.frames none}"
 
-def scaleEmergentReportToJson (r : ScaleEmergentReport) : Json :=
+public def scaleEmergentReportToJson (r : ScaleEmergentReport) : Json :=
   let topMaxJson := r.topMaxOwned.map fun (sym, f?, cost, shareBps) =>
     let base : List (String × Json) := [
       ("symbol", Json.str sym), (r.event.costKey "cost_max", toJson cost), ("share_max_bps", toJson shareBps)
     ]
-    Json.mkObj (match f? with | some f => base ++ [("file", Json.str f)] | none => base)
-  let headF : List (String × Json) := match r.targetId? with
-    | some tid => [("case_id", Json.str tid)]
-    | none     => []
+    Json.mkObj (base ++ optField "file" f?)
+  let headF := optField "case_id" r.targetId?
   let baseF : List (String × Json) := [
     ("n_min", toJson r.nMin),
     ("n_max", toJson r.nMax),
@@ -531,12 +531,10 @@ def scaleEmergentReportToJson (r : ScaleEmergentReport) : Json :=
   let evF := profileEventJsonFields r.event (r.profilerUsed != "none")
   let topF : List (String × Json) :=
     if !topMaxJson.isEmpty then [("top_n_max_owned", Json.arr topMaxJson)] else []
-  let noteF : List (String × Json) := match r.note? with
-    | some n => [("profile_note", Json.str n)]
-    | none   => []
+  let noteF := optField "profile_note" r.note?
   Json.mkObj (headF ++ baseF ++ extEmF ++ evF ++ topF ++ noteF)
 
-def printEmergentHotspotItems (items : Array EmergentHotspot) (nMax : Nat)
+public def printEmergentHotspotItems (items : Array EmergentHotspot) (nMax : Nat)
     (indent : String) (limit : Nat := 8) (anchorOwned : Bool := true) : IO Unit := do
   for e in items.extract 0 limit do
     let loc := fmtNameLoc e.symbol e.file e.line
@@ -545,7 +543,7 @@ def printEmergentHotspotItems (items : Array EmergentHotspot) (nMax : Nat)
       let anchor? := if anchorOwned then some e.symbol else none
       IO.println s!"{indent}  path at N={nMax}: {fmtHotFrameNames hp anchor?}"
 
-def printScaleEmergentReportText (r : ScaleEmergentReport) (indent : String := "  ") : IO Unit := do
+public def printScaleEmergentReportText (r : ScaleEmergentReport) (indent : String := "  ") : IO Unit := do
   let tgt := match r.targetId? with | some cid => s!" [{cid}]" | none => ""
   let srcTag := fmtProfilerTag r.profilerUsed r.event
   IO.println s!"{indent}Emergent Hotspots{tgt}{srcTag} (N={r.nMin} -> N={r.nMax}):"
@@ -578,7 +576,7 @@ def printScaleEmergentReportText (r : ScaleEmergentReport) (indent : String := "
 
 /-- Metadata for a local non-git runtime/extras A/B comparison (`--base-runtime`/`--cand-runtime`
     and/or `--base-extra`/`--cand-extra`). -/
-structure RuntimePairMeta where
+public structure RuntimePairMeta where
   baseRt      : String
   candRt      : String
   benchId?    : Option String := none
@@ -586,7 +584,7 @@ structure RuntimePairMeta where
   candExtras? : Option MatrixExtrasOpt := none
   deriving Repr, BEq
 
-def extrasJsonFields (pfx : String) (ex? : Option MatrixExtrasOpt) : List (String × Json) :=
+public def extrasJsonFields (pfx : String) (ex? : Option MatrixExtrasOpt) : List (String × Json) :=
   match ex? with
   | none => []
   | some ex =>
@@ -594,7 +592,7 @@ def extrasJsonFields (pfx : String) (ex? : Option MatrixExtrasOpt) : List (Strin
     if c.allExtras then [(s!"{pfx}all_extras", Json.bool true)]
     else [(s!"{pfx}extras", Json.arr (c.extras.toArray.map Json.str))]
 
-def formatRuntimeLabel (rt : String) (ex? : Option MatrixExtrasOpt) : String :=
+public def formatRuntimeLabel (rt : String) (ex? : Option MatrixExtrasOpt) : String :=
   match ex? with
   | none    => rt
   | some ex => s!"{rt}[{ex.display}]"
@@ -602,14 +600,14 @@ def formatRuntimeLabel (rt : String) (ex? : Option MatrixExtrasOpt) : String :=
 /-- Canonical benchmark × runtime × extras cell label used uniformly across all commands:
     `bench[extras=tag]@rt` (or `bench[k=v,extras=tag]@rt` when `bench` already has bracketed axes,
     or `rt[extras=tag]` when no benchmark id is present), omitting `extras=` when already present. -/
-def formatCellLabel (benchId? runtime? : Option String)
+public def formatCellLabel (benchId? runtime? : Option String)
     (extras? : Option MatrixExtrasOpt := none) : Option String :=
   let attachExtras (s : String) : String :=
     match extras? with
     | none => s
     | some ex =>
       if s.contains "extras=" then s
-      else if s.endsWith "]" then s!"{(s.take (s.length - 1)).toString},{ex.display}]"
+      else if s.endsWith "]" then s!"{(s.dropEnd 1).copy},{ex.display}]"
       else s!"{s}[{ex.display}]"
   match benchId?, runtime? with
   | some b, some rt => some s!"{attachExtras b}@{rt}"
@@ -621,12 +619,12 @@ def formatCellLabel (benchId? runtime? : Option String)
     trailing `[axis=...]` suffixes (e.g. `check_st[input=cslib]@rpylean` -> `check_st`,
     `validate[extras=format]@cpython` -> `validate`, `pkg@v2@rpylean` -> `pkg@v2`,
     `import@pypy` -> `import`). -/
-def deriveBenchGroup (cellLabel : String) : String := Id.run do
+public def deriveBenchGroup (cellLabel : String) : String := Id.run do
   let chars := cellLabel.toList.toArray
   let n := chars.size
   let mut depth : Nat := 0
   let mut atIdx? : Option Nat := none
-  for i in [0:n] do
+  for i in 0...<n do
     let c := chars[i]!
     if c == '[' then depth := depth + 1
     else if c == ']' && depth > 0 then depth := depth - 1
@@ -654,13 +652,13 @@ def deriveBenchGroup (cellLabel : String) : String := Id.run do
       if oi > 0 then end2 := oi
   return String.ofList (chars.extract 0 end2).toList
 
-def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := false)
+public def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := false)
     (extras? : Option MatrixExtrasOpt := none) : String :=
   let cell? := formatCellLabel benchId? runtime? extras?
   let parts : List String := cell?.toList ++ (if isJit then ["jit"] else [])
   if parts.isEmpty then "" else s!" [{String.intercalate ", " parts}]"
 
-def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option String))
+public def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option String))
     (runtime? : Option String := none) (isJit : Bool := false)
     (runtimePair? : Option RuntimePairMeta := none)
     (extras? : Option MatrixExtrasOpt := none) :
@@ -684,7 +682,7 @@ def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option String
        s!"baseline ({pair.baseLabel})",
        s!"candidate ({pair.candLabel})")
 
-def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String))
+public def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String))
     (runtime? : Option String := none)
     (runtimePair? : Option RuntimePairMeta := none)
     (extras? : Option MatrixExtrasOpt := none) :
@@ -694,20 +692,20 @@ def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String))
     [("base_runtime", Json.str rp.baseRt), ("cand_runtime", Json.str rp.candRt)] ++
     extrasJsonFields "base_" rp.baseExtras? ++
     extrasJsonFields "cand_" rp.candExtras? ++
-    (match rp.benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
+    optField "benchmark_id" rp.benchId?
   | none =>
     let base := match gitMeta? with
       | none => []
       | some (pair, benchId?) =>
         [("base_ref", Json.str pair.baseRef), ("cand_ref", Json.str pair.candRef)] ++
-        (match pair.baseSha? with | some s => [("base_sha", Json.str s)] | none => []) ++
-        (match pair.candSha? with | some s => [("cand_sha", Json.str s)] | none => []) ++
-        (match benchId? with | some b => [("benchmark_id", Json.str b)] | none => [])
+        optField "base_sha" pair.baseSha? ++
+        optField "cand_sha" pair.candSha? ++
+        optField "benchmark_id" benchId?
     base ++
-    (match runtime? with | some rt => [("runtime", Json.str rt)] | none => []) ++
+    optField "runtime" runtime? ++
     extrasJsonFields "" extras?
 
-def pCoreSkewWarning? (basePCore? candPCore? : Option Nat) : Option String :=
+public def pCoreSkewWarning? (basePCore? candPCore? : Option Nat) : Option String :=
   match basePCore?, candPCore? with
   | some bp, some cp =>
     let diff := if bp >= cp then bp - cp else cp - bp
@@ -722,13 +720,13 @@ def pCoreSkewWarning? (basePCore? candPCore? : Option Nat) : Option String :=
     else none
   | none, none => none
 
-def pCoreJsonFields (basePCore? candPCore? : Option Nat) (pCoreWarn? : Option String) :
+public def pCoreJsonFields (basePCore? candPCore? : Option Nat) (pCoreWarn? : Option String) :
     List (String × Json) :=
-  (match basePCore? with | some bp => [("base_p_core_share_bps", toJson bp)] | none => []) ++
-  (match candPCore? with | some cp => [("cand_p_core_share_bps", toJson cp)] | none => []) ++
-  (match pCoreWarn? with | some w => [("p_core_warning", Json.str w)] | none => [])
+  optField "base_p_core_share_bps" basePCore? ++
+  optField "cand_p_core_share_bps" candPCore? ++
+  optField "p_core_warning" pCoreWarn?
 
-def involCtxSkewWarning? (baseInvol? candInvol? : Option Nat) : Option String :=
+public def involCtxSkewWarning? (baseInvol? candInvol? : Option Nat) : Option String :=
   if hasAsymmetricInvolCtxSwitches baseInvol? candInvol? then
     match baseInvol?, candInvol? with
     | some b, some c =>
@@ -739,7 +737,7 @@ def involCtxSkewWarning? (baseInvol? candInvol? : Option Nat) : Option String :=
 /-- Warn when hardware instruction/cycle counts appear far below total user CPU time, indicating
     forked child processes whose work is omitted from task-scoped PMU counters (such as macOS
     `proc_pid_rusage`). -/
-def taskScopedPmuWarning? (m : CompareMetric)
+public def taskScopedPmuWarning? (m : CompareMetric)
     (baseUser? candUser? baseCyc? candCyc? : Option Nat) : Option String :=
   if m != .instructions && m != .cycles then none
   else
@@ -750,14 +748,14 @@ def taskScopedPmuWarning? (m : CompareMetric)
     else none
 
 /-- Single-run OS `wait4` `rusage` summary line (`minor`/`major` page faults and context switches). -/
-def fmtSingleRusageLine? (minF? majF? vol? invol? : Option Nat) : Option String :=
+public def fmtSingleRusageLine? (minF? majF? vol? invol? : Option Nat) : Option String :=
   match minF?, majF?, vol?, invol? with
   | some mn, some mj, some v, some iv =>
     some s!"{fmtCountShort mn} minor faults, {fmtCountShort mj} major | {fmtCountShort v} vol, {fmtCountShort iv} invol ctx switches"
   | _, _, _, _ => none
 
 /-- Paired hardware counter summary (`inst`, `cyc`, `IPC`) when at least one side-pair is present. -/
-def fmtPairCpuLine? (bInst? cInst? bCyc? cCyc? bIpc? cIpc? : Option Nat) : Option String :=
+public def fmtPairCpuLine? (bInst? cInst? bCyc? cCyc? bIpc? cIpc? : Option Nat) : Option String :=
   let instPart := match bInst?, cInst? with
     | some bi, some ci =>
       let d := if bi > 0 then s!" ({fmtDeltaBps (relDeltaBps bi ci)})" else ""
@@ -775,7 +773,7 @@ def fmtPairCpuLine? (bInst? cInst? bCyc? cCyc? bIpc? cIpc? : Option Nat) : Optio
   if parts.isEmpty then none else some (String.intercalate " | " parts)
 
 /-- Paired OS `wait4` `rusage` summary (`minor`/`major` page faults and context switches). -/
-def fmtPairRusageLine? (bMin? cMin? bMaj? cMaj? bVol? cVol? bInvol? cInvol? : Option Nat) :
+public def fmtPairRusageLine? (bMin? cMin? bMaj? cMaj? bVol? cVol? bInvol? cInvol? : Option Nat) :
     Option String :=
   match bMin?, cMin?, bMaj?, cMaj?, bVol?, cVol?, bInvol?, cInvol? with
   | some bm, some cm, some bmj, some cmj, some bv, some cv, some bi, some ci =>
@@ -784,7 +782,7 @@ def fmtPairRusageLine? (bMin? cMin? bMaj? cMaj? bVol? cVol? bInvol? cInvol? : Op
   | _, _, _, _, _, _, _, _ => none
 
 /-- Shared optional JSON fields for paired CPU, hardware counter, and `wait4` OS telemetry. -/
-def pairTelemetryJsonFields
+public def pairTelemetryJsonFields
     (bUser? cUser? bSys? cSys? : Option Nat)
     (bInst? cInst? bCyc? cCyc? bIpc? cIpc? : Option Nat)
     (bMin? cMin? bMaj? cMaj? bVol? cVol? bInvol? cInvol? : Option Nat)
@@ -822,37 +820,37 @@ def pairTelemetryJsonFields
   (match bInvol?, cInvol? with
     | some bi, some ci => [("base_invol_ctx_switches", toJson bi), ("cand_invol_ctx_switches", toJson ci)]
     | _, _             => []) ++
-  (match involWarn? with | some w => [("invol_ctx_warning", Json.str w)] | none => [])
+  optField "invol_ctx_warning" involWarn?
 
 /-- Wrapper around `Lean.Json` providing a clean `Repr` instance without orphan instances. -/
-structure DiagJson where
+public structure DiagJson where
   val : Json
   deriving BEq, Inhabited
 
-instance : Repr DiagJson where
+public instance : Repr DiagJson where
   reprPrec d _ := d.val.compress
 
 /-- Canonical key-sorted non-gating diagnostic key-value entries for a suite case. -/
-abbrev DiagnosticsEntries := Array (String × DiagJson)
+public abbrev DiagnosticsEntries := Array (String × DiagJson)
 
 /-- Maximum compressed UTF-8 byte size for a single case's `diagnostics` JSON object. -/
-def maxDiagnosticsBytes : Nat := 16384
+public def maxDiagnosticsBytes : Nat := 16384
 
-def diagnosticsToJson (entries : DiagnosticsEntries) : Json :=
+public def diagnosticsToJson (entries : DiagnosticsEntries) : Json :=
   Json.mkObj (entries.toList.map fun (k, v) => (k, v.val))
 
-private def canonicalizeDiagnosticsEntries (raw : Array (String × DiagJson)) : DiagnosticsEntries := Id.run do
+def canonicalizeDiagnosticsEntries (raw : Array (String × DiagJson)) : DiagnosticsEntries := Id.run do
   let mut byKey : Std.HashMap String DiagJson := {}
   for (k, v) in raw do
     byKey := byKey.insert k v
-  let mut out : Array (String × DiagJson) := Array.mkEmpty byKey.size
-  for (k, v) in byKey.toList do
+  let mut out : Array (String × DiagJson) := Array.emptyWithCapacity byKey.size
+  for (k, v) in byKey do
     out := out.push (k, v)
   return out.qsort (fun a b => a.1 < b.1)
 
 /-- Validate and canonicalize an optional `diagnostics` JSON value (must be an object or `null`,
     with compressed UTF-8 size `<= 16 KiB`). Empty objects normalize to `none`. -/
-def parseDiagnosticsJson (ctx : String) (v : Json) : Except String (Option DiagnosticsEntries) := do
+public def parseDiagnosticsJson (ctx : String) (v : Json) : Except String (Option DiagnosticsEntries) := do
   match v with
   | Json.null => return none
   | Json.obj m =>
@@ -869,7 +867,7 @@ def parseDiagnosticsJson (ctx : String) (v : Json) : Except String (Option Diagn
 
 /-- Shallow-merge `base?` and `over?` diagnostics objects (`over?` keys win on conflict) and
     enforce the `16 KiB` UTF-8 size cap on the merged result. -/
-def mergeDiagnostics (base? over? : Option DiagnosticsEntries) (ctx : String := "diagnostics") :
+public def mergeDiagnostics (base? over? : Option DiagnosticsEntries) (ctx : String := "diagnostics") :
     Except String (Option DiagnosticsEntries) := do
   match base?, over? with
   | none, none     => return none
@@ -883,14 +881,14 @@ def mergeDiagnostics (base? over? : Option DiagnosticsEntries) (ctx : String := 
       throw s!"{ctx}: merged 'diagnostics' exceeds {maxDiagnosticsBytes} bytes ({bytes} bytes)"
     return some merged
 
-structure DiagnosticsDiffEntry where
+public structure DiagnosticsDiffEntry where
   key   : String
   base? : Option DiagJson := none
   cand? : Option DiagJson := none
   deriving Repr, BEq, Inhabited
 
 /-- Compute sorted per-key differences between baseline and candidate diagnostics objects. -/
-def diffDiagnostics (base? cand? : Option DiagnosticsEntries) : Array DiagnosticsDiffEntry := Id.run do
+public def diffDiagnostics (base? cand? : Option DiagnosticsEntries) : Array DiagnosticsDiffEntry := Id.run do
   let mut bMap : Std.HashMap String DiagJson := {}
   if let some bs := base? then
     for (k, v) in bs do bMap := bMap.insert k v
@@ -916,23 +914,23 @@ def diffDiagnostics (base? cand? : Option DiagnosticsEntries) : Array Diagnostic
       out := out.push { key := k, base? := bv, cand? := cv }
   return out
 
-def diagnosticsDiffToJson (diffs : Array DiagnosticsDiffEntry) : Json :=
+public def diagnosticsDiffToJson (diffs : Array DiagnosticsDiffEntry) : Json :=
   Json.mkObj <| diffs.toList.map fun d =>
     (d.key, Json.mkObj [("base", (d.base?.map DiagJson.val).getD Json.null),
                         ("cand", (d.cand?.map DiagJson.val).getD Json.null)])
 
-def fmtDiagValue (v : DiagJson) (verbose : Bool := false) : String :=
+public def fmtDiagValue (v : DiagJson) (verbose : Bool := false) : String :=
   let raw := match v.val with
     | Json.str s => s
     | other      => other.compress
   let clean := (raw.replace "\n" " ").replace "\r" ""
   if verbose || clean.length <= 80 then clean
-  else (clean.take 77).toString ++ "..."
+  else (clean.take 77).copy ++ "..."
 
-def fmtDiagnosticsInline (entries : DiagnosticsEntries) (verbose : Bool := false) : String :=
+public def fmtDiagnosticsInline (entries : DiagnosticsEntries) (verbose : Bool := false) : String :=
   String.intercalate ", " <| entries.toList.map fun (k, v) => s!"{k}={fmtDiagValue v verbose}"
 
-def printDiagnosticsChanges (items : Array (String × Array DiagnosticsDiffEntry))
+public def printDiagnosticsChanges (items : Array (String × Array DiagnosticsDiffEntry))
     (verbose : Bool := false) : IO Unit := do
   let changed := items.filter fun (_, ds) => !ds.isEmpty
   if changed.isEmpty then return
@@ -949,7 +947,7 @@ def printDiagnosticsChanges (items : Array (String × Array DiagnosticsDiffEntry
   if changed.size > cap then
     IO.println s!"    ... and {changed.size - cap} more"
 
-structure SuiteCaseReport where
+public structure SuiteCaseReport where
   id                   : String
   group                : String
   iters                : Nat
@@ -977,7 +975,7 @@ structure SuiteCaseReport where
   driftBlocked         : Bool := false
   deriving Repr, Inhabited
 
-structure SuiteSummaryDisplay where
+public structure SuiteSummaryDisplay where
   activeCount      : Nat
   geoCount         : Nat := 0
   skippedCases     : Array (String × String × String)
@@ -992,7 +990,7 @@ structure SuiteSummaryDisplay where
   earlyWinStop     : Bool := false
   deriving Repr
 
-def suiteGroupToJson (g : SuiteGroupSummary) : Json :=
+public def suiteGroupToJson (g : SuiteGroupSummary) : Json :=
   Json.mkObj [
     ("group", Json.str g.group),
     ("count", toJson g.count),
@@ -1004,13 +1002,13 @@ def suiteGroupToJson (g : SuiteGroupSummary) : Json :=
 
 /-- Emit optional `base_diagnostics`, `cand_diagnostics`, and `diagnostics_diff` JSON fields
     (shared by live `compare`/`probe` case reports and offline `store diff`). -/
-def diagnosticsPairJsonFields (baseD? candD? : Option DiagnosticsEntries) : List (String × Json) :=
+public def diagnosticsPairJsonFields (baseD? candD? : Option DiagnosticsEntries) : List (String × Json) :=
   let dd := diffDiagnostics baseD? candD?
-  (match baseD? with | some d => [("base_diagnostics", diagnosticsToJson d)] | none => []) ++
-  (match candD? with | some d => [("cand_diagnostics", diagnosticsToJson d)] | none => []) ++
+  optField "base_diagnostics" (baseD?.map diagnosticsToJson) ++
+  optField "cand_diagnostics" (candD?.map diagnosticsToJson) ++
   (if !dd.isEmpty then [("diagnostics_diff", diagnosticsDiffToJson dd)] else [])
 
-def suiteCaseReportToJson (c : SuiteCaseReport) (includeCerts : Bool := true) : Json :=
+public def suiteCaseReportToJson (c : SuiteCaseReport) (includeCerts : Bool := true) : Json :=
   let base : List (String × Json) := [
     ("id", Json.str c.id),
     ("group", Json.str c.group),
@@ -1021,17 +1019,17 @@ def suiteCaseReportToJson (c : SuiteCaseReport) (includeCerts : Bool := true) : 
     ("factor", jsonFloat c.factor)
   ]
   let dist : List (String × Json) :=
-    (match c.baseMedianPerIterNs? with | some v => [("base_median_ns_per_iter", toJson v)] | none => []) ++
-    (match c.candMedianPerIterNs? with | some v => [("cand_median_ns_per_iter", toJson v)] | none => []) ++
-    (match c.baseIqrPerIterNs? with | some v => [("base_iqr_ns_per_iter", toJson v)] | none => []) ++
-    (match c.candIqrPerIterNs? with | some v => [("cand_iqr_ns_per_iter", toJson v)] | none => []) ++
-    (match c.baseMinPerIterNs? with | some v => [("base_min_ns_per_iter", toJson v)] | none => []) ++
-    (match c.candMinPerIterNs? with | some v => [("cand_min_ns_per_iter", toJson v)] | none => [])
+    optField "base_median_ns_per_iter" c.baseMedianPerIterNs? ++
+    optField "cand_median_ns_per_iter" c.candMedianPerIterNs? ++
+    optField "base_iqr_ns_per_iter" c.baseIqrPerIterNs? ++
+    optField "cand_iqr_ns_per_iter" c.candIqrPerIterNs? ++
+    optField "base_min_ns_per_iter" c.baseMinPerIterNs? ++
+    optField "cand_min_ns_per_iter" c.candMinPerIterNs?
   let certs : List (String × Json) :=
     if includeCerts then
       [("win_cert", Json.bool c.winCert), ("reg_cert", Json.bool c.regCert),
        ("reg_warn", Json.bool c.regWarn), ("drift_blocked", Json.bool c.driftBlocked)] ++
-      (match c.rhoCorr? with | some r => [("rho_corr", jsonFloat r)] | none => []) ++
+      optField "rho_corr" (c.rhoCorr?.map jsonFloat) ++
       [("df_eff", match c.dfEff? with | some d => toJson d | none => Json.null)]
     else []
   let ci := match c.ci95? with
@@ -1039,37 +1037,37 @@ def suiteCaseReportToJson (c : SuiteCaseReport) (includeCerts : Bool := true) : 
     | none          => []
   Json.mkObj (base ++ dist ++ certs ++ ci ++ diagnosticsPairJsonFields c.baseDiagnostics? c.candDiagnostics?)
 
-def suiteSkippedToJson (id group reason : String) : Json :=
+public def suiteSkippedToJson (id group reason : String) : Json :=
   Json.mkObj [("id", Json.str id), ("group", Json.str group), ("reason", Json.str reason)]
 
-def fmtRho (r : Float) : String :=
+public def fmtRho (r : Float) : String :=
   if r.isNaN || r.isInf then "n/a"
   else
     let clamped := max 0.0 (min 1.0 r)
     let h := (Float.floor (clamped * 100.0 + 0.5)).toUInt64.toNat
     fmtFixed2 h
 
-def padRight (s : String) (w : Nat) : String :=
+public def padRight (s : String) (w : Nat) : String :=
   if s.length >= w then s else s ++ String.ofList (List.replicate (w - s.length) ' ')
 
-def padLeft (s : String) (w : Nat) : String :=
+public def padLeft (s : String) (w : Nat) : String :=
   if s.length >= w then s else String.ofList (List.replicate (w - s.length) ' ') ++ s
 
 /-- Left-align `s` in width `w`, truncating with `"..."` when longer than `w` so table columns
     never shift out of alignment. -/
-def truncRight (s : String) (w : Nat) : String :=
+public def truncRight (s : String) (w : Nat) : String :=
   if s.length <= w then padRight s w
-  else if w <= 3 then (s.take w).toString
-  else (s.take (w - 3)).toString ++ "..."
+  else if w <= 3 then (s.take w).copy
+  else (s.take (w - 3)).copy ++ "..."
 
-def colWidth (minW : Nat) (vals : Array String) : Nat :=
+public def colWidth (minW : Nat) (vals : Array String) : Nat :=
   vals.foldl (fun m s => max m s.length) minW
 
-def fmtTruncatedList (items : Array String) (cap : Nat := 5) : String :=
+public def fmtTruncatedList (items : Array String) (cap : Nat := 5) : String :=
   let shown := String.intercalate ", " (items.extract 0 cap).toList
   if items.size > cap then s!"{shown}, ... (+{items.size - cap})" else shown
 
-def printSkippedCases (skipped : Array (String × String × String)) (verbose : Bool) : IO Unit := do
+public def printSkippedCases (skipped : Array (String × String × String)) (verbose : Bool) : IO Unit := do
   if skipped.isEmpty then return
   if verbose then
     IO.println s!"  Skipped ({skipped.size}):"
@@ -1078,7 +1076,7 @@ def printSkippedCases (skipped : Array (String × String × String)) (verbose : 
   else
     IO.println s!"  Skipped ({skipped.size}): {fmtTruncatedList (skipped.map Prod.fst) 5}"
 
-def printHighlightBucket (title : String) (items : Array α) (render : α → String)
+public def printHighlightBucket (title : String) (items : Array α) (render : α → String)
     (cap : Nat := 10) : IO Unit := do
   if items.isEmpty then return
   IO.println s!"  {title}"
@@ -1087,19 +1085,19 @@ def printHighlightBucket (title : String) (items : Array α) (render : α → St
   if items.size > cap then
     IO.println s!"    ... and {items.size - cap} more"
 
-private def printMetricGroupRollups (entries : Array (SuiteGroupSummary × CompareMetric))
+def printMetricGroupRollups (entries : Array (SuiteGroupSummary × CompareMetric))
     (showMetric : Bool := false) : IO Unit := do
   if entries.isEmpty then return
   IO.println "  By group:"
   let lbls := entries.map fun (g, met) =>
-    let gName := if g.group.length <= 28 then g.group else (g.group.take 25).toString ++ "..."
+    let gName := if g.group.length <= 28 then g.group else (g.group.take 25).copy ++ "..."
     let metPart := if showMetric then s!", {met.asStr}" else ""
     s!"{gName} (n={g.count}{metPart}):"
   let vals := entries.map fun (g, met) =>
     fmtMetricDeltaParenFactor met (factorToDeltaBps g.geoMeanFactor) g.geoMeanFactor
   let lblW := colWidth 0 lbls
   let valW := colWidth 0 vals
-  for i in [0:entries.size] do
+  for i in 0...<entries.size do
     let g := entries[i]!.1
     let bounds := if g.count <= 1 then "" else s!"  {fmtDeltaRange g.minFactor g.maxFactor}"
     let valStr := if bounds.isEmpty then vals[i]! else padRight vals[i]! valW
@@ -1107,11 +1105,11 @@ private def printMetricGroupRollups (entries : Array (SuiteGroupSummary × Compa
 
 /-- Aligned per-group geometric-mean rollups (printed when a suite has > 1 group). Truncates only
     the group name so `(n=...)` and `:` are always preserved. -/
-def printGroupRollups (groups : Array SuiteGroupSummary) : IO Unit := do
+public def printGroupRollups (groups : Array SuiteGroupSummary) : IO Unit := do
   if groups.size <= 1 then return
   printMetricGroupRollups (groups.map (·, .wall)) false
 
-structure CaseTableRow where
+public structure CaseTableRow where
   id       : String
   baseStr  : String
   candStr  : String
@@ -1125,7 +1123,7 @@ structure CaseTableRow where
 /-- Shared dynamically aligned per-case table renderer used by `compare -v`, `probe -v`,
     and `store diff -v`. Truncates overly long IDs cleanly and auto-sizes every numeric
     column so rows never overflow out of alignment. -/
-def printCaseTable (title : String) (rows : Array CaseTableRow)
+public def printCaseTable (title : String) (rows : Array CaseTableRow)
     (showMedians showCerts : Bool) : IO Unit := do
   if rows.isEmpty then return
   let idW := min 40 (colWidth 12 (rows.map (·.id)))
@@ -1154,10 +1152,10 @@ def printCaseTable (title : String) (rows : Array CaseTableRow)
   if showCerts then
     IO.println "    (Rho: lag-1 autocorr, >0.45 = drift; Df: effective df, <3 = low-df)"
 
-private def fmtCaseHighlightLine (c : SuiteCaseReport) : String :=
+def fmtCaseHighlightLine (c : SuiteCaseReport) : String :=
   s!"    {c.id}: {fmtDurationNs c.basePerIterNs} -> {fmtDurationNs c.candPerIterNs}/iter ({fmtTimeDeltaWithFactor c.basePerIterNs c.deltaBps c.factor})"
 
-def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) := none)
+public def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) := none)
     (showCerts : Bool := true) (verbose : Bool := false) : IO Unit := do
   if s.activeCount == 1 && s.cases.size == 1 then
     let c := s.cases[0]!
@@ -1239,7 +1237,7 @@ def printSuiteSummary (s : SuiteSummaryDisplay) (aggCi? : Option (Int × Int) :=
   printDiagnosticsChanges (s.cases.map fun c => (c.id, diffDiagnostics c.baseDiagnostics? c.candDiagnostics?)) verbose
   printSkippedCases s.skippedCases verbose
 
-structure MultiCellSummaryRow where
+public structure MultiCellSummaryRow where
   label          : String
   group          : String
   metric         : CompareMetric := .wall
@@ -1261,21 +1259,21 @@ structure MultiCellSummaryRow where
   memDeltaBps    : Int := 0
   deriving Repr, Inhabited
 
-structure MultiCellGroupRollup where
+public structure MultiCellGroupRollup where
   group   : String
   metric  : CompareMetric
   summary : SuiteGroupSummary
   deriving Repr, Inhabited
 
-structure MultiCellRollups where
+public structure MultiCellRollups where
   overall? : Option (CompareMetric × Nat × Float × Float × Float) := none
   groups   : Array MultiCellGroupRollup := #[]
   deriving Repr, Inhabited
 
-private def isValidPositiveFactor (f : Float) : Bool :=
+def isValidPositiveFactor (f : Float) : Bool :=
   f > 0.0 && !f.isNaN && !f.isInf
 
-private def rowEffectiveFactor? (r : MultiCellSummaryRow) : Option Float :=
+def rowEffectiveFactor? (r : MultiCellSummaryRow) : Option Float :=
   if r.parityMismatch then none
   else if isValidPositiveFactor r.factor then some r.factor
   else if r.basePrimary > 0 && r.candPrimary > 0 then
@@ -1286,7 +1284,7 @@ private def rowEffectiveFactor? (r : MultiCellSummaryRow) : Option Float :=
 /-- Geometric mean of positive finite speedup/reduction factors (`> 1.0` = faster/fewer,
     `< 1.0` = slower/more), computed in log-space for numerical stability. Returns `none` when
     no positive finite factors exist. -/
-def geoMeanFactors (fs : List Float) : Option Float := Id.run do
+public def geoMeanFactors (fs : List Float) : Option Float := Id.run do
   let mut logSum : Float := 0.0
   let mut cnt : Nat := 0
   let mut firstF : Float := 1.0
@@ -1300,7 +1298,7 @@ def geoMeanFactors (fs : List Float) : Option Float := Id.run do
   let gm := Float.exp (logSum / Float.ofNat cnt)
   if isValidPositiveFactor gm then return some gm else return none
 
-private def factorMinMax (fs : Array Float) : Float × Float := Id.run do
+def factorMinMax (fs : Array Float) : Float × Float := Id.run do
   if fs.isEmpty then return (0.0, 0.0)
   let mut lo := fs[0]!
   let mut hi := lo
@@ -1312,7 +1310,7 @@ private def factorMinMax (fs : Array Float) : Float × Float := Id.run do
 /-- Compute homogeneous-metric per-group and overall geometric-mean rollups across multi-cell
     comparison/probe rows. Excludes `parityMismatch` rows and rows without a positive finite
     factor; never mixes distinct metrics (`wall` vs `instructions`, etc.) into a single geomean. -/
-def computeMultiCellRollups (rows : Array MultiCellSummaryRow) : MultiCellRollups := Id.run do
+public def computeMultiCellRollups (rows : Array MultiCellSummaryRow) : MultiCellRollups := Id.run do
   let mut valid : Array (String × CompareMetric × Float) := #[]
   for r in rows do
     if let some f := rowEffectiveFactor? r then
@@ -1351,12 +1349,12 @@ def computeMultiCellRollups (rows : Array MultiCellSummaryRow) : MultiCellRollup
           }
   return { overall?, groups := groups.qsort (·.group < ·.group) }
 
-private def shouldShowMultiCellGroups (rollups : MultiCellRollups) : Bool :=
+def shouldShowMultiCellGroups (rollups : MultiCellRollups) : Bool :=
   rollups.groups.size > 1 || (rollups.groups.size == 1 && rollups.overall?.isNone)
 
 /-- Dynamically aligned multi-cell summary table with optional per-group and overall geometric-mean
     rollups, shared by multi-cell `compare` (`isProbe = false`) and `probe` (`isProbe = true`). -/
-def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := false) : IO Unit := do
+public def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := false) : IO Unit := do
   if rows.size <= 1 then return
   let effFactor (r : MultiCellSummaryRow) : Float :=
     if isValidPositiveFactor r.factor then r.factor
@@ -1406,7 +1404,7 @@ def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := fa
     if showInstDelta then hdr := hdr ++ s!"  {padLeft "Inst Δ" instDW}"
     hdr := hdr ++ s!"  {padLeft "Peak RSS" rssW}"
     IO.println hdr
-    for i in [0:rows.size] do
+    for i in 0...<rows.size do
       let mut line := s!"  {truncRight cellStrs[i]! cellW}"
       if showMetric then line := line ++ s!"  {padRight metStrs[i]! metW}"
       line := line ++ s!"  {padRight verdStrs[i]! verdW}  {padLeft deltaStrs[i]! deltaW}  {padLeft facStrs[i]! facW}"
@@ -1437,7 +1435,7 @@ def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := fa
     if showMinFltDelta then hdr := hdr ++ s!"  {padLeft "MinFlt Δ" minFltDW}"
     hdr := hdr ++ s!"  {padLeft "Peak RSS" rssW}"
     IO.println hdr
-    for i in [0:rows.size] do
+    for i in 0...<rows.size do
       let mut line := s!"  {truncRight cellStrs[i]! cellW}  {padLeft wallStrs[i]! wallW}  {padLeft wallDStrs[i]! wallDW}"
       if showInstDelta then line := line ++ s!"  {padLeft instDStrs[i]! instDW}"
       if showMinFltDelta then line := line ++ s!"  {padLeft minFltDStrs[i]! minFltDW}"
@@ -1456,7 +1454,7 @@ def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := fa
     let bounds := if cnt > 1 then s!" {fmtDeltaRange lo hi}" else ""
     IO.println s!"  Overall geomean (n={cnt}{metSuffix}): {fmtMetricDeltaParenFactor met (factorToDeltaBps gm) gm}{bounds}"
 
-def multiCellGroupToJson (g : MultiCellGroupRollup) : Json :=
+public def multiCellGroupToJson (g : MultiCellGroupRollup) : Json :=
   Json.mkObj [
     ("group", Json.str g.group),
     ("metric", Json.str g.metric.asStr),
@@ -1467,7 +1465,7 @@ def multiCellGroupToJson (g : MultiCellGroupRollup) : Json :=
     ("max_factor", jsonFloat g.summary.maxFactor)
   ]
 
-def multiCellRollupJsonFields (rows : Array MultiCellSummaryRow) : List (String × Json) :=
+public def multiCellRollupJsonFields (rows : Array MultiCellSummaryRow) : List (String × Json) :=
   if rows.size <= 1 then []
   else
     let rollups := computeMultiCellRollups rows

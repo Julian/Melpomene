@@ -1,10 +1,13 @@
-import Lean.Data.Json
+module
+
+public import Lean.Data.Json
+public import Melpomene.Stats
+public import Melpomene.Format
+import Std.Data.HashMap
 import Std.Time
 import Melpomene.Exec
 import Melpomene.Config
-import Melpomene.Stats
 import Melpomene.Suite
-import Melpomene.Format
 
 namespace Melpomene.Store
 
@@ -15,9 +18,9 @@ open Melpomene.Stats
 open Melpomene.Suite
 open Melpomene.Format
 
-def baselineSchemaVersion : Nat := 1
+public def baselineSchemaVersion : Nat := 1
 
-structure SavedCaseStat where
+public structure SavedCaseStat where
   id                : String
   group             : String
   iters             : Nat
@@ -30,7 +33,7 @@ structure SavedCaseStat where
   diagnostics?      : Option DiagnosticsEntries := none
   deriving Repr, BEq
 
-structure SavedBaseline where
+public structure SavedBaseline where
   schemaVersion  : Nat := baselineSchemaVersion
   name           : String
   createdEpochS  : Int
@@ -71,7 +74,7 @@ structure SavedBaseline where
   skippedCases   : Array (String × String × String) := #[]
   deriving Repr, BEq, Inhabited
 
-structure BaselineCaseDiff where
+public structure BaselineCaseDiff where
   id               : String
   group            : String
   baseNs           : Nat
@@ -82,7 +85,7 @@ structure BaselineCaseDiff where
   candDiagnostics? : Option DiagnosticsEntries := none
   deriving Repr, Inhabited
 
-structure BaselineDiffReport where
+public structure BaselineDiffReport where
   baseSnap         : SavedBaseline
   candSnap         : SavedBaseline
   suiteMode        : Bool
@@ -103,7 +106,7 @@ structure BaselineDiffReport where
 
 /-- Validate a saved baseline name: non-empty, ≤ 128 chars, starts with ASCII alphanumeric,
     contains only `[A-Za-z0-9._-]`, and never contains `..` (preventing path traversal). -/
-def validateBaselineName (name : String) : Except String Unit := do
+public def validateBaselineName (name : String) : Except String Unit := do
   if name.isEmpty then
     throw "baseline name must be non-empty"
   if name.length > 128 then
@@ -119,31 +122,35 @@ def validateBaselineName (name : String) : Except String Unit := do
   if name.contains ".." then
     throw s!"invalid baseline name '{name}': '..' is not allowed"
 
-def baselinesDir (anchor : String) : System.FilePath :=
+public def baselinesDir (anchor : String) : System.FilePath :=
   let base := if anchor.isEmpty then System.FilePath.mk "." else System.FilePath.mk anchor
   base / ".melpomene" / "baselines"
 
-def baselinePath (anchor name : String) : Except String System.FilePath := do
+public def baselinePath (anchor name : String) : Except String System.FilePath := do
   validateBaselineName name
   return baselinesDir anchor / s!"{name}.json"
 
-def currentEpochSeconds : IO Int := do
+public def currentEpochSeconds : IO Int := do
   let ts ← Std.Time.Timestamp.now
   return ts.toSecondsSinceUnixEpoch.toInt
 
 /-- Query current git `HEAD` SHA and dirty working-tree flag under `dir` (returns `(none, none)`
     outside a git repository). -/
-def captureGitSnapshotMeta (dir : String) : IO (Option String × Option Bool) := do
+public def captureGitSnapshotMeta (dir : String) : IO (Option String × Option Bool) := do
   let cwd := if dir.isEmpty then "." else dir
   let shaR ← execTimed #["git", "rev-parse", "HEAD"] cwd 5000
   if !shaR.succeeded then return (none, none)
-  let sha := shaR.stdout.trimAscii.toString
+  let sha := shaR.stdout.trimAscii
   if sha.isEmpty then return (none, none)
   let stR ← execTimed #["git", "status", "--porcelain", "--untracked-files=no"] cwd 5000
-  let dirty? := if stR.succeeded then some (!stR.stdout.trimAscii.toString.isEmpty) else none
-  return (some sha, dirty?)
+  let dirty? := if stR.succeeded then some (!stR.stdout.trimAscii.isEmpty) else none
+  return (some sha.copy, dirty?)
 
-private def savedCaseToJson (c : SavedCaseStat) : Json :=
+def optField {α : Type} [ToJson α] (key : String) : Option α → List (String × Json)
+  | some v => [(key, toJson v)]
+  | none   => []
+
+def savedCaseToJson (c : SavedCaseStat) : Json :=
   let base : List (String × Json) := [
     ("id", Json.str c.id),
     ("group", Json.str c.group),
@@ -151,15 +158,15 @@ private def savedCaseToJson (c : SavedCaseStat) : Json :=
     ("per_iter_ns", toJson c.perIterNs)
   ]
   let opt : List (String × Json) :=
-    (match c.medianPerIterNs? with | some v => [("median_per_iter_ns", toJson v)] | none => []) ++
-    (match c.minPerIterNs? with | some v => [("min_per_iter_ns", toJson v)] | none => []) ++
-    (match c.iqrPerIterNs? with | some v => [("iqr_per_iter_ns", toJson v)] | none => []) ++
-    (match c.parity? with | some v => [("parity", Json.str v)] | none => []) ++
-    (match c.extraInfo? with | some v => [("extra_info", Json.str v)] | none => []) ++
-    (match c.diagnostics? with | some d => [("diagnostics", diagnosticsToJson d)] | none => [])
+    optField "median_per_iter_ns" c.medianPerIterNs? ++
+    optField "min_per_iter_ns" c.minPerIterNs? ++
+    optField "iqr_per_iter_ns" c.iqrPerIterNs? ++
+    optField "parity" c.parity? ++
+    optField "extra_info" c.extraInfo? ++
+    optField "diagnostics" (c.diagnostics?.map diagnosticsToJson)
   Json.mkObj (base ++ opt)
 
-def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
+public def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
   let base : List (String × Json) := [
     ("schema_version", toJson s.schemaVersion),
     ("name", Json.str s.name),
@@ -171,65 +178,65 @@ def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
     ("peak_mem_bytes", toJson s.peakMemBytes)
   ]
   let opt : List (String × Json) :=
-    (match s.gitSha? with | some v => [("git_sha", Json.str v)] | none => []) ++
-    (match s.gitDirty? with | some v => [("git_dirty", Json.bool v)] | none => []) ++
-    (match s.benchmarkId? with | some v => [("benchmark_id", Json.str v)] | none => []) ++
-    (match s.runtime? with | some v => [("runtime", Json.str v)] | none => []) ++
-    (match s.extras? with | some xs => [("extras", Json.arr (xs.map Json.str))] | none => []) ++
-    (match s.allExtras? with | some v => [("all_extras", Json.bool v)] | none => []) ++
-    (match s.runtimeSpec? with | some v => [("runtime_spec", Json.str v)] | none => []) ++
-    (match s.input? with | some v => [("input", Json.str v)] | none => []) ++
-    (match s.cmd? with | some v => [("cmd", Json.str v)] | none => []) ++
-    (match s.timingMode? with | some v => [("timing_mode", Json.str v)] | none => []) ++
-    (match s.filter? with | some v => [("filter", Json.str v)] | none => []) ++
+    optField "git_sha" s.gitSha? ++
+    optField "git_dirty" s.gitDirty? ++
+    optField "benchmark_id" s.benchmarkId? ++
+    optField "runtime" s.runtime? ++
+    optField "extras" (s.extras?.map fun xs => Json.arr (xs.map Json.str)) ++
+    optField "all_extras" s.allExtras? ++
+    optField "runtime_spec" s.runtimeSpec? ++
+    optField "input" s.input? ++
+    optField "cmd" s.cmd? ++
+    optField "timing_mode" s.timingMode? ++
+    optField "filter" s.filter? ++
     (if !s.suiteArgs.isEmpty then [("suite_args", Json.arr (s.suiteArgs.map Json.str))] else []) ++
-    (match s.verdict? with | some v => [("verdict", Json.str v)] | none => []) ++
-    (match s.verdictReason? with | some v => [("verdict_reason", Json.str v)] | none => []) ++
-    (match s.metric? with | some v => if v != "wall" then [("metric", Json.str v)] else [] | none => []) ++
-    (match s.medianWallNs? with | some v => [("median_wall_ns", toJson v)] | none => []) ++
-    (match s.minWallNs? with | some v => [("min_wall_ns", toJson v)] | none => []) ++
-    (match s.iqrWallNs? with | some v => [("iqr_wall_ns", toJson v)] | none => []) ++
-    (match s.userNs? with | some v => [("user_ns", toJson v)] | none => []) ++
-    (match s.sysNs? with | some v => [("sys_ns", toJson v)] | none => []) ++
-    (match s.instructions? with | some v => [("instructions", toJson v)] | none => []) ++
-    (match s.cycles? with | some v => [("cycles", toJson v)] | none => []) ++
-    (match s.pCoreShareBps? with | some v => [("p_core_share_bps", toJson v)] | none => []) ++
-    (match s.ipcX100? with | some v => [("ipc_x100", toJson v)] | none => []) ++
-    (match s.minorFaults? with | some v => [("minor_faults", toJson v)] | none => []) ++
-    (match s.majorFaults? with | some v => [("major_faults", toJson v)] | none => []) ++
-    (match s.volCtxSwitches? with | some v => [("vol_ctx_switches", toJson v)] | none => []) ++
-    (match s.involCtxSwitches? with | some v => [("invol_ctx_switches", toJson v)] | none => []) ++
+    optField "verdict" s.verdict? ++
+    optField "verdict_reason" s.verdictReason? ++
+    optField "metric" (s.metric?.filter (· != "wall")) ++
+    optField "median_wall_ns" s.medianWallNs? ++
+    optField "min_wall_ns" s.minWallNs? ++
+    optField "iqr_wall_ns" s.iqrWallNs? ++
+    optField "user_ns" s.userNs? ++
+    optField "sys_ns" s.sysNs? ++
+    optField "instructions" s.instructions? ++
+    optField "cycles" s.cycles? ++
+    optField "p_core_share_bps" s.pCoreShareBps? ++
+    optField "ipc_x100" s.ipcX100? ++
+    optField "minor_faults" s.minorFaults? ++
+    optField "major_faults" s.majorFaults? ++
+    optField "vol_ctx_switches" s.volCtxSwitches? ++
+    optField "invol_ctx_switches" s.involCtxSwitches? ++
     (if s.suiteMode || !s.cases.isEmpty then [("cases", Json.arr (s.cases.map savedCaseToJson))] else []) ++
     (if !s.skippedCases.isEmpty then
        [("skipped", Json.arr (s.skippedCases.map fun (sid, grp, rsn) => suiteSkippedToJson sid grp rsn))]
      else [])
   Json.mkObj (base ++ opt)
 
-private def jsonField? (j : Json) (k : String) : Option Json :=
+def jsonField? (j : Json) (k : String) : Option Json :=
   (j.getObjVal? k).toOption
 
-private def jsonStr? (j : Json) (k : String) : Option String :=
+def jsonStr? (j : Json) (k : String) : Option String :=
   match jsonField? j k with | some (Json.str s) => some s | _ => none
 
-private def jsonOptScalarStr? (j : Json) (k : String) : Option String :=
+def jsonOptScalarStr? (j : Json) (k : String) : Option String :=
   match jsonField? j k with
   | none | some Json.null => none
   | some (Json.str s)     => some s
   | some other            => some other.compress
 
-private def jsonOptStrStrict (j : Json) (k : String) : Except String (Option String) :=
+def jsonOptStrStrict (j : Json) (k : String) : Except String (Option String) :=
   match jsonField? j k with
   | none | some Json.null => .ok none
   | some (Json.str s)     => .ok (some s)
   | some _                => .error s!"baseline JSON field '{k}' must be a string"
 
-private def jsonOptBoolStrict (j : Json) (k : String) : Except String (Option Bool) :=
+def jsonOptBoolStrict (j : Json) (k : String) : Except String (Option Bool) :=
   match jsonField? j k with
   | none | some Json.null => .ok none
   | some (Json.bool b)    => .ok (some b)
   | some _                => .error s!"baseline JSON field '{k}' must be a boolean"
 
-private def jsonIntStrict (j : Json) (k : String) : Except String (Option Int) :=
+def jsonIntStrict (j : Json) (k : String) : Except String (Option Int) :=
   match jsonField? j k with
   | none | some Json.null => .ok none
   | some (Json.num n)     =>
@@ -237,18 +244,18 @@ private def jsonIntStrict (j : Json) (k : String) : Except String (Option Int) :
     else .error s!"baseline JSON field '{k}' must be an integer"
   | some _                => .error s!"baseline JSON field '{k}' must be an integer"
 
-private def jsonOptNatStrict (j : Json) (k : String) : Except String (Option Nat) := do
+def jsonOptNatStrict (j : Json) (k : String) : Except String (Option Nat) := do
   match ← jsonIntStrict j k with
   | none   => return none
   | some i =>
     if i >= 0 then return some i.toNat
     else throw s!"baseline JSON field '{k}' must be a non-negative integer"
 
-private def jsonOptStrArrOptionStrict (j : Json) (k : String) : Except String (Option (Array String)) := do
+def jsonOptStrArrOptionStrict (j : Json) (k : String) : Except String (Option (Array String)) := do
   match jsonField? j k with
   | none | some Json.null => return none
   | some (Json.arr xs) =>
-    let mut out : Array String := Array.mkEmpty xs.size
+    let mut out : Array String := Array.emptyWithCapacity xs.size
     for x in xs do
       match x with
       | Json.str s => out := out.push s
@@ -256,12 +263,12 @@ private def jsonOptStrArrOptionStrict (j : Json) (k : String) : Except String (O
     return some out
   | some _ => throw s!"baseline JSON field '{k}' must be an array of strings"
 
-private def jsonOptStrArrStrict (j : Json) (k : String) : Except String (Array String) := do
+def jsonOptStrArrStrict (j : Json) (k : String) : Except String (Array String) := do
   return (← jsonOptStrArrOptionStrict j k).getD #[]
 
-private def parseSavedCase (j : Json) : Except String SavedCaseStat := do
+def parseSavedCase (j : Json) : Except String SavedCaseStat := do
   let some id := jsonStr? j "id" | throw "saved case missing string 'id'"
-  if id.trimAscii.toString.isEmpty then throw "saved case 'id' must be non-empty"
+  if id.trimAscii.isEmpty then throw "saved case 'id' must be non-empty"
   let group := ((← jsonOptStrStrict j "group").getD (deriveCaseGroup id))
   let iters := (← jsonOptNatStrict j "iters").getD 1
   if iters == 0 then throw s!"saved case '{id}' has invalid 'iters' = 0"
@@ -279,7 +286,7 @@ private def parseSavedCase (j : Json) : Except String SavedCaseStat := do
     parity?, extraInfo?, diagnostics?
   }
 
-def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
+public def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
   let doc ← Json.parse raw |>.mapError (s!"invalid baseline JSON: " ++ ·)
   let some ver := ← jsonOptNatStrict doc "schema_version" | throw "baseline JSON missing 'schema_version'"
   if ver != baselineSchemaVersion then
@@ -310,7 +317,7 @@ def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
     for item in arr do
       let some sid := jsonStr? item "id" | throw "baseline JSON skipped entry missing string 'id'"
       let grp := (← jsonOptStrStrict item "group").getD (deriveCaseGroup sid)
-      let rsn := ((← jsonOptStrStrict item "reason").orElse fun _ => jsonStr? item "skipped").getD "skipped"
+      let rsn := ((← jsonOptStrStrict item "reason") <|> jsonStr? item "skipped").getD "skipped"
       skippedCases := skippedCases.push (sid, grp, rsn)
   return {
     schemaVersion := ver, name, createdEpochS,
@@ -353,7 +360,7 @@ def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
 /-- Verify `<anchor>/.melpomene` and `<anchor>/.melpomene/baselines` are real directories (never
     symlinks or regular files), creating them step-by-step when `createIfMissing = true` and
     handling concurrent `mkdir` `EEXIST` races safely. -/
-private def ensureStoreDirsSafe (anchor : String) (createIfMissing : Bool) :
+def ensureStoreDirsSafe (anchor : String) (createIfMissing : Bool) :
     IO (Except String System.FilePath) := do
   let base := if anchor.isEmpty then System.FilePath.mk "." else System.FilePath.mk anchor
   let melDir := base / ".melpomene"
@@ -367,7 +374,7 @@ private def ensureStoreDirsSafe (anchor : String) (createIfMissing : Bool) :
 /-- Check up front (before running a long benchmark) that `name` is valid, the store directories
     are not symlinks, and `dst` is not a non-regular entry or an existing baseline unless
     `overwrite = true`. -/
-def checkSaveBaselinePrecondition (anchor name : String) (overwrite : Bool) : IO (Except String Unit) := do
+public def checkSaveBaselinePrecondition (anchor name : String) (overwrite : Bool) : IO (Except String Unit) := do
   let dst ← match baselinePath anchor name with
     | .error e => return .error e
     | .ok p    => pure p
@@ -385,7 +392,7 @@ def checkSaveBaselinePrecondition (anchor name : String) (overwrite : Bool) : IO
 /-- Persist a baseline snapshot atomically under `<anchor>/.melpomene/baselines/<name>.json`,
     refusing non-regular targets and using kernel-enforced `hardLink` (`EEXIST`) / `renameIfNew`
     when `overwrite = false` (preventing concurrent `--save` clobbers). -/
-def saveBaseline (anchor : String) (snap : SavedBaseline) (overwrite : Bool := false) :
+public def saveBaseline (anchor : String) (snap : SavedBaseline) (overwrite : Bool := false) :
     IO (Except String System.FilePath) := do
   let dst ← match baselinePath anchor snap.name with
     | .ok p    => pure p
@@ -400,7 +407,7 @@ def saveBaseline (anchor : String) (snap : SavedBaseline) (overwrite : Bool := f
   | .nonRegularTarget => return .error s!"refusing to overwrite non-regular baseline target '{dst}'"
   | .ioError msg      => return .error s!"failed to save baseline '{snap.name}': {msg}"
 
-def loadBaseline (anchor name : String) : IO (Except String SavedBaseline) := do
+public def loadBaseline (anchor name : String) : IO (Except String SavedBaseline) := do
   let p ← match baselinePath anchor name with
     | .ok x    => pure x
     | .error e => return .error e
@@ -423,7 +430,7 @@ def loadBaseline (anchor name : String) : IO (Except String SavedBaseline) := do
 
 /-- List valid saved baselines under `<anchor>/.melpomene/baselines/`, returning both the sorted
     snapshots and the filenames of any skipped unreadable, name-mismatched, or corrupt `.json` files. -/
-def listBaselinesWithDiagnostics (anchor : String) :
+public def listBaselinesWithDiagnostics (anchor : String) :
     IO (Except String (Array SavedBaseline × Array String)) := do
   let dir ← match ← ensureStoreDirsSafe anchor (createIfMissing := false) with
     | .ok d    => pure d
@@ -442,7 +449,7 @@ def listBaselinesWithDiagnostics (anchor : String) :
           IO.eprintln s!"warning: skipping unreadable baseline '{entry.path}': {e}"
           skippedCorrupt := skippedCorrupt.push fn
           continue
-      let stem := (fn.dropEnd 5).toString
+      let stem := (fn.dropEnd 5).copy
       match parseSavedBaseline raw with
       | .ok s    =>
         if s.name != stem then
@@ -460,7 +467,7 @@ def listBaselinesWithDiagnostics (anchor : String) :
   catch e =>
     return .error s!"failed to list baselines in '{dir}': {e}"
 
-def deleteBaseline (anchor name : String) : IO (Except String Unit) := do
+public def deleteBaseline (anchor name : String) : IO (Except String Unit) := do
   let p ← match baselinePath anchor name with
     | .ok x    => pure x
     | .error e => return .error e
@@ -477,13 +484,13 @@ def deleteBaseline (anchor name : String) : IO (Except String Unit) := do
   | some _ =>
     return .error s!"refusing to delete non-regular baseline entry '{p}'"
 
-private def caseMetricNs (c : SavedCaseStat) (preferMedian : Bool) : Nat :=
+def caseMetricNs (c : SavedCaseStat) (preferMedian : Bool) : Nat :=
   if preferMedian then c.medianPerIterNs?.getD c.perIterNs else c.perIterNs
 
-private def fmtSuiteArgsSummary (args : Array String) : String :=
+def fmtSuiteArgsSummary (args : Array String) : String :=
   if args.isEmpty then "none" else String.intercalate " " args.toList
 
-def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
+public def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
     Except String BaselineDiffReport := do
   if a.suiteMode != b.suiteMode then
     throw s!"cannot diff suite snapshot '{a.name}' against non-suite snapshot '{b.name}'"
@@ -615,14 +622,14 @@ def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
     cases := diffs, onlyInBase, onlyInCand, warnings
   }
 
-private def shortShaStr (sha? : Option String) (dirty? : Option Bool) : String :=
+def shortShaStr (sha? : Option String) (dirty? : Option Bool) : String :=
   match sha? with
   | none => "-"
   | some s =>
-    let sh := (s.take 8).toString
+    let sh := (s.take 8).copy
     if dirty? == some true then s!"{sh}*" else sh
 
-def printBaselineList (snaps : Array SavedBaseline) (jsonMode : Bool)
+public def printBaselineList (snaps : Array SavedBaseline) (jsonMode : Bool)
     (skippedCorrupt : Array String := #[]) : IO Unit := do
   if jsonMode then
     let arr := snaps.map SavedBaseline.toJsonObj
@@ -646,13 +653,13 @@ def printBaselineList (snaps : Array SavedBaseline) (jsonMode : Bool)
   let rssW := colWidth 8 rssStrs
   IO.println s!"Saved Baselines ({snaps.size}):"
   IO.println s!"  {padRight "Name" nameW}  {padRight "Git" 10}  {padRight "Runtime" rtW}  {padLeft "Cases" caseW}  {padLeft "Wall" wallW}  {padLeft "Peak RSS" rssW}"
-  for i in [0:snaps.size] do
+  for i in 0...<snaps.size do
     let s := snaps[i]!
     let shaS := shortShaStr s.gitSha? s.gitDirty?
     let rtS := s.runtime?.getD "-"
     IO.println s!"  {truncRight s.name nameW}  {padRight shaS 10}  {truncRight rtS rtW}  {padLeft caseStrs[i]! caseW}  {padLeft wallStrs[i]! wallW}  {padLeft rssStrs[i]! rssW}"
 
-def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : Bool) : IO Unit := do
+public def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : Bool) : IO Unit := do
   let keptCases := match filter? with
     | none     => s.cases
     | some pat => s.cases.filter (fun c => matchesFilter pat c.id)
@@ -727,7 +734,7 @@ def printBaselineShow (s : SavedBaseline) (filter? : Option String) (jsonMode : 
           IO.println s!"      diag: {fmtDiagnosticsInline d (verbose := false)}"
     printSkippedCases keptSkipped (verbose := true)
 
-def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO Unit := do
+public def printBaselineDiff (rep : BaselineDiffReport) (verbose jsonMode : Bool) : IO Unit := do
   if jsonMode then
     let casesJson := rep.cases.map fun c =>
       Json.mkObj ([
