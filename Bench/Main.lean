@@ -16,20 +16,22 @@ Deterministic workloads over Melpomene's own core hot paths for dogfooding
 /-- Construct a synthetic CCT with `nChains` owned call sites each followed by a chain of
     `extDepth` external runtime/allocator frames, totaling `1 + nChains * (1 + extDepth)` nodes. -/
 private def buildDeepChainProfile (nChains extDepth : Nat) : ProfileIR := Id.run do
-  let mut syms : Array Symbol := #[{ name := "<root>", isOwned := false }]
-  let mut nodes : Array CctNode := #[{ parentId := none, symbolId := 0 }]
   let nOwned := 8
-  for k in [0:nOwned] do
+  let mut syms : Array Symbol := Array.emptyWithCapacity (1 + nOwned + extDepth)
+  syms := syms.push { name := "<root>", isOwned := false }
+  let mut nodes : Array CctNode := Array.emptyWithCapacity (1 + nChains * (1 + extDepth))
+  nodes := nodes.push { parentId := none, symbolId := 0 }
+  for k in 0...<nOwned do
     syms := syms.push { name := s!"app::stage_{k}", isOwned := true }
   let extStart := syms.size
-  for d in [0:extDepth] do
+  for d in 0...<extDepth do
     syms := syms.push { name := s!"libc::frame_{d}", isOwned := false }
-  for c in [0:nChains] do
+  for c in 0...<nChains do
     let ownSid := 1 + (c % nOwned)
     let ownNodeId := nodes.size
     nodes := nodes.push { parentId := some 0, symbolId := ownSid, selfNs := 0 }
     let mut parent := ownNodeId
-    for d in [0:extDepth] do
+    for d in 0...<extDepth do
       let nid := nodes.size
       let weight := if d + 1 == extDepth then 1000 + (c % 17) else 0
       nodes := nodes.push { parentId := some parent, symbolId := extStart + d, selfNs := weight }
@@ -41,7 +43,7 @@ private def benchAttrib (n : Nat) : IO UInt32 := do
   let mut accTot : Nat := 0
   let mut accExt : Nat := 0
   let mut accTop : Nat := 0
-  for _ in [0:25] do
+  for _ in 0...<25 do
     let attr := computeOwnedAttribution ir
     accTot := accTot + attr.totalCost
     accExt := accExt + attr.externalCost
@@ -52,15 +54,16 @@ private def benchAttrib (n : Nat) : IO UInt32 := do
 private def buildSyntheticFirefoxPayload (nSamples : Nat) : String × String := Id.run do
   let nFuncs : Nat := 128
   let nStacks : Nat := 64
-  let mut strArr : Array String := Array.mkEmpty nFuncs
-  let mut funcNames : Array String := Array.mkEmpty nFuncs
-  let mut funcRes : Array String := Array.mkEmpty nFuncs
-  let mut frameFuncs : Array String := Array.mkEmpty nFuncs
-  let mut frameAddrs : Array String := Array.mkEmpty nFuncs
-  let mut symStrs : Array String := #["\"src/core.lean\""]
-  let mut symRows : Array String := Array.mkEmpty nFuncs
-  let mut knownAddrs : Array String := Array.mkEmpty nFuncs
-  for i in [0:nFuncs] do
+  let mut strArr : Array String := Array.emptyWithCapacity nFuncs
+  let mut funcNames : Array String := Array.emptyWithCapacity nFuncs
+  let mut funcRes : Array String := Array.emptyWithCapacity nFuncs
+  let mut frameFuncs : Array String := Array.emptyWithCapacity nFuncs
+  let mut frameAddrs : Array String := Array.emptyWithCapacity nFuncs
+  let mut symStrs : Array String := Array.emptyWithCapacity (nFuncs + 1)
+  symStrs := symStrs.push "\"src/core.lean\""
+  let mut symRows : Array String := Array.emptyWithCapacity nFuncs
+  let mut knownAddrs : Array String := Array.emptyWithCapacity nFuncs
+  for i in 0...<nFuncs do
     let rva := 4096 + i * 64
     strArr := strArr.push s!"\"0x{String.ofList (Nat.toDigits 16 rva)}\""
     funcNames := funcNames.push (toString i)
@@ -75,14 +78,14 @@ private def buildSyntheticFirefoxPayload (nSamples : Nat) : String × String := 
       knownAddrs := knownAddrs.push s!"[{rva + 8},{i}]"
     else
       symRows := symRows.push s!"\{\"rva\":{rva},\"size\":64,\"symbol\":{strIdx}}"
-  let mut stackFrames : Array String := Array.mkEmpty nStacks
-  let mut stackPrefixes : Array String := Array.mkEmpty nStacks
-  for s in [0:nStacks] do
+  let mut stackFrames : Array String := Array.emptyWithCapacity nStacks
+  let mut stackPrefixes : Array String := Array.emptyWithCapacity nStacks
+  for s in 0...<nStacks do
     stackFrames := stackFrames.push (toString (s % nFuncs))
     stackPrefixes := stackPrefixes.push (if s == 0 then "null" else toString (s / 2))
-  let mut sampleStacks : Array String := Array.mkEmpty nSamples
-  let mut sampleWeights : Array String := Array.mkEmpty nSamples
-  for i in [0:nSamples] do
+  let mut sampleStacks : Array String := Array.emptyWithCapacity nSamples
+  let mut sampleWeights : Array String := Array.emptyWithCapacity nSamples
+  for i in 0...<nSamples do
     sampleStacks := sampleStacks.push (toString (1 + (i % (nStacks - 1))))
     sampleWeights := sampleWeights.push (toString (1 + (i % 5)))
   let profJson :=
@@ -110,7 +113,7 @@ private def benchProfileJson (n : Nat) : IO UInt32 := do
   let gz := Zip.Native.GzipEncode.compress profJson.toUTF8
   let mut tot : Nat := 0
   let mut symSum : Nat := 0
-  for _ in [0:10] do
+  for _ in 0...<10 do
     let inflated ← match Zip.Native.GzipDecode.decompress gz with
       | .ok bs   => pure (String.fromUTF8Lossy bs)
       | .error e => IO.eprintln s!"error: {e}"; return 1

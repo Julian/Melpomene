@@ -65,7 +65,7 @@ structure DoctorReport where
     excludes JVM source extensions and JVM source trees so normal Java/Kotlin paths never
     false-positive. -/
 def isNativeOwnedPattern (pat : String) : Bool :=
-  let p := pat.trimAscii.toString
+  let p := pat.trimAscii
   if p.isEmpty || p.startsWith "!" then false
   else
     let isJvmSource :=
@@ -167,18 +167,17 @@ def parseMacOsCpuSpeedLimit? (thermOut : String) : Option Nat := Id.run do
     if line.contains "CPU_Speed_Limit" then
       match line.splitOn "=" with
       | [_, rhs] =>
-        let numStr := (rhs.trimAscii.toString.takeWhile Char.isDigit).toString
-        if let some n := numStr.toNat? then return some n
+        if let some n := (rhs.trimAscii.takeWhile Char.isDigit).toNat? then return some n
       | _ => pure ()
   return none
 
 /-- Parse Linux `/proc/sys/kernel/perf_event_paranoid` text into a signed integer. -/
 def parsePerfEventParanoid? (text : String) : Option Int :=
-  text.trimAscii.toString.toInt?
+  text.trimAscii.toInt?
 
 private def firstLineTrimmed (s : String) : String :=
   match s.splitOn "\n" with
-  | l :: _ => l.trimAscii.toString
+  | l :: _ => l.trimAscii.copy
   | []     => ""
 
 private def runTempDirProbe (k : System.FilePath → IO Bool) : IO Bool := do
@@ -203,7 +202,7 @@ def runNoiseFloorProbe (itersPerBatch : Nat := 12000000) (batches : Nat := 11) :
   let runBatch (seed : UInt64) : IO (Nat × UInt64) := do
     let t0 ← IO.monoNanosNow
     let mut acc : UInt64 := seed ^^^ 0x9e3779b97f4a7c15
-    for i in [0:itersPerBatch] do
+    for i in 0...<itersPerBatch do
       acc := acc * 6364136223846793005 + (i.toUInt64 ||| 1)
       acc := acc ^^^ (acc >>> 29)
     let t1 ← IO.monoNanosNow
@@ -213,9 +212,9 @@ def runNoiseFloorProbe (itersPerBatch : Nat := 12000000) (batches : Nat := 11) :
   let (_, s1) ← runBatch s0
   let selfPid ← IO.Process.getPID
   let ru0 ← pidRusage selfPid
-  let mut samples : Array Nat := Array.mkEmpty batches
+  let mut samples : Array Nat := Array.emptyWithCapacity batches
   let mut state := s1
-  for b in [0:batches] do
+  for b in 0...<batches do
     let (dt, st') ← runBatch (state + b.toUInt64)
     state := st'
     samples := samples.push dt
@@ -507,7 +506,7 @@ private def checkPythonAndUv (cfg? : Option Config) (workCwd : String)
     missing a JDK profiler or declaring native JNI/FFI `owned_prefixes` without `async-profiler`. -/
 def checkProjectManifest (cfg : Config) (jfrUsable asprofUsable : Bool) : Array DoctorCheck := Id.run do
   let nBenches := cfg.benchmarks.length
-  let nSuites := (cfg.benchmarks.filter (·.suite)).length
+  let nSuites := cfg.benchmarks.countP (·.suite)
   let warmNote := if cfg.warmWorktrees then ", warm_worktrees=true" else ""
   let mut checks : Array DoctorCheck := #[{
     category := "project", name := "manifest", status := .ok,
@@ -575,6 +574,8 @@ def runDoctorReport (cfg? : Option Config := none) (anchorDir : String := ".")
   return { os, arch, checks, noise? }
 
 def renderDoctorReport (rep : DoctorReport) (jsonMode : Bool) : IO Unit := do
+  let warnCount := rep.checks.countP (·.status == .warn)
+  let missCount := rep.checks.countP (·.status == .missing)
   if jsonMode then
     let checksJson := rep.checks.map fun c =>
       let base : List (String × Json) := [
@@ -586,8 +587,6 @@ def renderDoctorReport (rep : DoctorReport) (jsonMode : Bool) : IO Unit := do
       Json.mkObj <| match c.fixHint? with
         | some h => base ++ [("fix_hint", Json.str h)]
         | none   => base
-    let warnCount := (rep.checks.filter (·.status == .warn)).size
-    let missCount := (rep.checks.filter (·.status == .missing)).size
     let mut fields : List (String × Json) := [
       ("command", Json.str "doctor"),
       ("os", Json.str rep.os),
@@ -614,8 +613,6 @@ def renderDoctorReport (rep : DoctorReport) (jsonMode : Bool) : IO Unit := do
       IO.println s!"  {c.status.tag} {padRight c.name nameW}  {c.detail}"
       if let some h := c.fixHint? then
         IO.println s!"         fix: {h}"
-    let warnCount := (rep.checks.filter (·.status == .warn)).size
-    let missCount := (rep.checks.filter (·.status == .missing)).size
     if warnCount == 0 && missCount == 0 then
       IO.println "Summary: environment ready (0 warnings)."
     else

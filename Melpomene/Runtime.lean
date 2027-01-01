@@ -41,20 +41,22 @@ private def fnv1a64Update (h : UInt64) (bs : ByteArray) : UInt64 := Id.run do
     acc := (acc ^^^ UInt64.ofNat b.toNat) * 0x100000001b3
   return acc
 
+private def hexDigits : Array Char :=
+  #['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
 private def u64ToHex16 (v : UInt64) : String := Id.run do
-  let digits := "0123456789abcdef".toList.toArray
   let mut out : List Char := []
   let mut cur := v
-  for _ in [0:16] do
-    out := digits[(cur &&& 0xf).toNat]! :: out
+  for _ in 0...<16 do
+    out := hexDigits[(cur &&& 0xf).toNat]! :: out
     cur := cur >>> 4
   return String.ofList out
 
 private def sanitizeVenvTag (s : String) : String :=
   let cleaned := String.ofList <| s.toList.map fun c =>
     if c.toNat < 128 && (c.isAlphanum || c == '_' || c == '-' || c == '.') then c else '_'
-  let trimmed := (cleaned.dropWhile (· == '.')).take 32 |>.toString
-  if trimmed.isEmpty then "rt" else trimmed
+  let trimmed := (cleaned.dropWhile (· == '.')).take 32
+  if trimmed.isEmpty then "rt" else trimmed.copy
 
 private def uvManifestFiles : List String := [
   "pyproject.toml", "uv.lock", "uv.toml", "requirements.txt", "setup.py", "setup.cfg", ".python-version"
@@ -92,7 +94,7 @@ private def dirHasUvProjectManifest (dir : String) : IO Bool := do
 private def queryUvVersion (uvBin : String) : IO String := do
   let res ← execTimed #[uvBin, "--version"] "" 10000 #[] uvScrubEnvAll
   if res.succeeded then
-    return res.stdout.trimAscii.toString
+    return res.stdout.trimAscii.copy
   return ""
 
 private def queryUvResolvedPython (uvBin : String) (spec : UvRuntimeSpec) (projCwd : String) :
@@ -101,9 +103,9 @@ private def queryUvResolvedPython (uvBin : String) (spec : UvRuntimeSpec) (projC
               uvPrefArgs spec ++ #[spec.python]
   let res ← execTimed args projCwd 15000 #[] uvScrubEnvAll
   if !res.succeeded then return none
-  let p := res.stdout.trimAscii.toString
+  let p := res.stdout.trimAscii
   if p.isEmpty then return none
-  return some p
+  return some p.copy
 
 private def hashStrField (h : UInt64) (s : String) : UInt64 :=
   fnv1a64Update (fnv1a64Update h s.toUTF8) "\x00".toUTF8
@@ -142,40 +144,35 @@ private def hashFileBounded (h : UInt64) (fp : System.FilePath) : IO UInt64 := d
   | none =>
     return hashStrField h "ERR"
 
-/-- Fast content fingerprint of source files in `projDir` used ONLY when a `uv`-provisioned
-    project installs compiled native extensions (`.so`/`.pyd`/`.dylib`/`.dll`) or nested
-    workspace/path dependencies, ensuring different git refs and local edits never silently share
-    stale wheels across `v1` vs `WORKTREE` or local rebuilds. Uses hermetic git flags/scrubbing
-    (safe under `git bisect`/`rebase -x`), hashes changed/untracked file bytes directly (handling
-    binary edits and >4 MiB diffs), and always excludes `.melpomene/`, `.venv/`, and caches. -/
-partial def nativeSourceFingerprint (projDir : String) (depth : Nat := 4)
-    (requireGitRoot : Bool := false) : IO String := do
+private def runGitFPAt (cwd : String) (args : Array String) (timeoutMs : Nat := 10000) : IO ExecResult :=
+  execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
+               "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false",
+               "-c", "core.sparseCheckout=false"] ++ args)
+    cwd timeoutMs gitHardenedEnv gitLocalEnvVars
+
+private def fingerprintWalkDir : Nat → System.FilePath → System.FilePath → UInt64 → IO UInt64
+  | 0, _, _, acc0 => pure acc0
+  | d + 1, root, relDir, acc0 => do
+    let cur := if relDir.toString.isEmpty then root else root / relDir
+    let entries ← try cur.readDir catch _ => return acc0
+    let sorted := entries.qsort (·.fileName < ·.fileName)
+    let mut acc := acc0
+    for e in sorted do
+      let nm := e.fileName
+      if isIgnoredFingerprintSeg nm then
+        continue
+      let nextRel := if relDir.toString.isEmpty then ⟨nm⟩ else relDir / nm
+      match ← lstatType? e.path with
+      | some .dir => acc ← fingerprintWalkDir d root nextRel acc
+      | some .file =>
+        acc := hashStrField acc nextRel.toString
+        acc ← hashFileBounded acc e.path
+      | _ => pure ()
+    return acc
+
+private def nativeSourceFingerprintBody (projDir : String) (requireGitRoot : Bool)
+    (hashSubdir : System.FilePath → UInt64 → IO UInt64) : IO String := do
   let dir := if projDir.isEmpty then "." else projDir
-  let runGitFPAt (cwd : String) (args : Array String) (timeoutMs : Nat := 10000) : IO ExecResult :=
-    execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
-                 "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false",
-                 "-c", "core.sparseCheckout=false"] ++ args)
-      cwd timeoutMs gitHardenedEnv gitLocalEnvVars
-  let rec walk (root relDir : System.FilePath) (walkDepth : Nat) (acc0 : UInt64) : IO UInt64 := do
-    match walkDepth with
-    | 0 => return acc0
-    | d + 1 =>
-      let cur := if relDir.toString.isEmpty then root else root / relDir
-      let entries ← try cur.readDir catch _ => return acc0
-      let sorted := entries.qsort (·.fileName < ·.fileName)
-      let mut acc := acc0
-      for e in sorted do
-        let nm := e.fileName
-        if isIgnoredFingerprintSeg nm then
-          continue
-        let nextRel := if relDir.toString.isEmpty then ⟨nm⟩ else relDir / nm
-        match ← lstatType? e.path with
-        | some .dir => acc ← walk root nextRel d acc
-        | some .file =>
-          acc := hashStrField acc nextRel.toString
-          acc ← hashFileBounded acc e.path
-        | _ => pure ()
-      return acc
   let mut h : UInt64 := 0xcbf29ce484222325
   let canUseGit ←
     if !requireGitRoot then pure true
@@ -185,16 +182,16 @@ partial def nativeSourceFingerprint (projDir : String) (depth : Nat := 4)
       let headRes ← runGitFPAt dir #["rev-parse", "HEAD"] 5000
       let topRes ← runGitFPAt dir #["rev-parse", "--show-toplevel"] 5000
       if headRes.succeeded && topRes.succeeded then
-        let tDir := topRes.stdout.trimAscii.toString
+        let tDir := topRes.stdout.trimAscii.copy
         if requireGitRoot then
           let dirReal ← try pure (← IO.FS.realPath ⟨dir⟩).toString catch _ => pure dir
           let topReal ← try pure (← IO.FS.realPath ⟨tDir⟩).toString catch _ => pure tDir
           if dirReal == topReal then
-            pure (true, headRes.stdout.trimAscii.toString, tDir)
+            pure (true, headRes.stdout.trimAscii.copy, tDir)
           else
             pure (false, "", "")
         else
-          pure (true, headRes.stdout.trimAscii.toString, tDir)
+          pure (true, headRes.stdout.trimAscii.copy, tDir)
       else
         pure (false, "", "")
     else
@@ -208,7 +205,7 @@ partial def nativeSourceFingerprint (projDir : String) (depth : Nat := 4)
     let untrackedRes ← runGitFPAt topDir #["ls-files", "--others", "--exclude-standard", "--full-name", "-z"] 10000
     if !diffRes.succeeded || !untrackedRes.succeeded || diffRes.stdoutTruncated || untrackedRes.stdoutTruncated then
       h := hashStrField h "fs-fallback"
-      h ← walk topRoot ⟨""⟩ 12 h
+      h ← fingerprintWalkDir 12 topRoot ⟨""⟩ h
       return u64ToHex16 h
     for rel in diffRes.stdout.splitOn "\x00" do
       if !rel.isEmpty && !isIgnoredFingerprintPath rel && !dirtyPaths.contains rel then
@@ -229,25 +226,39 @@ partial def nativeSourceFingerprint (projDir : String) (depth : Nat := 4)
         h := hashStrField h target
       | some .dir =>
         h := hashStrField h "M"
-        match depth with
-        | 0 =>
-          if ← (fp / ".git").pathExists then
-            let subHead ← runGitFPAt fp.toString #["rev-parse", "HEAD"] 5000
-            h := hashStrField h (if subHead.succeeded then subHead.stdout.trimAscii.toString else "")
-            let subStat ← runGitFPAt fp.toString #["status", "--porcelain", "-z"] 5000
-            h := hashStrField h (if subStat.succeeded then subStat.stdout else "")
-          else
-            h ← walk fp ⟨""⟩ 12 h
-        | d + 1 =>
-          let subFp ← nativeSourceFingerprint fp.toString d (requireGitRoot := true)
-          h := hashStrField h subFp
+        h ← hashSubdir fp h
       | _ =>
         h := hashStrField h "D"
     return u64ToHex16 h
   -- Non-git directory fallback: hash sorted relative paths + contents of source files.
   h := hashStrField h "fs"
-  h ← walk ⟨dir⟩ ⟨""⟩ 12 h
+  h ← fingerprintWalkDir 12 ⟨dir⟩ ⟨""⟩ h
   return u64ToHex16 h
+
+private def nativeSourceFingerprintRec : Nat → String → Bool → IO String
+  | 0, projDir, requireGitRoot =>
+    nativeSourceFingerprintBody projDir requireGitRoot fun fp h => do
+      if ← (fp / ".git").pathExists then
+        let subHead ← runGitFPAt fp.toString #["rev-parse", "HEAD"] 5000
+        let h1 := hashStrField h (if subHead.succeeded then subHead.stdout.trimAscii.copy else "")
+        let subStat ← runGitFPAt fp.toString #["status", "--porcelain", "-z"] 5000
+        return hashStrField h1 (if subStat.succeeded then subStat.stdout else "")
+      else
+        fingerprintWalkDir 12 fp ⟨""⟩ h
+  | d + 1, projDir, requireGitRoot =>
+    nativeSourceFingerprintBody projDir requireGitRoot fun fp h => do
+      let subFp ← nativeSourceFingerprintRec d fp.toString true
+      return hashStrField h subFp
+
+/-- Fast content fingerprint of source files in `projDir` used ONLY when a `uv`-provisioned
+    project installs compiled native extensions (`.so`/`.pyd`/`.dylib`/`.dll`) or nested
+    workspace/path dependencies, ensuring different git refs and local edits never silently share
+    stale wheels across `v1` vs `WORKTREE` or local rebuilds. Uses hermetic git flags/scrubbing
+    (safe under `git bisect`/`rebase -x`), hashes changed/untracked file bytes directly (handling
+    binary edits and >4 MiB diffs), and always excludes `.melpomene/`, `.venv/`, and caches. -/
+def nativeSourceFingerprint (projDir : String) (depth : Nat := 4)
+    (requireGitRoot : Bool := false) : IO String :=
+  nativeSourceFingerprintRec depth projDir requireGitRoot
 
 /-- True when `exe` points to a `uv`-managed virtualenv whose root project installed compiled
     native extensions (`.mel_uv_has_native`), so `PYTHONPATH` must not shadow `site-packages/`. -/
@@ -314,11 +325,12 @@ private def pyprojectHasSection (pyprojectPath : System.FilePath) (sec : String)
   if !(← pyprojectPath.pathExists) then return false
   let text ← try IO.FS.readFile pyprojectPath catch _ => return false
   let hdr := s!"[{sec}]"
+  let hdrSlice := hdr.toSlice
   let hdrSp := hdr ++ " "
   let hdrHash := hdr ++ "#"
   return text.splitOn "\n" |>.any fun line =>
-    let t := line.trimAscii.toString
-    t == hdr || t.startsWith hdrSp || t.startsWith hdrHash
+    let t := line.trimAscii
+    t == hdrSlice || t.startsWith hdrSp || t.startsWith hdrHash
 
 private def pyprojectHasBuildSystem (pyprojectPath : System.FilePath) : IO Bool :=
   pyprojectHasSection pyprojectPath "build-system"
@@ -331,9 +343,9 @@ private def isValidPep508PkgName (s : String) : Bool :=
   match cs with
   | [] => false
   | c0 :: _ =>
-    (c0.isAlphanum) &&
+    c0.isAlphanum &&
     cs.all (fun c => c.isAlphanum || c == '-' || c == '_' || c == '.') &&
-    (cs.getLast?.map Char.isAlphanum).getD false
+    cs.getLast?.any Char.isAlphanum
 
 /-- PEP 503 canonical distribution name (lowercase, runs of `[-_.]` collapsed to `-`). -/
 private def normalizePep503Name (s : String) : String := Id.run do
@@ -364,7 +376,7 @@ def discoverLocalReinstallPackages (projCwd : String) : IO (List String) := do
   let mut pkgs : Array String := #[]
   let mut seenNorm : Array String := #[]
   let addPkg (name : String) (ps sn : Array String) : Array String × Array String :=
-    let t := name.trimAscii.toString
+    let t := name.trimAscii.copy
     if isValidPep508PkgName t then
       let norm := normalizePep503Name t
       if !sn.contains norm then (ps.push t, sn.push norm) else (ps, sn)
@@ -373,19 +385,16 @@ def discoverLocalReinstallPackages (projCwd : String) : IO (List String) := do
     if let some (.string _ name) := projTbl.find? (Name.mkSimple "name") then
       let (ps, sn) := addPkg name pkgs seenNorm
       pkgs := ps; seenNorm := sn
+  let isLocalSourceTable (st : Lake.Toml.Table) : Bool :=
+    (st.find? (Name.mkSimple "path")).isSome ||
+    match st.find? (Name.mkSimple "workspace") with
+    | some (.boolean _ true) => true
+    | _ => false
   let isLocalSourceVal : Lake.Toml.Value → Bool
-    | .table _ st =>
-      (st.find? (Name.mkSimple "path")).isSome ||
-      match st.find? (Name.mkSimple "workspace") with
-      | some (.boolean _ true) => true
-      | _ => false
+    | .table _ st => isLocalSourceTable st
     | .array _ arr =>
       arr.any fun
-        | .table _ st =>
-          (st.find? (Name.mkSimple "path")).isSome ||
-          match st.find? (Name.mkSimple "workspace") with
-          | some (.boolean _ true) => true
-          | _ => false
+        | .table _ st => isLocalSourceTable st
         | _ => false
     | _ => false
   if let some (.table _ toolTbl) := tbl.find? (Name.mkSimple "tool") then
@@ -564,14 +573,14 @@ private def warnIfFreeThreadedUnexpected (rtLabel : String) (spec : UvRuntimeSpe
     (venvPy projCwd : String) (quiet : Bool) : IO Unit := do
   if quiet then return
   let pyLow := spec.python.toLower
-  if pyLow.endsWith "t" || (pyLow.splitOn "freethread").length > 1 || (pyLow.splitOn "+gil").length > 1 then
+  if pyLow.endsWith "t" || pyLow.contains "freethread" || pyLow.contains "+gil" then
     return
   let checkCode := "import sys; print('FT:' + sys.version.split()[0] if not getattr(sys, '_is_gil_enabled', lambda: True)() else 'GIL')"
   let res ← execTimed #[venvPy, "-c", checkCode] projCwd 10000 #[] uvScrubEnvBase
   if res.succeeded then
-    let out := res.stdout.trimAscii.toString
+    let out := res.stdout.trimAscii
     if out.startsWith "FT:" then
-      let ver := (out.drop 3).toString
+      let ver := (out.drop 3).copy
       IO.eprintln s!"[mel] Note: runtime '{rtLabel}' (python='{spec.python}') resolved to free-threaded Python {ver}t (GIL disabled); use python = \"{spec.python}+gil\" (or python_preference = \"system\") for standard GIL CPython."
 
 /-- Process-scoped shared `flock(LOCK_SH)` guards on `<anchor>/.melpomene/.venvs.use.lock`,
@@ -620,13 +629,13 @@ private def evictOldSourceKeyedVenvs (venvsDir : System.FilePath) (keepKey : Str
     if isSrc then
       let (sec, nsec) ← venvLastUsedKey entry.path
       srcVenvs := srcVenvs.push (sec, nsec, entry.fileName, entry.path)
-  let keepOthers := if cap > 0 then cap - 1 else 0
+  let keepOthers := cap - 1
   if srcVenvs.size <= keepOthers then return ()
   let sorted := srcVenvs.qsort fun a b =>
     if a.1 != b.1 then a.1 > b.1
     else if a.2.1 != b.2.1 then a.2.1 > b.2.1
     else a.2.2.1 > b.2.2.1
-  for i in [keepOthers : sorted.size] do
+  for i in keepOthers...<sorted.size do
     let p := sorted[i]!.2.2.2
     let _ ← chmodTreeNoFollow p.toString
     try IO.FS.removeDirAll p catch _ => pure ()
@@ -688,14 +697,14 @@ def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anc
     if !(← isExecutable curVenvReal) then return false
     let stampedRaw ← try IO.FS.readFile stampPath catch _ => return false
     let lines := stampedRaw.splitOn "\n"
-    let stampedKey := (lines[0]?.getD "").trimAscii.toString
-    if stampedKey != vKey then return false
-    let stampedFind := (lines[1]?.getD "").trimAscii.toString
-    let stampedReal := (lines[2]?.getD "").trimAscii.toString
-    if !stampedReal.isEmpty && stampedReal != curVenvReal then return false
+    let stampedKey := (lines[0]?.getD "").trimAscii
+    if stampedKey != vKey.toSlice then return false
+    let stampedFind := (lines[1]?.getD "").trimAscii
+    let stampedReal := (lines[2]?.getD "").trimAscii
+    if !stampedReal.isEmpty && stampedReal != curVenvReal.toSlice then return false
     if !stampedFind.isEmpty then
       if let some curFind ← queryUvResolvedPython uvBin spec projCwd then
-        if curFind != stampedFind && curFind != curVenvReal then
+        if curFind.toSlice != stampedFind && curFind != curVenvReal then
           return false
     return true
   let parseSourceKeyPkgs (marker : System.FilePath) : IO (List String) := do
@@ -703,9 +712,11 @@ def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anc
     let raw ← try IO.FS.readFile marker catch _ => return []
     let mut pkgs : Array String := #[]
     for line in raw.splitOn "\n" do
-      let t := line.trimAscii.toString
-      if !t.isEmpty && t != "1" && !t.startsWith "-" && !pkgs.contains t then
-        pkgs := pkgs.push t
+      let t := line.trimAscii
+      if !t.isEmpty && t != "1".toSlice && !t.startsWith "-" then
+        let s := t.copy
+        if !pkgs.contains s then
+          pkgs := pkgs.push s
     return pkgs.toList
   let buildIntoVenv (vKey : String) (vDir : System.FilePath) (announce : Bool)
       (reinstallPkgs : List String := []) : IO (Except String (String × Bool × List String)) := do
@@ -922,7 +933,7 @@ private def uvDeferredExe (rt : String) (effExtras? : Option MatrixExtrasOpt) : 
 def resolvedBenchInput? (cmdTemplate : String) (scales : List String)
     (inputOverride? : Option String) (allowLastScale : Bool := true) : Option String :=
   if containsPlaceholder cmdTemplate "input" then
-    inputOverride?.orElse fun _ => if allowLastScale then scales.getLast? else none
+    inputOverride? <|> (if allowLastScale then scales.getLast? else none)
   else
     inputOverride?
 
@@ -937,7 +948,7 @@ def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := 
     (deferUvProvision : Bool := false) (repoRootDir : String := "")
     (uvDefaults : UvDefaults := {}) (extrasOverride? : Option MatrixExtrasOpt := none) :
     IO (Except String (String × Option UvRuntimeSpec)) := do
-  let trimmed := rt.trimAscii.toString
+  let trimmed := rt.trimAscii.copy
   if trimmed.isEmpty then return .error "runtime cannot be empty"
   let resolveUvSpec (baseSpec : UvRuntimeSpec) : IO (Except String (String × Option UvRuntimeSpec)) := do
     let spec ← match extrasOverride? with
@@ -964,7 +975,7 @@ def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := 
     | .ok spec => return ← resolveUvSpec spec
   | .ok none =>
     if !trimmed.contains '/' && (trimmed.contains '[' || trimmed.contains ']') then
-      let basePart := ((trimmed.splitOn "[").headD "").trimAscii.toString
+      let basePart := ((trimmed.splitOn "[").headD "").trimAscii.copy
       let hint :=
         if !basePart.isEmpty && (uvRuntimes.any (·.1 == basePart) || aliases.any (·.1 == basePart)) then
           s!" (pass '--runtime {basePart}' with '--extra <name>' / '--all-extras' / '--no-extras')"
@@ -984,8 +995,8 @@ def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := 
       return .ok (target, none)
     if let some bin ← findInPath target then return .ok (bin, none)
     if target.startsWith "cpython" then
-      let suffix := (target.drop 7).toString
-      let candidates := if suffix.isEmpty then ["python3", "python"] else ["python" ++ suffix]
+      let suffix := target.drop 7
+      let candidates := if suffix.isEmpty then ["python3", "python"] else ["python" ++ suffix.copy]
       for cand in candidates do
         if let some bin ← findInPath cand then return .ok (bin, none)
       let tried := String.intercalate "' or '" candidates
@@ -1077,8 +1088,8 @@ private def pyvenvCfgJit? (cfgPath : System.FilePath) : IO (Option Bool) := do
   for line in text.splitOn "\n" do
     match line.splitOn "=" with
     | k :: v :: vRest =>
-      let key := k.trimAscii.toString.toLower
-      let val := (String.intercalate "=" (v :: vRest)).trimAscii.toString
+      let key := k.trimAscii.copy.toLower
+      let val := (String.intercalate "=" (v :: vRest)).trimAscii.copy
       if key == "implementation" then impl? := some val
       else if key == "base-executable" || key == "executable" then
         if baseExe?.isNone then baseExe? := some val
@@ -1096,7 +1107,7 @@ private def pyvenvCfgJit? (cfgPath : System.FilePath) : IO (Option Bool) := do
       hp.parent.bind (·.fileName),
       (hp.parent.bind (·.parent)).bind (·.fileName)
     ]
-    if segs.any fun s? => (s?.map runtimeLooksLikeJit).getD false then
+    if segs.any (·.any runtimeLooksLikeJit) then
       return some true
   return none
 
@@ -1136,13 +1147,13 @@ def detectRuntimeIsJit (explicitJit? : Option Bool) (rtLabel? rtExe? : Option St
 def detectUvRuntimeIsJit (benchJit? : Option Bool) (uvSpec? : Option UvRuntimeSpec)
     (rtLabel? resolvedExe? : Option String) (argv : Array String)
     (anchorDir : String := ".") : IO (Option Bool × Bool) := do
-  let explicitJit? := benchJit?.orElse fun _ => uvSpec?.bind (·.jit)
-  let jitOv := explicitJit?.orElse fun _ =>
-    uvSpec?.bind fun s => if runtimeLooksLikeJit s.python then some true else none
+  let explicitJit? := benchJit? <|> uvSpec?.bind (·.jit)
+  let jitOv := explicitJit? <|>
+    (uvSpec?.bind fun s => if runtimeLooksLikeJit s.python then some true else none)
   let exeForJit := match resolvedExe? with
     | some e => if isDeferredUvExe e then none else some e
     | none   => argv[0]?.filter (!isDeferredUvExe ·)
-  let isJit ← detectRuntimeIsJit jitOv (rtLabel?.orElse fun _ => uvSpec?.map (·.python))
+  let isJit ← detectRuntimeIsJit jitOv (rtLabel? <|> uvSpec?.map (·.python))
     exeForJit anchorDir
   return (explicitJit?, isJit)
 
@@ -1172,7 +1183,7 @@ def resolveTemplateRuntimeWithUvIO (rawTokens : Array String)
     | none =>
       return .error s!"{cmdLabel} contains '\{runtime}' but neither --runtime nor runtimes is set"
     | some rt =>
-      let trimmed := rt.trimAscii.toString
+      let trimmed := rt.trimAscii.copy
       match ← resolveRuntimeExeWithUv trimmed aliases uvRuntimes projectDir anchorDir quiet deferUvProvision repoRoot uvDefaults extrasOverride? with
       | .error e => return .error e
       | .ok (exe, uvSpec?) => return .ok (some trimmed, some exe, uvSpec?)
@@ -1208,7 +1219,7 @@ def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
   let hasInput := rawTokens.any (containsPlaceholder · "input")
   let resolvedInputVal? ←
     if hasInput then
-      let val? := inputFlag?.orElse fun _ => if allowLastScale then scales.getLast? else none
+      let val? := inputFlag? <|> (if allowLastScale then scales.getLast? else none)
       match val? with
       | some v => pure (some v)
       | none =>
@@ -1227,10 +1238,10 @@ def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
     (match resolvedExe? with | some exe => [("runtime", exe)] | none => []) ++
     (match resolvedInputVal? with | some v => [("input", v)] | none => [])
   let argv0 := rawTokens.map (expandBracedPlaceholders · bindings)
-  let trimmedExtra := extraArgs.trimAscii.toString
+  let trimmedExtra := extraArgs.trimAscii
   let argv :=
     if trimmedExtra.isEmpty then argv0
-    else argv0 ++ splitArgv trimmedExtra
+    else argv0 ++ splitArgv trimmedExtra.copy
   if !hasValidExe argv then
     return .error "benchmark command must be non-empty"
   return .ok (argv, resolvedRt?, resolvedExe?, uvSpec?)
@@ -1441,7 +1452,7 @@ def resolveWorktreeVenvArgv (argv : Array String) (wtCwd anchorDir : String)
   if !exe.contains '/' || exe.startsWith "/" then return argv
   let wtExe := (System.FilePath.mk wtCwd / exe).toString
   if ← isExecutable wtExe then return argv
-  let stripped := if exe.startsWith "./" then (exe.drop 2).toString else exe
+  let stripped := if exe.startsWith "./" then exe.drop 2 else exe.toSlice
   let hasRootPair := !wtRoot.isEmpty && !liveRoot.isEmpty
   if stripped.startsWith ".venv/" || stripped.contains "/.venv/" then
     if (← dirHasPythonManifest anchorDir) || (hasRootPair && (← dirHasPythonManifest liveRoot)) then
@@ -1538,7 +1549,7 @@ def CompareCell.isSuite (c : CompareCell) : Bool :=
 /-- Canonicalize an environment array by keeping the last value per key and sorting by key,
     so build-task deduplication is invariant to key ordering and redundant overrides. -/
 private def canonicalizeEnv (env : Array (String × String)) : Array (String × String) := Id.run do
-  let mut dedup : Array (String × String) := Array.mkEmpty env.size
+  let mut dedup : Array (String × String) := Array.emptyWithCapacity env.size
   for (k, v) in env do
     match dedup.findIdx? (·.1 == k) with
     | some idx => dedup := dedup.set! idx (k, v)
@@ -1710,10 +1721,7 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     (cliMinStackMb? : Option Nat := none) :
     IO (Except String (Array ResolvedVerifyGate)) := do
   let cellMatchesVerify (v : VerifySpec) (c : CompareCell) : Bool :=
-    v.benchmarks.isEmpty ||
-    match c.benchGroup? with
-    | some bid => v.benchmarks.contains bid
-    | none     => false
+    v.benchmarks.isEmpty || c.benchGroup?.any (v.benchmarks.contains ·)
   let collectActiveRts (matchingCells : Array CompareCell) :
       Array (String × Option MatrixExtrasOpt × String) := Id.run do
     -- Deduplicate active `(runtime, effectiveExtras)` pairs canonically so a cell with `extras? = none`
@@ -1728,7 +1736,7 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     return out
   let baseBindings : List (String × String) :=
     (if cfg.repoRoot.isEmpty then [] else [("repo_root", cfg.repoRoot)]) ++ cfg.vars
-  let mut gates : Array ResolvedVerifyGate := Array.mkEmpty cfg.verify.length
+  let mut gates : Array ResolvedVerifyGate := Array.emptyWithCapacity cfg.verify.length
   for v in cfg.verify do
     let matchingCells := cells.filter (cellMatchesVerify v)
     if !v.benchmarks.isEmpty && matchingCells.isEmpty then
@@ -1746,7 +1754,7 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
         return .error s!"[[verify]] entry '{vName}' contains '\{runtime}' but no active runtime is configured for this comparison"
       for (rt, effEx?, exe) in activeRts do
         let expandedCmd := expandBracedPlaceholders v.command (baseBindings ++ [("runtime", rt)])
-        let multiEx := (activeRts.filter (·.1 == rt)).size > 1
+        let multiEx := activeRts.countP (·.1 == rt) > 1
         let showEx? : Option MatrixExtrasOpt := match effEx? with
           | some ex => if !ex.isEmpty || multiEx then some ex else none
           | none    => none
@@ -1784,7 +1792,7 @@ private def runVerifyGatesCore (cfg : Config) (gates : Array ResolvedVerifyGate)
     (resolveArgv : Array String → IO (Array String))
     (needsPyFor : ResolvedVerifyGate → Array String → IO Bool) :
     IO (Array VerifyOutcome × Option String) := do
-  let mut outcomes : Array VerifyOutcome := Array.mkEmpty gates.size
+  let mut outcomes : Array VerifyOutcome := Array.emptyWithCapacity gates.size
   let mut firstFailed? : Option String := none
   for g in gates do
     let (effRtExe?, argv0, gateEnv) ← match g.runtimeExe? with
@@ -1860,7 +1868,7 @@ def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
   runVerifyGatesCore cfg gates cwd effRoot effCwd
     (resolveAnchorVenvArgv · anchorDir true)
     (fun g _ =>
-      let gateEffEx? := g.effExtras?.orElse fun _ => g.extras?.map MatrixExtrasOpt.canonical
+      let gateEffEx? := g.effExtras? <|> g.extras?.map MatrixExtrasOpt.canonical
       pure <| match g.runtime? with
         | some rt => uvPyPathRuntimes.any fun (r, e?) => r == rt && e?.map MatrixExtrasOpt.canonical == gateEffEx?
         | none    => false)
@@ -1885,7 +1893,7 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
   let keptPts := match pointFilter? with
     | some pred => pts.filter pred
     | none      => pts
-  let mut cells : Array CompareCell := Array.mkEmpty keptPts.size
+  let mut cells : Array CompareCell := Array.emptyWithCapacity keptPts.size
   for pt in keptPts do
     match ← resolveTemplateArgvWithUvIO b.command b.scales pt.inputOverride? true pt.runtime?
         runtimeFlag?.isSome cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir
