@@ -1,9 +1,19 @@
 import com.vanniktech.maven.publish.JavadocJar
 import com.vanniktech.maven.publish.KotlinJvm
 import com.vanniktech.maven.publish.SourcesJar
+import java.io.File
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 import org.gradle.jvm.tasks.Jar
+import org.gradle.work.DisableCachingByDefault
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -64,6 +74,34 @@ tasks.test {
         events("failed")
         exceptionFormat = TestExceptionFormat.FULL
     }
+}
+
+@DisableCachingByDefault(because = "Writes machine-local absolute classpath paths")
+abstract class WriteConformanceClasspathTask : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.ABSOLUTE)
+    abstract val runtimeClasspath: ConfigurableFileCollection
+
+    @get:OutputFile
+    abstract val outputFile: RegularFileProperty
+
+    @TaskAction
+    fun writeClasspath() {
+        val cp =
+            runtimeClasspath.files
+                .filter { it.exists() }
+                .joinToString(File.pathSeparator) { it.absolutePath }
+        val out = outputFile.get().asFile
+        out.parentFile.mkdirs()
+        out.writeText(cp)
+    }
+}
+
+tasks.register<WriteConformanceClasspathTask>("writeConformanceClasspath") {
+    group = "verification"
+    description = "Writes the compiled test runtime classpath for cross-adapter conformance runs."
+    runtimeClasspath.from(sourceSets.test.get().runtimeClasspath)
+    outputFile.set(layout.buildDirectory.file("conformance-classpath.txt"))
 }
 
 mavenPublishing {

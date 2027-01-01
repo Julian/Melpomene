@@ -26,3 +26,7 @@ Any language or binary can speak this protocol directly in ~30 lines without any
 
 - **Stdout hygiene**: Worker Protocol v1 frames JSONL on stdout. Adapters without OS-level fd-1 capture (Rust, Lean, and native C extensions under JS/JVM) should route diagnostic logging to stderr.
 - **Passing extra arguments via `mel ... -- <args...>`**: Melpomene appends arguments after `--` directly to the suite command (`argv ++ suiteArgs`). Flag-prefixed arguments (e.g. `mel compare -- --scale 2`) are parsed as `suite.args` automatically by `mel_suite.py` and `mel_suite.mjs`. To pass positional extra arguments (not starting with `-`) to these CLI runners, separate them with a second `--`: `mel compare -- -- my_pos_arg`.
+
+## Cross-Adapter Conformance Suite
+
+All five adapters are verified against a single shared wire-level protocol conformance suite in [`conformance/`](conformance/) (`./adapters/conformance/run_conformance.py -v`).

@@ -88,6 +88,9 @@ jobs:
           .lake/build/bin/mel --help > /dev/null
           .lake/build/bin/mel-bench attrib 10
 
+      - name: Run Lean adapter conformance suite
+        run: lake env ./adapters/conformance/run_conformance.py --adapter lean -v
+
       - name: Package and verify release archive
         env:
           TARGET: ${{ matrix.target }}
@@ -175,6 +178,7 @@ jobs:
           fi
           cargo package "${pkg_args[@]}"
           test -f "adapters/rust/target/package/mel-suite-${CRATE_VERSION}.crate"
+          ./adapters/conformance/run_conformance.py --adapter rust -v
 
   kotlin:
     name: Kotlin Adapter (mel-suite)
@@ -200,6 +204,11 @@ jobs:
           gradle-version: "9.9.4"
           cache-disabled: true
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
       - name: Resolve adapter version
         shell: bash
         env:
@@ -219,7 +228,9 @@ jobs:
 
       - name: Test and verify local Maven publication
         shell: bash
-        run: gradle -p adapters/kotlin test publishToMavenLocal --configuration-cache
+        run: |
+          gradle -p adapters/kotlin test writeConformanceClasspath publishToMavenLocal --configuration-cache
+          ./adapters/conformance/run_conformance.py --adapter kotlin --kotlin-cp adapters/kotlin/build/conformance-classpath.txt -v
 
   python:
     name: Python Adapter (mel-suite)
@@ -274,12 +285,19 @@ jobs:
         shell: bash
         run: |
           uv run --no-project python -m unittest discover -s adapters/python/tests -v
+          ./adapters/conformance/run_conformance.py --adapter python -v
           rm -rf dist/python
           uv build --no-create-gitignore --out-dir dist/python adapters/python
           whl="dist/python/mel_suite-${PY_VERSION}-py3-none-any.whl"
           sdist="dist/python/mel_suite-${PY_VERSION}.tar.gz"
           test -f "$whl"
           test -f "$sdist"
+          actual_count="$(find dist/python -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+          if [ "$actual_count" -ne 2 ]; then
+            echo "::error::Expected exactly 2 files in dist/python, got $actual_count."
+            ls -la dist/python
+            exit 1
+          fi
           uv run --no-project python - "$whl" "$sdist" <<'PY'
           import sys, tarfile, zipfile
           with zipfile.ZipFile(sys.argv[1]) as zf:
@@ -329,6 +347,11 @@ jobs:
           install: false
           cache: false
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
       - name: Resolve adapter version
         shell: bash
         env:
@@ -358,6 +381,7 @@ jobs:
         shell: bash
         run: |
           pnpm -C adapters/js test
+          ./adapters/conformance/run_conformance.py --adapter js -v
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf "$tmp_dir"' EXIT
           pnpm -C adapters/js pack --pack-destination "$tmp_dir"
@@ -375,7 +399,7 @@ jobs:
             exit 1
           fi
           cp -R adapters/js "$tmp_dir/pkg"
-          pnpm -C "$tmp_dir/pkg" publish --dry-run --new-version "$NPM_VERSION" --access public --no-git-checks
+          pnpm -C "$tmp_dir/pkg" publish --dry-run --new-version "$NPM_VERSION" --access public --no-git-checks --ignore-scripts
 
   prek:
     name: pre-commit
@@ -678,4 +702,4 @@ jobs:
 
       - name: Publish to npm
         shell: bash
-        run: pnpm -C adapters/js publish --new-version "$NPM_VERSION" --provenance --access public --no-git-checks
+        run: pnpm -C adapters/js publish --new-version "$NPM_VERSION" --provenance --access public --no-git-checks --ignore-scripts
