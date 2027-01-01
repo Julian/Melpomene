@@ -1235,11 +1235,9 @@ class MelSuiteTest {
             }
         }
         assertThrows(IllegalStateException::class.java) {
-            val ignored =
-                runSuspendBlocking {
-                    checkNotNull(leakedTimer).time { "late" }
-                }
-            assertEquals("late", ignored)
+            runSuspendBlocking {
+                checkNotNull(leakedTimer).time {}
+            }
         }
 
         // Exception before timer.time() propagates directly without being masked.

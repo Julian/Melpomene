@@ -152,6 +152,7 @@ class PythonAdapterUnitTests(unittest.TestCase):
             mel_suite.RuntimeOpts(),
             mel_suite.RunOut(),
             mel_suite.TimedOut(0),
+            mel_suite.ScopeTimer(),
         ):
             self.assertFalse(hasattr(obj, "__dict__"), f"expected slots on {type(obj).__name__}")
 
@@ -348,6 +349,54 @@ class PythonAdapterUnitTests(unittest.TestCase):
         ctx.measure_scoped(lambda _i, t: (leaked.append(t), t.time(lambda: mel_suite.RunOut()))[1])
         with self.assertRaisesRegex(RuntimeError, "outside its measure_scoped"):
             leaked[0].time(lambda: 1)
+
+    def test_scope_timer_init_and_base_exception_safety(self):
+        # ScopeTimer.__init__ enforces keyword-only private parameters.
+        with self.assertRaises(TypeError):
+            mel_suite.ScopeTimer(None, False)
+
+        class _FakeTimingFd:
+            enabled = True
+
+            def __init__(self) -> None:
+                self.events: list[str] = []
+
+            def begin(self) -> bool:
+                self.events.append("begin")
+                return True
+
+            def end(self) -> None:
+                self.events.append("end")
+
+        # 1. BaseException in __enter__ after begin() closes the timing window and resets _in_time.
+        tfd_enter = _FakeTimingFd()
+        timer_enter = mel_suite.ScopeTimer(_timing_fd=tfd_enter, _bracket_timing=True)
+        with patch.object(
+            mel_suite.time,
+            "perf_counter_ns",
+            side_effect=[100, KeyboardInterrupt("enter-boom")],
+        ):
+            with self.assertRaisesRegex(KeyboardInterrupt, "enter-boom"):
+                with timer_enter:
+                    pass
+        self.assertEqual(tfd_enter.events, ["begin", "end"])
+        self.assertFalse(timer_enter._in_time)
+        self.assertFalse(timer_enter._opened_window)
+
+        # 2. BaseException in __exit__ on dt or e0 still closes the timing window and resets _in_time.
+        for label, side_effect in (
+            ("dt-boom", [100, 110, 120, KeyboardInterrupt("exit-dt-boom")]),
+            ("e0-boom", [100, 110, 120, 130, KeyboardInterrupt("exit-e0-boom")]),
+        ):
+            tfd_exit = _FakeTimingFd()
+            timer_exit = mel_suite.ScopeTimer(_timing_fd=tfd_exit, _bracket_timing=True)
+            with patch.object(mel_suite.time, "perf_counter_ns", side_effect=side_effect):
+                with self.assertRaisesRegex(KeyboardInterrupt, f"exit-{label}"):
+                    with timer_exit:
+                        pass
+            self.assertEqual(tfd_exit.events, ["begin", "end"], label)
+            self.assertFalse(timer_exit._in_time, label)
+            self.assertFalse(timer_exit._opened_window, label)
 
 
 class PythonAdapterInProcessStreamTests(unittest.TestCase):

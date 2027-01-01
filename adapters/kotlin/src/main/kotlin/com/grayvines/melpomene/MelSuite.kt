@@ -16,9 +16,10 @@
 //   }
 //
 // For lazy fixture initialization (skipping heavy setup on `--list` or filtered runs),
-// untimed per-iteration setup/teardown/post-processing (`measureThen` / `measureEachThen`),
-// or native Kotlin `suspend` functions, use `MelSuite.runMainSuspendWith` (or
-// `MelSuite.runSuspendWith` for custom `Reader`/`Writer` streams):
+// untimed per-iteration setup/teardown/post-processing (`measureThen` / `measureEachThen` /
+// `measureScoped` / `measureScopedThen`), or native Kotlin `suspend` functions, use
+// `MelSuite.runMainSuspendWith` (or `MelSuite.runSuspendWith` for custom `Reader`/`Writer`
+// streams):
 //   runBlocking {
 //       MelSuite.runMainSuspendWith { init, suite ->
 //           if (init.isList) {
@@ -256,7 +257,6 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
         suspend fun measure(body: suspend (Int) -> RunOut): TimedOut =
             measureThen(finish = { it }, body = body)
 
-        @Suppress("TooGenericExceptionCaught")
         suspend fun <S, T> measureEachThen(
             setup: suspend (Int) -> S,
             teardown: suspend (S) -> Unit = {},

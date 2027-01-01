@@ -16,8 +16,9 @@ def main : IO Unit :=
 ```
 
 For lazy fixture initialization (avoiding heavy setup on `--list` or filtered runs),
-untimed per-iteration setup/teardown/finalization, or custom-stream in-process testing,
-use `MelSuite.runWith`, `MelSuite.runWithIO`, `MelSuite.caseMeta`, and `MelSuite.caseTimed`:
+untimed per-iteration setup/teardown/finalization (`measureEachThen`, `measureScoped`,
+`measureScopedThen`), or custom-stream in-process testing, use `MelSuite.runWith`,
+`MelSuite.runWithIO`, `MelSuite.caseMeta`, and `MelSuite.caseTimed`:
 ```lean
 import MelSuite
 
@@ -94,19 +95,26 @@ def writeTimingSignal (stRef : IO.Ref TimingFdState) (payload : String) : IO Boo
     stRef.modify fun s => { s with fd? := none, handle? := none, activeDepth := 0 }
     pure false
 
+inductive TimingBeginAction where
+  | none
+  | nested
+  | opened
+
 def beginTimingWindow (stRef : IO.Ref TimingFdState) : IO Bool := do
   let action ← stRef.modifyGet fun s =>
-    if s.fd?.isNone then ((0 : Nat), s)
-    else if s.activeDepth > 0 then (2, { s with activeDepth := s.activeDepth + 1 })
-    else (1, { s with activeDepth := 1 })
-  if action == 0 then return false
-  if action == 2 then return true
-  let ok ← writeTimingSignal stRef "READY\n"
-  if ok then
-    return true
-  else
-    stRef.modify fun s => if s.fd?.isNone then { s with activeDepth := 0 } else s
-    return false
+    if s.fd?.isNone then (TimingBeginAction.none, s)
+    else if s.activeDepth > 0 then (TimingBeginAction.nested, { s with activeDepth := s.activeDepth + 1 })
+    else (TimingBeginAction.opened, { s with activeDepth := 1 })
+  match action with
+  | .none => return false
+  | .nested => return true
+  | .opened =>
+    let ok ← writeTimingSignal stRef "READY\n"
+    if ok then
+      return true
+    else
+      stRef.modify fun s => if s.fd?.isNone then { s with activeDepth := 0 } else s
+      return false
 
 def endTimingWindow (stRef : IO.Ref TimingFdState) : IO Unit := do
   let emitDone ← stRef.modifyGet fun s =>
@@ -118,7 +126,7 @@ def endTimingWindow (stRef : IO.Ref TimingFdState) : IO Unit := do
 
 def closeTimingFd (stRef : IO.Ref TimingFdState) : IO Unit := do
   let needDone ← stRef.modifyGet fun s =>
-    (decide (s.activeDepth > 0), { s with activeDepth := 0 })
+    (s.activeDepth != 0, { s with activeDepth := 0 })
   if needDone then
     let _ ← writeTimingSignal stRef "DONE\n"
   stRef.modify fun s => { s with fd? := none, handle? := none, activeDepth := 0 }

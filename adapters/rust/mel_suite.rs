@@ -259,6 +259,17 @@ pub struct ScopeTimer<'a> {
     _marker: std::marker::PhantomData<&'a mut ()>,
 }
 
+impl fmt::Debug for ScopeTimer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScopeTimer")
+            .field("elapsed_ns", &self.elapsed_ns)
+            .field("bracket_ns", &self.bracket_ns)
+            .field("calls", &self.calls)
+            .field("bracket_timing", &self.bracket_timing)
+            .finish()
+    }
+}
+
 #[allow(dead_code)]
 impl ScopeTimer<'_> {
     const fn new(bracket_timing: bool) -> Self {
@@ -312,31 +323,7 @@ impl ScopeTimer<'_> {
     where
         F: FnOnce() -> Result<R, E>,
     {
-        let (guard, begin_ns) = if self.bracket_timing {
-            let b0 = Instant::now();
-            let g = TimingWindowGuard::begin_if(true);
-            (g, duration_to_u64_ns(b0.elapsed()))
-        } else {
-            (TimingWindowGuard::begin_if(false), 0)
-        };
-        let t0 = Instant::now();
-        let res = black_box(work());
-        let dt = duration_to_u64_ns(t0.elapsed());
-        let end_ns = if self.bracket_timing {
-            let e0 = Instant::now();
-            guard.end();
-            duration_to_u64_ns(e0.elapsed())
-        } else {
-            guard.end();
-            0
-        };
-        self.elapsed_ns = self.elapsed_ns.saturating_add(dt);
-        self.bracket_ns = self
-            .bracket_ns
-            .saturating_add(begin_ns)
-            .saturating_add(end_ns);
-        self.calls = self.calls.saturating_add(1);
-        res
+        self.time(work)
     }
 }
 
@@ -508,16 +495,7 @@ impl RunCtx<'_> {
         }
         let mut total_ns: u64 = 0;
         let mut last: Option<T> = None;
-        if !self.timing_armed() {
-            for iter_idx in 0..self.iters {
-                let mut state = black_box(prep(black_box(iter_idx))?);
-                let t0 = Instant::now();
-                let out = black_box(work(black_box(&mut state))?);
-                total_ns = total_ns.saturating_add(duration_to_u64_ns(t0.elapsed()));
-                last = Some(out);
-                drop(black_box(state));
-            }
-        } else {
+        if self.timing_armed() {
             let p0 = Instant::now();
             let mut state0 = black_box(prep(black_box(0))?);
             let prep0_ns = duration_to_u64_ns(p0.elapsed());
@@ -558,6 +536,15 @@ impl RunCtx<'_> {
                     }
                     span_guard.end();
                 }
+            }
+        } else {
+            for iter_idx in 0..self.iters {
+                let mut state = black_box(prep(black_box(iter_idx))?);
+                let t0 = Instant::now();
+                let out = black_box(work(black_box(&mut state))?);
+                total_ns = total_ns.saturating_add(duration_to_u64_ns(t0.elapsed()));
+                last = Some(out);
+                drop(black_box(state));
             }
         }
         let out = last.map_or_else(RunOut::default, finish);
@@ -637,18 +624,7 @@ impl RunCtx<'_> {
         }
         let mut total_ns: u64 = 0;
         let mut last: Option<T> = None;
-        if !self.timing_armed() {
-            for iter_idx in 0..self.iters {
-                let mut timer = ScopeTimer::new(false);
-                let out = black_box(work(black_box(iter_idx), &mut timer)?);
-                assert!(
-                    timer.calls > 0,
-                    "measure_scoped iteration completed without calling timer.time()"
-                );
-                total_ns = total_ns.saturating_add(timer.elapsed_ns);
-                last = Some(out);
-            }
-        } else {
+        if self.timing_armed() {
             let s0 = Instant::now();
             let mut timer0 = ScopeTimer::new(true);
             let out0 = black_box(work(black_box(0), &mut timer0)?);
@@ -689,6 +665,17 @@ impl RunCtx<'_> {
                     }
                     span_guard.end();
                 }
+            }
+        } else {
+            for iter_idx in 0..self.iters {
+                let mut timer = ScopeTimer::new(false);
+                let out = black_box(work(black_box(iter_idx), &mut timer)?);
+                assert!(
+                    timer.calls > 0,
+                    "measure_scoped iteration completed without calling timer.time()"
+                );
+                total_ns = total_ns.saturating_add(timer.elapsed_ns);
+                last = Some(out);
             }
         }
         let out = last.map_or_else(RunOut::default, finish);
@@ -910,6 +897,7 @@ where
     })
 }
 
+#[allow(dead_code)]
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     let needle = needle.as_bytes();
     needle.is_empty()
@@ -1125,7 +1113,7 @@ fn handle_run(line: &str, suite: &mut Suite) -> Result<String, String> {
         .as_mut()
         .ok_or_else(|| format!("cannot run skipped or metadata-only case '{case_id}'"))?;
 
-    let _armed_guard = RunTimingArmGuard::arm_if(phase == Phase::Measure);
+    let armed_guard = RunTimingArmGuard::arm_if(phase == Phase::Measure);
     let ctx = RunCtx {
         id: case_id,
         iters,
@@ -1133,7 +1121,7 @@ fn handle_run(line: &str, suite: &mut Suite) -> Result<String, String> {
         round,
     };
     let timed = func(&ctx)?;
-    drop(_armed_guard);
+    drop(armed_guard);
     format_run_reply(iters, &timed, entry.opts.extra_info_json.as_deref())
 }
 
@@ -1174,6 +1162,7 @@ fn write_error_reply(out: &mut impl Write, message: &str) -> Result<(), String> 
     write_reply(out, &buf)
 }
 
+#[allow(dead_code)]
 fn duration_to_u64_ns(dur: Duration) -> u64 {
     std::convert::TryFrom::try_from(dur.as_nanos()).unwrap_or(u64::MAX)
 }
@@ -1251,21 +1240,21 @@ thread_local! {
     static ACTIVE_TIMING: RefCell<Option<TimingFd>> = const { RefCell::new(None) };
 }
 
+#[allow(dead_code)]
 fn is_timing_armed() -> bool {
     TIMING_ARMED.with(Cell::get)
 }
 
+#[allow(dead_code)]
 fn begin_active_timing_window() -> bool {
     ACTIVE_TIMING.with(|slot| {
-        if let Some(tfd) = slot.borrow_mut().as_mut() {
+        slot.borrow_mut().as_mut().is_some_and(|tfd| {
             let opened = tfd.begin_window();
             if !tfd.is_enabled() {
                 TIMING_ARMED.with(|armed| armed.set(false));
             }
             opened
-        } else {
-            false
-        }
+        })
     })
 }
 
@@ -1307,11 +1296,8 @@ impl ActiveTimingSlotGuard {
 
 impl Drop for ActiveTimingSlotGuard {
     fn drop(&mut self) {
-        let current = ACTIVE_TIMING.with(|slot| {
-            let cur = slot.borrow_mut().take();
-            *slot.borrow_mut() = self.prev_fd.take();
-            cur
-        });
+        let current = ACTIVE_TIMING
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.prev_fd.take()));
         drop(current);
         TIMING_ARMED.with(|a| a.set(self.prev_armed));
     }
@@ -1337,24 +1323,21 @@ impl Drop for RunTimingArmGuard {
     }
 }
 
+#[allow(dead_code)]
 struct TimingWindowGuard {
     active: bool,
 }
 
+#[allow(dead_code)]
 impl TimingWindowGuard {
     fn begin_if(enabled: bool) -> Self {
-        if enabled && begin_active_timing_window() {
-            Self { active: true }
-        } else {
-            Self { active: false }
+        Self {
+            active: enabled && begin_active_timing_window(),
         }
     }
 
-    fn end(mut self) {
-        if self.active {
-            self.active = false;
-            end_active_timing_window();
-        }
+    fn end(self) {
+        drop(self);
     }
 }
 
@@ -1394,14 +1377,17 @@ impl TimingFd {
             return Self::disabled();
         };
         let path = format!("/dev/fd/{fd_num}");
-        match std::fs::OpenOptions::new().append(true).open(path) {
-            Ok(opened) => Self {
-                fd: Some(fd_num),
-                file: Some(opened),
-                active_depth: 0,
-            },
-            Err(_) => Self::disabled(),
-        }
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_or_else(
+                |_| Self::disabled(),
+                |opened| Self {
+                    fd: Some(fd_num),
+                    file: Some(opened),
+                    active_depth: 0,
+                },
+            )
     }
 
     #[cfg(not(unix))]
@@ -1413,6 +1399,7 @@ impl TimingFd {
         self.fd.is_some()
     }
 
+    #[allow(dead_code)]
     fn begin_window(&mut self) -> bool {
         let Some(fd) = self.fd else {
             return false;
@@ -2762,6 +2749,9 @@ mod tests {
                     ev_body.borrow_mut().push(("time2", i));
                     a * 10
                 });
+                let timer_dbg = format!("{timer:?}");
+                assert!(timer_dbg.contains("ScopeTimer"));
+                assert!(timer_dbg.contains("calls: 2"));
                 thread::sleep(Duration::from_millis(30));
                 ev_body.borrow_mut().push(("post", i));
                 b

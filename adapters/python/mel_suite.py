@@ -8,8 +8,9 @@ Use either as a composable library:
     s.run_main()
 
 For lazy fixture initialization (avoiding heavy setup on `--list` or filtered runs),
-untimed per-iteration setup/teardown/finalization, or custom-stream testing, use
-`run_with`, `run_with_io`, `Suite.case_meta`, and `Suite.case_timed`:
+untimed per-iteration setup/teardown/finalization (`measure_each_then`,
+`measure_scoped`, `measure_scoped_then`), or custom-stream testing, use `run_with`,
+`run_with_io`, `Suite.case_meta`, and `Suite.case_timed`:
     from mel_suite import RunOut, run_with
 
     def setup(init, s):
@@ -53,7 +54,7 @@ import sys
 import tempfile
 import time
 import types
-from typing import IO, Any, Literal, NamedTuple, Self, TextIO, TypeGuard
+from typing import IO, Any, Literal, NamedTuple, Self, TextIO, TypeGuard, TypeVar
 
 PROTOCOL_VERSION = 1
 MAX_DIAGNOSTICS_BYTES = 16_384
@@ -65,6 +66,7 @@ _TIMING_MIN_ITER_NS = 50_000
 _TIMING_UNTIMED_RATIO_MUL = 10
 
 _UNSET = object()
+_T = TypeVar("_T")
 _JIT_EPOCH = 0
 _JIT_HOOK_INSTALLED = False
 
@@ -260,9 +262,14 @@ class ScopeTimer:
         "_opened_window",
     )
 
-    def __init__(self, timing_fd: _TimingFd | None = None, bracket_timing: bool = False) -> None:
-        self._timing_fd = timing_fd
-        self._bracket_timing = bracket_timing
+    def __init__(
+        self,
+        *,
+        _timing_fd: _TimingFd | None = None,
+        _bracket_timing: bool = False,
+    ) -> None:
+        self._timing_fd = _timing_fd
+        self._bracket_timing = _bracket_timing
         self._elapsed_ns = 0
         self._bracket_ns = 0
         self._calls = 0
@@ -281,26 +288,42 @@ class ScopeTimer:
             raise RuntimeError("nested ScopeTimer.time() calls are not allowed")
         self._in_time = True
         self._opened_window = False
-        if self._bracket_timing and self._timing_fd is not None and self._timing_fd.enabled:
-            b0 = time.perf_counter_ns()
-            self._opened_window = self._timing_fd.begin()
-            self._bracket_ns += max(0, time.perf_counter_ns() - b0)
-        self._t0 = time.perf_counter_ns()
+        try:
+            if self._bracket_timing and self._timing_fd is not None and self._timing_fd.enabled:
+                b0 = time.perf_counter_ns()
+                self._opened_window = self._timing_fd.begin()
+                self._bracket_ns += max(0, time.perf_counter_ns() - b0)
+            self._t0 = time.perf_counter_ns()
+        except BaseException:
+            try:
+                if self._opened_window and self._timing_fd is not None:
+                    self._opened_window = False
+                    self._timing_fd.end()
+            finally:
+                self._in_time = False
+            raise
         return self
 
     def __exit__(self, *_exc: object) -> Literal[False]:
-        dt = max(0, time.perf_counter_ns() - self._t0)
-        if self._opened_window and self._timing_fd is not None:
-            e0 = time.perf_counter_ns()
-            self._timing_fd.end()
-            self._bracket_ns += max(0, time.perf_counter_ns() - e0)
-            self._opened_window = False
-        self._elapsed_ns += dt
-        self._calls += 1
-        self._in_time = False
+        try:
+            dt = max(0, time.perf_counter_ns() - self._t0)
+            if self._opened_window and self._timing_fd is not None:
+                e0 = time.perf_counter_ns()
+                self._opened_window = False
+                self._timing_fd.end()
+                self._bracket_ns += max(0, time.perf_counter_ns() - e0)
+            self._elapsed_ns += dt
+            self._calls += 1
+        finally:
+            try:
+                if self._opened_window and self._timing_fd is not None:
+                    self._opened_window = False
+                    self._timing_fd.end()
+            finally:
+                self._in_time = False
         return False
 
-    def time(self, work: Callable[[], Any]) -> Any:
+    def time(self, work: Callable[[], _T]) -> _T:
         """Time `work()` and bracket `[READY, DONE]` on `MEL_TIMING_FD` during live profiling."""
         with self:
             return work()
@@ -349,8 +372,8 @@ class RunCtx:
         last: Any = None
         tfd = self._active_timing_fd()
         opened = tfd.begin() if tfd is not None else False
-        t0 = time.perf_counter_ns()
         try:
+            t0 = time.perf_counter_ns()
             for i in range(self.iters):
                 last = work(i)
             total_ns = max(0, time.perf_counter_ns() - t0)
@@ -387,8 +410,8 @@ class RunCtx:
         body_err: BaseException | None = None
         try:
             opened = bracket_fd.begin() if bracket_fd is not None else False
-            t0 = time.perf_counter_ns()
             try:
+                t0 = time.perf_counter_ns()
                 val = work(state)
                 dt = max(0, time.perf_counter_ns() - t0)
             finally:
@@ -461,7 +484,7 @@ class RunCtx:
         tfd: _TimingFd | None,
         bracket_timing: bool,
     ) -> tuple[int, Any, int]:
-        timer = ScopeTimer(timing_fd=tfd, bracket_timing=bracket_timing)
+        timer = ScopeTimer(_timing_fd=tfd, _bracket_timing=bracket_timing)
         try:
             val = work(i, timer)
         finally:
@@ -1227,8 +1250,8 @@ def _run_case(
         last_res: Any = None
         with cm:
             opened = active_tfd.begin() if active_tfd is not None else False
-            t0 = time.perf_counter_ns()
             try:
+                t0 = time.perf_counter_ns()
                 for _ in range(iters):
                     last_res = run_fn()
                 total_ns = max(0, time.perf_counter_ns() - t0)

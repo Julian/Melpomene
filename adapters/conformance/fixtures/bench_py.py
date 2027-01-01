@@ -8,7 +8,16 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT / "adapters" / "python"))
 
-from mel_suite import InitCtx, RunCtx, RunOut, RuntimeOpts, Suite, TimedOut, run_with  # noqa: E402
+from mel_suite import (  # noqa: E402
+    InitCtx,
+    RunCtx,
+    RunOut,
+    RuntimeOpts,
+    ScopeTimer,
+    Suite,
+    TimedOut,
+    run_with,
+)
 
 UNTIMED_SLEEP_S = 0.04
 HUGE_DIAG_BLOB = "x" * 16_500
@@ -85,7 +94,7 @@ def _setup(init: InitCtx, s: Suite) -> None:
 
     if init.selected("core[scoped]"):
         def _run_scoped(ctx: RunCtx) -> TimedOut:
-            def _body(i: int, timer) -> int:
+            def _body(i: int, timer: ScopeTimer) -> int:
                 time.sleep(UNTIMED_SLEEP_S)
                 val = timer.time(lambda: (i + 1) * 7)
                 time.sleep(UNTIMED_SLEEP_S)
@@ -152,7 +161,7 @@ def _setup(init: InitCtx, s: Suite) -> None:
 
     if init.selected("timing[scoped_multi]"):
         def _run_scoped_multi(ctx: RunCtx) -> TimedOut:
-            def _body(i: int, timer) -> int:
+            def _body(i: int, timer: ScopeTimer) -> int:
                 def _first() -> int:
                     time.sleep(0.001)
                     return (i + 1) * 10

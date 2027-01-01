@@ -8,8 +8,9 @@
 //   await s.runMain();
 //
 // For lazy fixture initialization (skipping heavy setup on `--list` or filtered runs),
-// untimed per-iteration setup/teardown/finalization, or custom-stream testing, use
-// `runWith`, `runWithIo`, `Suite.caseMeta`, and `Suite.caseTimed`:
+// untimed per-iteration setup/teardown/finalization (`measureEachThen`, `measureScoped`,
+// `measureScopedThen`), or custom-stream testing, use `runWith`, `runWithIo`,
+// `Suite.caseMeta`, and `Suite.caseTimed`:
 //   import { runWith } from './mel_suite.mjs';
 //
 //   await runWith(async (init, s) => {
@@ -291,6 +292,10 @@ export class InitCtx {
   }
 }
 
+const SCOPE_TIMER_KEY = Symbol('ScopeTimer');
+let readScopeTimer;
+let expireScopeTimer;
+
 /** Per-iteration timed-section controller passed to `RunCtx.measureScoped*` callbacks. */
 export class ScopeTimer {
   #caseId;
@@ -302,26 +307,24 @@ export class ScopeTimer {
   #inTime = false;
   #expired = false;
 
-  constructor(caseId, timingFd = null, bracketTiming = false) {
+  static {
+    readScopeTimer = (timer) => ({
+      elapsedNs: timer.#elapsedNs,
+      bracketNs: timer.#bracketNs,
+      calls: timer.#calls,
+    });
+    expireScopeTimer = (timer) => {
+      timer.#expired = true;
+    };
+  }
+
+  constructor(key, caseId, timingFd = null, bracketTiming = false) {
+    if (key !== SCOPE_TIMER_KEY) {
+      throw new TypeError('ScopeTimer cannot be constructed directly');
+    }
     this.#caseId = caseId;
     this.#timingFd = timingFd;
     this.#bracketTiming = bracketTiming;
-  }
-
-  get _elapsedNs() {
-    return this.#elapsedNs;
-  }
-
-  get _bracketNs() {
-    return this.#bracketNs;
-  }
-
-  get _calls() {
-    return this.#calls;
-  }
-
-  _expire() {
-    this.#expired = true;
   }
 
   /** Times `work()`, blackholes its result, and brackets `[READY, DONE]` during live profiling. */
@@ -334,31 +337,39 @@ export class ScopeTimer {
     }
     this.#inTime = true;
     let opened = false;
-    if (this.#bracketTiming && this.#timingFd !== null && this.#timingFd.enabled) {
-      const b0 = process.hrtime.bigint();
-      opened = this.#timingFd.begin();
-      const bdt = process.hrtime.bigint() - b0;
-      if (bdt > 0n) this.#bracketNs += bdt;
-    }
-    const t0 = process.hrtime.bigint();
     let value;
     try {
-      value = work();
-      _blackholeSink = value;
-      return value;
-    } finally {
-      const dt = process.hrtime.bigint() - t0;
-      if (opened && this.#timingFd !== null) {
-        const e0 = process.hrtime.bigint();
-        this.#timingFd.end();
-        const edt = process.hrtime.bigint() - e0;
-        if (edt > 0n) this.#bracketNs += edt;
+      if (this.#bracketTiming && this.#timingFd?.enabled) {
+        const b0 = process.hrtime.bigint();
+        opened = this.#timingFd.begin();
+        const bdt = process.hrtime.bigint() - b0;
+        if (bdt > 0n) this.#bracketNs += bdt;
       }
-      if (dt > 0n) this.#elapsedNs += dt;
-      this.#calls += 1;
+      const t0 = process.hrtime.bigint();
+      try {
+        value = work();
+        _blackholeSink = value;
+      } finally {
+        const dt = process.hrtime.bigint() - t0;
+        if (opened) {
+          const e0 = process.hrtime.bigint();
+          opened = false;
+          this.#timingFd?.end();
+          const edt = process.hrtime.bigint() - e0;
+          if (edt > 0n) this.#bracketNs += edt;
+        }
+        if (dt > 0n) this.#elapsedNs += dt;
+        this.#calls += 1;
+      }
+    } finally {
+      if (opened) {
+        opened = false;
+        this.#timingFd?.end();
+      }
       this.#inTime = false;
-      assertNotThenable(value, `case '${this.#caseId}'`);
     }
+    assertNotThenable(value, `case '${this.#caseId}'`);
+    return value;
   }
 }
 
@@ -378,9 +389,7 @@ export class RunCtx {
   }
 
   #activeTimingFd() {
-    return this.phase === 'measure' && this.#timingFd !== null && this.#timingFd.enabled
-      ? this.#timingFd
-      : null;
+    return this.phase === 'measure' && this.#timingFd?.enabled ? this.#timingFd : null;
   }
 
   /** Times `this.iters` contiguous calls to `work(iterIdx)` returning a `RunOut` object. */
@@ -393,7 +402,7 @@ export class RunCtx {
     if (this.iters === 0) return { totalNs: 0, out: {} };
     let last;
     const tfd = this.#activeTimingFd();
-    const opened = tfd !== null ? tfd.begin() : false;
+    const opened = tfd?.begin() ?? false;
     const t0 = process.hrtime.bigint();
     let totalNs;
     try {
@@ -403,7 +412,7 @@ export class RunCtx {
       }
       totalNs = Number(process.hrtime.bigint() - t0);
     } finally {
-      if (opened && tfd !== null) tfd.end();
+      if (opened) tfd?.end();
     }
     assertNotThenable(last, `case '${this.id}'`);
     return this.#finishTimed(totalNs, last, finish);
@@ -424,14 +433,14 @@ export class RunCtx {
     let elapsed = 0n;
     let value;
     try {
-      const opened = bracketFd !== null ? bracketFd.begin() : false;
+      const opened = bracketFd?.begin() ?? false;
       const t0 = process.hrtime.bigint();
       try {
         value = work(state);
         _blackholeSink = value;
         elapsed = process.hrtime.bigint() - t0;
       } finally {
-        if (opened && bracketFd !== null) bracketFd.end();
+        if (opened) bracketFd?.end();
       }
       assertNotThenable(value, `case '${this.id}'`);
     } catch (err) {
@@ -501,19 +510,20 @@ export class RunCtx {
   }
 
   #runScopedIter(i, work, tfd, bracketTiming) {
-    const timer = new ScopeTimer(this.id, tfd, bracketTiming);
+    const timer = new ScopeTimer(SCOPE_TIMER_KEY, this.id, tfd, bracketTiming);
     let value;
     try {
       value = work(i, timer);
     } finally {
-      timer._expire();
+      expireScopeTimer(timer);
     }
     assertNotThenable(value, `case '${this.id}'`);
-    if (timer._calls === 0) {
+    const { elapsedNs, bracketNs, calls } = readScopeTimer(timer);
+    if (calls === 0) {
       throw new Error('measureScoped iteration completed without calling timer.time()');
     }
     _blackholeSink = value;
-    return [timer._elapsedNs, value, timer._bracketNs];
+    return [elapsedNs, value, bracketNs];
   }
 
   /** Runs `work(iterIdx, timer)` per iter, timing only sections bracketed by `timer.time(...)`. */
@@ -686,7 +696,7 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
               try {
                 timed = entry.fn(ctx);
               } finally {
-                if (activeTfd !== null) activeTfd.end();
+                activeTfd?.end();
               }
               assertNotThenable(timed, `case '${caseId}'`);
               cpu = process.cpuUsage(cpu0);
@@ -702,7 +712,7 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
               effExtraInfo = out.extraInfo !== undefined ? out.extraInfo : entry.opts.extraInfo;
               effDiag = resolveDiagnostics(out.diagnostics, entry.opts.diagnostics, out, caseId);
             } else {
-              const opened = activeTfd !== null ? activeTfd.begin() : false;
+              const opened = activeTfd?.begin() ?? false;
               const t0 = process.hrtime.bigint();
               let last;
               try {
@@ -711,7 +721,7 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
                 }
                 totalNs = Number(process.hrtime.bigint() - t0);
               } finally {
-                if (opened && activeTfd !== null) activeTfd.end();
+                if (opened) activeTfd?.end();
               }
               cpu = process.cpuUsage(cpu0);
               assertNotThenable(last, `case '${caseId}'`);

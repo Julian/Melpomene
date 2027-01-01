@@ -10,6 +10,7 @@ import {
   InitCtx,
   MAX_DIAGNOSTICS_BYTES,
   RunCtx,
+  ScopeTimer,
   Suite,
   blackhole,
   matchesFilter,
@@ -277,6 +278,12 @@ test('RunCtx measureThen and measureEachThen exclude setup/teardown/finish and h
     leakedTimer = t;
     return t.time(() => ({ parity: 1 }));
   });
+  assert.throws(() => new ScopeTimer(), TypeError);
+  for (const prop of ['_elapsedNs', '_bracketNs', '_calls', '_expire']) {
+    assert.equal(prop in ScopeTimer.prototype, false);
+    assert.equal(prop in leakedTimer, false);
+  }
+  assert.deepEqual(Object.getOwnPropertyNames(ScopeTimer.prototype).sort(), ['constructor', 'time']);
   assert.throws(() => leakedTimer.time(() => 1), /outside its measureScoped/);
   assert.throws(
     () => ctx.measureScoped((_i, t) => t.time(() => Promise.resolve({ parity: 1 }))),

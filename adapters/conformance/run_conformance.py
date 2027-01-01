@@ -354,7 +354,7 @@ def _check_list_mode_lazy_init(worker: WorkerSpec) -> None:
     _assert(worker.name, "list_mode", len(replies) == 1, f"expected 1 reply, got {replies!r}")
     rep = replies[0]
     _assert(worker.name, "list_mode", rep.get("protocol") == 1, f"protocol={rep.get('protocol')!r}")
-    if os.path.isdir("/dev/fd"):
+    if pathlib.Path("/dev/fd").is_dir():
         caps = rep.get("capabilities", [])
         _assert(worker.name, "list_mode", "timing_fd" in caps, f"missing timing_fd in capabilities={caps!r}")
     _assert(
@@ -555,14 +555,11 @@ def _run_with_timing_pipe(
     def _reader() -> None:
         buf = bytearray()
         try:
-            while True:
-                chunk = os.read(r_fd, 64)
-                if not chunk:
-                    break
+            while chunk := os.read(r_fd, 64):
                 now_ns = time.monotonic_ns()
                 raw_chunks.append(chunk)
                 for b in chunk:
-                    if b == 10:
+                    if b == ord("\n"):
                         events.append((now_ns, buf.decode("utf-8", errors="replace").rstrip("\r")))
                         buf.clear()
                     else:
@@ -586,7 +583,7 @@ def _run_with_timing_pipe(
 
 
 def _check_timing_fd(worker: WorkerSpec) -> None:
-    if not os.path.isdir("/dev/fd"):
+    if not pathlib.Path("/dev/fd").is_dir():
         return
 
     # 1. Warm + calibrate + smoke on simple, measureEach, and measureScoped must NOT emit READY or DONE.
@@ -764,7 +761,8 @@ def _check_timing_fd(worker: WorkerSpec) -> None:
             {"cmd": "run", "idx": 0, "iters": 1, "phase": "measure"},
         ],
     )
-    serr_text = (reps_serr[-1].get("error", "") if reps_serr else "") + proc_serr.stderr
+    err_val = reps_serr[-1].get("error") if reps_serr else None
+    serr_text = (err_val if isinstance(err_val, str) else "") + proc_serr.stderr
     _assert(
         worker.name,
         "timing_fd_scoped_error_closes_window",
