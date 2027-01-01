@@ -5,7 +5,7 @@ Zero-dependency [Melpomene Worker Protocol v1](../README.md) adapter for Kotlin 
 - **Zero runtime dependencies** beyond the Kotlin standard library.
 - **JVM 17+ bytecode target** (compiled with `-Xjdk-release=17` and `-Werror`).
 - **Native `suspend` support** (`runMainSuspend`, `runMainSuspendWith`, `runSuspend`, `runSuspendWith`).
-- **Zero-overhead post-loop finishing** (`measureThen`, `measureEachThen`) keeps result conversion and formatting strictly outside the timed loop.
+- **Zero-overhead post-loop finishing & scoped timing** (`measureThen`, `measureEachThen`, `measureScoped` / `measureScopedThen` with `ScopeTimer.time`) keeps setup, structured coroutine/resource teardown (`coroutineScope`, `use`), and result formatting strictly outside both the timer and `MEL_TIMING_FD` profiling windows.
 - **Stdout isolation** redirects `System.out` to `System.err` during `runMain*` sessions and always restores `System.out` on return or error.
 
 ## Installation

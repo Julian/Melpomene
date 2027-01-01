@@ -40,11 +40,29 @@ fun main() {
                 "core[slow]",
                 MelSuite.CaseOpts(group = "core", extraInfo = mapOf("flavor" to "slow")),
             )
+            s.caseMeta(
+                "core[scoped]",
+                MelSuite.CaseOpts(
+                    group = "core",
+                    iters = 2,
+                    warmupIters = 0,
+                    extraInfo = mapOf("flavor" to "scoped"),
+                ),
+            )
             s.caseMeta("math::sum", MelSuite.CaseOpts(iters = 3, warmupIters = 0))
             s.caseMeta("meta[only]")
             s.skip("disabled[one]", "not enabled", MelSuite.CaseOpts(group = "disabled"))
             s.caseMeta("bad[diag]")
             s.caseMeta("err[boom]")
+            s.caseMeta(
+                "timing[coalesce]",
+                MelSuite.CaseOpts(group = "timing", warmupIters = 0),
+            )
+            s.caseMeta(
+                "timing[scoped_multi]",
+                MelSuite.CaseOpts(group = "timing", iters = 2, warmupIters = 0),
+            )
+            s.caseMeta("err[scoped_boom]")
             return@runMainWith
         }
 
@@ -86,6 +104,32 @@ fun main() {
             }
         }
 
+        if (init.selected("core[scoped]")) {
+            s.caseTimed(
+                "core[scoped]",
+                MelSuite.CaseOpts(
+                    group = "core",
+                    iters = 2,
+                    warmupIters = 0,
+                    extraInfo = mapOf("flavor" to "scoped"),
+                ),
+            ) { ctx ->
+                ctx.measureScopedThen(
+                    finish = { last ->
+                        Thread.sleep(UNTIMED_SLEEP_MS)
+                        val phaseWire = ctx.phase.name.lowercase(Locale.US)
+                        val roundVal = ctx.round ?: 0
+                        MelSuite.RunOut(parity = "scoped:$phaseWire:r$roundVal:s${init.seed}:v$last")
+                    }
+                ) { i, timer ->
+                    Thread.sleep(UNTIMED_SLEEP_MS)
+                    val value = timer.time { (i + 1) * 7 }
+                    Thread.sleep(UNTIMED_SLEEP_MS)
+                    value
+                }
+            }
+        }
+
         if (init.selected("math::sum")) {
             s.case("math::sum", MelSuite.CaseOpts(iters = 3, warmupIters = 0)) {
                 MelSuite.RunOut(parity = "sum=42")
@@ -121,6 +165,46 @@ fun main() {
                 ) { _ ->
                     error("primary-work-boom")
                 }
+            }
+        }
+
+        if (init.selected("timing[coalesce]")) {
+            s.caseTimed(
+                "timing[coalesce]",
+                MelSuite.CaseOpts(group = "timing", warmupIters = 0),
+            ) { ctx ->
+                ctx.measureEachThen(
+                    setup = { i -> i },
+                    finish = { last -> MelSuite.RunOut(parity = "coalesce:$last") },
+                ) { st ->
+                    st
+                }
+            }
+        }
+
+        if (init.selected("timing[scoped_multi]")) {
+            s.caseTimed(
+                "timing[scoped_multi]",
+                MelSuite.CaseOpts(group = "timing", iters = 2, warmupIters = 0),
+            ) { ctx ->
+                ctx.measureScopedThen(
+                    finish = { last -> MelSuite.RunOut(parity = "multi:$last") }
+                ) { i, timer ->
+                    val a =
+                        timer.time {
+                            Thread.sleep(1L)
+                            (i + 1) * 10
+                        }
+                    Thread.sleep(UNTIMED_SLEEP_MS)
+                    val b = timer.time { i + 1 }
+                    a + b
+                }
+            }
+        }
+
+        if (init.selected("err[scoped_boom]")) {
+            s.caseTimed("err[scoped_boom]") { ctx ->
+                ctx.measureScoped { _, timer -> timer.time { error("scoped-primary-boom") } }
             }
         }
     }

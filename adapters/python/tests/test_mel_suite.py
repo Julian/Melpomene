@@ -315,6 +315,40 @@ class PythonAdapterUnitTests(unittest.TestCase):
             )
         self.assertEqual(td_skip, [])
 
+        # measure_scoped_then excludes pre/post/finish untimed work and supports both timer.time() and `with timer:`.
+        sc_events = []
+
+        def _scoped_body(i, timer):
+            time.sleep(0.015)
+            sc_events.append(("pre", i))
+            a = timer.time(lambda: (sc_events.append(("t1", i)), i + 1)[1])
+            time.sleep(0.015)
+            with timer:
+                sc_events.append(("t2", i))
+                b = a * 10
+            time.sleep(0.015)
+            sc_events.append(("post", i))
+            return b
+
+        sc_res = ctx.measure_scoped_then(
+            _scoped_body,
+            lambda last: (time.sleep(0.015), sc_events.append(("f", last)), mel_suite.RunOut(parity=last))[2],
+        )
+        self.assertEqual(sc_res.out.parity, 30)
+        self.assertLess(sc_res.total_ns, 20_000_000)
+        self.assertEqual(sc_events[0], ("pre", 0))
+        self.assertEqual(sc_events[-1], ("f", 30))
+
+        # Missing timer.time() call fails closed; nested & expired ScopeTimer fail closed.
+        with self.assertRaisesRegex(RuntimeError, "without calling timer.time"):
+            ctx.measure_scoped(lambda _i, _t: mel_suite.RunOut(parity="forgot"))
+        with self.assertRaisesRegex(RuntimeError, "nested"):
+            ctx.measure_scoped(lambda _i, t: t.time(lambda: t.time(lambda: mel_suite.RunOut())))
+        leaked = []
+        ctx.measure_scoped(lambda _i, t: (leaked.append(t), t.time(lambda: mel_suite.RunOut()))[1])
+        with self.assertRaisesRegex(RuntimeError, "outside its measure_scoped"):
+            leaked[0].time(lambda: 1)
+
 
 class PythonAdapterInProcessStreamTests(unittest.TestCase):
     def test_run_with_io_lazy_list_filter_case_meta_case_timed_and_runtime_opts(self):
@@ -492,7 +526,7 @@ class PythonAdapterProtocolTests(unittest.TestCase):
                 os.close(r_fd)
 
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(timing_data, b"READY\nDONE\n")
+            self.assertEqual(timing_data, b"READY\nDONE\nREADY\nDONE\nREADY\nDONE\n")
             self.assertEqual(len(replies), 7)
 
             init_rep, gc_rep, warm_rep, meas_rep, none_rep, grp_rep, single_rep = replies

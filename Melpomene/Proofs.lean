@@ -4163,6 +4163,721 @@ theorem inOffsetWindows_epochWindowsToOffsetWindows (origin : Int) (ws : Array (
       · simp only [Bool.and_eq_true, decide_eq_true_eq]
         exact ⟨⟨hLoHi, hLoOff⟩, hOffHi⟩
 
+/-! ### 4b. Binary-Search Window Membership, Interval Overlap, and xctrace Window Coalescing -/
+
+private theorem findFirstEpochEndGe_spec (t : Int) (ws : Array (Int × Int))
+    (hMono : ∀ i j (hi : i < ws.size) (hj : j < ws.size), i < j → ws[i].2 ≤ ws[j].2)
+    (lo hi : Nat) (hLoHi : lo ≤ hi) (hHiSz : hi ≤ ws.size)
+    (hLo : ∀ i (hi' : i < ws.size), i < lo → ws[i].2 < t)
+    (hHi : ∀ j (hj' : j < ws.size), hi ≤ j → t ≤ ws[j].2) :
+    let idx := findFirstEpochEndGe t ws lo hi
+    idx ≤ ws.size ∧
+    (∀ i (hi' : i < ws.size), i < idx → ws[i].2 < t) ∧
+    (∀ j (hj' : j < ws.size), idx ≤ j → t ≤ ws[j].2) := by
+  unfold findFirstEpochEndGe
+  split
+  · rename_i hLt
+    have hMidSz : lo + (hi - lo) / 2 < ws.size := by omega
+    simp only [hMidSz, ↓reduceDIte]
+    split
+    · rename_i hCmp
+      refine findFirstEpochEndGe_spec t ws hMono (lo + (hi - lo) / 2 + 1) hi (by omega) hHiSz ?_ hHi
+      intro i hi' hILt
+      by_cases hEq : i = lo + (hi - lo) / 2
+      · subst hEq; exact hCmp
+      · have := hMono i (lo + (hi - lo) / 2) hi' hMidSz (by omega)
+        omega
+    · rename_i hNotCmp
+      refine findFirstEpochEndGe_spec t ws hMono lo (lo + (hi - lo) / 2) (by omega) (by omega) hLo ?_
+      intro j hj' hJGe
+      by_cases hEq : j = lo + (hi - lo) / 2
+      · subst hEq; omega
+      · have := hMono (lo + (hi - lo) / 2) j hMidSz hj' (by omega)
+        omega
+  · rename_i hNotLt
+    have hEq : lo = hi := by omega
+    subst hEq
+    exact ⟨hHiSz, hLo, hHi⟩
+termination_by hi - lo
+
+/-- `O(log W)` binary-search `inSortedEpochWindows` agrees identically with linear `inEpochWindows`
+    on any valid, strictly disjoint sorted epoch-window array. -/
+theorem inSortedEpochWindows_of_valid_disjoint (nws : Array (Int × Int)) (t : Int)
+    (hValid : ∀ w ∈ nws.toList, w.1 ≤ w.2)
+    (hDisj : List.Pairwise (fun a b => a.2 < b.1) nws.toList) :
+    inSortedEpochWindows t nws = inEpochWindows t nws := by
+  have hVal : ∀ i (hi : i < nws.size), nws[i].1 ≤ nws[i].2 := by
+    intro i hi
+    exact hValid nws[i] (Array.mem_toList_iff.mpr (Array.getElem_mem hi))
+  have hGap : ∀ i j (hi : i < nws.size) (hj : j < nws.size), i < j → nws[i].2 < nws[j].1 := by
+    intro i j hi hj hij
+    have h := List.pairwise_iff_getElem.mp hDisj i j (by simpa using hi) (by simpa using hj) hij
+    simpa using h
+  have hMono : ∀ i j (hi : i < nws.size) (hj : j < nws.size), i < j → nws[i].2 ≤ nws[j].2 := by
+    intro i j hi hj hij
+    have := hGap i j hi hj hij
+    have := hVal j hj
+    omega
+  have hBin := findFirstEpochEndGe_spec t nws hMono 0 nws.size (Nat.zero_le _) (Nat.le_refl _)
+    (fun i _ h => by omega) (fun j hj h => by omega)
+  dsimp only at hBin
+  rcases hBin with ⟨_, hBefore, hAfter⟩
+  let idx := findFirstEpochEndGe t nws 0 nws.size
+  unfold inSortedEpochWindows inEpochWindows
+  change (if h : idx < nws.size then decide (nws[idx].1 ≤ t) && decide (t ≤ nws[idx].2) else false) =
+         (nws.any fun (s, e) => decide (s ≤ t) && decide (t ≤ e))
+  rw [← Array.any_toList]
+  apply Bool.eq_iff_iff.mpr
+  rw [List.any_eq_true]
+  constructor
+  · intro hL
+    split at hL
+    · rename_i hIdx
+      exact ⟨nws[idx], Array.mem_toList_iff.mpr (Array.getElem_mem hIdx), hL⟩
+    · simp at hL
+  · intro hR
+    rcases hR with ⟨⟨s, e⟩, hMem, hPred⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hPred
+    rcases List.getElem_of_mem hMem with ⟨k, hk, hEqK⟩
+    have hkSz : k < nws.size := by simpa using hk
+    have hKPair : nws[k] = (s, e) := by simpa [Array.getElem_toList] using hEqK
+    have hkGe : idx ≤ k := by
+      by_cases hLt : k < idx
+      · have hB := hBefore k hkSz hLt
+        rw [hKPair] at hB
+        omega
+      · omega
+    have hIdxSz : idx < nws.size := by omega
+    have hkEq : k = idx := by
+      by_cases hGt : idx < k
+      · have hG := hGap idx k hIdxSz hkSz hGt
+        have hA := hAfter idx hIdxSz (Nat.le_refl _)
+        rw [hKPair] at hG
+        omega
+      · omega
+    subst hkEq
+    simp only [hIdxSz, ↓reduceDIte, Bool.and_eq_true, decide_eq_true_eq]
+    rw [hKPair]
+    exact hPred
+
+/-- `O(log W)` binary-search `inSortedEpochWindows` agrees identically with linear `inEpochWindows`
+    on every normalized window array `normalizeEpochWindows ws`. -/
+theorem inSortedEpochWindows_normalizeEpochWindows (ws : Array (Int × Int)) (t : Int) :
+    inSortedEpochWindows t (normalizeEpochWindows ws) =
+    inEpochWindows t (normalizeEpochWindows ws) := by
+  have hSpec := normalizeEpochWindows_valid_and_disjoint ws
+  exact inSortedEpochWindows_of_valid_disjoint (normalizeEpochWindows ws) t hSpec.1 hSpec.2
+
+private theorem findFirstOffsetEndGe_spec (t : Nat) (ws : Array OffsetWindow)
+    (hMono : ∀ i j (hi : i < ws.size) (hj : j < ws.size), i < j → ws[i].endNs ≤ ws[j].endNs)
+    (lo hi : Nat) (hLoHi : lo ≤ hi) (hHiSz : hi ≤ ws.size)
+    (hLo : ∀ i (hi' : i < ws.size), i < lo → ws[i].endNs < t)
+    (hHi : ∀ j (hj' : j < ws.size), hi ≤ j → t ≤ ws[j].endNs) :
+    let idx := findFirstOffsetEndGe t ws lo hi
+    idx ≤ ws.size ∧
+    (∀ i (hi' : i < ws.size), i < idx → ws[i].endNs < t) ∧
+    (∀ j (hj' : j < ws.size), idx ≤ j → t ≤ ws[j].endNs) := by
+  unfold findFirstOffsetEndGe
+  split
+  · rename_i hLt
+    have hMidSz : lo + (hi - lo) / 2 < ws.size := by omega
+    simp only [hMidSz, ↓reduceDIte]
+    split
+    · rename_i hCmp
+      refine findFirstOffsetEndGe_spec t ws hMono (lo + (hi - lo) / 2 + 1) hi (by omega) hHiSz ?_ hHi
+      intro i hi' hILt
+      by_cases hEq : i = lo + (hi - lo) / 2
+      · subst hEq; exact hCmp
+      · have := hMono i (lo + (hi - lo) / 2) hi' hMidSz (by omega)
+        omega
+    · rename_i hNotCmp
+      refine findFirstOffsetEndGe_spec t ws hMono lo (lo + (hi - lo) / 2) (by omega) (by omega) hLo ?_
+      intro j hj' hJGe
+      by_cases hEq : j = lo + (hi - lo) / 2
+      · subst hEq; omega
+      · have := hMono (lo + (hi - lo) / 2) j hMidSz hj' (by omega)
+        omega
+  · rename_i hNotLt
+    have hEq : lo = hi := by omega
+    subst hEq
+    exact ⟨hHiSz, hLo, hHi⟩
+termination_by hi - lo
+
+/-- `O(log W)` binary-search `inSortedOffsetWindows` agrees identically with linear `inOffsetWindows`
+    on any valid, strictly disjoint sorted offset-window array (including `normalizeOffsetWindows`
+    and `coalesceOffsetWindowsForXctrace`). -/
+theorem inSortedOffsetWindows_of_valid_disjoint (nws : Array OffsetWindow) (t : Nat)
+    (hValid : ∀ w ∈ nws.toList, w.startNs ≤ w.endNs)
+    (hDisj : List.Pairwise (fun a b => a.endNs < b.startNs) nws.toList) :
+    inSortedOffsetWindows t nws = inOffsetWindows t nws := by
+  have hVal : ∀ i (hi : i < nws.size), nws[i].startNs ≤ nws[i].endNs := by
+    intro i hi
+    exact hValid nws[i] (Array.mem_toList_iff.mpr (Array.getElem_mem hi))
+  have hGap : ∀ i j (hi : i < nws.size) (hj : j < nws.size), i < j → nws[i].endNs < nws[j].startNs := by
+    intro i j hi hj hij
+    have h := List.pairwise_iff_getElem.mp hDisj i j (by simpa using hi) (by simpa using hj) hij
+    simpa using h
+  have hMono : ∀ i j (hi : i < nws.size) (hj : j < nws.size), i < j → nws[i].endNs ≤ nws[j].endNs := by
+    intro i j hi hj hij
+    have := hGap i j hi hj hij
+    have := hVal j hj
+    omega
+  have hBin := findFirstOffsetEndGe_spec t nws hMono 0 nws.size (Nat.zero_le _) (Nat.le_refl _)
+    (fun i _ h => by omega) (fun j hj h => by omega)
+  dsimp only at hBin
+  rcases hBin with ⟨_, hBefore, hAfter⟩
+  let idx := findFirstOffsetEndGe t nws 0 nws.size
+  unfold inSortedOffsetWindows inOffsetWindows
+  change (if h : idx < nws.size then decide (nws[idx].startNs ≤ t) && decide (t ≤ nws[idx].endNs) else false) =
+         (nws.any fun w => decide (w.startNs ≤ t) && decide (t ≤ w.endNs))
+  rw [← Array.any_toList]
+  apply Bool.eq_iff_iff.mpr
+  rw [List.any_eq_true]
+  constructor
+  · intro hL
+    split at hL
+    · rename_i hIdx
+      exact ⟨nws[idx], Array.mem_toList_iff.mpr (Array.getElem_mem hIdx), hL⟩
+    · simp at hL
+  · intro hR
+    rcases hR with ⟨w, hMem, hPred⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hPred
+    rcases List.getElem_of_mem hMem with ⟨k, hk, hEqK⟩
+    have hkSz : k < nws.size := by simpa using hk
+    have hKW : nws[k] = w := by simpa [Array.getElem_toList] using hEqK
+    have hkGe : idx ≤ k := by
+      by_cases hLt : k < idx
+      · have hB := hBefore k hkSz hLt
+        rw [hKW] at hB
+        omega
+      · omega
+    have hIdxSz : idx < nws.size := by omega
+    have hkEq : k = idx := by
+      by_cases hGt : idx < k
+      · have hG := hGap idx k hIdxSz hkSz hGt
+        have hA := hAfter idx hIdxSz (Nat.le_refl _)
+        rw [hKW] at hG
+        omega
+      · omega
+    subst hkEq
+    simp only [hIdxSz, ↓reduceDIte, Bool.and_eq_true, decide_eq_true_eq]
+    rw [hKW]
+    exact hPred
+
+/-- `O(log W)` binary-search `inSortedOffsetWindows` agrees identically with linear `inOffsetWindows`
+    on every normalized window array `normalizeOffsetWindows ws`. -/
+theorem inSortedOffsetWindows_normalizeOffsetWindows (ws : Array OffsetWindow) (t : Nat) :
+    inSortedOffsetWindows t (normalizeOffsetWindows ws) =
+    inOffsetWindows t (normalizeOffsetWindows ws) := by
+  have hSpec := normalizeOffsetWindows_valid_and_disjoint ws
+  exact inSortedOffsetWindows_of_valid_disjoint (normalizeOffsetWindows ws) t hSpec.1 hSpec.2
+
+private def epochOverlapStep (startNs endNs : Int) (acc : Nat) (w : Int × Int) : Nat :=
+  let lo := max startNs w.1
+  let hi := min endNs w.2
+  if lo < hi then acc + (hi - lo).toNat else acc
+
+private theorem findFirstEpochEndGt_spec (t : Int) (ws : Array (Int × Int))
+    (hMono : ∀ i j (hi : i < ws.size) (hj : j < ws.size), i < j → ws[i].2 ≤ ws[j].2)
+    (lo hi : Nat) (hLoHi : lo ≤ hi) (hHiSz : hi ≤ ws.size)
+    (hLo : ∀ i (hi' : i < ws.size), i < lo → ws[i].2 ≤ t)
+    (hHi : ∀ j (hj' : j < ws.size), hi ≤ j → t < ws[j].2) :
+    let idx := findFirstEpochEndGt t ws lo hi
+    idx ≤ ws.size ∧
+    (∀ i (hi' : i < ws.size), i < idx → ws[i].2 ≤ t) ∧
+    (∀ j (hj' : j < ws.size), idx ≤ j → t < ws[j].2) := by
+  unfold findFirstEpochEndGt
+  split
+  · rename_i hLt
+    have hMidSz : lo + (hi - lo) / 2 < ws.size := by omega
+    simp only [hMidSz, ↓reduceDIte]
+    split
+    · rename_i hCmp
+      refine findFirstEpochEndGt_spec t ws hMono (lo + (hi - lo) / 2 + 1) hi (by omega) hHiSz ?_ hHi
+      intro i hi' hILt
+      by_cases hEq : i = lo + (hi - lo) / 2
+      · subst hEq; exact hCmp
+      · have := hMono i (lo + (hi - lo) / 2) hi' hMidSz (by omega)
+        omega
+    · rename_i hNotCmp
+      refine findFirstEpochEndGt_spec t ws hMono lo (lo + (hi - lo) / 2) (by omega) (by omega) hLo ?_
+      intro j hj' hJGe
+      by_cases hEq : j = lo + (hi - lo) / 2
+      · subst hEq; omega
+      · have := hMono (lo + (hi - lo) / 2) j hMidSz hj' (by omega)
+        omega
+  · rename_i hNotLt
+    have hEq : lo = hi := by omega
+    subst hEq
+    exact ⟨hHiSz, hLo, hHi⟩
+termination_by hi - lo
+
+private theorem foldl_epochOverlap_zero (startNs endNs : Int) (l : List (Int × Int)) (acc : Nat)
+    (hZero : ∀ w ∈ l, endNs ≤ w.1 ∨ w.2 ≤ startNs) :
+    l.foldl (epochOverlapStep startNs endNs) acc = acc := by
+  induction l generalizing acc with
+  | nil => rfl
+  | cons w rest ih =>
+    simp only [List.foldl_cons]
+    have hw : endNs ≤ w.1 ∨ w.2 ≤ startNs := hZero w (List.mem_cons_self ..)
+    have hStep : epochOverlapStep startNs endNs acc w = acc := by
+      unfold epochOverlapStep
+      have hNot : ¬(max startNs w.1 < min endNs w.2) := by omega
+      simp [hNot]
+    rw [hStep]
+    exact ih acc (fun u hu => hZero u (List.mem_cons_of_mem _ hu))
+
+private theorem intervalOverlapEpochWindowsFrom_eq_drop (startNs endNs : Int)
+    (nws : Array (Int × Int))
+    (hStartMono : ∀ i j (hi : i < nws.size) (hj : j < nws.size), i < j → nws[i].1 ≤ nws[j].1)
+    (idx acc : Nat) :
+    intervalOverlapEpochWindowsFrom startNs endNs nws idx acc =
+    (nws.toList.drop idx).foldl (epochOverlapStep startNs endNs) acc := by
+  unfold intervalOverlapEpochWindowsFrom
+  split
+  · rename_i hIdx
+    have hDrop : nws.toList.drop idx = nws[idx] :: nws.toList.drop (idx + 1) := by
+      rw [List.drop_eq_getElem_cons (by simpa using hIdx)]
+      rfl
+    rw [hDrop, List.foldl_cons]
+    dsimp only
+    by_cases hStop : endNs ≤ nws[idx].1
+    · simp only [hStop, ↓reduceIte]
+      have hAllZero : ∀ w ∈ (nws[idx] :: nws.toList.drop (idx + 1)), endNs ≤ w.1 ∨ w.2 ≤ startNs := by
+        intro w hw
+        rcases List.mem_cons.mp hw with rfl | hMemRest
+        · exact Or.inl hStop
+        · rcases List.getElem_of_mem hMemRest with ⟨k, hk, hEq⟩
+          simp only [List.getElem_drop, Array.getElem_toList] at hEq
+          have hkSz : idx + 1 + k < nws.size := by
+            have := List.length_drop (i := idx + 1) (l := nws.toList)
+            simp only [Array.length_toList] at this
+            omega
+          have hS := hStartMono idx (idx + 1 + k) hIdx hkSz (by omega)
+          rw [hEq] at hS
+          exact Or.inl (by omega)
+      have hRestZero := foldl_epochOverlap_zero startNs endNs (nws[idx] :: nws.toList.drop (idx + 1)) acc hAllZero
+      rw [List.foldl_cons] at hRestZero
+      exact hRestZero.symm
+    · simp only [hStop, ↓reduceIte]
+      exact intervalOverlapEpochWindowsFrom_eq_drop startNs endNs nws hStartMono (idx + 1)
+        (epochOverlapStep startNs endNs acc nws[idx])
+  · rename_i hNotIdx
+    have hEmpty : nws.toList.drop idx = [] := List.drop_eq_nil_of_le (by simpa using Nat.le_of_not_lt hNotIdx)
+    rw [hEmpty]
+    rfl
+termination_by nws.size - idx
+
+/-- `O(log W + K)` binary-search `intervalOverlapEpochWindows` equals the exact full-scan foldl
+    over every normalized window array `normalizeEpochWindows ws`. -/
+theorem intervalOverlapEpochWindows_eq_foldl (startNs endNs : Int) (ws : Array (Int × Int)) :
+    intervalOverlapEpochWindows startNs endNs (normalizeEpochWindows ws) =
+    if startNs >= endNs then 0
+    else (normalizeEpochWindows ws).foldl (fun acc (wS, wE) =>
+      let lo := max startNs wS
+      let hi := min endNs wE
+      if lo < hi then acc + (hi - lo).toNat else acc) 0 := by
+  let nws := normalizeEpochWindows ws
+  show intervalOverlapEpochWindows startNs endNs nws =
+    if startNs >= endNs then 0
+    else nws.foldl (fun acc (wS, wE) =>
+      let lo := max startNs wS
+      let hi := min endNs wE
+      if lo < hi then acc + (hi - lo).toNat else acc) 0
+  unfold intervalOverlapEpochWindows
+  split
+  · rfl
+  · have hSpec := normalizeEpochWindows_valid_and_disjoint ws
+    have hVal : ∀ i (hi : i < nws.size), nws[i].1 ≤ nws[i].2 := fun i hi =>
+      hSpec.1 nws[i] (Array.mem_toList_iff.mpr (Array.getElem_mem hi))
+    have hGap : ∀ i j (hi : i < nws.size) (hj : j < nws.size), i < j → nws[i].2 < nws[j].1 := by
+      intro i j hi hj hij
+      have h := List.pairwise_iff_getElem.mp hSpec.2 i j (by simpa using hi) (by simpa using hj) hij
+      simpa [nws] using h
+    have hEndMono : ∀ i j (hi : i < nws.size) (hj : j < nws.size), i < j → nws[i].2 ≤ nws[j].2 := by
+      intro i j hi hj hij; have := hGap i j hi hj hij; have := hVal j hj; omega
+    have hStartMono : ∀ i j (hi : i < nws.size) (hj : j < nws.size), i < j → nws[i].1 ≤ nws[j].1 := by
+      intro i j hi hj hij; have := hGap i j hi hj hij; have := hVal i hi; omega
+    have hBin := findFirstEpochEndGt_spec startNs nws hEndMono 0 nws.size (Nat.zero_le _) (Nat.le_refl _)
+      (fun i _ h => by omega) (fun j hj h => by omega)
+    dsimp only at hBin
+    rcases hBin with ⟨_, hBefore, _⟩
+    let idx := findFirstEpochEndGt startNs nws 0 nws.size
+    change intervalOverlapEpochWindowsFrom startNs endNs nws idx 0 = _
+    rw [intervalOverlapEpochWindowsFrom_eq_drop startNs endNs nws hStartMono idx 0]
+    rw [← Array.foldl_toList]
+    have hStepEq : (fun acc (w : Int × Int) =>
+        let lo := max startNs w.1; let hi := min endNs w.2; if lo < hi then acc + (hi - lo).toNat else acc) =
+        epochOverlapStep startNs endNs := rfl
+    rw [hStepEq]
+    have hTakeZero : (nws.toList.take idx).foldl (epochOverlapStep startNs endNs) 0 = 0 := by
+      refine foldl_epochOverlap_zero startNs endNs (nws.toList.take idx) 0 ?_
+      intro w hw
+      rcases List.getElem_of_mem hw with ⟨k, hk, hEq⟩
+      have hkTake : k < idx ∧ k < nws.size := by
+        simp only [List.length_take, Array.length_toList] at hk
+        omega
+      simp only [List.getElem_take, Array.getElem_toList] at hEq
+      have hB := hBefore k hkTake.2 hkTake.1
+      rw [hEq] at hB
+      exact Or.inr hB
+    have hSplit : nws.toList = nws.toList.take idx ++ nws.toList.drop idx :=
+      (List.take_append_drop idx nws.toList).symm
+    have hRhs : nws.toList.foldl (epochOverlapStep startNs endNs) 0 =
+        (nws.toList.drop idx).foldl (epochOverlapStep startNs endNs) 0 := by
+      calc nws.toList.foldl (epochOverlapStep startNs endNs) 0
+          = (nws.toList.take idx ++ nws.toList.drop idx).foldl (epochOverlapStep startNs endNs) 0 := by
+              rw [← hSplit]
+        _ = (nws.toList.drop idx).foldl (epochOverlapStep startNs endNs)
+              ((nws.toList.take idx).foldl (epochOverlapStep startNs endNs) 0) :=
+              List.foldl_append
+        _ = (nws.toList.drop idx).foldl (epochOverlapStep startNs endNs) 0 := by
+              rw [hTakeZero]
+    exact hRhs.symm
+
+private theorem coalesceSmallGapListAux_spec (minGapNs : Nat) (cur : OffsetWindow) (rest : List OffsetWindow)
+    (hValCur : cur.startNs ≤ cur.endNs)
+    (hValRest : ∀ w ∈ rest, w.startNs ≤ w.endNs)
+    (hDisj : List.Pairwise (fun a b => a.endNs < b.startNs) (cur :: rest)) :
+    (coalesceSmallGapListAux minGapNs cur rest).length ≤ rest.length + 1 ∧
+    (∀ w ∈ coalesceSmallGapListAux minGapNs cur rest, w.startNs ≤ w.endNs) ∧
+    List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs)
+      (coalesceSmallGapListAux minGapNs cur rest) ∧
+    (∀ w ∈ coalesceSmallGapListAux minGapNs cur rest, cur.startNs ≤ w.startNs) ∧
+    (∀ hi, cur.endNs ≤ hi → (∀ u ∈ rest, u.endNs ≤ hi) →
+      ∀ w ∈ coalesceSmallGapListAux minGapNs cur rest, w.endNs ≤ hi) ∧
+    ((cur.startNs < cur.endNs ∧ ∀ u ∈ rest, u.startNs < u.endNs) →
+      ∀ w ∈ coalesceSmallGapListAux minGapNs cur rest, w.startNs < w.endNs) ∧
+    (∀ t, ((decide (cur.startNs ≤ t) && decide (t ≤ cur.endNs)) ||
+           rest.any (fun w => decide (w.startNs ≤ t) && decide (t ≤ w.endNs))) = true →
+          (coalesceSmallGapListAux minGapNs cur rest).any
+            (fun w => decide (w.startNs ≤ t) && decide (t ≤ w.endNs)) = true) := by
+  induction rest generalizing cur with
+  | nil =>
+    refine ⟨by simp [coalesceSmallGapListAux], ?_, List.pairwise_singleton _ _, ?_, ?_, ?_, ?_⟩
+    · intro w hw; simp only [coalesceSmallGapListAux, List.mem_singleton] at hw; subst hw; exact hValCur
+    · intro w hw; simp only [coalesceSmallGapListAux, List.mem_singleton] at hw; subst hw; exact Nat.le_refl _
+    · intro hi hCur _ w hw; simp only [coalesceSmallGapListAux, List.mem_singleton] at hw; subst hw; exact hCur
+    · intro hPos w hw; simp only [coalesceSmallGapListAux, List.mem_singleton] at hw; subst hw; exact hPos.1
+    · intro t ht; simpa [coalesceSmallGapListAux] using ht
+  | cons w tail ih =>
+    unfold coalesceSmallGapListAux
+    rcases List.pairwise_cons.mp hDisj with ⟨hCurLtAll, hPwTail⟩
+    have hCurLtW : cur.endNs < w.startNs := hCurLtAll w (List.mem_cons_self ..)
+    have hValW : w.startNs ≤ w.endNs := hValRest w (List.mem_cons_self ..)
+    have hValTail : ∀ u ∈ tail, u.startNs ≤ u.endNs := fun u hu => hValRest u (List.mem_cons_of_mem _ hu)
+    rcases List.pairwise_cons.mp hPwTail with ⟨hWLtTail, hPwTailOnly⟩
+    split
+    · rename_i hBridge
+      let merged : OffsetWindow := { startNs := cur.startNs, endNs := max cur.endNs w.endNs }
+      have hValM : merged.startNs ≤ merged.endNs := by dsimp [merged]; omega
+      have hDisjM : List.Pairwise (fun a b => a.endNs < b.startNs) (merged :: tail) := by
+        refine List.pairwise_cons.mpr ⟨?_, hPwTailOnly⟩
+        intro u hu
+        have h1 := hCurLtAll u (List.mem_cons_of_mem _ hu)
+        have h2 := hWLtTail u hu
+        dsimp [merged]; omega
+      rcases ih merged hValM hValTail hDisjM with ⟨hLen, hV, hP, hMin, hMax, hPos, hSup⟩
+      refine ⟨Nat.le_trans hLen (by simp only [List.length_cons]; omega), hV, hP, hMin, ?_, ?_, ?_⟩
+      · intro hi hCurHi hRestHi
+        have hWHi := hRestHi w (List.mem_cons_self ..)
+        have hMHi : merged.endNs ≤ hi := by dsimp [merged]; omega
+        exact hMax hi hMHi (fun u hu => hRestHi u (List.mem_cons_of_mem _ hu))
+      · intro hPosIn
+        have hPosM : merged.startNs < merged.endNs := by
+          have := hPosIn.1; dsimp [merged]; omega
+        exact hPos ⟨hPosM, fun u hu => hPosIn.2 u (List.mem_cons_of_mem _ hu)⟩
+      · intro t ht
+        refine hSup t ?_
+        simp only [List.any_cons, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at ht ⊢
+        rcases ht with ⟨h1, h2⟩ | ⟨h1, h2⟩ | hTail
+        · exact Or.inl ⟨h1, by dsimp [merged]; omega⟩
+        · exact Or.inl ⟨by dsimp [merged]; omega, by dsimp [merged]; omega⟩
+        · exact Or.inr hTail
+    · rename_i hNoBridge
+      rcases ih w hValW hValTail hPwTail with ⟨hLen, hV, hP, hMin, hMax, hPos, hSup⟩
+      refine ⟨by simp only [List.length_cons]; omega, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro u hu
+        rcases List.mem_cons.mp hu with rfl | hMem
+        · exact hValCur
+        · exact hV u hMem
+      · refine List.pairwise_cons.mpr ⟨?_, hP⟩
+        intro u hu
+        have hWLe := hMin u hu
+        exact ⟨by omega, by omega⟩
+      · intro u hu
+        rcases List.mem_cons.mp hu with rfl | hMem
+        · exact Nat.le_refl _
+        · have := hMin u hMem; omega
+      · intro hi hCurHi hRestHi u hu
+        rcases List.mem_cons.mp hu with rfl | hMem
+        · exact hCurHi
+        · exact hMax hi (hRestHi w (List.mem_cons_self ..))
+            (fun x hx => hRestHi x (List.mem_cons_of_mem _ hx)) u hMem
+      · intro hPosIn u hu
+        rcases List.mem_cons.mp hu with rfl | hMem
+        · exact hPosIn.1
+        · exact hPos ⟨hPosIn.2 w (List.mem_cons_self ..),
+            fun x hx => hPosIn.2 x (List.mem_cons_of_mem _ hx)⟩ u hMem
+      · intro t ht
+        simp only [List.any_cons, Bool.or_eq_true] at ht ⊢
+        rcases ht with hCur | hRest
+        · exact Or.inl hCur
+        · exact Or.inr (hSup t ((Bool.or_eq_true _ _).mpr hRest))
+
+private theorem mergeBySplitsAux_spec (minGapNs : Nat) (splits : Array Bool)
+    (idx remSplits : Nat) (cur : OffsetWindow) (rest : List OffsetWindow)
+    (hValCur : cur.startNs ≤ cur.endNs)
+    (hValRest : ∀ w ∈ rest, w.startNs ≤ w.endNs)
+    (hSep : List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs) (cur :: rest)) :
+    (mergeBySplitsAux splits idx remSplits cur rest).length ≤ remSplits + 1 ∧
+    (mergeBySplitsAux splits idx remSplits cur rest).length ≤ rest.length + 1 ∧
+    (∀ w ∈ mergeBySplitsAux splits idx remSplits cur rest, w.startNs ≤ w.endNs) ∧
+    List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs)
+      (mergeBySplitsAux splits idx remSplits cur rest) ∧
+    (∀ w ∈ mergeBySplitsAux splits idx remSplits cur rest, cur.startNs ≤ w.startNs) ∧
+    (∀ hi, cur.endNs ≤ hi → (∀ u ∈ rest, u.endNs ≤ hi) →
+      ∀ w ∈ mergeBySplitsAux splits idx remSplits cur rest, w.endNs ≤ hi) ∧
+    ((cur.startNs < cur.endNs ∧ ∀ u ∈ rest, u.startNs < u.endNs) →
+      ∀ w ∈ mergeBySplitsAux splits idx remSplits cur rest, w.startNs < w.endNs) ∧
+    (∀ t, ((decide (cur.startNs ≤ t) && decide (t ≤ cur.endNs)) ||
+           rest.any (fun w => decide (w.startNs ≤ t) && decide (t ≤ w.endNs))) = true →
+          (mergeBySplitsAux splits idx remSplits cur rest).any
+            (fun w => decide (w.startNs ≤ t) && decide (t ≤ w.endNs)) = true) := by
+  induction rest generalizing idx remSplits cur with
+  | nil =>
+    refine ⟨by simp [mergeBySplitsAux], by simp [mergeBySplitsAux], ?_,
+            List.pairwise_singleton _ _, ?_, ?_, ?_, ?_⟩
+    · intro w hw; simp only [mergeBySplitsAux, List.mem_singleton] at hw; subst hw; exact hValCur
+    · intro w hw; simp only [mergeBySplitsAux, List.mem_singleton] at hw; subst hw; exact Nat.le_refl _
+    · intro hi hCur _ w hw; simp only [mergeBySplitsAux, List.mem_singleton] at hw; subst hw; exact hCur
+    · intro hPos w hw; simp only [mergeBySplitsAux, List.mem_singleton] at hw; subst hw; exact hPos.1
+    · intro t ht; simpa [mergeBySplitsAux] using ht
+  | cons w tail ih =>
+    unfold mergeBySplitsAux
+    rcases List.pairwise_cons.mp hSep with ⟨hCurSepAll, hPwTail⟩
+    have hCurSepW := hCurSepAll w (List.mem_cons_self ..)
+    have hValW : w.startNs ≤ w.endNs := hValRest w (List.mem_cons_self ..)
+    have hValTail : ∀ u ∈ tail, u.startNs ≤ u.endNs := fun u hu => hValRest u (List.mem_cons_of_mem _ hu)
+    rcases List.pairwise_cons.mp hPwTail with ⟨hWSepTail, hPwTailOnly⟩
+    split
+    · rename_i hDoSplit
+      have hRemPos : remSplits > 0 := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hDoSplit
+        exact hDoSplit.1
+      rcases ih (idx + 1) (remSplits - 1) w hValW hValTail hPwTail with
+        ⟨hCap, hLen, hV, hP, hMin, hMax, hPos, hSup⟩
+      refine ⟨by simp only [List.length_cons]; omega, by simp only [List.length_cons]; omega,
+              ?_, ?_, ?_, ?_, ?_, ?_⟩
+      · intro u hu
+        rcases List.mem_cons.mp hu with rfl | hMem
+        · exact hValCur
+        · exact hV u hMem
+      · refine List.pairwise_cons.mpr ⟨?_, hP⟩
+        intro u hu
+        have hWLe := hMin u hu
+        exact ⟨by omega, by omega⟩
+      · intro u hu
+        rcases List.mem_cons.mp hu with rfl | hMem
+        · exact Nat.le_refl _
+        · have := hMin u hMem; omega
+      · intro hi hCurHi hRestHi u hu
+        rcases List.mem_cons.mp hu with rfl | hMem
+        · exact hCurHi
+        · exact hMax hi (hRestHi w (List.mem_cons_self ..))
+            (fun x hx => hRestHi x (List.mem_cons_of_mem _ hx)) u hMem
+      · intro hPosIn u hu
+        rcases List.mem_cons.mp hu with rfl | hMem
+        · exact hPosIn.1
+        · exact hPos ⟨hPosIn.2 w (List.mem_cons_self ..),
+            fun x hx => hPosIn.2 x (List.mem_cons_of_mem _ hx)⟩ u hMem
+      · intro t ht
+        simp only [List.any_cons, Bool.or_eq_true] at ht ⊢
+        rcases ht with hCur | hRest
+        · exact Or.inl hCur
+        · exact Or.inr (hSup t ((Bool.or_eq_true _ _).mpr hRest))
+    · rename_i hNoSplit
+      let merged : OffsetWindow := { startNs := cur.startNs, endNs := max cur.endNs w.endNs }
+      have hValM : merged.startNs ≤ merged.endNs := by dsimp [merged]; omega
+      have hSepM : List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs)
+          (merged :: tail) := by
+        refine List.pairwise_cons.mpr ⟨?_, hPwTailOnly⟩
+        intro u hu
+        have h1 := hCurSepAll u (List.mem_cons_of_mem _ hu)
+        have h2 := hWSepTail u hu
+        dsimp [merged]; omega
+      rcases ih (idx + 1) remSplits merged hValM hValTail hSepM with
+        ⟨hCap, hLen, hV, hP, hMin, hMax, hPos, hSup⟩
+      refine ⟨hCap, Nat.le_trans hLen (by simp only [List.length_cons]; omega), hV, hP, hMin, ?_, ?_, ?_⟩
+      · intro hi hCurHi hRestHi
+        have hWHi := hRestHi w (List.mem_cons_self ..)
+        have hMHi : merged.endNs ≤ hi := by dsimp [merged]; omega
+        exact hMax hi hMHi (fun u hu => hRestHi u (List.mem_cons_of_mem _ hu))
+      · intro hPosIn
+        have hPosM : merged.startNs < merged.endNs := by
+          have := hPosIn.1; dsimp [merged]; omega
+        exact hPos ⟨hPosM, fun u hu => hPosIn.2 u (List.mem_cons_of_mem _ hu)⟩
+      · intro t ht
+        refine hSup t ?_
+        simp only [List.any_cons, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at ht ⊢
+        rcases ht with ⟨h1, h2⟩ | ⟨h1, h2⟩ | hTail
+        · exact Or.inl ⟨h1, by dsimp [merged]; omega⟩
+        · exact Or.inl ⟨by dsimp [merged]; omega, by dsimp [merged]; omega⟩
+        · exact Or.inr hTail
+
+private theorem capOffsetWindows_spec (minGapNs maxWindows : Nat) (ws : Array OffsetWindow)
+    (hVal : ∀ w ∈ ws.toList, w.startNs ≤ w.endNs)
+    (hSep : List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs) ws.toList) :
+    (capOffsetWindows maxWindows ws).size ≤ max 1 maxWindows ∧
+    (capOffsetWindows maxWindows ws).size ≤ ws.size ∧
+    (∀ w ∈ (capOffsetWindows maxWindows ws).toList, w.startNs ≤ w.endNs) ∧
+    List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs)
+      (capOffsetWindows maxWindows ws).toList ∧
+    (∀ lo, (∀ u ∈ ws.toList, lo ≤ u.startNs) →
+      ∀ w ∈ (capOffsetWindows maxWindows ws).toList, lo ≤ w.startNs) ∧
+    (∀ hi, (∀ u ∈ ws.toList, u.endNs ≤ hi) →
+      ∀ w ∈ (capOffsetWindows maxWindows ws).toList, w.endNs ≤ hi) ∧
+    ((∀ u ∈ ws.toList, u.startNs < u.endNs) →
+      ∀ w ∈ (capOffsetWindows maxWindows ws).toList, w.startNs < w.endNs) ∧
+    (∀ t, inOffsetWindows t ws = true → inOffsetWindows t (capOffsetWindows maxWindows ws) = true) := by
+  unfold capOffsetWindows
+  dsimp only
+  split
+  · rename_i hLe
+    exact ⟨hLe, Nat.le_refl _, hVal, hSep, fun _ h => h, fun _ h => h, fun h => h, fun _ h => h⟩
+  · rename_i hGt
+    cases hList : ws.toList with
+    | nil =>
+      have hSz0 : ws.size = 0 := by
+        have := congrArg List.length hList
+        simpa using this
+      omega
+    | cons w rest =>
+      have hValW : w.startNs ≤ w.endNs := hVal w (by rw [hList]; exact List.mem_cons_self ..)
+      have hValRest : ∀ u ∈ rest, u.startNs ≤ u.endNs := fun u hu =>
+        hVal u (by rw [hList]; exact List.mem_cons_of_mem _ hu)
+      have hSep' : List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs) (w :: rest) := by
+        rw [← hList]; exact hSep
+      have hWsLen : ws.size = rest.length + 1 := by
+        have := congrArg List.length hList
+        simpa using this
+      rcases mergeBySplitsAux_spec minGapNs _ 0 (max 1 maxWindows - 1) w rest hValW hValRest hSep' with
+        ⟨hCap, hLen, hV, hP, hMin, hMax, hPos, hSup⟩
+      have hCap1 : max 1 maxWindows - 1 + 1 = max 1 maxWindows := by omega
+      refine ⟨by simpa [List.size_toArray, hCap1] using hCap,
+              by simpa [List.size_toArray, hWsLen] using hLen,
+              by simpa [List.toList_toArray] using hV,
+              by simpa [List.toList_toArray] using hP, ?_, ?_, ?_, ?_⟩
+      · intro lo hLo u hu
+        have hWLo := hLo w (List.mem_cons_self ..)
+        have := hMin u (by simpa [List.toList_toArray] using hu)
+        omega
+      · intro hi hHi u hu
+        exact hMax hi (hHi w (List.mem_cons_self ..))
+          (fun x hx => hHi x (List.mem_cons_of_mem _ hx)) u (by simpa [List.toList_toArray] using hu)
+      · intro hPosIn u hu
+        exact hPos ⟨hPosIn w (List.mem_cons_self ..),
+          fun x hx => hPosIn x (List.mem_cons_of_mem _ hx)⟩ u (by simpa [List.toList_toArray] using hu)
+      · intro t ht
+        unfold inOffsetWindows at ht ⊢
+        rw [← Array.any_toList] at ht ⊢
+        rw [hList, List.any_cons] at ht
+        simpa [List.toList_toArray] using hSup t ht
+
+/-- `coalesceOffsetWindowsForXctrace` always produces valid, strictly disjoint, `minGapNs`-separated
+    windows bounded by both `max 1 maxWindows` and `(normalizeOffsetWindows ws).size`, preserving
+    strict positive widths, convex-hull bounds, superset coverage, and exact `bridgedGaps` meaning. -/
+theorem coalesceOffsetWindowsForXctrace_sound (ws : Array OffsetWindow) (minGapNs maxWindows : Nat) :
+    let norm := normalizeOffsetWindows ws
+    let out := coalesceOffsetWindowsForXctrace ws minGapNs maxWindows
+    let res := out.1
+    res.size ≤ max 1 maxWindows ∧
+    res.size ≤ norm.size ∧
+    (∀ w ∈ res.toList, w.startNs ≤ w.endNs) ∧
+    List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs) res.toList ∧
+    ((∀ w ∈ norm.toList, w.startNs < w.endNs) → ∀ w ∈ res.toList, w.startNs < w.endNs) ∧
+    (∀ lo, (∀ w ∈ norm.toList, lo ≤ w.startNs) → ∀ w ∈ res.toList, lo ≤ w.startNs) ∧
+    (∀ hi, (∀ w ∈ norm.toList, w.endNs ≤ hi) → ∀ w ∈ res.toList, w.endNs ≤ hi) ∧
+    (∀ t, inOffsetWindows t norm = true → inOffsetWindows t res = true) ∧
+    out.2 = decide (res.size < norm.size) := by
+  dsimp only
+  unfold coalesceOffsetWindowsForXctrace
+  dsimp only
+  let norm := normalizeOffsetWindows ws
+  let step1 := (coalesceSmallGapList minGapNs norm.toList).toArray
+  let res := capOffsetWindows maxWindows step1
+  show res.size ≤ max 1 maxWindows ∧
+    res.size ≤ norm.size ∧
+    (∀ w ∈ res.toList, w.startNs ≤ w.endNs) ∧
+    List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs) res.toList ∧
+    ((∀ w ∈ norm.toList, w.startNs < w.endNs) → ∀ w ∈ res.toList, w.startNs < w.endNs) ∧
+    (∀ lo, (∀ w ∈ norm.toList, lo ≤ w.startNs) → ∀ w ∈ res.toList, lo ≤ w.startNs) ∧
+    (∀ hi, (∀ w ∈ norm.toList, w.endNs ≤ hi) → ∀ w ∈ res.toList, w.endNs ≤ hi) ∧
+    (∀ t, inOffsetWindows t norm = true → inOffsetWindows t res = true) ∧
+    decide (res.size < norm.size) = decide (res.size < norm.size)
+  have hNorm := normalizeOffsetWindows_valid_and_disjoint ws
+  have hStep1 :
+      step1.size ≤ norm.size ∧
+      (∀ w ∈ step1.toList, w.startNs ≤ w.endNs) ∧
+      List.Pairwise (fun a b => a.endNs < b.startNs ∧ a.endNs + minGapNs ≤ b.startNs) step1.toList ∧
+      ((∀ w ∈ norm.toList, w.startNs < w.endNs) → ∀ w ∈ step1.toList, w.startNs < w.endNs) ∧
+      (∀ lo, (∀ w ∈ norm.toList, lo ≤ w.startNs) → ∀ w ∈ step1.toList, lo ≤ w.startNs) ∧
+      (∀ hi, (∀ w ∈ norm.toList, w.endNs ≤ hi) → ∀ w ∈ step1.toList, w.endNs ≤ hi) ∧
+      (∀ t, inOffsetWindows t norm = true → inOffsetWindows t step1 = true) := by
+    cases hEq : norm.toList with
+    | nil =>
+      refine ⟨by simp [step1, coalesceSmallGapList, hEq],
+              fun _ h => by simp [step1, coalesceSmallGapList, hEq] at h,
+              by simp [step1, coalesceSmallGapList, hEq],
+              fun _ _ h => by simp [step1, coalesceSmallGapList, hEq] at h,
+              fun _ _ _ h => by simp [step1, coalesceSmallGapList, hEq] at h,
+              fun _ _ _ h => by simp [step1, coalesceSmallGapList, hEq] at h, ?_⟩
+      intro t ht
+      unfold inOffsetWindows at ht
+      rw [← Array.any_toList, hEq] at ht
+      simp at ht
+    | cons w rest =>
+      have hValW : w.startNs ≤ w.endNs := hNorm.1 w (by rw [hEq]; exact List.mem_cons_self ..)
+      have hValRest : ∀ u ∈ rest, u.startNs ≤ u.endNs := fun u hu =>
+        hNorm.1 u (by rw [hEq]; exact List.mem_cons_of_mem _ hu)
+      have hDisj' : List.Pairwise (fun a b => a.endNs < b.startNs) (w :: rest) := by
+        rw [← hEq]; exact hNorm.2
+      have hNormSz : norm.size = rest.length + 1 := by
+        have := congrArg List.length hEq
+        simpa using this
+      rcases coalesceSmallGapListAux_spec minGapNs w rest hValW hValRest hDisj' with
+        ⟨hLen, hV, hP, hMin, hMax, hPos, hSup⟩
+      refine ⟨by simpa [step1, coalesceSmallGapList, hEq, List.size_toArray, hNormSz] using hLen,
+              by simpa [step1, coalesceSmallGapList, hEq, List.toList_toArray] using hV,
+              by simpa [step1, coalesceSmallGapList, hEq, List.toList_toArray] using hP, ?_, ?_, ?_, ?_⟩
+      · intro hPosIn u hu
+        simp only [step1, coalesceSmallGapList, hEq] at hu
+        exact hPos ⟨hPosIn w (List.mem_cons_self ..),
+          fun x hx => hPosIn x (List.mem_cons_of_mem _ hx)⟩ u hu
+      · intro lo hLo u hu
+        simp only [step1, coalesceSmallGapList, hEq] at hu
+        have hWLo := hLo w (List.mem_cons_self ..)
+        have := hMin u hu
+        omega
+      · intro hi hHi u hu
+        simp only [step1, coalesceSmallGapList, hEq] at hu
+        exact hMax hi (hHi w (List.mem_cons_self ..))
+          (fun x hx => hHi x (List.mem_cons_of_mem _ hx)) u hu
+      · intro t ht
+        unfold inOffsetWindows at ht ⊢
+        rw [← Array.any_toList]
+        simp only [step1, coalesceSmallGapList, hEq]
+        rw [← Array.any_toList, hEq, List.any_cons] at ht
+        exact hSup t ht
+  rcases hStep1 with ⟨hSz1, hV1, hP1, hPos1, hLo1, hHi1, hSup1⟩
+  rcases capOffsetWindows_spec minGapNs maxWindows step1 hV1 hP1 with
+    ⟨hCap, hSz2, hV2, hP2, hLo2, hHi2, hPos2, hSup2⟩
+  exact ⟨hCap, Nat.le_trans hSz2 hSz1, hV2, hP2,
+    fun h => hPos2 (hPos1 h),
+    fun lo h => hLo2 lo (hLo1 lo h),
+    fun hi h => hHi2 hi (hHi1 hi h),
+    fun t ht => hSup2 t (hSup1 t ht), rfl⟩
+
 /-- Raw timing lines exceeding the 64-byte protocol cap are always rejected. -/
 theorem parseRawTimingLine_rejects_over64 (bs : ByteArray) (h : bs.size > 64) :
     parseRawTimingLine? bs = none := by
@@ -4388,6 +5103,12 @@ run_cmd do
     ``epochWindowsToOffsetWindows_valid_and_disjoint,
     ``epochWindowsToOffsetWindows_cap_sound,
     ``inOffsetWindows_epochWindowsToOffsetWindows,
+    ``inSortedEpochWindows_of_valid_disjoint,
+    ``inSortedEpochWindows_normalizeEpochWindows,
+    ``inSortedOffsetWindows_of_valid_disjoint,
+    ``inSortedOffsetWindows_normalizeOffsetWindows,
+    ``intervalOverlapEpochWindows_eq_foldl,
+    ``coalesceOffsetWindowsForXctrace_sound,
     ``parseRawTimingLine_rejects_over64,
     ``parseRawTimingLine_rejects_nul,
     ``timingLineState_feedByte_bounded,

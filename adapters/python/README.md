@@ -41,7 +41,7 @@ if __name__ == "__main__":
 
 ### Lazy initialization, untimed setup/teardown, and in-process testing
 
-Use `run_with` to skip heavy fixture setup on `--list` or filtered runs, `case_meta` for metadata-only discovery, and `case_timed` (`RunCtx.measure_then` / `measure_each` / `measure_each_then`) to keep setup, teardown, and result finalization strictly outside the timer:
+Use `run_with` to skip heavy fixture setup on `--list` or filtered runs, `case_meta` for metadata-only discovery, and `case_timed` (`RunCtx.measure_then` / `measure_each` / `measure_each_then`, or `measure_scoped` / `measure_scoped_then` with `ScopeTimer.time` for `with`-scoped resources) to keep setup, teardown, and result finalization strictly outside both the timer and `MEL_TIMING_FD` profiling windows:
 
 ```python
 from mel_suite import RunOut, run_with

@@ -42,6 +42,10 @@ export const MAX_DIAGNOSTICS_BYTES = 16_384;
 const DEFAULT_JIT_MIN_ITERS = 2000;
 const MIN_TIMING_FD = 3;
 const MAX_UINT32 = 0xffff_ffff;
+const TIMING_PER_ITER_MAX_ITERS = 64;
+const TIMING_MIN_UNTIMED_NS = 100_000n;
+const TIMING_MIN_ITER_NS = 50_000n;
+const TIMING_UNTIMED_RATIO_MUL = 10n;
 const identity = (x) => x;
 
 let _blackholeSink = null;
@@ -72,13 +76,60 @@ function parseTimingFd() {
   return -1;
 }
 
-function emitTimingSignal(fd, msg) {
-  if (fd >= MIN_TIMING_FD) {
-    try {
-      fs.writeSync(fd, msg);
-    } catch {
-      // Ignore closed/unavailable timing pipe.
+function shouldBracketPerIter(iters, work0Ns, untimed0Ns) {
+  return (
+    iters <= TIMING_PER_ITER_MAX_ITERS ||
+    untimed0Ns >= TIMING_MIN_UNTIMED_NS ||
+    (work0Ns + untimed0Ns >= TIMING_MIN_ITER_NS && untimed0Ns * TIMING_UNTIMED_RATIO_MUL >= work0Ns)
+  );
+}
+
+class TimingFd {
+  #fd;
+  #activeDepth = 0;
+
+  constructor(fd = -1) {
+    this.#fd = fd >= MIN_TIMING_FD ? fd : -1;
+  }
+
+  get enabled() {
+    return this.#fd >= MIN_TIMING_FD;
+  }
+
+  begin() {
+    if (this.#fd < MIN_TIMING_FD) return false;
+    if (this.#activeDepth > 0) {
+      this.#activeDepth += 1;
+      return true;
     }
+    try {
+      fs.writeSync(this.#fd, 'READY\n');
+      this.#activeDepth = 1;
+      return true;
+    } catch {
+      this.#fd = -1;
+      return false;
+    }
+  }
+
+  end() {
+    if (this.#activeDepth === 0) return;
+    this.#activeDepth -= 1;
+    if (this.#activeDepth === 0 && this.#fd >= MIN_TIMING_FD) {
+      try {
+        fs.writeSync(this.#fd, 'DONE\n');
+      } catch {
+        this.#fd = -1;
+      }
+    }
+  }
+
+  close() {
+    if (this.#activeDepth > 0) {
+      this.#activeDepth = 1;
+      this.end();
+    }
+    this.#fd = -1;
   }
 }
 
@@ -240,9 +291,82 @@ export class InitCtx {
   }
 }
 
+/** Per-iteration timed-section controller passed to `RunCtx.measureScoped*` callbacks. */
+export class ScopeTimer {
+  #caseId;
+  #timingFd;
+  #bracketTiming;
+  #elapsedNs = 0n;
+  #bracketNs = 0n;
+  #calls = 0;
+  #inTime = false;
+  #expired = false;
+
+  constructor(caseId, timingFd = null, bracketTiming = false) {
+    this.#caseId = caseId;
+    this.#timingFd = timingFd;
+    this.#bracketTiming = bracketTiming;
+  }
+
+  get _elapsedNs() {
+    return this.#elapsedNs;
+  }
+
+  get _bracketNs() {
+    return this.#bracketNs;
+  }
+
+  get _calls() {
+    return this.#calls;
+  }
+
+  _expire() {
+    this.#expired = true;
+  }
+
+  /** Times `work()`, blackholes its result, and brackets `[READY, DONE]` during live profiling. */
+  time(work) {
+    if (this.#expired) {
+      throw new Error('ScopeTimer cannot be used outside its measureScoped iteration');
+    }
+    if (this.#inTime) {
+      throw new Error('nested ScopeTimer.time() calls are not allowed');
+    }
+    this.#inTime = true;
+    let opened = false;
+    if (this.#bracketTiming && this.#timingFd !== null && this.#timingFd.enabled) {
+      const b0 = process.hrtime.bigint();
+      opened = this.#timingFd.begin();
+      const bdt = process.hrtime.bigint() - b0;
+      if (bdt > 0n) this.#bracketNs += bdt;
+    }
+    const t0 = process.hrtime.bigint();
+    let value;
+    try {
+      value = work();
+      _blackholeSink = value;
+      return value;
+    } finally {
+      const dt = process.hrtime.bigint() - t0;
+      if (opened && this.#timingFd !== null) {
+        const e0 = process.hrtime.bigint();
+        this.#timingFd.end();
+        const edt = process.hrtime.bigint() - e0;
+        if (edt > 0n) this.#bracketNs += edt;
+      }
+      if (dt > 0n) this.#elapsedNs += dt;
+      this.#calls += 1;
+      this.#inTime = false;
+      assertNotThenable(value, `case '${this.#caseId}'`);
+    }
+  }
+}
+
 /** Per-command timing context passed to `Suite.caseTimed` callbacks. */
 export class RunCtx {
-  constructor(id, iters, phase, round = null) {
+  #timingFd;
+
+  constructor(id, iters, phase, round = null, timingFd = null) {
     if (!Number.isSafeInteger(iters) || iters < 0) {
       throw new Error(`iters must be a non-negative integer, got ${String(iters)}`);
     }
@@ -250,6 +374,13 @@ export class RunCtx {
     this.iters = iters;
     this.phase = normalizePhase(phase);
     this.round = round;
+    this.#timingFd = timingFd instanceof TimingFd ? timingFd : null;
+  }
+
+  #activeTimingFd() {
+    return this.phase === 'measure' && this.#timingFd !== null && this.#timingFd.enabled
+      ? this.#timingFd
+      : null;
   }
 
   /** Times `this.iters` contiguous calls to `work(iterIdx)` returning a `RunOut` object. */
@@ -261,12 +392,19 @@ export class RunCtx {
   measureThen(work, finish) {
     if (this.iters === 0) return { totalNs: 0, out: {} };
     let last;
+    const tfd = this.#activeTimingFd();
+    const opened = tfd !== null ? tfd.begin() : false;
     const t0 = process.hrtime.bigint();
-    for (let i = 0; i < this.iters; i++) {
-      last = work(i);
-      _blackholeSink = last;
+    let totalNs;
+    try {
+      for (let i = 0; i < this.iters; i++) {
+        last = work(i);
+        _blackholeSink = last;
+      }
+      totalNs = Number(process.hrtime.bigint() - t0);
+    } finally {
+      if (opened && tfd !== null) tfd.end();
     }
-    const totalNs = Number(process.hrtime.bigint() - t0);
     assertNotThenable(last, `case '${this.id}'`);
     return this.#finishTimed(totalNs, last, finish);
   }
@@ -276,38 +414,150 @@ export class RunCtx {
     return this.measureEachThen(setup, work, identity, opts);
   }
 
+  #runEachIter(i, setup, work, teardown, bracketFd, measureUntimed = false) {
+    const u0 = measureUntimed ? process.hrtime.bigint() : 0n;
+    const state = setup(i);
+    let untimedNs = measureUntimed ? process.hrtime.bigint() - u0 : 0n;
+    if (untimedNs < 0n) untimedNs = 0n;
+    assertNotThenable(state, `case '${this.id}' setup`);
+    let hasBodyErr = false;
+    let elapsed = 0n;
+    let value;
+    try {
+      const opened = bracketFd !== null ? bracketFd.begin() : false;
+      const t0 = process.hrtime.bigint();
+      try {
+        value = work(state);
+        _blackholeSink = value;
+        elapsed = process.hrtime.bigint() - t0;
+      } finally {
+        if (opened && bracketFd !== null) bracketFd.end();
+      }
+      assertNotThenable(value, `case '${this.id}'`);
+    } catch (err) {
+      hasBodyErr = true;
+      throw err;
+    } finally {
+      if (typeof teardown === 'function') {
+        if (!hasBodyErr) {
+          const td0 = measureUntimed ? process.hrtime.bigint() : 0n;
+          const tdRes = teardown(state);
+          if (measureUntimed) {
+            const tdt = process.hrtime.bigint() - td0;
+            if (tdt > 0n) untimedNs += tdt;
+          }
+          assertNotThenable(tdRes, `case '${this.id}' teardown`);
+        } else {
+          try {
+            teardown(state);
+          } catch {
+            // Preserve primary body error.
+          }
+        }
+      }
+    }
+    return [elapsed > 0n ? elapsed : 0n, value, untimedNs];
+  }
+
   /** Runs untimed `setup(iterIdx)` / optional `teardown(state)` per iter and `finish(last)` after. */
   measureEachThen(setup, work, finish, opts = {}) {
     if (this.iters === 0) return { totalNs: 0, out: {} };
     const teardown = opts?.teardown;
+    const tfd = this.#activeTimingFd();
     let totalNs = 0n;
     let last;
-    for (let i = 0; i < this.iters; i++) {
-      const state = setup(i);
-      assertNotThenable(state, `case '${this.id}' setup`);
-      let hasBodyErr = false;
-      try {
-        const t0 = process.hrtime.bigint();
-        const value = work(state);
-        _blackholeSink = value;
-        const elapsed = process.hrtime.bigint() - t0;
-        assertNotThenable(value, `case '${this.id}'`);
-        totalNs += elapsed;
+    if (tfd === null) {
+      for (let i = 0; i < this.iters; i++) {
+        const [dt, value] = this.#runEachIter(i, setup, work, teardown, null);
+        totalNs += dt;
         last = value;
-      } catch (err) {
-        hasBodyErr = true;
-        throw err;
-      } finally {
-        if (typeof teardown === 'function') {
-          if (!hasBodyErr) {
-            const tdRes = teardown(state);
-            assertNotThenable(tdRes, `case '${this.id}' teardown`);
-          } else {
-            try {
-              teardown(state);
-            } catch {
-              // Preserve primary body error.
+      }
+    } else {
+      const [work0Ns, firstVal, untimed0Ns] = this.#runEachIter(0, setup, work, teardown, tfd, true);
+      totalNs += work0Ns;
+      last = firstVal;
+      if (this.iters > 1) {
+        if (shouldBracketPerIter(this.iters, work0Ns, untimed0Ns)) {
+          for (let i = 1; i < this.iters; i++) {
+            const [dt, value] = this.#runEachIter(i, setup, work, teardown, tfd);
+            totalNs += dt;
+            last = value;
+          }
+        } else {
+          const opened = tfd.begin();
+          try {
+            for (let i = 1; i < this.iters; i++) {
+              const [dt, value] = this.#runEachIter(i, setup, work, teardown, null);
+              totalNs += dt;
+              last = value;
             }
+          } finally {
+            if (opened) tfd.end();
+          }
+        }
+      }
+    }
+    return this.#finishTimed(Number(totalNs), last, finish);
+  }
+
+  #runScopedIter(i, work, tfd, bracketTiming) {
+    const timer = new ScopeTimer(this.id, tfd, bracketTiming);
+    let value;
+    try {
+      value = work(i, timer);
+    } finally {
+      timer._expire();
+    }
+    assertNotThenable(value, `case '${this.id}'`);
+    if (timer._calls === 0) {
+      throw new Error('measureScoped iteration completed without calling timer.time()');
+    }
+    _blackholeSink = value;
+    return [timer._elapsedNs, value, timer._bracketNs];
+  }
+
+  /** Runs `work(iterIdx, timer)` per iter, timing only sections bracketed by `timer.time(...)`. */
+  measureScoped(work) {
+    return this.measureScopedThen(work, identity);
+  }
+
+  /** Runs `work(iterIdx, timer)` per iter and invokes `finish(last)` strictly outside the timer. */
+  measureScopedThen(work, finish) {
+    if (this.iters === 0) return { totalNs: 0, out: {} };
+    const tfd = this.#activeTimingFd();
+    let totalNs = 0n;
+    let last;
+    if (tfd === null) {
+      for (let i = 0; i < this.iters; i++) {
+        const [dt, value] = this.#runScopedIter(i, work, null, false);
+        totalNs += dt;
+        last = value;
+      }
+    } else {
+      const s0 = process.hrtime.bigint();
+      const [work0Ns, firstVal, bracket0Ns] = this.#runScopedIter(0, work, tfd, true);
+      const iter0Ns = process.hrtime.bigint() - s0;
+      totalNs += work0Ns;
+      last = firstVal;
+      if (this.iters > 1) {
+        const accounted0Ns = work0Ns + bracket0Ns;
+        const untimed0Ns = iter0Ns > accounted0Ns ? iter0Ns - accounted0Ns : 0n;
+        if (shouldBracketPerIter(this.iters, work0Ns, untimed0Ns)) {
+          for (let i = 1; i < this.iters; i++) {
+            const [dt, value] = this.#runScopedIter(i, work, tfd, true);
+            totalNs += dt;
+            last = value;
+          }
+        } else {
+          const opened = tfd.begin();
+          try {
+            for (let i = 1; i < this.iters; i++) {
+              const [dt, value] = this.#runScopedIter(i, work, null, false);
+              totalNs += dt;
+              last = value;
+            }
+          } finally {
+            if (opened) tfd.end();
           }
         }
       }
@@ -350,7 +600,7 @@ function writeErrorReply(writeFn, err) {
 
 async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
   const hasGc = typeof globalThis.gc === 'function';
-  let timingReady = false;
+  const tfd = new TimingFd(timingFd);
   let suite = null;
 
   const streamInput = typeof input === 'string' ? Readable.from([input]) : input;
@@ -419,10 +669,7 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
             const phase = normalizePhase(typeof req.phase === 'string' ? req.phase : undefined);
             const round =
               Number.isSafeInteger(req.round) && req.round >= 0 ? req.round : null;
-            if (phase === 'measure' && !timingReady) {
-              emitTimingSignal(timingFd, 'READY\n');
-              timingReady = true;
-            }
+            const activeTfd = phase === 'measure' && tfd.enabled ? tfd : null;
 
             const caseId = entry.meta.id;
             const iters = req.iters;
@@ -434,8 +681,13 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
             let effDiag;
 
             if (entry.isTimed) {
-              const ctx = new RunCtx(caseId, iters, phase, round);
-              const timed = entry.fn(ctx);
+              const ctx = new RunCtx(caseId, iters, phase, round, activeTfd);
+              let timed;
+              try {
+                timed = entry.fn(ctx);
+              } finally {
+                if (activeTfd !== null) activeTfd.end();
+              }
               assertNotThenable(timed, `case '${caseId}'`);
               cpu = process.cpuUsage(cpu0);
               if (!isPlainObject(timed) || !Number.isSafeInteger(timed.totalNs) || timed.totalNs < 0) {
@@ -450,12 +702,17 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
               effExtraInfo = out.extraInfo !== undefined ? out.extraInfo : entry.opts.extraInfo;
               effDiag = resolveDiagnostics(out.diagnostics, entry.opts.diagnostics, out, caseId);
             } else {
+              const opened = activeTfd !== null ? activeTfd.begin() : false;
               const t0 = process.hrtime.bigint();
               let last;
-              for (let i = 0; i < iters; i++) {
-                last = entry.fn();
+              try {
+                for (let i = 0; i < iters; i++) {
+                  last = entry.fn();
+                }
+                totalNs = Number(process.hrtime.bigint() - t0);
+              } finally {
+                if (opened && activeTfd !== null) activeTfd.end();
               }
-              totalNs = Number(process.hrtime.bigint() - t0);
               cpu = process.cpuUsage(cpu0);
               assertNotThenable(last, `case '${caseId}'`);
               if (Object.hasOwn(entry.opts, 'expect')) {
@@ -498,10 +755,7 @@ async function driveWorkerIo(input, writeFn, { onInit, timingFd = -1 }) {
       }
     }
   } finally {
-    if (timingReady) {
-      emitTimingSignal(timingFd, 'DONE\n');
-      timingReady = false;
-    }
+    tfd.close();
     rl.close();
   }
 }

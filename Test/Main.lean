@@ -11208,6 +11208,59 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
       IO.eprintln s!"  lean_adapter_helpers fail: filt={filterOk} z={zeroIterOk} rThen={rThen.totalNs}/{rThen.out.parity?} rEach={rEach.totalNs}/{rEach.out.parity?} seq={repr (← seqRef.get)} bodyErr={bodyErrMsg} setupErr={setupErrMsg}"
     check "Lean MelSuite adapter: matchesFilter and RunCtx.measureThen / measureEachThen untimed setup/teardown/finish & error safety" timingHelpersOk
 
+    -- 9a2. `ScopeTimer`, `measureScoped` / `measureScopedThen`, nesting/expiry/missing-call guards, & `shouldBracketPerIter`
+    let rScoped ← ctx3.measureScopedThen
+      (work := fun i timer => do
+        IO.sleep 10
+        let a ← timer.time do
+          IO.sleep 1
+          pure ((i + 1) * 10)
+        IO.sleep 10
+        let b ← timer.time (pure (i + 1))
+        pure (a + b))
+      (finish := fun last => do
+        IO.sleep 10
+        pure (MelSuite.RunOut.parity s!"sc:{last}"))
+    let missingMsg ←
+      try
+        let _ ← ctx3.measureScoped fun _ _ => pure (MelSuite.RunOut.parity "nope")
+        pure ""
+      catch err => pure (toString err)
+    let nestedMsg ←
+      try
+        let _ ← ctx3.measureScoped fun _ timer =>
+          timer.time do
+            let _ ← timer.time (pure ())
+            pure (MelSuite.RunOut.parity "nested")
+        pure ""
+      catch err => pure (toString err)
+    let leakedRef ← IO.mkRef (none : Option MelSuite.ScopeTimer)
+    let _ ← ctx3.measureScoped fun _ timer => do
+      leakedRef.set (some timer)
+      timer.time (pure (MelSuite.RunOut.parity "ok"))
+    let expiredMsg ←
+      match ← leakedRef.get with
+      | some leaked =>
+        try
+          let _ ← leaked.time (pure ())
+          pure ""
+        catch err => pure (toString err)
+      | none => pure ""
+    let bracketThreshOk :=
+      MelSuite.shouldBracketPerIter 1 0 0 &&
+      MelSuite.shouldBracketPerIter 64 1000 100 &&
+      MelSuite.shouldBracketPerIter 500 5000 100000 &&
+      MelSuite.shouldBracketPerIter 500 60000 6000 &&
+      !MelSuite.shouldBracketPerIter 500 60000 5999 &&
+      MelSuite.shouldBracketPerIter 500 10000 50000 &&
+      !MelSuite.shouldBracketPerIter 500 10000 10000
+    check "Lean MelSuite adapter: measureScoped / ScopeTimer guards (missing/nested/expired) & shouldBracketPerIter"
+      (rScoped.out.parity? == some "sc:33" && rScoped.totalNs > 0 && rScoped.totalNs < 25_000_000 &&
+       missingMsg.contains "without calling timer.time()" &&
+       nestedMsg.contains "nested" &&
+       expiredMsg.contains "outside its measureScoped" &&
+       bracketThreshOk)
+
     -- 9b. `runWithIO` lazy list / filter / `caseMeta` / `caseTimed` / `RuntimeOpts` / `extra_info` fallback
     let heavyRunsRef ← IO.mkRef (0 : Nat)
     let lazySetup : MelSuite.InitCtx → IO MelSuite.Suite := fun init => do
@@ -12688,6 +12741,307 @@ private def testDoctorAndDeepProfiling : IO Unit := do
           | _ => pure false
         check "live JDK JFR supports --profile-event alloc & lock, paired probe alloc diff, & wall rejection"
           (allocOk && lockOk && wallRejOk && pairedAllocOk)
+
+    -- 6. Binary-search window filtering, xctrace coalescing, Python per-iter READY/DONE, & probe --profile-cases
+    let mut bigEpochRaw : Array (Int × Int) := Array.mkEmpty 500
+    let mut bigOffRaw : Array OffsetWindow := Array.mkEmpty 500
+    for i in [0:500] do
+      let s : Int := Int.ofNat (i * 2000)
+      bigEpochRaw := bigEpochRaw.push (s, s + 1000)
+      bigOffRaw := bigOffRaw.push { startNs := i * 2000, endNs := i * 2000 + 1000 }
+    let normBigEp := normalizeEpochWindows bigEpochRaw
+    let normBigOff := normalizeOffsetWindows bigOffRaw
+    let mut binMatchOk := normBigEp.size == 500 && normBigOff.size == 500
+    for probeT in #[(-1 : Int), 0, 500, 1000, 1001, 1999, 2000, 500000, 500999, 501500, 999000, 999500] do
+      if inSortedEpochWindows probeT normBigEp != inEpochWindows probeT normBigEp then
+        binMatchOk := false
+    for probeO in #[0, 500, 1000, 1001, 1999, 2000, 500500, 501500, 999000, 999999] do
+      if inSortedOffsetWindows probeO normBigOff != inOffsetWindows probeO normBigOff then
+        binMatchOk := false
+    let ovBig := intervalOverlapEpochWindows 500 5500 normBigEp
+    -- Overlaps: [500,1000]=500, [2000,3000]=1000, [4000,5000]=1000 => 2500
+    -- Edge cases: empty, singleton, negative epochs, zero-width, inverted query, exact boundary touches
+    let negEp := normalizeEpochWindows #[(-5000, -3000), (-1000, -1000), (100, 200)]
+    let edgeBinOk :=
+      !inSortedEpochWindows 0 #[] &&
+      !inSortedOffsetWindows 0 #[] &&
+      intervalOverlapEpochWindows 0 100 #[] == 0 &&
+      intervalOverlapEpochWindows 500 500 normBigEp == 0 &&
+      intervalOverlapEpochWindows 600 500 normBigEp == 0 &&
+      inSortedEpochWindows (-4000) negEp &&
+      inSortedEpochWindows (-1000) negEp &&
+      !inSortedEpochWindows (-2000) negEp &&
+      intervalOverlapEpochWindows (-6000) (-2000) negEp == 2000 &&
+      intervalOverlapEpochWindows (-3000) (-1000) negEp == 0 &&
+      intervalOverlapEpochWindows 200 500 negEp == 0
+    check "binary-search inSortedEpochWindows/inSortedOffsetWindows/intervalOverlapEpochWindows match linear scan & edge cases"
+      (binMatchOk && ovBig == 2500 && edgeBinOk)
+
+    -- xctrace window coalescing bridges <1ms gaps and caps spans at maxWindows in O(W log W) while preserving superset coverage
+    let mut manySpans : Array OffsetWindow := Array.mkEmpty 2000
+    for i in [0:2000] do
+      -- 2ms apart (>1ms gap) so pass 2 cap (32) must merge smallest gaps
+      manySpans := manySpans.push { startNs := i * 3_000_000, endNs := i * 3_000_000 + 1_000_000 }
+    let (cappedSpans, bridged1) := coalesceOffsetWindowsForXctrace manySpans 1_000_000 32
+    let mut supersetOk := bridged1 && cappedSpans.size == 32
+    for i in [0:2000] do
+      let mid := i * 3_000_000 + 500_000
+      if !inSortedOffsetWindows mid cappedSpans then supersetOk := false
+    let subMsRaw : Array OffsetWindow := #[
+      { startNs := 0, endNs := 500_000 },
+      { startNs := 800_000, endNs := 1_500_000 },       -- 300us gap < 1ms -> merged
+      { startNs := 2_500_000, endNs := 3_000_000 }      -- exact 1ms gap == minGapNs -> kept separate
+    ]
+    let (subMsCoalesced, bridged2) := coalesceOffsetWindowsForXctrace subMsRaw 1_000_000 32
+    let (emptyCoal, emptyBridged) := coalesceOffsetWindowsForXctrace #[] 1_000_000 32
+    let (singleCoal, singleBridged) := coalesceOffsetWindowsForXctrace #[{ startNs := 10, endNs := 20 }] 1_000_000 32
+    let (capZeroCoal, capZeroBridged) := coalesceOffsetWindowsForXctrace subMsRaw 0 0
+    let (noBridgeCoal, noBridgeFlag) := coalesceOffsetWindowsForXctrace #[{ startNs := 0, endNs := 10 }, { startNs := 20, endNs := 30 }] 0 32
+    check "coalesceOffsetWindowsForXctrace O(W log W) bridges sub-1ms gaps, caps at max 1 maxWindows, and handles edge cases"
+      (supersetOk && bridged2 && subMsCoalesced.size == 2 &&
+       subMsCoalesced[0]! == { startNs := 0, endNs := 1_500_000 } &&
+       subMsCoalesced[1]! == { startNs := 2_500_000, endNs := 3_000_000 } &&
+       emptyCoal.isEmpty && !emptyBridged &&
+       singleCoal.size == 1 && !singleBridged &&
+       capZeroCoal.size == 1 && capZeroBridged &&
+       noBridgeCoal.size == 2 && !noBridgeFlag)
+
+    -- rankProbeCasesForProfiling: largest |deltaBps| first, tie-break by slower max(base,cand), then id
+    let mkCaseRep (id : String) (b c : Nat) (d : Int) : SuiteCaseReport := {
+      id, group := "g", iters := 1, basePerIterNs := b, candPerIterNs := c, deltaBps := d, factor := 1.0
+    }
+    let rankedProbe := Melpomene.Cli.rankProbeCasesForProfiling #[
+      mkCaseRep "steady_fast" 100 100 0,
+      mkCaseRep "regressed" 1000 1200 2000,
+      mkCaseRep "improved_big" 1000 700 (-3000),
+      mkCaseRep "tie_b" 500 600 2000,
+      mkCaseRep "tie_a" 500 600 2000,
+      mkCaseRep "steady_slow" 5000 5000 0
+    ]
+    let rankedIds := rankedProbe.map (·.id)
+    check "rankProbeCasesForProfiling sorts by |deltaBps| desc, max(base,cand) desc, then id asc"
+      (rankedIds == #["improved_big", "regressed", "tie_a", "tie_b", "steady_slow", "steady_fast"])
+
+    -- CLI conflict guards and end-to-end live `probe --profile-cases` + repeatable Python ITIMER_PROF READY/DONE
+    if let some pyBin ← findInEnvPath "python3" "" #[] extToolchainUnset then
+      let rZero ← execClean #[melBin, "probe", "--profile-cases", "0"] "" 15000
+      let rNone ← execClean #[melBin, "probe", "--profile-cases", "2", "--profiler", "none"] "" 15000
+      let rList ← execClean #[melBin, "probe", "--profile-cases", "2", "--list"] "" 15000
+      let rOff  ← execClean #[melBin, "probe", "--profile-base", "a.folded", "--profile-cand", "b.folded", "--profile-cases", "2"] "" 15000
+      let rNonSuite ← execClean #[melBin, "probe", "--cmd-base", s!"{pyBin} -c pass", "--cmd-cand", s!"{pyBin} -c pass", "--profile-cases", "2"] "" 15000
+      check "probe --profile-cases enforces CLI validation and conflict guards"
+        (!rZero.succeeded && rZero.stderr.contains "at least 1" &&
+         !rNone.succeeded && rNone.stderr.contains "--profiler none" &&
+         !rList.succeeded && rList.stderr.contains "--list" &&
+         !rOff.succeeded && rOff.stderr.contains "--profile-cases" &&
+         !rNonSuite.succeeded && rNonSuite.stderr.contains "requires a suite benchmark")
+
+      IO.FS.withTempDir fun tmpDir => do
+        let dirAbs ← IO.FS.realPath tmpDir
+        let adapterPath ← IO.FS.realPath ⟨"adapters/python/mel_suite.py"⟩
+        let writeParitySafe (fileName : String) (hotA hotB hotC : Nat) : IO String := do
+          let p := (dirAbs / fileName).toString
+          IO.FS.writeFile ⟨p⟩ (
+            "import sys\n" ++
+            s!"sys.path.insert(0, {repr adapterPath.parent.get!.toString})\n" ++
+            "from mel_suite import RunOut, RuntimeOpts, run_with\n" ++
+            "def untimed_setup_burn():\n" ++
+            "    s = 0\n" ++
+            "    for i in range(60000):\n" ++
+            "        s += (i * 3) & 7\n" ++
+            "    return s\n" ++
+            "def work_case_a(n):\n" ++
+            "    s = 0\n" ++
+            "    for i in range(n):\n" ++
+            "        s += (i * 5) & 15\n" ++
+            "    return s\n" ++
+            "def work_case_b(n):\n" ++
+            "    s = 0\n" ++
+            "    for i in range(n):\n" ++
+            "        s += (i * 7) & 15\n" ++
+            "    return s\n" ++
+            "def work_case_c(n):\n" ++
+            "    s = 0\n" ++
+            "    for i in range(n):\n" ++
+            "        s += (i * 11) & 15\n" ++
+            "    return s\n" ++
+            "def setup(init, suite):\n" ++
+            "    suite.set_runtime(RuntimeOpts(jit=False, min_warm_iters=1, min_warm_ms=1))\n" ++
+            s!"    suite.case_timed('case_a', lambda ctx: ctx.measure_each(lambda _: untimed_setup_burn(), lambda _: RunOut(parity='a' if work_case_a({hotA}) >= 0 else 'x')), iters=8, warmup_iters=0, rounds=1)\n" ++
+            s!"    suite.case_timed('case_b', lambda ctx: ctx.measure_scoped(lambda _, t: (untimed_setup_burn(), t.time(lambda: RunOut(parity='b' if work_case_b({hotB}) >= 0 else 'x')))[1]), iters=8, warmup_iters=0, rounds=1)\n" ++
+            s!"    suite.case_timed('case_c', lambda ctx: ctx.measure(lambda _: RunOut(parity='c' if work_case_c({hotC}) >= 0 else 'x')), iters=8, warmup_iters=0, rounds=1)\n" ++
+            "if __name__ == '__main__':\n" ++
+            "    run_with(setup)\n")
+          return p
+        let basePy2 ← writeParitySafe "suite_base.py" 25000 25000 25000
+        let candPy2 ← writeParitySafe "suite_cand.py" 120000 100000 25000
+        let probeJsonRes ← execClean #[
+          melBin, "probe", "--suite", "--reps", "1",
+          "--cmd-base", s!"{pyBin} {basePy2}",
+          "--cmd-cand", s!"{pyBin} {candPy2}",
+          "--profiler", "python", "--profile-cases", "2",
+          "--owned-prefix", dirAbs.toString, "--json"
+        ] "" 60000
+        let probeJsonOk :=
+          probeJsonRes.succeeded &&
+          match Lean.Json.parse probeJsonRes.stdout with
+          | .ok j =>
+            let modeOk := (j.getObjValAs? String "profile_mode").toOption == some "per_case"
+            let cps := match j.getObjVal? "case_profiles" with | .ok (.arr xs) => xs | _ => #[]
+            let ids := cps.filterMap fun c => (c.getObjValAs? String "id").toOption
+            let diffsOk := cps.all fun c =>
+              let profOk := (c.getObjValAs? String "profiler").toOption == some "python"
+              let ds := match c.getObjVal? "diffs" with | .ok (.arr xs) => xs | _ => #[]
+              let syms := ds.filterMap fun d => (d.getObjValAs? String "symbol").toOption
+              let cid := (c.getObjValAs? String "id").toOption.getD ""
+              let expectedWork := if cid == "case_a" then "work_case_a" else "work_case_b"
+              let hasExpected := syms.any (·.contains expectedWork)
+              let noSetupLeak := !syms.any (·.contains "untimed_setup_burn")
+              profOk && !ds.isEmpty && hasExpected && noSetupLeak
+            -- Both case_a and case_b changed drastically (>3x) while case_c stayed flat -> top-2 must be {case_a, case_b}
+            modeOk && cps.size == 2 && diffsOk && ids.contains "case_a" && ids.contains "case_b" && !ids.contains "case_c"
+          | .error _ => false
+        check "probe --profile-cases 2 captures isolated per-case McKenney diffs (with work_case_* and zero untimed_setup_burn)"
+          probeJsonOk
+
+        -- N > activeCases clamps cleanly, and unavailable event (wall on Python under auto) omits profile_mode & profile_event
+        let probeClampRes ← execClean #[
+          melBin, "probe", "--suite", "--reps", "1",
+          "--cmd-base", s!"{pyBin} {basePy2}",
+          "--cmd-cand", s!"{pyBin} {candPy2}",
+          "--profiler", "python", "--profile-cases", "10",
+          "--owned-prefix", dirAbs.toString, "--json"
+        ] "" 60000
+        let clampOk := probeClampRes.succeeded && match Lean.Json.parse probeClampRes.stdout with
+          | .ok j =>
+            let cps := match j.getObjVal? "case_profiles" with | .ok (.arr xs) => xs | _ => #[]
+            cps.size == 3
+          | .error _ => false
+        let probeWallUnavail ← execClean #[
+          melBin, "probe", "--suite", "--reps", "1",
+          "--cmd-base", s!"{pyBin} {basePy2}",
+          "--cmd-cand", s!"{pyBin} {candPy2}",
+          "--profiler", "auto", "--profile-event", "lock", "--profile-cases", "2", "--json"
+        ] "" 60000
+        let unavailJsonOk := probeWallUnavail.succeeded && match Lean.Json.parse probeWallUnavail.stdout with
+          | .ok j =>
+            (j.getObjValAs? String "profiler").toOption == some "none" &&
+            !(j.getObjVal? "profile_mode").isOk &&
+            !(j.getObjVal? "profile_event").isOk &&
+            (j.getObjValAs? String "profile_note").isOk
+          | .error _ => false
+        check "probe --profile-cases clamps N > activeCases and omits profile_mode/profile_event when profiler degrades to none"
+          (clampOk && unavailJsonOk)
+
+        -- Also verify text mode renders Per-Case McKenney Diffs and Python ITIMER_PROF handles 2500 rapid READY/DONE windows
+        let probeTxtRes ← execClean #[
+          melBin, "probe", "--suite", "--reps", "1",
+          "--cmd-base", s!"{pyBin} {basePy2}",
+          "--cmd-cand", s!"{pyBin} {candPy2}",
+          "--profiler", "python", "--profile-cases", "1",
+          "--owned-prefix", dirAbs.toString
+        ] "" 60000
+        check "probe --profile-cases text output renders Per-Case McKenney Diffs section"
+          (probeTxtRes.succeeded && probeTxtRes.stdout.contains "Per-Case McKenney Diffs (top 1 largest |Δ|):")
+
+        let stormPy := (dirAbs / "timing_storm.py").toString
+        IO.FS.writeFile ⟨stormPy⟩ (
+          "import os\n" ++
+          "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
+          "def hot_work():\n" ++
+          "    s = 0\n" ++
+          "    for i in range(600):\n" ++
+          "        s += i * 3\n" ++
+          "    return s\n" ++
+          "total = 0\n" ++
+          "for _ in range(2500):\n" ++
+          "    if fd >= 3: os.write(fd, b'READY\\n')\n" ++
+          "    total += hot_work()\n" ++
+          "    if fd >= 3: os.write(fd, b'DONE\\n')\n" ++
+          "print(total)\n")
+        -- 2500 * 11 bytes = 27.5 KiB (> 16 KiB macOS pipe capacity) must never deadlock in ITIMER_PROF
+        -- and must produce unbiased non-zero calibrated CPU cost on hot_work.
+        let stormOwn := makeOwnershipFn [dirAbs.toString]
+        let stormRes ← captureLiveProfile #[pyBin, stormPy] stormOwn .python 30000 "" #[] (some .pyItimer) true extToolchainUnset
+        let stormOk := match stormRes with
+          | .captured .python ir _ (some .pyItimer) true =>
+            let tot := totalSelfNs ir.cctNodes
+            let hasHot := ir.symbols.any fun s => s.name == "hot_work" && s.isOwned
+            tot >= 5_000_000 && hasHot
+          | _ => false
+        check "Python ITIMER_PROF handles 2500 repeatable [READY, DONE] pairs (>16 KiB pipe buffer) with unbiased CPU calibration"
+          stormOk
+
+    -- async-profiler JFR native library frame normalization, DSO hints, defaultSymbolIsOwned safety, & Java .so package preservation
+    let asprofMixedJfr :=
+      "{\"recording\":{\"events\":[" ++
+      "{\"type\":\"jdk.ExecutionSample\",\"values\":{\"startTime\":\"2026-12-30T10:00:00.500Z\",\"stackTrace\":{\"frames\":[" ++
+        "{\"type\":\"C++\",\"method\":{\"type\":{\"name\":\"libroche_core_ffi.dylib\"},\"name\":\"__RNvNtNtCs3G3pzDmZEDc_10roche_core7ranking2ep18solve_ep_component\"},\"lineNumber\":0}," ++
+        "{\"type\":\"Native\",\"method\":{\"type\":{\"name\":\"com/acme/Bridge\"},\"name\":\"nativeCall\"},\"lineNumber\":0}," ++
+        "{\"type\":\"Native\",\"method\":{\"type\":{\"name\":\"com.so.Bridge\"},\"name\":\"keepDotSoPkg\"},\"lineNumber\":0}" ++
+      "]}}}," ++
+      "{\"type\":\"jdk.ExecutionSample\",\"values\":{\"startTime\":\"2026-12-30T10:00:00.510Z\",\"stackTrace\":{\"frames\":[" ++
+        "{\"type\":\"Native\",\"method\":{\"type\":{\"name\":\"libroche_core_ffi.so.1\"},\"name\":\"roche_core::ranking::ep::extract\"},\"lineNumber\":0}," ++
+        "{\"type\":\"Native\",\"method\":{\"type\":{\"name\":\"librocksdbjni.jnilib\"},\"name\":\"rocksdb::Get\"},\"lineNumber\":0}," ++
+        "{\"type\":\"Native\",\"method\":{\"type\":{\"name\":\"libjvm.dylib\"},\"name\":\"WorkerThread::run\"},\"lineNumber\":0}," ++
+        "{\"type\":\"C++\",\"method\":{\"type\":{\"name\":\"libjvm.dylib\"},\"name\":\"\"},\"lineNumber\":0}," ++
+        "{\"type\":\"Native\",\"method\":{\"type\":{\"name\":\"libsystem_kernel.dylib\"},\"name\":\"mach_msg2_trap\"},\"lineNumber\":0}," ++
+        "{\"type\":\"Kernel\",\"method\":{\"type\":{\"name\":\"kmod.so\"},\"name\":\"do_syscall_64\"},\"lineNumber\":0}," ++
+        "{\"type\":\"Native\",\"method\":{\"type\":{\"name\":\"libfoo.so\"},\"name\":\"unknown\"},\"lineNumber\":0}," ++
+        "{\"type\":\"Native\",\"method\":{\"type\":{\"name\":\"\"},\"name\":\"unknown\"},\"lineNumber\":0}" ++
+      "]}}}" ++
+      "]}}"
+    let hasDemangler := (← findDemangler).isSome
+    let mixedOwn := makeOwnershipFn ["com.acme.", "com.so.", "roche_core::"]
+    let asprofNatOk ← match Lean.Json.parse asprofMixedJfr with
+      | .error _ => pure false
+      | .ok root =>
+        let explicitOk ← match importJfrJsonValueWithMetaAndDsos root 1000000 mixedOwn none .cpu with
+          | .ok (ir0, _, dsoHints) =>
+            let ir ← demangleProfileIRWithHints ir0 mixedOwn (some dsoHints)
+            let hasDemangledOwned :=
+              if hasDemangler then
+                ir.symbols.any fun s => s.name == "roche_core::ranking::ep::solve_ep_component" && s.isOwned
+              else
+                ir.symbols.any fun s => s.name.startsWith "__RNv"
+            let hasSoOwned := ir.symbols.any fun s =>
+              s.name == "roche_core::ranking::ep::extract" && s.isOwned
+            let hasJnilibStripped := ir.symbols.any fun s =>
+              s.name == "rocksdb::Get" && !s.isOwned
+            let hasJavaNativeBridge := ir.symbols.any fun s =>
+              s.name == "com.acme.Bridge.nativeCall" && s.isOwned
+            let keptDotSoPkg := ir.symbols.any fun s =>
+              s.name == "com.so.Bridge.keepDotSoPkg" && s.isOwned
+            let hasNormUnknown := ir.symbols.any fun s =>
+              s.name == "[unknown]" && !s.isOwned
+            let noRawUnknown := !ir.symbols.any (·.name == "unknown")
+            let noLibPrefix := !ir.symbols.any fun s =>
+              s.name.contains "libroche_core_ffi.dylib." || s.name.contains "libroche_core_ffi.so.1." ||
+              s.name.contains "librocksdbjni.jnilib."
+            pure (hasDemangledOwned && hasSoOwned && hasJnilibStripped && hasJavaNativeBridge &&
+                  keptDotSoPkg && hasNormUnknown && noRawUnknown && noLibPrefix)
+          | .error _ => pure false
+        -- Default ownership must exclude libjvm (named & empty-method)/libsystem/Kernel/[unknown]
+        -- via DSO hints while keeping app classes and user source files like src/libzip.c / src/libnet.rs
+        let defaultOk ← match importJfrJsonValueWithMetaAndDsos root 1000000 defaultSymbolIsOwned none .cpu with
+          | .ok (irDef0, _, dsoHintsDef) =>
+            let irDef ← demangleProfileIRWithHints irDef0 defaultSymbolIsOwned (some dsoHintsDef)
+            let jvmExt := irDef.symbols.any fun s => s.name == "WorkerThread::run" && !s.isOwned
+            let jvmEmptyExt := irDef.symbols.any fun s => s.name == "libjvm.dylib" && !s.isOwned
+            let sysExt := irDef.symbols.any fun s => s.name == "mach_msg2_trap" && !s.isOwned
+            let kernExt := irDef.symbols.any fun s => s.name == "do_syscall_64" && !s.isOwned
+            let unkExt := irDef.symbols.any fun s => s.name == "[unknown]" && !s.isOwned
+            let appOwned := irDef.symbols.any fun s => s.name == "com.so.Bridge.keepDotSoPkg" && s.isOwned
+            let srcFilesOwned :=
+              defaultSymbolIsOwned "decompress" (some "src/libzip.c") &&
+              defaultSymbolIsOwned "connect" (some "src/libnet.rs") &&
+              defaultSymbolIsOwned "dispatch_msg" (some "libdispatch.py") &&
+              !defaultSymbolIsOwned "inflate" (some "libzip.dylib")
+            pure (jvmExt && jvmEmptyExt && sysExt && kernExt && unkExt && appOwned && srcFilesOwned)
+          | .error _ => pure false
+        pure (explicitOk && defaultOk)
+    check "importJfrJson strips native libs with DSO hints for demangling & default ownership while preserving Java .so packages"
+      asprofNatOk
 
 def main : IO Unit := do
   testExec

@@ -295,20 +295,150 @@ def normalizeOffsetWindows (ws : Array OffsetWindow) : Array OffsetWindow :=
 @[inline] def inEpochWindows (tNs : Int) (ws : Array (Int × Int)) : Bool :=
   ws.any fun (s, e) => decide (s ≤ tNs) && decide (tNs ≤ e)
 
+/-- Binary search for the smallest index `i ∈ [lo, hi)` with `t ≤ ws[i].2` (or `hi` if none). -/
+def findFirstEpochEndGe (t : Int) (ws : Array (Int × Int)) (lo hi : Nat) : Nat :=
+  if _h : lo < hi then
+    let mid := lo + (hi - lo) / 2
+    if hMid : mid < ws.size then
+      if ws[mid].2 < t then findFirstEpochEndGe t ws (mid + 1) hi
+      else findFirstEpochEndGe t ws lo mid
+    else lo
+  else lo
+termination_by hi - lo
+
+/-- `O(log W)` membership test for normalized (valid, sorted, strictly disjoint) UTC
+    epoch-nanosecond windows `normWs`. Provably equivalent to `inEpochWindows` on
+    `normalizeEpochWindows ws`. -/
+@[inline] def inSortedEpochWindows (tNs : Int) (normWs : Array (Int × Int)) : Bool :=
+  let idx := findFirstEpochEndGe tNs normWs 0 normWs.size
+  if h : idx < normWs.size then
+    decide (normWs[idx].1 ≤ tNs) && decide (tNs ≤ normWs[idx].2)
+  else false
+
+/-- Binary search for the smallest index `i ∈ [lo, hi)` with `t < ws[i].2` (or `hi` if none). -/
+def findFirstEpochEndGt (t : Int) (ws : Array (Int × Int)) (lo hi : Nat) : Nat :=
+  if _h : lo < hi then
+    let mid := lo + (hi - lo) / 2
+    if hMid : mid < ws.size then
+      if ws[mid].2 ≤ t then findFirstEpochEndGt t ws (mid + 1) hi
+      else findFirstEpochEndGt t ws lo mid
+    else lo
+  else lo
+termination_by hi - lo
+
+/-- Accumulate overlap between `[startNs, endNs]` and sorted disjoint `normWs` starting at `idx`,
+    stopping as soon as `endNs ≤ wS`. -/
+def intervalOverlapEpochWindowsFrom (startNs endNs : Int) (normWs : Array (Int × Int))
+    (idx acc : Nat) : Nat :=
+  if h : idx < normWs.size then
+    let (wS, wE) := normWs[idx]
+    if endNs ≤ wS then acc
+    else
+      let lo := max startNs wS
+      let hi := min endNs wE
+      let acc' := if lo < hi then acc + (hi - lo).toNat else acc
+      intervalOverlapEpochWindowsFrom startNs endNs normWs (idx + 1) acc'
+  else acc
+termination_by normWs.size - idx
+
 /-- Exact total overlap length (in nanoseconds) between `[startNs, endNs]` and a normalized list
-    of valid, pairwise-disjoint UTC epoch-nanosecond windows `normWs`. Returns `0` when
-    `startNs >= endNs` or no window overlaps. -/
+    of valid, pairwise-disjoint UTC epoch-nanosecond windows `normWs` in `O(log W + K)` time
+    (where `K` is the number of overlapping windows). Returns `0` when `startNs >= endNs` or no
+    window overlaps. -/
 def intervalOverlapEpochWindows (startNs endNs : Int) (normWs : Array (Int × Int)) : Nat :=
   if startNs >= endNs then 0
   else
-    normWs.foldl (fun acc (wS, wE) =>
-      let lo := max startNs wS
-      let hi := min endNs wE
-      if lo < hi then acc + (hi - lo).toNat else acc) 0
+    let idx := findFirstEpochEndGt startNs normWs 0 normWs.size
+    intervalOverlapEpochWindowsFrom startNs endNs normWs idx 0
 
 /-- True iff `tNs` lies in any closed relative offset window `[startNs, endNs]`. -/
 @[inline] def inOffsetWindows (tNs : Nat) (ws : Array OffsetWindow) : Bool :=
   ws.any fun w => decide (w.startNs ≤ tNs) && decide (tNs ≤ w.endNs)
+
+/-- Binary search for the smallest index `i ∈ [lo, hi)` with `t ≤ ws[i].endNs` (or `hi` if none). -/
+def findFirstOffsetEndGe (t : Nat) (ws : Array OffsetWindow) (lo hi : Nat) : Nat :=
+  if _h : lo < hi then
+    let mid := lo + (hi - lo) / 2
+    if hMid : mid < ws.size then
+      if ws[mid].endNs < t then findFirstOffsetEndGe t ws (mid + 1) hi
+      else findFirstOffsetEndGe t ws lo mid
+    else lo
+  else lo
+termination_by hi - lo
+
+/-- `O(log W)` membership test for normalized (valid, sorted, strictly disjoint) relative
+    offset windows `normWs`. Provably equivalent to `inOffsetWindows` on
+    `normalizeOffsetWindows ws`. -/
+@[inline] def inSortedOffsetWindows (tNs : Nat) (normWs : Array OffsetWindow) : Bool :=
+  let idx := findFirstOffsetEndGe tNs normWs 0 normWs.size
+  if h : idx < normWs.size then
+    decide (normWs[idx].startNs ≤ tNs) && decide (tNs ≤ normWs[idx].endNs)
+  else false
+
+/-- Helper coalescing consecutive sorted disjoint offset windows whose gap is `< minGapNs`. -/
+def coalesceSmallGapListAux (minGapNs : Nat) (cur : OffsetWindow) :
+    List OffsetWindow → List OffsetWindow
+  | [] => [cur]
+  | w :: rest =>
+    if w.startNs < cur.endNs + minGapNs then
+      coalesceSmallGapListAux minGapNs { startNs := cur.startNs, endNs := max cur.endNs w.endNs } rest
+    else
+      cur :: coalesceSmallGapListAux minGapNs w rest
+
+/-- Coalesce consecutive sorted disjoint offset windows separated by strictly less than `minGapNs`. -/
+def coalesceSmallGapList (minGapNs : Nat) : List OffsetWindow → List OffsetWindow
+  | []        => []
+  | w :: rest => coalesceSmallGapListAux minGapNs w rest
+
+/-- Linear-pass merge of sorted disjoint offset windows, splitting to a new span only at indices
+    `idx` where `splits.getD idx false` is `true` and at most `remSplits` times. -/
+def mergeBySplitsAux (splits : Array Bool) (idx remSplits : Nat) (cur : OffsetWindow) :
+    List OffsetWindow → List OffsetWindow
+  | [] => [cur]
+  | w :: rest =>
+    if remSplits > 0 && splits.getD idx false then
+      cur :: mergeBySplitsAux splits (idx + 1) (remSplits - 1) w rest
+    else
+      mergeBySplitsAux splits (idx + 1) remSplits
+        { startNs := cur.startNs, endNs := max cur.endNs w.endNs } rest
+
+/-- Select the `max 1 maxWindows - 1` largest inter-window gaps in `O(W log W)` time and merge
+    all smaller gaps in a single `O(W)` pass until at most `max 1 maxWindows` spans remain. -/
+def capOffsetWindows (maxWindows : Nat) (ws : Array OffsetWindow) : Array OffsetWindow :=
+  let cap := max 1 maxWindows
+  if ws.size ≤ cap then ws
+  else
+    let nGaps := ws.size - 1
+    let gaps : Array (Nat × Nat) := (Array.range nGaps).map fun k =>
+      let g := if h : k + 1 < ws.size then ws[k + 1].startNs - ws[k].endNs else 0
+      (g, k)
+    let sortedGaps := gaps.qsort fun a b =>
+      if a.1 != b.1 then a.1 > b.1 else a.2 > b.2
+    let keepSplits := min (cap - 1) sortedGaps.size
+    let splits : Array Bool := Id.run do
+      let mut arr := Array.replicate nGaps false
+      for h : i in [0:keepSplits] do
+        have hi : i < sortedGaps.size := Nat.lt_of_lt_of_le h.upper (Nat.min_le_right _ _)
+        let k := sortedGaps[i].2
+        if hk : k < arr.size then
+          arr := arr.set k true hk
+      return arr
+    match ws.toList with
+    | []        => #[]
+    | w :: rest => (mergeBySplitsAux splits 0 (cap - 1) w rest).toArray
+
+/-- Coalesce normalized offset windows for `xctrace show --time-start ... --time-end ...` so
+    per-iteration `[READY, DONE]` signals never spawn unbounded `xctrace` subprocesses:
+    first bridges sub-sampling-interval gaps (`< minGapNs`, default 1 ms), then merges
+    smallest remaining gaps in `O(W log W)` time until at most `max 1 maxWindows` (default 32)
+    spans remain. Returns `(spans, bridgedGaps)` where `bridgedGaps` is `true` iff any gaps
+    between normalized input windows were bridged (`spans.size < (normalizeOffsetWindows ws).size`). -/
+def coalesceOffsetWindowsForXctrace (ws : Array OffsetWindow)
+    (minGapNs : Nat := 1_000_000) (maxWindows : Nat := 32) : Array OffsetWindow × Bool :=
+  let norm := normalizeOffsetWindows ws
+  let step1 := (coalesceSmallGapList minGapNs norm.toList).toArray
+  let step2 := capOffsetWindows maxWindows step1
+  (step2, step2.size < norm.size)
 
 /-- Convert UTC epoch-nanosecond windows into clamped, normalized relative offset windows
     anchored at `originEpochNs`, optionally capped at `maxDurationNs?`. -/

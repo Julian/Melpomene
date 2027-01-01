@@ -138,19 +138,22 @@ private def parsePythonInvocation (cmdArgv : Array String) : Option PyInvocation
     and supports repeatable `READY`/`DONE` pause/resume pairs so multi-case suites accumulate
     samples and CPU calibration strictly inside active timed windows. -/
 private def melPyProfScript : String :=
-  "import atexit, json, os, runpy, signal, sys, time, types\n" ++
+  "import atexit, json, os, runpy, select, signal, sys, threading, time, types\n" ++
   "_out = os.environ.pop('MEL_PY_PROF_OUT')\n" ++
   "_timing = os.environ.pop('MEL_PY_PROF_TIMING', '') == '1'\n" ++
   "_scoped_out = os.environ.pop('MEL_PY_PROF_SCOPED_OUT', '')\n" ++
   "_self = os.path.abspath(__file__)\n" ++
   "_counts, _total = {}, 0\n" ++
   "_scounts, _stotal = {}, 0\n" ++
+  "_all_ticks = 0\n" ++
   "_flushed = _in_handler = False\n" ++
   "_t0 = time.process_time()\n" ++
   "_r_fd = _w_fd = _r_orig = _w_orig = -1\n" ++
   "_r_id = _w_id = None\n" ++
+  "_ctl_lock = threading.Lock()\n" ++
+  "_ctl_thread = None\n" ++
   "_ctl_buf = bytearray()\n" ++
-  "_ctl_over = False\n" ++
+  "_ctl_over = _ctl_has_nul = _ctl_eof = False\n" ++
   "_saw_ready = _active = False\n" ++
   "_seg_start = 0.0\n" ++
   "_active_cpu = 0.0\n" ++
@@ -160,59 +163,139 @@ private def melPyProfScript : String :=
   "        return (st.st_dev, st.st_ino)\n" ++
   "    except OSError:\n" ++
   "        return None\n" ++
-  "if _timing:\n" ++
-  "    _r_fd, _w_fd = os.pipe()\n" ++
-  "    _r_orig, _w_orig = _r_fd, _w_fd\n" ++
-  "    _r_id, _w_id = _fd_id(_r_orig), _fd_id(_w_orig)\n" ++
-  "    os.set_blocking(_r_fd, False)\n" ++
-  "    os.set_inheritable(_w_fd, True)\n" ++
-  "    os.environ['MEL_TIMING_FD'] = str(_w_fd)\n" ++
-  "def _drain_ctl():\n" ++
-  "    global _r_fd, _ctl_over, _saw_ready, _active, _seg_start, _active_cpu\n" ++
-  "    if _r_fd < 0:\n" ++
+  "def _handle_ctl_line(raw, now):\n" ++
+  "    global _saw_ready, _active, _seg_start, _active_cpu\n" ++
+  "    if len(raw) > 64 or b'\\x00' in raw:\n" ++
   "        return\n" ++
-  "    rem = 65536\n" ++
+  "    if raw.endswith(b'\\r'):\n" ++
+  "        raw = raw[:-1]\n" ++
+  "    if raw == b'READY' and not _active:\n" ++
+  "        _seg_start = now\n" ++
+  "        _active = True\n" ++
+  "        _saw_ready = True\n" ++
+  "    elif raw == b'DONE' and _active:\n" ++
+  "        if now > _seg_start:\n" ++
+  "            _active_cpu += (now - _seg_start)\n" ++
+  "        _active = False\n" ++
+  "def _drain_ctl_locked(max_bytes=262144):\n" ++
+  "    global _ctl_over, _ctl_has_nul, _ctl_eof\n" ++
+  "    if _ctl_eof or _r_fd < 0:\n" ++
+  "        return\n" ++
+  "    if _r_id is not None and _fd_id(_r_fd) != _r_id:\n" ++
+  "        _ctl_eof = True\n" ++
+  "        return\n" ++
+  "    rem = max_bytes\n" ++
   "    while rem > 0:\n" ++
   "        try:\n" ++
-  "            chunk = os.read(_r_fd, 256)\n" ++
+  "            chunk = os.read(_r_fd, min(4096, rem))\n" ++
   "        except BlockingIOError:\n" ++
-  "            return\n" ++
+  "            break\n" ++
   "        except OSError:\n" ++
-  "            _r_fd = -1\n" ++
-  "            return\n" ++
+  "            _ctl_eof = True\n" ++
+  "            break\n" ++
   "        if not chunk:\n" ++
-  "            _r_fd = -1\n" ++
-  "            return\n" ++
+  "            _ctl_eof = True\n" ++
+  "            break\n" ++
   "        rem -= len(chunk)\n" ++
   "        now = time.process_time()\n" ++
-  "        for b in chunk:\n" ++
-  "            if b == 10:\n" ++
-  "                if not _ctl_over:\n" ++
-  "                    line = bytes(_ctl_buf).rstrip(b'\\r')\n" ++
-  "                    if line == b'READY' and not _active:\n" ++
-  "                        _seg_start = now\n" ++
-  "                        _active = True\n" ++
-  "                        _saw_ready = True\n" ++
-  "                    elif line == b'DONE' and _active:\n" ++
-  "                        if now > _seg_start:\n" ++
-  "                            _active_cpu += (now - _seg_start)\n" ++
-  "                        _active = False\n" ++
-  "                _ctl_buf.clear()\n" ++
-  "                _ctl_over = False\n" ++
-  "            elif len(_ctl_buf) < 64:\n" ++
-  "                _ctl_buf.append(b)\n" ++
+  "        parts = chunk.split(b'\\n')\n" ++
+  "        if len(parts) == 1:\n" ++
+  "            p0 = parts[0]\n" ++
+  "            if not _ctl_over and not _ctl_has_nul:\n" ++
+  "                if b'\\x00' in p0:\n" ++
+  "                    _ctl_has_nul = True\n" ++
+  "                    _ctl_buf.clear()\n" ++
+  "                elif len(_ctl_buf) + len(p0) > 64:\n" ++
+  "                    _ctl_over = True\n" ++
+  "                    _ctl_buf.clear()\n" ++
+  "                else:\n" ++
+  "                    _ctl_buf.extend(p0)\n" ++
+  "        else:\n" ++
+  "            first = parts[0]\n" ++
+  "            if not _ctl_over and not _ctl_has_nul and b'\\x00' not in first and len(_ctl_buf) + len(first) <= 64:\n" ++
+  "                _ctl_buf.extend(first)\n" ++
+  "                _handle_ctl_line(bytes(_ctl_buf), now)\n" ++
+  "            _ctl_buf.clear()\n" ++
+  "            _ctl_over = _ctl_has_nul = False\n" ++
+  "            for mid in parts[1:-1]:\n" ++
+  "                _handle_ctl_line(mid, now)\n" ++
+  "            tail = parts[-1]\n" ++
+  "            if tail:\n" ++
+  "                if b'\\x00' in tail:\n" ++
+  "                    _ctl_has_nul = True\n" ++
+  "                elif len(tail) > 64:\n" ++
+  "                    _ctl_over = True\n" ++
+  "                else:\n" ++
+  "                    _ctl_buf.extend(tail)\n" ++
+  "def _watch_ctl():\n" ++
+  "    try:\n" ++
+  "        poller = select.poll() if hasattr(select, 'poll') else None\n" ++
+  "        if poller is not None:\n" ++
+  "            poller.register(_r_fd, select.POLLIN)\n" ++
+  "        while not _ctl_eof and not _flushed:\n" ++
+  "            if _r_id is not None and _fd_id(_r_fd) != _r_id:\n" ++
+  "                break\n" ++
+  "            if poller is not None:\n" ++
+  "                ready = poller.poll(50)\n" ++
+  "                if any(ev & select.POLLNVAL for _, ev in ready):\n" ++
+  "                    break\n" ++
   "            else:\n" ++
-  "                _ctl_over = True\n" ++
+  "                ready, _, _ = select.select([_r_fd], [], [], 0.05)\n" ++
+  "            if ready:\n" ++
+  "                with _ctl_lock:\n" ++
+  "                    _drain_ctl_locked()\n" ++
+  "    except (OSError, ValueError):\n" ++
+  "        pass\n" ++
+  "def _atfork_before():\n" ++
+  "    _ctl_lock.acquire()\n" ++
+  "def _atfork_parent():\n" ++
+  "    _ctl_lock.release()\n" ++
+  "def _atfork_child():\n" ++
+  "    global _ctl_lock, _ctl_thread, _ctl_eof, _flushed, _r_fd, _w_fd\n" ++
+  "    try:\n" ++
+  "        signal.setitimer(signal.ITIMER_PROF, 0)\n" ++
+  "        signal.signal(signal.SIGPROF, signal.SIG_IGN)\n" ++
+  "    except Exception:\n" ++
+  "        pass\n" ++
+  "    _flushed = True\n" ++
+  "    _ctl_eof = True\n" ++
+  "    _ctl_thread = None\n" ++
+  "    _ctl_lock = threading.Lock()\n" ++
+  "    if _r_orig >= 0 and _r_id is not None and _fd_id(_r_orig) == _r_id:\n" ++
+  "        try: os.close(_r_orig)\n" ++
+  "        except OSError: pass\n" ++
+  "    _r_fd = _w_fd = -1\n" ++
+  "if hasattr(os, 'register_at_fork'):\n" ++
+  "    os.register_at_fork(before=_atfork_before, after_in_parent=_atfork_parent, after_in_child=_atfork_child)\n" ++
+  "if _timing:\n" ++
+  "    _r_fd, _w_fd = os.pipe()\n" ++
+  "    os.set_blocking(_r_fd, False)\n" ++
+  "    _r_orig, _w_orig = _r_fd, _w_fd\n" ++
+  "    _r_id, _w_id = _fd_id(_r_orig), _fd_id(_w_orig)\n" ++
+  "    os.set_inheritable(_w_fd, True)\n" ++
+  "    os.environ['MEL_TIMING_FD'] = str(_w_fd)\n" ++
+  "    _ctl_thread = threading.Thread(target=_watch_ctl, daemon=True)\n" ++
+  "    _ctl_thread.start()\n" ++
   "def _handler(_sig, frame):\n" ++
-  "    global _total, _stotal, _in_handler\n" ++
+  "    global _total, _stotal, _all_ticks, _in_handler\n" ++
   "    if _flushed or _in_handler:\n" ++
   "        return\n" ++
   "    _in_handler = True\n" ++
   "    try:\n" ++
   "        if _timing:\n" ++
-  "            _drain_ctl()\n" ++
-  "            if _saw_ready and not _active:\n" ++
+  "            if not _ctl_lock.acquire(False):\n" ++
   "                return\n" ++
+  "            try:\n" ++
+  "                _drain_ctl_locked(65536)\n" ++
+  "                saw, act = _saw_ready, _active\n" ++
+  "            finally:\n" ++
+  "                _ctl_lock.release()\n" ++
+  "            _all_ticks += 1\n" ++
+  "            if saw and not act:\n" ++
+  "                return\n" ++
+  "        else:\n" ++
+  "            _all_ticks += 1\n" ++
+  "            saw = act = False\n" ++
   "        stk = []\n" ++
   "        f = frame\n" ++
   "        while f is not None:\n" ++
@@ -224,12 +307,12 @@ private def melPyProfScript : String :=
   "            f = f.f_back\n" ++
   "        while stk and (stk[-1][1] == '<frozen runpy>' or stk[-1][1].endswith('/runpy.py') or stk[-1][1].endswith('\\\\runpy.py')):\n" ++
   "            stk.pop()\n" ++
-  "        if _timing and _active:\n" ++
+  "        if _timing and act:\n" ++
   "            _stotal += 1\n" ++
   "            if stk:\n" ++
   "                k = tuple(reversed(stk))\n" ++
   "                _scounts[k] = _scounts.get(k, 0) + 1\n" ++
-  "        elif not (_timing and _saw_ready):\n" ++
+  "        elif not (_timing and saw):\n" ++
   "            _total += 1\n" ++
   "            if stk:\n" ++
   "                k = tuple(reversed(stk))\n" ++
@@ -244,24 +327,38 @@ private def melPyProfScript : String :=
   "    signal.setitimer(signal.ITIMER_PROF, 0)\n" ++
   "    signal.signal(signal.SIGPROF, signal.SIG_IGN)\n" ++
   "    if _timing:\n" ++
-  "        _drain_ctl()\n" ++
-  "        for fd, fid in ((_r_orig, _r_id), (_w_orig, _w_id)):\n" ++
-  "            if fd >= 0 and fid is not None and _fd_id(fd) == fid:\n" ++
-  "                try: os.close(fd)\n" ++
-  "                except OSError: pass\n" ++
-  "    use_steady = _timing and _saw_ready\n" ++
-  "    if use_steady:\n" ++
-  "        if _active:\n" ++
-  "            now = time.process_time()\n" ++
-  "            if now > _seg_start:\n" ++
-  "                _active_cpu += (now - _seg_start)\n" ++
-  "            _active = False\n" ++
-  "        cpu_ms = max(0.001, _active_cpu * 1000.0)\n" ++
-  "        use_counts, use_total = _scounts, _stotal\n" ++
+  "        if _w_orig >= 0 and _w_id is not None and _fd_id(_w_orig) == _w_id:\n" ++
+  "            try: os.close(_w_orig)\n" ++
+  "            except OSError: pass\n" ++
+  "        if _ctl_thread is not None:\n" ++
+  "            _ctl_thread.join(timeout=0.5)\n" ++
+  "        with _ctl_lock:\n" ++
+  "            _drain_ctl_locked()\n" ++
+  "            saw, act, act_cpu, seg_s = _saw_ready, _active, _active_cpu, _seg_start\n" ++
+  "            if act:\n" ++
+  "                now = time.process_time()\n" ++
+  "                if now > seg_s:\n" ++
+  "                    act_cpu += (now - seg_s)\n" ++
+  "                _active = False\n" ++
+  "                _active_cpu = act_cpu\n" ++
+  "        if (_ctl_thread is None or not _ctl_thread.is_alive()) and _r_orig >= 0 and _r_id is not None and _fd_id(_r_orig) == _r_id:\n" ++
+  "            try: os.close(_r_orig)\n" ++
+  "            except OSError: pass\n" ++
   "    else:\n" ++
-  "        cpu_ms = max(0.001, (time.process_time() - _t0) * 1000.0)\n" ++
+  "        saw, act_cpu = False, 0.0\n" ++
+  "    total_cpu_ms = max(0.001, (time.process_time() - _t0) * 1000.0)\n" ++
+  "    use_steady = _timing and saw\n" ++
+  "    if use_steady:\n" ++
+  "        use_counts, use_total = _scounts, _stotal\n" ++
+  "        if _all_ticks > 0:\n" ++
+  "            interval_ms = total_cpu_ms / _all_ticks\n" ++
+  "        elif use_total > 0 and act_cpu > 0.0:\n" ++
+  "            interval_ms = (act_cpu * 1000.0) / use_total\n" ++
+  "        else:\n" ++
+  "            interval_ms = 1.0\n" ++
+  "    else:\n" ++
   "        use_counts, use_total = _counts, _total\n" ++
-  "    interval_ms = (cpu_ms / use_total) if use_total > 0 else 1.0\n" ++
+  "        interval_ms = (total_cpu_ms / use_total) if use_total > 0 else 1.0\n" ++
   "    strs, str_idx = [], {}\n" ++
   "    def istr(s):\n" ++
   "        i = str_idx.get(s)\n" ++
@@ -1229,19 +1326,45 @@ private def captureWithXctrace : LiveCaptureFn := fun xctraceBin cmdArgv isOwned
         if posOffsets.isEmpty then
           return .captured .xctrace emptyProfileIR
             (some "xctrace captured 0 samples in [READY, DONE] window") none true
-        let mut irs : Array ProfileIR := Array.mkEmpty posOffsets.size
-        for h : idx in [0:posOffsets.size] do
-          match ← runShow (some posOffsets[idx]) idx with
+        let (showOffsets, bridgedGaps) := coalesceOffsetWindowsForXctrace posOffsets 1_000_000 32
+        let mut irs : Array ProfileIR := Array.mkEmpty showOffsets.size
+        for h : idx in [0:showOffsets.size] do
+          match ← runShow (some showOffsets[idx]) idx with
           | .ok ir   => irs := irs.push ir
           | .error e => return .targetFailed e
         let merged := match irs.toList with
           | [single] => single
           | _        => mergeProfileIRs irs
         let ir ← demangleProfileIR merged isOwnedFn unsetEnv env
-        let note? :=
+        let coalesceNote? :=
+          if bridgedGaps then
+            let rawSpanNs := posOffsets.foldl (fun acc w => acc + (w.endNs - w.startNs)) 0
+            let showSpanNs := showOffsets.foldl (fun acc w => acc + (w.endNs - w.startNs)) 0
+            let bridgedNs := showSpanNs - rawSpanNs
+            let fmtSpan (ns : Nat) : String :=
+              if ns >= 1_000_000_000 then
+                let cs := (ns + 5_000_000) / 10_000_000
+                s!"{cs / 100}.{if cs % 100 < 10 then "0" else ""}{cs % 100} s"
+              else if ns >= 1_000_000 then
+                let cm := (ns + 5_000) / 10_000
+                s!"{cm / 100}.{if cm % 100 < 10 then "0" else ""}{cm % 100} ms"
+              else if ns >= 1_000 then s!"{(ns + 500) / 1_000} us"
+              else s!"{ns} ns"
+            let pctStr :=
+              if showSpanNs > 0 && bridgedNs > 0 then
+                s!", +{fmtSpan bridgedNs} ({fmtBpsPct (divRoundBps bridgedNs showSpanNs)}) untimed gaps bridged"
+              else ""
+            some s!"xctrace coalesced {posOffsets.size} [READY, DONE] windows into {showOffsets.size} spans{pctStr}"
+          else none
+        let emptyNote? :=
           if totalSelfNs ir.cctNodes == 0 then
             some "xctrace captured 0 samples in [READY, DONE] window"
           else none
+        let note? := match coalesceNote?, emptyNote? with
+          | some a, some b => some s!"{a}; {b}"
+          | some a, none   => some a
+          | none, some b   => some b
+          | none, none     => none
         return .captured .xctrace ir note? none true
       | none =>
         let ir0 ← match ← runShow none 0 with

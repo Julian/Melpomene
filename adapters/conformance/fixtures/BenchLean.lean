@@ -31,8 +31,26 @@ private def slowOpts : MelSuite.CaseOpts := {
   extraInfo? := some (Json.mkObj [("flavor", Json.str "slow")])
 }
 
+private def scopedOpts : MelSuite.CaseOpts := {
+  group?       := some "core"
+  iters?       := some 2
+  warmupIters? := some 0
+  extraInfo?   := some (Json.mkObj [("flavor", Json.str "scoped")])
+}
+
 private def sumOpts : MelSuite.CaseOpts := {
   iters?       := some 3
+  warmupIters? := some 0
+}
+
+private def coalesceOpts : MelSuite.CaseOpts := {
+  group?       := some "timing"
+  warmupIters? := some 0
+}
+
+private def scopedMultiOpts : MelSuite.CaseOpts := {
+  group?       := some "timing"
+  iters?       := some 2
   warmupIters? := some 0
 }
 
@@ -51,11 +69,15 @@ def main : IO Unit :=
         cases := #[
           MelSuite.caseMeta "core[fast]" fastOpts,
           MelSuite.caseMeta "core[slow]" slowOpts,
+          MelSuite.caseMeta "core[scoped]" scopedOpts,
           MelSuite.caseMeta "math::sum" sumOpts,
           MelSuite.caseMeta "meta[only]",
           disabledCase,
           MelSuite.caseMeta "bad[diag]",
-          MelSuite.caseMeta "err[boom]"
+          MelSuite.caseMeta "err[boom]",
+          MelSuite.caseMeta "timing[coalesce]" coalesceOpts,
+          MelSuite.caseMeta "timing[scoped_multi]" scopedMultiOpts,
+          MelSuite.caseMeta "err[scoped_boom]"
         ],
         runtime := rt
       }
@@ -63,7 +85,7 @@ def main : IO Unit :=
     if (← IO.getEnv "MEL_CONF_FAIL_ON_SETUP") == some "1" then
       throw <| IO.userError "setup-failed: heavy init disabled"
 
-    let mut cases : Array MelSuite.CaseSpec := Array.emptyWithCapacity 7
+    let mut cases : Array MelSuite.CaseSpec := Array.emptyWithCapacity 11
 
     if init.selected "core[fast]" then
       cases := cases.push (
@@ -90,6 +112,23 @@ def main : IO Unit :=
               (MelSuite.RunOut.parity "slow_ok")
                 |>.withExtraInfo (Json.mkObj [("override", Json.bool true)])))
           slowOpts
+      )
+
+    if init.selected "core[scoped]" then
+      cases := cases.push (
+        MelSuite.caseTimed "core[scoped]" (fun ctx =>
+          ctx.measureScopedThen
+            (work := fun i timer => do
+              IO.sleep untimedSleepMs
+              let val ← timer.time (pure ((i + 1) * 7))
+              IO.sleep untimedSleepMs
+              pure val)
+            (finish := fun last => do
+              IO.sleep untimedSleepMs
+              let p := phaseWire ctx.phase
+              let r := ctx.round?.getD 0
+              pure (MelSuite.RunOut.parity s!"scoped:{p}:r{r}:s{init.seed}:v{last}")))
+          scopedOpts
       )
 
     if init.selected "math::sum" then
@@ -121,6 +160,38 @@ def main : IO Unit :=
               if !marker.isEmpty then
                 IO.FS.writeFile ⟨marker⟩ "teardown-ran\n"
               throw (IO.userError "secondary-teardown-boom")))
+      )
+
+    if init.selected "timing[coalesce]" then
+      cases := cases.push (
+        MelSuite.caseTimed "timing[coalesce]" (fun ctx =>
+          ctx.measureEachThen
+            (setup := fun i => pure i)
+            (work := fun st => pure st)
+            (finish := fun last => pure (MelSuite.RunOut.parity s!"coalesce:{last}")))
+          coalesceOpts
+      )
+
+    if init.selected "timing[scoped_multi]" then
+      cases := cases.push (
+        MelSuite.caseTimed "timing[scoped_multi]" (fun ctx =>
+          ctx.measureScopedThen
+            (work := fun i timer => do
+              let a ← timer.time do
+                IO.sleep 1
+                pure ((i + 1) * 10)
+              IO.sleep untimedSleepMs
+              let b ← timer.time (pure (i + 1))
+              pure (a + b))
+            (finish := fun last => pure (MelSuite.RunOut.parity s!"multi:{last}")))
+          scopedMultiOpts
+      )
+
+    if init.selected "err[scoped_boom]" then
+      cases := cases.push (
+        MelSuite.caseTimed "err[scoped_boom]" (fun ctx =>
+          ctx.measureScoped fun _ timer =>
+            timer.time (throw (IO.userError "scoped-primary-boom")))
       )
 
     return { cases, runtime := rt }

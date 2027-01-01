@@ -421,9 +421,9 @@ private def parseOfflineProfilePair (p : Parsed) (suiteArgs : Array String) :
     p.hasFlag "cmd" || p.hasFlag "cmd-base" || p.hasFlag "cmd-cand" || p.hasFlag "input" ||
     p.hasFlag "no-build" || p.hasFlag "no-share-caches" ||
     p.hasFlag "warm-worktrees" || p.hasFlag "no-warm-worktrees" ||
-    p.hasFlag "reps" || p.hasFlag "profiler" || p.hasFlag "min-stack-mb" || p.hasFlag "verbose"
+    p.hasFlag "reps" || p.hasFlag "profiler" || p.hasFlag "profile-cases" || p.hasFlag "min-stack-mb" || p.hasFlag "verbose"
   if hasConflict then
-    throw "--profile-base/--profile-cand cannot be combined with execution, git-ref, runtime, suite, or timing flags (--all, --base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --suite, --filter, --list, --harness-from, --cmd, --cmd-base, --cmd-cand, --input, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --reps, --profiler, --min-stack-mb, --verbose)"
+    throw "--profile-base/--profile-cand cannot be combined with execution, git-ref, runtime, suite, or timing flags (--all, --base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --suite, --filter, --list, --harness-from, --cmd, --cmd-base, --cmd-cand, --input, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --reps, --profiler, --profile-cases, --min-stack-mb, --verbose)"
   if !suiteArgs.isEmpty then
     throw "extra arguments after '--' cannot be combined with --profile-base/--profile-cand"
   let (some pA, some pB) := (pA?, pB?)
@@ -4307,7 +4307,97 @@ private def emitMultiCellProbeOutcomes (outcomes : Array ProbeOutcome)
     retrying both sides symmetrically under the sub-backend's portable fallback (e.g.
     `python/tachyon -> python/itimer`, `jvm/asprof -> jvm/jfr`) when allowed and the primary
     sub-backend succeeds on baseline but is unavailable on candidate, and computing the normalized
-    owned-code McKenney diff. -/
+    owned-code McKenney diff. Also returns the effective locked `(ProfilerOpt, Option ProfilerSubBackend)`
+    so per-case probe loops keep all cases on the exact same backend/sub-backend. -/
+def capturePairedProbeProfilesWithLock
+    (profilerOpt : ProfilerOpt) (profReps timeoutMs minStackBytes : Nat)
+    (baseTag candTag : String)
+    (argvB : Array String) (cwdB : String) (envB : Array (String × String)) (unsetB : Array String)
+    (isOwnedB : String → Option String → Bool)
+    (argvC : Array String) (cwdC : String) (envC : Array (String × String)) (unsetC : Array String)
+    (isOwnedC : String → Option String → Bool)
+    (timingScope isSuite : Bool)
+    (rootB? rootC? : Option String) (extraRootsB extraRootsC : List String := [])
+    (stdinFileB? : Option String := none) (stdinFileC? : Option String := none)
+    (event : ProfileEvent := .cpu)
+    (subLock? : Option ProfilerSubBackend := none)
+    (failOnUnavail? : Option Bool := none) :
+    IO (Except String (String × Option String × Option (Array McKenneyEntry × Int) × Option (ProfilerOpt × Option ProfilerSubBackend))) := do
+  if profilerOpt == .none then return .ok ("none", none, none, none)
+  let mkDiff (pUsed : ProfilerOpt) (irB irC : ProfileIR) (nB nC : Option String) (scopedB scopedC : Bool)
+      (lock? : Option (ProfilerOpt × Option ProfilerSubBackend)) :
+      String × Option String × Option (Array McKenneyEntry × Int) × Option (ProfilerOpt × Option ProfilerSubBackend) :=
+    let steadyNote? :=
+      if isSuite then
+        if scopedB && scopedC then some "live profile scoped to suite window [READY, DONE]"
+        else if scopedB != scopedC then some "live profile steady-state scoping differed between baseline and candidate"
+        else some "live profile captures whole-process suite execution"
+      else if timingScope then
+        if scopedB && scopedC then some "live profile scoped to steady-state [READY, DONE]"
+        else if scopedB != scopedC then some "live profile steady-state scoping differed between baseline and candidate"
+        else some "live profile captures whole-process execution (startup/teardown included)"
+      else none
+    let noteOut? := joinNotes? [nB.map (s!"baseline: " ++ ·), nC.map (s!"candidate: " ++ ·), steadyNote?]
+    (pUsed.asStr, noteOut?, some (diffOwnedProfiles irB irC rootB? rootC? extraRootsB extraRootsC), lock?)
+  let effFailOnUnavail := failOnUnavail?.getD (profilerOpt != .auto)
+  let degradeOrFail (msg : String) :
+      Except String (String × Option String × Option (Array McKenneyEntry × Int) × Option (ProfilerOpt × Option ProfilerSubBackend)) :=
+    if !effFailOnUnavail then .ok ("none", some msg, none, none)
+    else .error msg
+  let bothPy := isPythonCommand argvB && isPythonCommand argvC
+  let bothJava := isJavaCommand argvB && isJavaCommand argvC
+  let allowLangAuto := profilerOpt != .auto || bothPy || bothJava
+  let capB (opt : ProfilerOpt) (lock? : Option ProfilerSubBackend) :=
+    captureLiveProfileMulti argvB isOwnedB opt profReps timeoutMs cwdB envB lock? timingScope unsetB
+      (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes)
+      (stdinFile? := stdinFileB?) (allowLangAuto := allowLangAuto) (failOnUnavailable := effFailOnUnavail)
+      (event := event)
+  let capC (opt : ProfilerOpt) (lock? : Option ProfilerSubBackend) :=
+    captureLiveProfileMulti argvC isOwnedC opt profReps timeoutMs cwdC envC lock? timingScope unsetC
+      (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes)
+      (stdinFile? := stdinFileC?) (allowLangAuto := allowLangAuto) (failOnUnavailable := effFailOnUnavail)
+      (event := event)
+  match ← capB profilerOpt subLock? with
+  | .unavailable reason => return degradeOrFail reason
+  | .failed err         => return .error s!"{baseTag} profile capture failed: {err}"
+  | .captured pB irB nB subB? scopedB =>
+    let effSub? := subLock? <|> subB?
+    let allowFallback := subLock?.isNone && (profilerOpt == .auto || profilerOpt == .python || profilerOpt == .jvm)
+    let candOpt := profilerOpt.lockAfterCapture pB effSub?
+    match ← capC candOpt effSub? with
+    | .captured _ irC nC _ scopedC =>
+      return .ok (mkDiff pB irB irC nB nC scopedB scopedC (some (candOpt, effSub?)))
+    | .failed err =>
+      return .error s!"{candTag} profile capture failed: {err}"
+    | .unavailable reason =>
+      let fb? :=
+        if allowFallback then
+          (effSub?.bind ProfilerSubBackend.fallback?).filter fun fb =>
+            (fb.lockOpt != .python || isPythonCommand argvC) &&
+            (fb.lockOpt != .jvm || isJavaCommand argvC) &&
+            !(fb == .jvmJfr && event == .wall)
+        else none
+      match fb? with
+      | some fb =>
+        match ← capB fb.profilerOpt (some fb) with
+        | .captured pB2 irB2 nB2 _ scopedB2 =>
+          match ← capC fb.profilerOpt (some fb) with
+          | .captured _ irC2 nC2 _ scopedC2 =>
+            return .ok (mkDiff pB2 irB2 irC2 nB2 nC2 scopedB2 scopedC2 (some (fb.profilerOpt, some fb)))
+          | .unavailable r2 =>
+            return degradeOrFail s!"{candTag} profile unavailable after {fb.asStr} fallback: {r2}"
+          | .failed e2 =>
+            return .error s!"{candTag} profile capture failed ({fb.asStr}): {e2}"
+        | .unavailable r1 =>
+          return degradeOrFail s!"{baseTag} profile unavailable after {fb.asStr} fallback: {r1}"
+        | .failed e1 =>
+          return .error s!"{baseTag} profile capture failed ({fb.asStr}): {e1}"
+      | none =>
+        return degradeOrFail s!"{candTag} profile unavailable: {reason}"
+
+/-- Capture paired live profiles on baseline and candidate with a locked backend/sub-backend,
+    retrying both sides symmetrically under the sub-backend's portable fallback when allowed,
+    and computing the normalized owned-code McKenney diff. -/
 def capturePairedProbeProfiles
     (profilerOpt : ProfilerOpt) (profReps timeoutMs minStackBytes : Nat)
     (baseTag candTag : String)
@@ -4320,74 +4410,34 @@ def capturePairedProbeProfiles
     (stdinFileB? : Option String := none) (stdinFileC? : Option String := none)
     (event : ProfileEvent := .cpu) :
     IO (Except String (String × Option String × Option (Array McKenneyEntry × Int))) := do
-  if profilerOpt == .none then return .ok ("none", none, none)
-  let mkDiff (pUsed : ProfilerOpt) (irB irC : ProfileIR) (nB nC : Option String) (scopedB scopedC : Bool) :
-      String × Option String × Option (Array McKenneyEntry × Int) :=
-    let steadyNote? :=
-      if isSuite then
-        if scopedB && scopedC then some "live profile scoped to suite window [READY, DONE]"
-        else if scopedB != scopedC then some "live profile steady-state scoping differed between baseline and candidate"
-        else some "live profile captures whole-process suite execution"
-      else if timingScope then
-        if scopedB && scopedC then some "live profile scoped to steady-state [READY, DONE]"
-        else if scopedB != scopedC then some "live profile steady-state scoping differed between baseline and candidate"
-        else some "live profile captures whole-process execution (startup/teardown included)"
-      else none
-    let noteOut? := joinNotes? [nB.map (s!"baseline: " ++ ·), nC.map (s!"candidate: " ++ ·), steadyNote?]
-    (pUsed.asStr, noteOut?, some (diffOwnedProfiles irB irC rootB? rootC? extraRootsB extraRootsC))
-  let degradeOrFail (msg : String) :
-      Except String (String × Option String × Option (Array McKenneyEntry × Int)) :=
-    if profilerOpt == .auto then .ok ("none", some msg, none)
-    else .error msg
-  let bothPy := isPythonCommand argvB && isPythonCommand argvC
-  let bothJava := isJavaCommand argvB && isJavaCommand argvC
-  let allowLangAuto := profilerOpt != .auto || bothPy || bothJava
-  let failOnUnavail := profilerOpt != .auto
-  let capB (opt : ProfilerOpt) (lock? : Option ProfilerSubBackend) :=
-    captureLiveProfileMulti argvB isOwnedB opt profReps timeoutMs cwdB envB lock? timingScope unsetB
-      (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes)
-      (stdinFile? := stdinFileB?) (allowLangAuto := allowLangAuto) (failOnUnavailable := failOnUnavail)
-      (event := event)
-  let capC (opt : ProfilerOpt) (lock? : Option ProfilerSubBackend) :=
-    captureLiveProfileMulti argvC isOwnedC opt profReps timeoutMs cwdC envC lock? timingScope unsetC
-      (offlineFlagHint := "--profile-base/--profile-cand") (minStackBytes := minStackBytes)
-      (stdinFile? := stdinFileC?) (allowLangAuto := allowLangAuto) (failOnUnavailable := failOnUnavail)
-      (event := event)
-  match ← capB profilerOpt none with
-  | .unavailable reason => return .ok ("none", some reason, none)
-  | .failed err         => return .error s!"{baseTag} profile capture failed: {err}"
-  | .captured pB irB nB subB? scopedB =>
-    let allowFallback := profilerOpt == .auto || profilerOpt == .python || profilerOpt == .jvm
-    let candOpt := profilerOpt.lockAfterCapture pB subB?
-    match ← capC candOpt subB? with
-    | .captured _ irC nC _ scopedC => return .ok (mkDiff pB irB irC nB nC scopedB scopedC)
-    | .failed err =>
-      return .error s!"{candTag} profile capture failed: {err}"
-    | .unavailable reason =>
-      let fb? :=
-        if allowFallback then
-          (subB?.bind ProfilerSubBackend.fallback?).filter fun fb =>
-            (fb.lockOpt != .python || isPythonCommand argvC) &&
-            (fb.lockOpt != .jvm || isJavaCommand argvC) &&
-            !(fb == .jvmJfr && event == .wall)
-        else none
-      match fb? with
-      | some fb =>
-        match ← capB fb.profilerOpt (some fb) with
-        | .captured pB2 irB2 nB2 _ scopedB2 =>
-          match ← capC fb.profilerOpt (some fb) with
-          | .captured _ irC2 nC2 _ scopedC2 =>
-            return .ok (mkDiff pB2 irB2 irC2 nB2 nC2 scopedB2 scopedC2)
-          | .unavailable r2 =>
-            return degradeOrFail s!"{candTag} profile unavailable after {fb.asStr} fallback: {r2}"
-          | .failed e2 =>
-            return .error s!"{candTag} profile capture failed ({fb.asStr}): {e2}"
-        | .unavailable r1 =>
-          return degradeOrFail s!"{baseTag} profile unavailable after {fb.asStr} fallback: {r1}"
-        | .failed e1 =>
-          return .error s!"{baseTag} profile capture failed ({fb.asStr}): {e1}"
-      | none =>
-        return degradeOrFail s!"{candTag} profile unavailable: {reason}"
+  match ← capturePairedProbeProfilesWithLock profilerOpt profReps timeoutMs minStackBytes
+      baseTag candTag argvB cwdB envB unsetB isOwnedB argvC cwdC envC unsetC isOwnedC
+      timingScope isSuite rootB? rootC? extraRootsB extraRootsC stdinFileB? stdinFileC? event with
+  | .ok (p, n, d, _) => return .ok (p, n, d)
+  | .error e         => return .error e
+
+private structure ProbeCaseProfileSummary where
+  caseId        : String
+  basePerIterNs : Nat
+  candPerIterNs : Nat
+  deltaBps      : Int
+  factor        : Float
+  profilerUsed  : String
+  note?         : Option String := none
+  diffs?        : Option (Array McKenneyEntry × Int) := none
+
+/-- Rank paired suite cases for `probe --profile-cases N`: largest `|deltaBps|` first, breaking
+    ties by slower `max basePerIterNs candPerIterNs` descending, then lexicographically by `id`. -/
+def rankProbeCasesForProfiling (cases : Array SuiteCaseReport) : Array SuiteCaseReport :=
+  cases.qsort fun a b =>
+    let da := a.deltaBps.natAbs
+    let db := b.deltaBps.natAbs
+    if da != db then da > db
+    else
+      let ma := max a.basePerIterNs a.candPerIterNs
+      let mb := max b.basePerIterNs b.candPerIterNs
+      if ma != mb then ma > mb
+      else a.id < b.id
 
 private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt : ProfilerOpt)
     (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
@@ -4480,7 +4530,7 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     ("profiler", profilerUsed)
   ]
   let coreFields : List (String × Json) :=
-    coreFieldsBase ++ profileEventJsonFields profileEvent (profilerOpt != .none)
+    coreFieldsBase ++ profileEventJsonFields profileEvent (profilerUsed != "none")
   let steadyFields : List (String × Json) :=
     if useSteady then
       [("timing_mode", "steady_state"),
@@ -4638,23 +4688,79 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       | some (pair, _), some .base => [pair.baseRoot]
       | _, _                       => []
     let profileEvent := (p.flag? "profile-event" |>.map (·.as! ProfileEvent)).getD .cpu
-    let (profilerUsed, profileNote?, diffs?) ←
-      if profilerOpt == .none then pure ("none", none, none)
-      else
+    let profileCasesN? := p.flag? "profile-cases" |>.map (·.as! Nat)
+    let mut profilerUsed : String := "none"
+    let mut profileNote? : Option String := none
+    let mut diffs? : Option (Array McKenneyEntry × Int) := none
+    let mut caseProfiles : Array ProbeCaseProfileSummary := #[]
+    if profilerOpt != .none then
+      let timingScope := cal.hasTimingFdB && cal.hasTimingFdC
+      let (pEnvB, pUnsetB) ← buildWorkerEnv envB cal.seed (effectiveSeedEnvKeys argvB seedEnvKeys?) filter? cal.effIsJitB "bench" (keepTimingFd := timingScope)
+      let (pEnvC, pUnsetC) ← buildWorkerEnv envC cal.seed (effectiveSeedEnvKeys argvC seedEnvKeys?) filter? cal.effIsJitC "bench" (keepTimingFd := timingScope)
+      let rootB? := gitMeta?.map (·.1.baseRoot) <|> cwdBReal?
+      let rootC? := gitMeta?.map (·.1.candRoot) <|> cwdCReal?
+      match profileCasesN? with
+      | some topN =>
+        let ranked := rankProbeCasesForProfiling caseReports
+        let targets := ranked.extract 0 topN
+        let baseProfMap : Std.HashMap String SuiteProfileCase :=
+          cal.profileCasesB.foldl (fun mp c => mp.insert c.id c) {}
+        let candProfMap : Std.HashMap String SuiteProfileCase :=
+          cal.profileCasesC.foldl (fun mp c => mp.insert c.id c) {}
+        let mut lockedOpt := profilerOpt
+        let mut lockedSub? : Option ProfilerSubBackend := none
+        let mut firstCaptured := false
+        for hIdx : ti in [0:targets.size] do
+          let cr := targets[ti]
+          if let (some pcB, some pcC) := (baseProfMap.get? cr.id, candProfMap.get? cr.id) then
+            let caseCycleNs := #[max pcB.estCycleNs pcC.estCycleNs]
+            let caseAllCold := pcB.cold || pcC.cold
+            let replayPathB ← writeProfileReplayFile tmpDir s!"probe_replay_case_{ti}_b.jsonl"
+              #[pcB] filter? cal.effIsJitB cal.hasGcB cal.seed (some caseCycleNs) (some caseAllCold)
+            let replayPathC ← writeProfileReplayFile tmpDir s!"probe_replay_case_{ti}_c.jsonl"
+              #[pcC] filter? cal.effIsJitC cal.hasGcC cal.seed (some caseCycleNs) (some caseAllCold)
+            match ← capturePairedProbeProfilesWithLock
+                lockedOpt 1 timeoutMs minStackBytes baseTag candTag
+                argvB cwdB pEnvB pUnsetB isOwnedB argvC cwdC pEnvC pUnsetC isOwnedC
+                (timingScope := timingScope) (isSuite := true)
+                rootB? rootC? extraRootsB extraRootsC
+                (stdinFileB? := some replayPathB) (stdinFileC? := some replayPathC)
+                (event := profileEvent) (subLock? := lockedSub?)
+                (failOnUnavail? := some (!firstCaptured && profilerOpt != .auto)) with
+            | .error e => return .error e
+            | .ok (pUsed, cNote?, cDiffs?, lock?) =>
+              if cDiffs?.isNone && !firstCaptured then
+                profileNote? := cNote?
+                break
+              if !firstCaptured then
+                firstCaptured := true
+                profilerUsed := pUsed
+                if let some (lOpt, lSub?) := lock? then
+                  lockedOpt := lOpt
+                  lockedSub? := lSub?
+              caseProfiles := caseProfiles.push {
+                caseId := cr.id,
+                basePerIterNs := cr.basePerIterNs,
+                candPerIterNs := cr.candPerIterNs,
+                deltaBps := cr.deltaBps,
+                factor := cr.factor,
+                profilerUsed := pUsed,
+                note? := cNote?,
+                diffs? := cDiffs?
+              }
+      | none =>
         let allCold := cal.profileCasesB.all (·.cold) && cal.profileCasesC.all (·.cold)
         let replayPathB ← writeProfileReplayFile tmpDir "probe_replay_b.jsonl" cal.profileCasesB filter? cal.effIsJitB cal.hasGcB cal.seed (some cal.maxCaseCycleNs) (some allCold)
         let replayPathC ← writeProfileReplayFile tmpDir "probe_replay_c.jsonl" cal.profileCasesC filter? cal.effIsJitC cal.hasGcC cal.seed (some cal.maxCaseCycleNs) (some allCold)
-        let timingScope := cal.hasTimingFdB && cal.hasTimingFdC
-        let (pEnvB, pUnsetB) ← buildWorkerEnv envB cal.seed (effectiveSeedEnvKeys argvB seedEnvKeys?) filter? cal.effIsJitB "bench" (keepTimingFd := timingScope)
-        let (pEnvC, pUnsetC) ← buildWorkerEnv envC cal.seed (effectiveSeedEnvKeys argvC seedEnvKeys?) filter? cal.effIsJitC "bench" (keepTimingFd := timingScope)
         match ← capturePairedProbeProfiles
             profilerOpt 1 timeoutMs minStackBytes baseTag candTag
             argvB cwdB pEnvB pUnsetB isOwnedB argvC cwdC pEnvC pUnsetC isOwnedC
             (timingScope := timingScope) (isSuite := true)
-            (gitMeta?.map (·.1.baseRoot) <|> cwdBReal?) (gitMeta?.map (·.1.candRoot) <|> cwdCReal?)
-            extraRootsB extraRootsC (stdinFileB? := some replayPathB) (stdinFileC? := some replayPathC)
+            rootB? rootC? extraRootsB extraRootsC
+            (stdinFileB? := some replayPathB) (stdinFileC? := some replayPathC)
             (event := profileEvent) with
-        | .ok x    => pure x
+        | .ok (pUsed, note?, ds?) =>
+          profilerUsed := pUsed; profileNote? := note?; diffs? := ds?
         | .error e => return .error e
 
     let singleDelta? : Option Int :=
@@ -4679,12 +4785,31 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       ("cases", Json.arr (caseReports.map (suiteCaseReportToJson · false)))
     ]
     let coreFields : List (String × Json) :=
-      coreFieldsBase ++ profileEventJsonFields profileEvent (profilerOpt != .none)
+      coreFieldsBase ++ profileEventJsonFields profileEvent (profilerUsed != "none")
     let mut fields : List (String × Json) :=
       coreFields ++ geoFields ++ pCoreJsonFields basePCore? candPCore? pCoreWarn? ++ gitJsonFields
     if !skippedJson.isEmpty then fields := fields ++ [("skipped", Json.arr skippedJson)]
     if let some note := profileNote? then fields := fields ++ [("profile_note", Json.str note)]
-    if let some (diffs, totDelta) := diffs? then
+    if !caseProfiles.isEmpty then
+      let cpArr := caseProfiles.map fun cp =>
+        let baseF : List (String × Json) := [
+          ("id", Json.str cp.caseId),
+          ("base_ns_per_iter", toJson cp.basePerIterNs),
+          ("cand_ns_per_iter", toJson cp.candPerIterNs),
+          ("delta_bps", toJson cp.deltaBps),
+          ("factor", jsonFloat cp.factor),
+          ("profiler", Json.str cp.profilerUsed)
+        ]
+        let evF := profileEventJsonFields profileEvent (cp.profilerUsed != "none")
+        let diffF : List (String × Json) := match cp.diffs? with
+          | some (cDiffs, cTotDelta) => mcKenneyDiffJsonFields cDiffs cTotDelta profileEvent
+          | none                     => []
+        let noteF : List (String × Json) := match cp.note? with
+          | some cn => [("profile_note", Json.str cn)]
+          | none    => []
+        Json.mkObj (baseF ++ evF ++ diffF ++ noteF)
+      fields := fields ++ [("profile_mode", Json.str "per_case"), ("case_profiles", Json.arr cpArr)]
+    else if let some (diffs, totDelta) := diffs? then
       fields := fields ++ mcKenneyDiffJsonFields diffs totDelta profileEvent
     let verbose := p.hasFlag "verbose"
     let renderText : IO Unit := do
@@ -4693,7 +4818,17 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
       IO.println s!"  Peak RSS: {fmtBytes medBMem} -> {fmtBytes medCMem} ({fmtPeakRssDelta medBMem memDeltaBps})"
       if let some w := pCoreWarn? then IO.println s!"  Warning: {w}"
       if let some note := profileNote? then IO.println s!"  Note: {note}"
-      if let some (diffs, totDelta) := diffs? then
+      if !caseProfiles.isEmpty then
+        let evTag := if profileEvent == .cpu then "" else s!", {profileEvent.asStr}"
+        IO.println s!"  Per-Case McKenney Diffs (top {caseProfiles.size} largest |Δ|{evTag}):"
+        for cp in caseProfiles do
+          IO.println s!"    [{cp.caseId}] ({fmtDurationNs cp.basePerIterNs} -> {fmtDurationNs cp.candPerIterNs}, {fmtTimeDeltaWithFactor cp.basePerIterNs cp.deltaBps cp.factor}):"
+          if let some cn := cp.note? then
+            IO.println s!"      Note: {cn}"
+          if let some (cDiffs, cTotDelta) := cp.diffs? then
+            let cEvTag := fmtProfilerTag cp.profilerUsed profileEvent
+            printMcKenneyDiff s!"Owned-Code McKenney Diff{cEvTag}" cDiffs cTotDelta (indent := "      ") (event := profileEvent)
+      else if let some (diffs, totDelta) := diffs? then
         let evTag := fmtProfilerTag profilerUsed profileEvent
         printMcKenneyDiff s!"Owned-Code McKenney Diff{evTag}" diffs totDelta (event := profileEvent)
     return .ok {
@@ -4741,8 +4876,15 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     IO.eprintln "error: --warm-worktrees and --no-warm-worktrees cannot be combined"
     return 1
   let explicitProfiler? := p.flag? "profiler" |>.map (·.as! ProfilerOpt)
+  let profileCasesN? := p.flag? "profile-cases" |>.map (·.as! Nat)
+  if profileCasesN? == some 0 then
+    IO.eprintln "error: --profile-cases must be at least 1"
+    return 1
   if p.hasFlag "profile-event" && explicitProfiler? == some .none then
     IO.eprintln "error: --profile-event cannot be combined with --profiler none"
+    return 1
+  if profileCasesN?.isSome && explicitProfiler? == some .none then
+    IO.eprintln "error: --profile-cases cannot be combined with --profiler none"
     return 1
   let cliStackMb? ← match parseMinStackMbFlag p with
     | .ok x    => pure x
@@ -4752,6 +4894,9 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   let listMode := p.hasFlag "list"
   if p.hasFlag "profile-event" && listMode then
     IO.eprintln "error: --profile-event cannot be combined with --list"
+    return 1
+  if profileCasesN?.isSome && listMode then
+    IO.eprintln "error: --profile-cases cannot be combined with --list"
     return 1
   let harnessFrom? := p.flag? "harness-from" |>.map (·.as! HarnessFrom)
   let filter? ← match parseFilterFlag p with
@@ -4765,6 +4910,9 @@ private def runProbe (p : Parsed) : IO UInt32 := do
       | .error e => IO.eprintln s!"error: {e}"; return 1
     if listMode then
       return ← listCmdBaseSuite "probe" cp filter? jsonMode
+    if profileCasesN?.isSome && !cp.isSuite then
+      IO.eprintln "error: --profile-cases requires a suite benchmark (suite = true or --suite)"
+      return 1
     let isJitB ← detectRuntimeIsJit none none cp.argvB[0]? "."
     let isJitC ← detectRuntimeIsJit none none cp.argvC[0]? "."
     let effProfiler := explicitProfiler?.getD .auto
@@ -4792,9 +4940,18 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     if isMultiCell && p.hasFlag "profile-event" && explicitProfiler?.isNone then
       IO.eprintln "error: --profile-event in multi-cell probe requires --profiler <backend> (other than 'none')"
       return 1
+    if isMultiCell && profileCasesN?.isSome && explicitProfiler?.isNone then
+      IO.eprintln "error: --profile-cases in multi-cell probe requires --profiler <backend> (other than 'none')"
+      return 1
+    if profileCasesN?.isSome && pairs.any (!·.isSuite) then
+      IO.eprintln "error: --profile-cases requires a suite benchmark (suite = true or --suite)"
+      return 1
     let activePairs ← match ← narrowRuntimePairSuites pairs allMode filter? cfgLabel with
       | .ok ps   => pure ps
       | .error e => IO.eprintln s!"error: {e}"; return 1
+    if profileCasesN?.isSome && activePairs.any (!·.isSuite) then
+      IO.eprintln "error: --profile-cases requires a suite benchmark (suite = true or --suite)"
+      return 1
     maybeWarnIdenticalRuntimePair activePairs
     let runPairCell (rp : ResolvedRuntimePair) (effProfiler : ProfilerOpt) : IO (Except String ProbeOutcome) := do
       let rtPair : Option RuntimePairMeta := some {
@@ -4864,6 +5021,12 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   if isMultiCell && p.hasFlag "profile-event" && explicitProfiler?.isNone then
     IO.eprintln "error: --profile-event in multi-cell probe requires --profiler <backend> (other than 'none')"
     return 1
+  if isMultiCell && profileCasesN?.isSome && explicitProfiler?.isNone then
+    IO.eprintln "error: --profile-cases in multi-cell probe requires --profiler <backend> (other than 'none')"
+    return 1
+  if profileCasesN?.isSome && cells.any (!·.isSuite) then
+    IO.eprintln "error: --profile-cases requires a suite benchmark (suite = true or --suite)"
+    return 1
 
   let buildTasks ← match resolveBuildTasks cfg cells (p.hasFlag "no-build") buildAtRoot cliStackMb? with
     | .ok ts   => pure ts
@@ -4877,6 +5040,8 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     let activeCells ← match ← narrowGitSuiteCells cfg pair anchorDir cfgLabel shareCaches jsonMode allMode filter? harnessFrom? cells with
       | .ok cs   => pure cs
       | .error e => return .error e
+    if profileCasesN?.isSome && activeCells.any (!·.isSuite) then
+      return .error "--profile-cases requires a suite benchmark (suite = true or --suite)"
     let runCell (cell : CompareCell) (effProfiler : ProfilerOpt) : IO (Except String ProbeOutcome) := do
       let m ← match ← materializeGitCell cfg pair cell anchorDir shareCaches jsonMode harnessFrom? with
         | .ok x    => pure x
@@ -5154,6 +5319,7 @@ private def probeCmd : Cmd := `[Cli|
     "min-stack-mb" : Nat;        "Minimum child stack size in MiB (RLIMIT_STACK, clamped to rlim_max)."
     profiler : ProfilerOpt;      "Live capture backend (auto, samply, perf, xctrace, python, jvm, jfr, asprof, or none)."
     "profile-event" : ProfileEvent; "Profiling channel (cpu, wall, lock, or alloc; default: cpu)."
+    "profile-cases" : Nat;       "Profile the top N largest-|Δ| suite cases individually (paired McKenney diffs)."
     "owned-prefix" : String;     "Comma-separated symbol/file ownership patterns (prefix, * globs, and ! exclusions)."
     v, verbose;              "Print all suite cases and skip reasons without truncation."
     format : OutputFormat;   "Output format (text or json)."

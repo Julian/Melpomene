@@ -74,6 +74,16 @@ fn main() {
                 },
             );
             s.case_meta(
+                "core[scoped]",
+                CaseOpts {
+                    group: Some("core".to_owned()),
+                    iters: Some(2),
+                    warmup_iters: Some(0),
+                    extra_info_json: Some("{\"flavor\":\"scoped\"}".to_owned()),
+                    ..CaseOpts::default()
+                },
+            );
+            s.case_meta(
                 "math::sum",
                 CaseOpts {
                     iters: Some(3),
@@ -92,6 +102,24 @@ fn main() {
             );
             s.case_meta("bad[diag]", CaseOpts::default());
             s.case_meta("err[boom]", CaseOpts::default());
+            s.case_meta(
+                "timing[coalesce]",
+                CaseOpts {
+                    group: Some("timing".to_owned()),
+                    warmup_iters: Some(0),
+                    ..CaseOpts::default()
+                },
+            );
+            s.case_meta(
+                "timing[scoped_multi]",
+                CaseOpts {
+                    group: Some("timing".to_owned()),
+                    iters: Some(2),
+                    warmup_iters: Some(0),
+                    ..CaseOpts::default()
+                },
+            );
+            s.case_meta("err[scoped_boom]", CaseOpts::default());
             return Ok(());
         }
 
@@ -139,6 +167,37 @@ fn main() {
             );
         }
 
+        if init.selected("core[scoped]") {
+            s.case_timed(
+                "core[scoped]",
+                CaseOpts {
+                    group: Some("core".to_owned()),
+                    iters: Some(2),
+                    warmup_iters: Some(0),
+                    extra_info_json: Some("{\"flavor\":\"scoped\"}".to_owned()),
+                    ..CaseOpts::default()
+                },
+                move |ctx| -> Result<TimedOut, String> {
+                    let phase_str = phase_wire(ctx.phase);
+                    let round_val = ctx.round.unwrap_or(0);
+                    Ok(ctx.measure_scoped_then(
+                        |i, timer| {
+                            thread::sleep(UNTIMED_SLEEP);
+                            let val = timer.time(|| (i + 1) * 7);
+                            thread::sleep(UNTIMED_SLEEP);
+                            val
+                        },
+                        |last| {
+                            thread::sleep(UNTIMED_SLEEP);
+                            RunOut::parity(format!(
+                                "scoped:{phase_str}:r{round_val}:s{seed}:v{last}"
+                            ))
+                        },
+                    ))
+                },
+            );
+        }
+
         if init.selected("math::sum") {
             s.case(
                 "math::sum",
@@ -180,6 +239,58 @@ fn main() {
                     |_| Ok::<MarkerOnDrop, String>(MarkerOnDrop(marker.clone())),
                     |_guard| Err("primary-work-boom".to_owned()),
                 )
+            });
+        }
+
+        if init.selected("timing[coalesce]") {
+            s.case_timed(
+                "timing[coalesce]",
+                CaseOpts {
+                    group: Some("timing".to_owned()),
+                    warmup_iters: Some(0),
+                    ..CaseOpts::default()
+                },
+                |ctx| -> Result<TimedOut, String> {
+                    Ok(ctx.measure_each_then(
+                        |i| i,
+                        |st| *st,
+                        |last| RunOut::parity(format!("coalesce:{last}")),
+                    ))
+                },
+            );
+        }
+
+        if init.selected("timing[scoped_multi]") {
+            s.case_timed(
+                "timing[scoped_multi]",
+                CaseOpts {
+                    group: Some("timing".to_owned()),
+                    iters: Some(2),
+                    warmup_iters: Some(0),
+                    ..CaseOpts::default()
+                },
+                |ctx| -> Result<TimedOut, String> {
+                    Ok(ctx.measure_scoped_then(
+                        |i, timer| {
+                            let a = timer.time(|| {
+                                thread::sleep(Duration::from_millis(1));
+                                (i + 1) * 10
+                            });
+                            thread::sleep(UNTIMED_SLEEP);
+                            let b = timer.time(|| i + 1);
+                            a + b
+                        },
+                        |last| RunOut::parity(format!("multi:{last}")),
+                    ))
+                },
+            );
+        }
+
+        if init.selected("err[scoped_boom]") {
+            s.case_timed("err[scoped_boom]", CaseOpts::default(), |ctx| {
+                ctx.measure_scoped_try(|_i, timer| {
+                    timer.time_try(|| Err::<RunOut, String>("scoped-primary-boom".to_owned()))
+                })
             });
         }
 

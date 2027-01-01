@@ -100,24 +100,34 @@ export declare class InitCtx {
   selected(id: string): boolean;
 }
 
+export declare class ScopeTimer {
+  private constructor();
+  time<R>(work: () => R): R;
+}
+
 export declare class RunCtx {
   readonly id: string;
   readonly iters: number;
   readonly phase: Phase;
   readonly round: number | null;
   constructor(id: string, iters: number, phase: Phase, round?: number | null);
-  measure(work: (iterIdx: number) => RunOut | undefined): TimedOut;
-  measureThen<T>(work: (iterIdx: number) => T, finish: (last: T) => RunOut | undefined): TimedOut;
+  measure(work: (iterIdx: number) => RunOut | undefined | void): TimedOut;
+  measureThen<T>(work: (iterIdx: number) => T, finish: (last: T) => RunOut | undefined | void): TimedOut;
   measureEach<S>(
     setup: (iterIdx: number) => S,
-    work: (state: S) => RunOut | undefined,
+    work: (state: S) => RunOut | undefined | void,
     opts?: MeasureEachOpts<S>,
   ): TimedOut;
   measureEachThen<S, T>(
     setup: (iterIdx: number) => S,
     work: (state: S) => T,
-    finish: (last: T) => RunOut | undefined,
+    finish: (last: T) => RunOut | undefined | void,
     opts?: MeasureEachOpts<S>,
+  ): TimedOut;
+  measureScoped(work: (iterIdx: number, timer: ScopeTimer) => RunOut | undefined | void): TimedOut;
+  measureScopedThen<T>(
+    work: (iterIdx: number, timer: ScopeTimer) => T,
+    finish: (last: T) => RunOut | undefined | void,
   ): TimedOut;
 }
 

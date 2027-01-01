@@ -48,6 +48,80 @@ public def protocolVersion : Nat := 1
 public def maxDiagnosticsBytes : Nat := 16384
 def minTimingFd : Nat := 3
 def maxUint32 : Nat := 4294967295
+def timingPerIterMaxIters : Nat := 64
+def timingMinUntimedNs : Nat := 100000
+def timingMinIterNs : Nat := 50000
+def timingUntimedRatioMul : Nat := 10
+
+public def shouldBracketPerIter (iters work0Ns untimed0Ns : Nat) : Bool :=
+  iters <= timingPerIterMaxIters ||
+  untimed0Ns >= timingMinUntimedNs ||
+  (work0Ns + untimed0Ns >= timingMinIterNs && untimed0Ns * timingUntimedRatioMul >= work0Ns)
+
+structure TimingFdState where
+  fd?         : Option Nat := none
+  handle?     : Option IO.FS.Handle := none
+  activeDepth : Nat := 0
+
+initialize activeTimingRef : IO.Ref (Option (IO.Ref TimingFdState)) ← IO.mkRef none
+
+def parseTimingFdFromEnv : IO (Option Nat) := do
+  let some raw ← IO.getEnv "MEL_TIMING_FD" | return none
+  return raw.trimAscii.toNat?.filter (· >= minTimingFd)
+
+def openTimingFdState (fd? : Option Nat) : IO TimingFdState := do
+  let some fd := fd? | return {}
+  try
+    let opened ← IO.FS.Handle.mk ⟨s!"/dev/fd/{fd}"⟩ IO.FS.Mode.append
+    pure { fd? := some fd, handle? := some opened, activeDepth := 0 }
+  catch _ =>
+    pure {}
+
+def writeTimingSignal (stRef : IO.Ref TimingFdState) (payload : String) : IO Bool := do
+  let st ← stRef.get
+  let some fd := st.fd? | return false
+  try
+    let h ← match st.handle? with
+      | some h => pure h
+      | none =>
+        let opened ← IO.FS.Handle.mk ⟨s!"/dev/fd/{fd}"⟩ IO.FS.Mode.append
+        stRef.modify fun s => { s with handle? := some opened }
+        pure opened
+    h.putStr payload
+    h.flush
+    pure true
+  catch _ =>
+    stRef.modify fun s => { s with fd? := none, handle? := none, activeDepth := 0 }
+    pure false
+
+def beginTimingWindow (stRef : IO.Ref TimingFdState) : IO Bool := do
+  let action ← stRef.modifyGet fun s =>
+    if s.fd?.isNone then ((0 : Nat), s)
+    else if s.activeDepth > 0 then (2, { s with activeDepth := s.activeDepth + 1 })
+    else (1, { s with activeDepth := 1 })
+  if action == 0 then return false
+  if action == 2 then return true
+  let ok ← writeTimingSignal stRef "READY\n"
+  if ok then
+    return true
+  else
+    stRef.modify fun s => if s.fd?.isNone then { s with activeDepth := 0 } else s
+    return false
+
+def endTimingWindow (stRef : IO.Ref TimingFdState) : IO Unit := do
+  let emitDone ← stRef.modifyGet fun s =>
+    if s.activeDepth == 0 then (false, s)
+    else if s.activeDepth == 1 then (true, { s with activeDepth := 0 })
+    else (false, { s with activeDepth := s.activeDepth - 1 })
+  if emitDone then
+    let _ ← writeTimingSignal stRef "DONE\n"
+
+def closeTimingFd (stRef : IO.Ref TimingFdState) : IO Unit := do
+  let needDone ← stRef.modifyGet fun s =>
+    (decide (s.activeDepth > 0), { s with activeDepth := 0 })
+  if needDone then
+    let _ ← writeTimingSignal stRef "DONE\n"
+  stRef.modify fun s => { s with fd? := none, handle? := none, activeDepth := 0 }
 
 /-- Execution phase requested by Melpomene in a `run` command. -/
 public inductive Phase where
@@ -62,6 +136,14 @@ public def Phase.fromWire : Option String → Phase
   | some "calibrate" => .calibrate
   | some "smoke"     => .smoke
   | _                => .measure
+
+def activeTimingForPhase (phase : Phase) : IO (Option (IO.Ref TimingFdState)) := do
+  if phase != .measure then return none
+  match ← activeTimingRef.get with
+  | none => return none
+  | some stRef =>
+    let st ← stRef.get
+    if st.fd?.isSome then return some stRef else return none
 
 /-- Session mode requested by Melpomene in the `init` command. -/
 public inductive InitMode where
@@ -166,6 +248,48 @@ public structure RunCtx where
   round? : Option Nat := none
   deriving Repr, BEq, Inhabited
 
+/-- Per-iteration timed-section controller passed to `RunCtx.measureScoped*` callbacks. -/
+public structure ScopeTimer where
+  private elapsedRef    : IO.Ref Nat
+  private bracketRef    : IO.Ref Nat
+  private callsRef      : IO.Ref Nat
+  private inTimeRef     : IO.Ref Bool
+  private expiredRef    : IO.Ref Bool
+  private timingRef?    : Option (IO.Ref TimingFdState)
+  private bracketTiming : Bool
+
+/-- Time `work` within a `measureScoped` iteration and bracket `[READY, DONE]` during live profiling. -/
+public def ScopeTimer.time (timer : ScopeTimer) (work : IO α) : IO α := do
+  if ← timer.expiredRef.get then
+    throw <| IO.userError "MelSuite: ScopeTimer cannot be used outside its measureScoped iteration"
+  let entered ← timer.inTimeRef.modifyGet fun cur =>
+    if cur then (false, true) else (true, true)
+  if !entered then
+    throw <| IO.userError "MelSuite: nested ScopeTimer.time() calls are not allowed"
+  try
+    let mut opened := false
+    if timer.bracketTiming then
+      if let some tRef := timer.timingRef? then
+        let b0 ← IO.monoNanosNow
+        opened ← beginTimingWindow tRef
+        let b1 ← IO.monoNanosNow
+        timer.bracketRef.modify (· + (b1 - b0))
+    let t0 ← IO.monoNanosNow
+    try
+      work
+    finally
+      let t1 ← IO.monoNanosNow
+      if opened then
+        if let some tRef := timer.timingRef? then
+          let e0 ← IO.monoNanosNow
+          endTimingWindow tRef
+          let e1 ← IO.monoNanosNow
+          timer.bracketRef.modify (· + (e1 - e0))
+      timer.elapsedRef.modify (· + (t1 - t0))
+      timer.callsRef.modify (· + 1)
+  finally
+    timer.inTimeRef.set false
+
 /-- Time `ctx.iters` contiguous calls to `work`, then invoke `finish` once with the final
     iteration's output strictly outside the timer. Returns default `TimedOut` when `iters == 0`. -/
 public def RunCtx.measureThen (ctx : RunCtx)
@@ -174,12 +298,22 @@ public def RunCtx.measureThen (ctx : RunCtx)
   if ctx.iters == 0 then
     return {}
   let mut last? : Option α := none
+  let tfd? ← activeTimingForPhase ctx.phase
+  let opened ← match tfd? with
+    | some tRef => beginTimingWindow tRef
+    | none      => pure false
   let t0 ← IO.monoNanosNow
-  for i in 0...<ctx.iters do
-    let val ← work i
-    last? := some val
-  let t1 ← IO.monoNanosNow
-  let totalNs := t1 - t0
+  let totalNs ←
+    try
+      for i in 0...<ctx.iters do
+        let val ← work i
+        last? := some val
+      let t1 ← IO.monoNanosNow
+      pure (t1 - t0)
+    finally
+      if opened then
+        if let some tRef := tfd? then
+          endTimingWindow tRef
   match last? with
   | some last =>
     let out ← finish last
@@ -189,6 +323,50 @@ public def RunCtx.measureThen (ctx : RunCtx)
 /-- Time `ctx.iters` contiguous calls to `work`. Returns default `TimedOut` when `iters == 0`. -/
 public def RunCtx.measure (ctx : RunCtx) (work : Nat → IO RunOut) : IO TimedOut :=
   ctx.measureThen work pure
+
+def runEachIter (i : Nat) (setup : Nat → IO σ) (work : σ → IO α)
+    (teardown : σ → IO Unit) (bracketFd? : Option (IO.Ref TimingFdState))
+    (measureUntimed : Bool := false) : IO (Nat × α × Nat) := do
+  let u0 ← if measureUntimed then IO.monoNanosNow else pure 0
+  let state ← setup i
+  let mut untimedNs : Nat ←
+    if measureUntimed then
+      let u1 ← IO.monoNanosNow
+      pure (u1 - u0)
+    else
+      pure 0
+  let res ←
+    try
+      let opened ← match bracketFd? with
+        | some tRef => beginTimingWindow tRef
+        | none      => pure false
+      let t0 ← IO.monoNanosNow
+      let outcome ←
+        try
+          let val ← work state
+          let t1 ← IO.monoNanosNow
+          pure (Except.ok (t1 - t0, val))
+        catch err =>
+          pure (Except.error err)
+      if opened then
+        if let some tRef := bracketFd? then
+          endTimingWindow tRef
+      pure outcome
+    catch err =>
+      pure (Except.error err)
+  match res with
+  | .ok (workNs, val) =>
+    let td0 ← if measureUntimed then IO.monoNanosNow else pure 0
+    teardown state
+    if measureUntimed then
+      untimedNs := untimedNs + ((← IO.monoNanosNow) - td0)
+    pure (workNs, val, untimedNs)
+  | .error err =>
+    try
+      teardown state
+    catch _ =>
+      pure ()
+    throw err
 
 /-- Run untimed `setup i` before each iteration, time only `work state`, run untimed `teardown state`
     after each iteration (preserving any primary `work` error), and invoke `finish` once with the
@@ -200,29 +378,35 @@ public def RunCtx.measureEachThen (ctx : RunCtx)
     (teardown : σ → IO Unit := fun _ => pure ()) : IO TimedOut := do
   if ctx.iters == 0 then
     return {}
+  let tfd? ← activeTimingForPhase ctx.phase
   let mut totalNs : Nat := 0
   let mut last? : Option α := none
-  for i in 0...<ctx.iters do
-    let state ← setup i
-    let res ←
-      try
-        let t0 ← IO.monoNanosNow
-        let val ← work state
-        let t1 ← IO.monoNanosNow
-        totalNs := totalNs + (t1 - t0)
-        pure (Except.ok val)
-      catch err =>
-        pure (Except.error err)
-    match res with
-    | .ok val =>
-      teardown state
+  match tfd? with
+  | none =>
+    for i in 0...<ctx.iters do
+      let (dt, val, _) ← runEachIter i setup work teardown none
+      totalNs := totalNs + dt
       last? := some val
-    | .error err =>
-      try
-        teardown state
-      catch _ =>
-        pure ()
-      throw err
+  | some tRef =>
+    let (work0Ns, firstVal, untimed0Ns) ← runEachIter 0 setup work teardown (some tRef) true
+    totalNs := totalNs + work0Ns
+    last? := some firstVal
+    if ctx.iters > 1 then
+      if shouldBracketPerIter ctx.iters work0Ns untimed0Ns then
+        for i in 1...<ctx.iters do
+          let (dt, val, _) ← runEachIter i setup work teardown (some tRef)
+          totalNs := totalNs + dt
+          last? := some val
+      else
+        let opened ← beginTimingWindow tRef
+        try
+          for i in 1...<ctx.iters do
+            let (dt, val, _) ← runEachIter i setup work teardown none
+            totalNs := totalNs + dt
+            last? := some val
+        finally
+          if opened then
+            endTimingWindow tRef
   match last? with
   | some last =>
     let out ← finish last
@@ -235,6 +419,76 @@ public def RunCtx.measureEach (ctx : RunCtx)
     (work : σ → IO RunOut)
     (teardown : σ → IO Unit := fun _ => pure ()) : IO TimedOut :=
   ctx.measureEachThen setup work pure teardown
+
+def runScopedIter (i : Nat) (work : Nat → ScopeTimer → IO α)
+    (tfd? : Option (IO.Ref TimingFdState)) (bracketTiming : Bool) : IO (Nat × α × Nat) := do
+  let elapsedRef ← IO.mkRef (0 : Nat)
+  let bracketRef ← IO.mkRef (0 : Nat)
+  let callsRef ← IO.mkRef (0 : Nat)
+  let inTimeRef ← IO.mkRef false
+  let expiredRef ← IO.mkRef false
+  let timer : ScopeTimer := {
+    elapsedRef, bracketRef, callsRef, inTimeRef, expiredRef,
+    timingRef? := tfd?, bracketTiming
+  }
+  let val ←
+    try
+      work i timer
+    finally
+      expiredRef.set true
+  if (← callsRef.get) == 0 then
+    throw <| IO.userError "MelSuite: measureScoped iteration completed without calling timer.time()"
+  pure (← elapsedRef.get, val, ← bracketRef.get)
+
+/-- Run `work i timer` per iteration (timing only sections bracketed by `timer.time`), then invoke
+    `finish` once with the final iteration's output strictly outside the timer. -/
+public def RunCtx.measureScopedThen (ctx : RunCtx)
+    (work : Nat → ScopeTimer → IO α)
+    (finish : α → IO RunOut) : IO TimedOut := do
+  if ctx.iters == 0 then
+    return {}
+  let tfd? ← activeTimingForPhase ctx.phase
+  let mut totalNs : Nat := 0
+  let mut last? : Option α := none
+  match tfd? with
+  | none =>
+    for i in 0...<ctx.iters do
+      let (dt, val, _) ← runScopedIter i work none false
+      totalNs := totalNs + dt
+      last? := some val
+  | some tRef =>
+    let s0 ← IO.monoNanosNow
+    let (work0Ns, firstVal, bracket0Ns) ← runScopedIter 0 work (some tRef) true
+    let iter0Ns := (← IO.monoNanosNow) - s0
+    totalNs := totalNs + work0Ns
+    last? := some firstVal
+    if ctx.iters > 1 then
+      let untimed0Ns := iter0Ns - (work0Ns + bracket0Ns)
+      if shouldBracketPerIter ctx.iters work0Ns untimed0Ns then
+        for i in 1...<ctx.iters do
+          let (dt, val, _) ← runScopedIter i work (some tRef) true
+          totalNs := totalNs + dt
+          last? := some val
+      else
+        let opened ← beginTimingWindow tRef
+        try
+          for i in 1...<ctx.iters do
+            let (dt, val, _) ← runScopedIter i work none false
+            totalNs := totalNs + dt
+            last? := some val
+        finally
+          if opened then
+            endTimingWindow tRef
+  match last? with
+  | some last =>
+    let out ← finish last
+    pure { totalNs, out }
+  | none => pure { totalNs }
+
+/-- Run `work i timer` per iteration, timing only sections bracketed by `timer.time`. -/
+public def RunCtx.measureScoped (ctx : RunCtx)
+    (work : Nat → ScopeTimer → IO RunOut) : IO TimedOut :=
+  ctx.measureScopedThen work pure
 
 /-- Optional per-case hints advertised in the `init` reply. -/
 public structure CaseOpts where
@@ -360,46 +614,6 @@ def parseInitCtx (req : Json) : InitCtx :=
     | none   => 1
   { mode, filter?, jit, seed }
 
-structure TimingFdState where
-  fd?       : Option Nat := none
-  handle?   : Option IO.FS.Handle := none
-  sentReady : Bool := false
-  sentDone  : Bool := false
-
-def parseTimingFdFromEnv : IO (Option Nat) := do
-  let some raw ← IO.getEnv "MEL_TIMING_FD" | return none
-  return raw.trimAscii.toNat?.filter (· >= minTimingFd)
-
-def writeTimingSignal (stRef : IO.Ref TimingFdState) (payload : String) : IO Bool := do
-  let st ← stRef.get
-  let some fd := st.fd? | return false
-  try
-    let h ← match st.handle? with
-      | some h => pure h
-      | none =>
-        let opened ← IO.FS.Handle.mk ⟨s!"/dev/fd/{fd}"⟩ IO.FS.Mode.append
-        stRef.modify fun s => { s with handle? := some opened }
-        pure opened
-    h.putStr payload
-    h.flush
-    pure true
-  catch _ =>
-    stRef.modify fun s => { s with fd? := none, handle? := none }
-    pure false
-
-def emitTimingReady (stRef : IO.Ref TimingFdState) : IO Unit := do
-  let st ← stRef.get
-  if st.sentReady || st.fd?.isNone then return
-  let ok ← writeTimingSignal stRef "READY\n"
-  if ok then
-    stRef.modify fun s => { s with sentReady := true }
-
-def emitTimingDone (stRef : IO.Ref TimingFdState) : IO Unit := do
-  let st ← stRef.get
-  if !st.sentReady || st.sentDone then return
-  let _ ← writeTimingSignal stRef "DONE\n"
-  stRef.modify fun s => { s with sentDone := true, handle? := none }
-
 def writeErrorReply (output : IO.FS.Stream) (err : IO.Error) : IO Unit := do
   let rawMsg := toString err
   let msg := if rawMsg.trimAscii.isEmpty then "worker error" else rawMsg
@@ -458,10 +672,12 @@ def dispatchWorkerLine (line : String) (output : IO.FS.Stream)
       | throw <| IO.userError s!"MelSuite: cannot run metadata-only case '{c.id}'"
     let phase := Phase.fromWire (req.getObjValAs? String "phase").toOption
     let round? := (req.getObjValAs? Nat "round").toOption
-    if phase == .measure then
-      emitTimingReady timingRef
     let ctx : RunCtx := { id := c.id, iters, phase, round? }
-    let timed ← fn ctx
+    let timed ←
+      try
+        fn ctx
+      finally
+        endTimingWindow timingRef
     let effExtra? := timed.out.extraInfo? <|> c.opts.extraInfo?
     let diag? ← timed.out.diagnostics?.mapM (validateDiagnostics s!"case '{c.id}' diagnostics")
     let rep := Json.mkObj (
@@ -474,7 +690,7 @@ def dispatchWorkerLine (line : String) (output : IO.FS.Stream)
     output.flush
     pure true
   | "quit" =>
-    emitTimingDone timingRef
+    closeTimingFd timingRef
     pure false
   | other =>
     throw <| IO.userError s!"MelSuite: unknown command '{other}'"
@@ -490,8 +706,14 @@ def handleWorkerLine (line : String) (output : IO.FS.Stream)
 
 def driveWorkerIO (input output : IO.FS.Stream) (timingFd? : Option Nat)
     (onInit : InitCtx → IO Suite) : IO Unit := do
-  let timingRef ← IO.mkRef ({ fd? := timingFd? } : TimingFdState)
+  let initTiming ← openTimingFdState timingFd?
+  let timingRef ← IO.mkRef initTiming
   let suiteRef ← IO.mkRef (none : Option Suite)
+  let prevTiming? ← activeTimingRef.get
+  if initTiming.fd?.isSome then
+    activeTimingRef.set (some timingRef)
+  else
+    activeTimingRef.set none
   try
     let mut keepRunning := true
     while keepRunning do
@@ -503,7 +725,8 @@ def driveWorkerIO (input output : IO.FS.Stream) (timingFd? : Option Nat)
         if !line.isEmpty then
           keepRunning ← handleWorkerLine line.copy output timingRef suiteRef onInit
   finally
-    emitTimingDone timingRef
+    activeTimingRef.set prevTiming?
+    closeTimingFd timingRef
 
 /-- Run a lazy Worker Protocol v1 session against custom streams (`MEL_TIMING_FD` disabled). -/
 public def runWithIO (input output : IO.FS.Stream) (setup : InitCtx → IO Suite) : IO Unit :=

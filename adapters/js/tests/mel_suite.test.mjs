@@ -233,6 +233,55 @@ test('RunCtx measureThen and measureEachThen exclude setup/teardown/finish and h
     () => ctx.measure(() => Promise.resolve({ parity: 1 })),
     /Promise\/thenable/,
   );
+
+  // measureScopedThen excludes pre/post/finish work and guards missing/nested/expired timer.
+  const scEvents = [];
+  const scRes = ctx.measureScopedThen(
+    (i, timer) => {
+      busyWaitMs(8);
+      scEvents.push(['pre', i]);
+      const a = timer.time(() => {
+        scEvents.push(['t1', i]);
+        return i + 1;
+      });
+      busyWaitMs(8);
+      const b = timer.time(() => {
+        scEvents.push(['t2', i]);
+        return a * 10;
+      });
+      busyWaitMs(8);
+      scEvents.push(['post', i]);
+      return b;
+    },
+    (last) => {
+      busyWaitMs(10);
+      scEvents.push(['f', last]);
+      return { parity: last };
+    },
+  );
+  assert.equal(scRes.out.parity, 30);
+  assert.ok(scRes.totalNs < 15_000_000, `expected scoped <15ms, got ${scRes.totalNs}`);
+  assert.equal(scEvents[0][0], 'pre');
+  assert.deepEqual(scEvents.at(-1), ['f', 30]);
+
+  assert.throws(
+    () => ctx.measureScoped(() => ({ parity: 'forgot' })),
+    /without calling timer\.time/,
+  );
+  assert.throws(
+    () => ctx.measureScoped((_i, t) => t.time(() => t.time(() => ({ parity: 1 })))),
+    /nested/,
+  );
+  let leakedTimer = null;
+  ctx.measureScoped((_i, t) => {
+    leakedTimer = t;
+    return t.time(() => ({ parity: 1 }));
+  });
+  assert.throws(() => leakedTimer.time(() => 1), /outside its measureScoped/);
+  assert.throws(
+    () => ctx.measureScoped((_i, t) => t.time(() => Promise.resolve({ parity: 1 }))),
+    /Promise\/thenable/,
+  );
 });
 
 test('runWithIo supports lazy list, filter, caseMeta, caseTimed, and RuntimeOpts', async () => {

@@ -104,8 +104,9 @@ Register timed cases with `Suite::case_timed` and choose the `RunCtx` helper tha
 | `measure_then` / `measure_try_then` | All `iters` calls to `work` returning `T` | Single `finish(last_t) -> RunOut` call after timer stops |
 | `measure_each` / `measure_each_try` | Only `work(&mut state)` per iteration | `prep(iter_idx)`, `Drop` of `state` and prior `RunOut` |
 | `measure_each_then` / `measure_each_try_then` | Only `work(&mut state) -> T` per iteration | `prep(iter_idx)`, `Drop` of `state` and prior `T`, and single `finish(last_t) -> RunOut` after the loop |
+| `measure_scoped` / `measure_scoped_try` / `measure_scoped_then` / `measure_scoped_try_then` | Only `timer.time(...)` / `timer.time_try(...)` inside each iteration's `ScopeTimer` callback | Lexical setup/teardown surrounding `timer.time(...)` (RAII guards, thread scopes) and optional `finish(last_t) -> RunOut` |
 
-When `ctx.iters == 0`, all measurement helpers return `TimedOut::default()` without invoking `prep`, `work`, or `finish`.
+When `ctx.iters == 0`, all measurement helpers return `TimedOut::default()` without invoking `prep`, `work`, or `finish`. During the `measure` phase on Unix, `RunCtx` measurement helpers automatically bracket timed work with repeatable `READY\n`/`DONE\n` signals on `MEL_TIMING_FD` (coalescing fast loops to avoid syscall overhead).
 
 ### Configuration & telemetry (`RuntimeOpts`, `CaseOpts`, `RunOut`)
 

@@ -4,7 +4,7 @@ Zero-dependency [Melpomene Worker Protocol v1](../README.md) adapter for Lean 4,
 
 - **Zero external dependencies**: uses only `Lean.Data.Json` from the Lean 4 standard library.
 - **Single source of truth**: [`MelSuite.lean`](MelSuite.lean) works identically as a Lake library dependency (`import MelSuite`) or as a drop-in single file.
-- **Full Worker Protocol v1 support**: `MEL_TIMING_FD` (`READY` / `DONE` on Unix), lazy `MelSuite.runWith` initialization (`InitCtx`, `caseMeta`), untimed setup/teardown/finalization (`caseTimed` + `RunCtx.measureThen` / `measureEach` / `measureEachThen`), `RuntimeOpts`, `matchesFilter`, validated `diagnostics`, structured `{"ok":false,"error":...}` replies, and custom-stream in-process testing (`MelSuite.runIO` / `MelSuite.runWithIO`).
+- **Full Worker Protocol v1 support**: `MEL_TIMING_FD` (repeatable `READY` / `DONE` windows on Unix), lazy `MelSuite.runWith` initialization (`InitCtx`, `caseMeta`), untimed setup/teardown/finalization (`caseTimed` + `RunCtx.measureThen` / `measureEach` / `measureEachThen` / `measureScoped` / `measureScopedThen` with `ScopeTimer.time`), `RuntimeOpts`, `matchesFilter`, validated `diagnostics`, structured `{"ok":false,"error":...}` replies, and custom-stream in-process testing (`MelSuite.runIO` / `MelSuite.runWithIO`).
 
 ## Installation
 

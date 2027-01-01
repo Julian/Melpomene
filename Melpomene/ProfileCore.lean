@@ -197,7 +197,28 @@ public def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool 
      externalPrefixes.any (fun p => symMatchesPrefix p sym) then false
   else match fileOpt with
     | some f =>
-      !(f.startsWith "/usr/" || f.startsWith "/System/" || f.startsWith "/Library/" ||
+      let fileBase := ((f.splitOn "/").getLast?.getD f).toLower
+      let hasVersionedSo : Bool :=
+        match fileBase.splitOn ".so." with
+        | stem :: rest :: _ => !stem.isEmpty && (rest.toList.head?.map Char.isDigit).getD false
+        | _                 => false
+      let isSharedLibFile :=
+        fileBase.endsWith ".dylib" || fileBase.endsWith ".so" ||
+        fileBase.endsWith ".dll" || fileBase.endsWith ".jnilib" ||
+        fileBase.endsWith ".bundle" || hasVersionedSo
+      let isSystemRuntimeLib :=
+        isSharedLibFile &&
+        (fileBase.startsWith "libjvm." || fileBase.startsWith "libjava." ||
+         fileBase.startsWith "libjimage." || fileBase.startsWith "libnio." ||
+         fileBase.startsWith "libzip." || fileBase.startsWith "libnet." ||
+         fileBase.startsWith "libasyncprofiler." || fileBase.startsWith "libsystem" ||
+         fileBase.startsWith "libdyld" || fileBase.startsWith "libcopyfile" ||
+         fileBase.startsWith "libobjc" || fileBase.startsWith "libdispatch" ||
+         fileBase.startsWith "libc.so" || fileBase.startsWith "libm.so" ||
+         fileBase.startsWith "libpthread" || fileBase.startsWith "libdl.so" ||
+         fileBase.startsWith "libstdc++" || fileBase.startsWith "libc++")
+      !(isSystemRuntimeLib ||
+        f.startsWith "/usr/" || f.startsWith "/System/" || f.startsWith "/Library/" ||
         f.startsWith "/lib/" || f.startsWith "/lib64/" ||
         f.startsWith "/opt/homebrew/" || f.startsWith "/usr/local/Cellar/" ||
         f.startsWith "[kernel" || f == "[vdso]" || f == "[unknown]" ||

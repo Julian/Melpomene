@@ -21,6 +21,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any
 
 CONFORMANCE_DIR = pathlib.Path(__file__).resolve().parent
@@ -50,6 +52,13 @@ EXPECTED_LIST_CASES = [
         "extra_info": {"flavor": "slow"},
     },
     {
+        "id": "core[scoped]",
+        "group": "core",
+        "iters": 2,
+        "warmup_iters": 0,
+        "extra_info": {"flavor": "scoped"},
+    },
+    {
         "id": "math::sum",
         "group": "math",
         "iters": 3,
@@ -70,6 +79,21 @@ EXPECTED_LIST_CASES = [
     },
     {
         "id": "err[boom]",
+        "group": "err",
+    },
+    {
+        "id": "timing[coalesce]",
+        "group": "timing",
+        "warmup_iters": 0,
+    },
+    {
+        "id": "timing[scoped_multi]",
+        "group": "timing",
+        "iters": 2,
+        "warmup_iters": 0,
+    },
+    {
+        "id": "err[scoped_boom]",
         "group": "err",
     },
 ]
@@ -350,7 +374,7 @@ def _check_list_mode_lazy_init(worker: WorkerSpec) -> None:
 def _check_filter_and_env_isolation(worker: WorkerSpec) -> None:
     matrix: list[tuple[str | None, dict[str, str], list[str]]] = [
         ("core+fast, math, !slow", {}, ["core[fast]", "math::sum"]),
-        ("CORE, !fast", {}, ["core[slow]"]),
+        ("CORE, !fast", {}, ["core[slow]", "core[scoped]"]),
         ("nonexistent", {}, []),
         (
             None,
@@ -411,12 +435,13 @@ def _check_run_phases_timing_and_metadata(worker: WorkerSpec) -> None:
             {"cmd": "run", "idx": 0, "iters": 2, "phase": "measure", "round": 7},
             {"cmd": "run", "idx": 0, "iters": 1, "phase": "smoke"},
             {"cmd": "run", "idx": 1, "iters": 2, "phase": "measure", "round": 0},
-            {"cmd": "run", "idx": 2, "iters": 3, "phase": "measure", "round": 0},
+            {"cmd": "run", "idx": 2, "iters": 2, "phase": "measure", "round": 5},
+            {"cmd": "run", "idx": 3, "iters": 3, "phase": "measure", "round": 0},
             {"cmd": "quit"},
         ]
     )
     proc, replies = _run_session(worker, reqs)
-    expected_len = 8 if has_gc else 7
+    expected_len = 9 if has_gc else 8
     _assert(
         worker.name,
         "run_phases",
@@ -429,14 +454,14 @@ def _check_run_phases_timing_and_metadata(worker: WorkerSpec) -> None:
     _assert(
         worker.name,
         "run_phases",
-        [c["id"] for c in init_rep["cases"]] == ["core[fast]", "core[slow]", "math::sum"],
+        [c["id"] for c in init_rep["cases"]] == ["core[fast]", "core[slow]", "core[scoped]", "math::sum"],
         f"cases={init_rep['cases']!r}",
     )
     if has_gc:
         _assert(worker.name, "gc_cmd", replies[idx] == {"ok": True}, f"gc reply={replies[idx]!r}")
         idx += 1
 
-    warm_rep, cal_rep, meas_rep, smoke_rep, slow_rep, sum_rep = replies[idx : idx + 6]
+    warm_rep, cal_rep, meas_rep, smoke_rep, slow_rep, scoped_rep, sum_rep = replies[idx : idx + 7]
 
     _assert(worker.name, "phase_warm", warm_rep.get("parity") == "fast:warm:r0:s4242:v10", f"rep={warm_rep!r}")
     _assert(worker.name, "phase_cal", cal_rep.get("parity") == "fast:calibrate:r1:s4242:v20", f"rep={cal_rep!r}")
@@ -476,6 +501,26 @@ def _check_run_phases_timing_and_metadata(worker: WorkerSpec) -> None:
 
     _assert(
         worker.name,
+        "scoped_parity",
+        scoped_rep.get("parity") == "scoped:measure:r5:s4242:v14",
+        f"rep={scoped_rep!r}",
+    )
+    scoped_ns = scoped_rep.get("total_ns")
+    _assert(
+        worker.name,
+        "scoped_untimed_exclusion",
+        isinstance(scoped_ns, int) and not isinstance(scoped_ns, bool) and 0 <= scoped_ns < 30_000_000,
+        f"expected 0 <= scoped total_ns < 30ms (200ms untimed), got {scoped_ns!r}",
+    )
+    _assert(
+        worker.name,
+        "scoped_extra_info",
+        scoped_rep.get("extra_info") == {"flavor": "scoped"},
+        f"expected scoped static extra_info, got {scoped_rep.get('extra_info')!r}",
+    )
+
+    _assert(
+        worker.name,
         "simple_case_sum",
         sum_rep.get("iters") == 3 and sum_rep.get("parity") == "sum=42",
         f"rep={sum_rep!r}",
@@ -502,40 +547,60 @@ def _check_smoke_mode_init(worker: WorkerSpec) -> None:
 def _run_with_timing_pipe(
     worker: WorkerSpec,
     requests: list[dict[str, Any] | str],
-) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]], bytes]:
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]], bytes, list[tuple[int, str]]]:
     r_fd, w_fd = os.pipe()
-    try:
+    raw_chunks: list[bytes] = []
+    events: list[tuple[int, str]] = []
+
+    def _reader() -> None:
+        buf = bytearray()
         try:
-            proc, replies = _run_session(
-                worker,
-                requests,
-                extra_env={"MEL_TIMING_FD": str(w_fd)},
-                pass_fds=(w_fd,),
-            )
+            while True:
+                chunk = os.read(r_fd, 64)
+                if not chunk:
+                    break
+                now_ns = time.monotonic_ns()
+                raw_chunks.append(chunk)
+                for b in chunk:
+                    if b == 10:
+                        events.append((now_ns, buf.decode("utf-8", errors="replace").rstrip("\r")))
+                        buf.clear()
+                    else:
+                        buf.append(b)
         finally:
-            os.close(w_fd)
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(r_fd, 4096)
-            if not chunk:
-                break
-            chunks.append(chunk)
+            os.close(r_fd)
+
+    reader_t = threading.Thread(target=_reader, daemon=True)
+    reader_t.start()
+    try:
+        proc, replies = _run_session(
+            worker,
+            requests,
+            extra_env={"MEL_TIMING_FD": str(w_fd)},
+            pass_fds=(w_fd,),
+        )
     finally:
-        os.close(r_fd)
-    return proc, replies, b"".join(chunks)
+        os.close(w_fd)
+        reader_t.join(timeout=5.0)
+    return proc, replies, b"".join(raw_chunks), events
 
 
 def _check_timing_fd(worker: WorkerSpec) -> None:
     if not os.path.isdir("/dev/fd"):
         return
 
-    # 1. Warm + calibrate alone must NOT emit READY or DONE.
-    proc_w, _, data_w = _run_with_timing_pipe(
+    # 1. Warm + calibrate + smoke on simple, measureEach, and measureScoped must NOT emit READY or DONE.
+    proc_w, _, data_w, _ = _run_with_timing_pipe(
         worker,
         [
-            {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "math", "jit": False, "seed": 1},
+            {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "math,core+fast,core+scoped", "jit": False, "seed": 1},
             {"cmd": "run", "idx": 0, "iters": 1, "phase": "warm"},
             {"cmd": "run", "idx": 0, "iters": 1, "phase": "calibrate"},
+            {"cmd": "run", "idx": 0, "iters": 1, "phase": "smoke"},
+            {"cmd": "run", "idx": 1, "iters": 1, "phase": "warm"},
+            {"cmd": "run", "idx": 1, "iters": 1, "phase": "smoke"},
+            {"cmd": "run", "idx": 2, "iters": 1, "phase": "warm"},
+            {"cmd": "run", "idx": 2, "iters": 1, "phase": "smoke"},
             {"cmd": "quit"},
         ],
     )
@@ -546,8 +611,8 @@ def _check_timing_fd(worker: WorkerSpec) -> None:
         f"rc={proc_w.returncode} data={data_w!r} stderr={proc_w.stderr!r}",
     )
 
-    # 2. Multiple measure rounds + quit emits READY\nDONE\n exactly once each.
-    proc_m, _, data_m = _run_with_timing_pipe(
+    # 2. Multiple measure rounds emit repeatable [READY, DONE] pairs (one per measure run).
+    proc_m, _, data_m, _ = _run_with_timing_pipe(
         worker,
         [
             {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "math", "jit": False, "seed": 1},
@@ -559,13 +624,13 @@ def _check_timing_fd(worker: WorkerSpec) -> None:
     )
     _assert(
         worker.name,
-        "timing_fd_ready_done",
-        proc_m.returncode == 0 and data_m == b"READY\nDONE\n",
+        "timing_fd_repeatable_ready_done",
+        proc_m.returncode == 0 and data_m == b"READY\nDONE\nREADY\nDONE\n",
         f"rc={proc_m.returncode} data={data_m!r} stderr={proc_m.stderr!r}",
     )
 
-    # 3. EOF without explicit quit after measure still emits READY\nDONE\n.
-    proc_eof, _, data_eof = _run_with_timing_pipe(
+    # 3. EOF without explicit quit after measure still emits READY\nDONE\n cleanly.
+    proc_eof, _, data_eof, _ = _run_with_timing_pipe(
         worker,
         [
             {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "math", "jit": False, "seed": 1},
@@ -579,7 +644,138 @@ def _check_timing_fd(worker: WorkerSpec) -> None:
         f"rc={proc_eof.returncode} data={data_eof!r} stderr={proc_eof.stderr!r}",
     )
 
-    # 4. MEL_TIMING_FD < 3 (stdin/stdout/stderr) must be ignored without corrupting stdout/stderr.
+    # 4. measureEach (`core[fast]`, iters=2) brackets each iteration strictly around `work`,
+    # excluding 40ms setup + 40ms teardown + 40ms finish from every [READY, DONE] window.
+    proc_each, _, data_each, ev_each = _run_with_timing_pipe(
+        worker,
+        [
+            {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "core+fast", "jit": False, "seed": 1},
+            {"cmd": "run", "idx": 0, "iters": 2, "phase": "measure", "round": 1},
+            {"cmd": "quit"},
+        ],
+    )
+    _assert(
+        worker.name,
+        "timing_fd_measure_each_windows",
+        proc_each.returncode == 0 and data_each == b"READY\nDONE\nREADY\nDONE\n" and len(ev_each) == 4,
+        f"rc={proc_each.returncode} data={data_each!r} ev={ev_each!r} stderr={proc_each.stderr!r}",
+    )
+    w0_ns = ev_each[1][0] - ev_each[0][0]
+    gap_ns = ev_each[2][0] - ev_each[1][0]
+    w1_ns = ev_each[3][0] - ev_each[2][0]
+    _assert(
+        worker.name,
+        "timing_fd_measure_each_excludes_untimed",
+        w0_ns < 45_000_000 and w1_ns < 45_000_000 and gap_ns >= 50_000_000,
+        f"expected windows <45ms and gap >=50ms (40ms teardown + 40ms setup), got w0={w0_ns/1e6:.1f}ms gap={gap_ns/1e6:.1f}ms w1={w1_ns/1e6:.1f}ms",
+    )
+
+    # 5. measureScoped (`core[scoped]`, iters=2) brackets strictly around `timer.time(...)`,
+    # excluding 40ms pre-work + 40ms post-work + 40ms finish from every [READY, DONE] window.
+    proc_sc, _, data_sc, ev_sc = _run_with_timing_pipe(
+        worker,
+        [
+            {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "core+scoped", "jit": False, "seed": 1},
+            {"cmd": "run", "idx": 0, "iters": 2, "phase": "measure", "round": 1},
+            {"cmd": "quit"},
+        ],
+    )
+    _assert(
+        worker.name,
+        "timing_fd_measure_scoped_windows",
+        proc_sc.returncode == 0 and data_sc == b"READY\nDONE\nREADY\nDONE\n" and len(ev_sc) == 4,
+        f"rc={proc_sc.returncode} data={data_sc!r} ev={ev_sc!r} stderr={proc_sc.stderr!r}",
+    )
+    sw0_ns = ev_sc[1][0] - ev_sc[0][0]
+    sgap_ns = ev_sc[2][0] - ev_sc[1][0]
+    sw1_ns = ev_sc[3][0] - ev_sc[2][0]
+    _assert(
+        worker.name,
+        "timing_fd_measure_scoped_excludes_untimed",
+        sw0_ns < 45_000_000 and sw1_ns < 45_000_000 and sgap_ns >= 50_000_000,
+        f"expected scoped windows <45ms and gap >=50ms, got w0={sw0_ns/1e6:.1f}ms gap={sgap_ns/1e6:.1f}ms w1={sw1_ns/1e6:.1f}ms",
+    )
+
+    # 5b. High-iter fast measureEach (`timing[coalesce]`, iters=100) coalesces iters 1..99 into
+    # one span after iter 0 (2 [READY, DONE] pairs total, not 100), avoiding syscall storms.
+    proc_co, reps_co, data_co, _ = _run_with_timing_pipe(
+        worker,
+        [
+            {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "timing+coalesce", "jit": False, "seed": 1},
+            {"cmd": "run", "idx": 0, "iters": 100, "phase": "measure", "round": 0},
+            {"cmd": "quit"},
+        ],
+    )
+    _assert(
+        worker.name,
+        "timing_fd_coalesce_high_iters",
+        proc_co.returncode == 0
+        and len(reps_co) == 2
+        and reps_co[1].get("parity") == "coalesce:99"
+        and data_co == b"READY\nDONE\nREADY\nDONE\n",
+        f"rc={proc_co.returncode} reps={reps_co!r} data={data_co!r} stderr={proc_co.stderr!r}",
+    )
+
+    # 5c. Multi-call measureScoped (`timing[scoped_multi]`, 2 timer.time() calls/iter, iters=2)
+    # emits 4 [READY, DONE] pairs, accumulates positive total_ns > 0, and excludes the 40ms untimed gap.
+    proc_sm, reps_sm, data_sm, ev_sm = _run_with_timing_pipe(
+        worker,
+        [
+            {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "timing+scoped_multi", "jit": False, "seed": 1},
+            {"cmd": "run", "idx": 0, "iters": 2, "phase": "measure", "round": 0},
+            {"cmd": "quit"},
+        ],
+    )
+    sm_ns = reps_sm[1].get("total_ns") if len(reps_sm) >= 2 else None
+    _assert(
+        worker.name,
+        "timing_fd_scoped_multi_windows",
+        proc_sm.returncode == 0
+        and len(reps_sm) == 2
+        and reps_sm[1].get("parity") == "multi:22"
+        and isinstance(sm_ns, int)
+        and not isinstance(sm_ns, bool)
+        and 0 < sm_ns < 45_000_000
+        and data_sm == b"READY\nDONE\n" * 4
+        and len(ev_sm) == 8,
+        f"rc={proc_sm.returncode} reps={reps_sm!r} data={data_sm!r} stderr={proc_sm.stderr!r}",
+    )
+
+    # 6. Error inside timed work (both measureEach and measureScoped) still emits matching DONE\n
+    # and preserves the primary error message without masking it behind `calls == 0`.
+    proc_err, _, data_err, _ = _run_with_timing_pipe(
+        worker,
+        [
+            {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "err+boom,!scoped", "jit": False, "seed": 1},
+            {"cmd": "run", "idx": 0, "iters": 1, "phase": "measure"},
+        ],
+    )
+    _assert(
+        worker.name,
+        "timing_fd_error_closes_window",
+        proc_err.returncode != 0 and data_err == b"READY\nDONE\n",
+        f"rc={proc_err.returncode} data={data_err!r} stderr={proc_err.stderr!r}",
+    )
+
+    proc_serr, reps_serr, data_serr, _ = _run_with_timing_pipe(
+        worker,
+        [
+            {"cmd": "init", "protocol": 1, "mode": "bench", "filter": "err+scoped_boom", "jit": False, "seed": 1},
+            {"cmd": "run", "idx": 0, "iters": 1, "phase": "measure"},
+        ],
+    )
+    serr_text = (reps_serr[-1].get("error", "") if reps_serr else "") + proc_serr.stderr
+    _assert(
+        worker.name,
+        "timing_fd_scoped_error_closes_window",
+        proc_serr.returncode != 0
+        and data_serr == b"READY\nDONE\n"
+        and "scoped-primary-boom" in serr_text
+        and "without calling timer" not in serr_text,
+        f"rc={proc_serr.returncode} reps={reps_serr!r} data={data_serr!r} stderr={proc_serr.stderr!r}",
+    )
+
+    # 7. MEL_TIMING_FD < 3 (stdin/stdout/stderr) must be ignored without corrupting stdout/stderr.
     for bad_fd in ("0", "1", "2"):
         proc_bad, reps_bad = _run_session(
             worker,
@@ -618,7 +814,7 @@ def _check_fail_closed_errors(worker: WorkerSpec, tmp_dir: pathlib.Path) -> None
         marker.unlink()
 
     # Indices in full bench mode:
-    # 0: core[fast], 1: core[slow], 2: math::sum, 3: meta[only], 4: disabled[one], 5: bad[diag], 6: err[boom]
+    # 0: core[fast], 1: core[slow], 2: core[scoped], 3: math::sum, 4: meta[only], 5: disabled[one], 6: bad[diag], 7: err[boom]
     scenarios: list[tuple[str, list[dict[str, Any] | str], dict[str, str], str | None]] = [
         ("malformed_json", ["not-json\n"], {}, None),
         ("non_object_json", ["[]\n"], {}, None),
@@ -627,13 +823,13 @@ def _check_fail_closed_errors(worker: WorkerSpec, tmp_dir: pathlib.Path) -> None
         ("init_setup_error", [init_all], {"MEL_CONF_FAIL_ON_SETUP": "1"}, "setup-failed"),
         ("unknown_cmd", [init_all, {"cmd": "bogus"}], {}, None),
         ("idx_out_of_bounds", [init_all, {"cmd": "run", "idx": 99, "iters": 1, "phase": "measure"}], {}, None),
-        ("iters_zero", [init_all, {"cmd": "run", "idx": 2, "iters": 0, "phase": "measure"}], {}, None),
-        ("run_case_meta", [init_all, {"cmd": "run", "idx": 3, "iters": 1, "phase": "measure"}], {}, None),
-        ("run_skipped_case", [init_all, {"cmd": "run", "idx": 4, "iters": 1, "phase": "measure"}], {}, None),
-        ("oversized_diagnostics", [init_all, {"cmd": "run", "idx": 5, "iters": 1, "phase": "measure"}], {}, None),
+        ("iters_zero", [init_all, {"cmd": "run", "idx": 3, "iters": 0, "phase": "measure"}], {}, None),
+        ("run_case_meta", [init_all, {"cmd": "run", "idx": 4, "iters": 1, "phase": "measure"}], {}, None),
+        ("run_skipped_case", [init_all, {"cmd": "run", "idx": 5, "iters": 1, "phase": "measure"}], {}, None),
+        ("oversized_diagnostics", [init_all, {"cmd": "run", "idx": 6, "iters": 1, "phase": "measure"}], {}, None),
         (
             "work_error_with_teardown",
-            [init_all, {"cmd": "run", "idx": 6, "iters": 1, "phase": "measure"}],
+            [init_all, {"cmd": "run", "idx": 7, "iters": 1, "phase": "measure"}],
             {"MEL_CONF_TEARDOWN_MARKER": str(marker)},
             "primary-work-boom",
         ),

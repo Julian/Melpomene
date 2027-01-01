@@ -59,6 +59,10 @@ PROTOCOL_VERSION = 1
 MAX_DIAGNOSTICS_BYTES = 16_384
 _MAX_UINT32 = 0xFFFF_FFFF
 _MIN_TIMING_FD = 3
+_TIMING_PER_ITER_MAX_ITERS = 64
+_TIMING_MIN_UNTIMED_NS = 100_000
+_TIMING_MIN_ITER_NS = 50_000
+_TIMING_UNTIMED_RATIO_MUL = 10
 
 _UNSET = object()
 _JIT_EPOCH = 0
@@ -186,10 +190,126 @@ def _identity_run_out(out: RunOut) -> RunOut:
     return out
 
 
+def _should_bracket_per_iter(iters: int, work0_ns: int, untimed0_ns: int) -> bool:
+    return (
+        iters <= _TIMING_PER_ITER_MAX_ITERS
+        or untimed0_ns >= _TIMING_MIN_UNTIMED_NS
+        or (
+            work0_ns + untimed0_ns >= _TIMING_MIN_ITER_NS
+            and untimed0_ns * _TIMING_UNTIMED_RATIO_MUL >= work0_ns
+        )
+    )
+
+
+class _TimingFd:
+    """Repeatable `[READY, DONE]` profiler timing-pipe writer."""
+
+    __slots__ = ("_fd", "_active_depth")
+
+    def __init__(self, fd: int = -1) -> None:
+        self._fd = fd if fd >= _MIN_TIMING_FD else -1
+        self._active_depth = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self._fd >= _MIN_TIMING_FD
+
+    def begin(self) -> bool:
+        if self._fd < _MIN_TIMING_FD:
+            return False
+        if self._active_depth > 0:
+            self._active_depth += 1
+            return True
+        try:
+            os.write(self._fd, b"READY\n")
+            self._active_depth = 1
+            return True
+        except OSError:
+            self._fd = -1
+            return False
+
+    def end(self) -> None:
+        if self._active_depth == 0:
+            return
+        self._active_depth -= 1
+        if self._active_depth == 0 and self._fd >= _MIN_TIMING_FD:
+            try:
+                os.write(self._fd, b"DONE\n")
+            except OSError:
+                self._fd = -1
+
+    def close(self) -> None:
+        if self._active_depth > 0:
+            self._active_depth = 1
+            self.end()
+        self._fd = -1
+
+
+class ScopeTimer:
+    """Per-iteration timed-section controller passed to `RunCtx.measure_scoped*` callbacks."""
+
+    __slots__ = (
+        "_timing_fd",
+        "_bracket_timing",
+        "_elapsed_ns",
+        "_bracket_ns",
+        "_calls",
+        "_in_time",
+        "_expired",
+        "_t0",
+        "_opened_window",
+    )
+
+    def __init__(self, timing_fd: _TimingFd | None = None, bracket_timing: bool = False) -> None:
+        self._timing_fd = timing_fd
+        self._bracket_timing = bracket_timing
+        self._elapsed_ns = 0
+        self._bracket_ns = 0
+        self._calls = 0
+        self._in_time = False
+        self._expired = False
+        self._t0 = 0
+        self._opened_window = False
+
+    def _expire(self) -> None:
+        self._expired = True
+
+    def __enter__(self) -> Self:
+        if self._expired:
+            raise RuntimeError("ScopeTimer cannot be used outside its measure_scoped iteration")
+        if self._in_time:
+            raise RuntimeError("nested ScopeTimer.time() calls are not allowed")
+        self._in_time = True
+        self._opened_window = False
+        if self._bracket_timing and self._timing_fd is not None and self._timing_fd.enabled:
+            b0 = time.perf_counter_ns()
+            self._opened_window = self._timing_fd.begin()
+            self._bracket_ns += max(0, time.perf_counter_ns() - b0)
+        self._t0 = time.perf_counter_ns()
+        return self
+
+    def __exit__(self, *_exc: object) -> Literal[False]:
+        dt = max(0, time.perf_counter_ns() - self._t0)
+        if self._opened_window and self._timing_fd is not None:
+            e0 = time.perf_counter_ns()
+            self._timing_fd.end()
+            self._bracket_ns += max(0, time.perf_counter_ns() - e0)
+            self._opened_window = False
+        self._elapsed_ns += dt
+        self._calls += 1
+        self._in_time = False
+        return False
+
+    def time(self, work: Callable[[], Any]) -> Any:
+        """Time `work()` and bracket `[READY, DONE]` on `MEL_TIMING_FD` during live profiling."""
+        with self:
+            return work()
+
+
 class RunCtx:
     """Per-command timing context passed to `Suite.case_timed` callbacks."""
 
-    __slots__ = ("id", "iters", "phase", "round")
+    __slots__ = ("id", "iters", "phase", "round", "_timing_fd")
 
     def __init__(
         self,
@@ -197,6 +317,8 @@ class RunCtx:
         iters: int,
         phase: Phase,
         round: int | None = None,
+        *,
+        _timing_fd: _TimingFd | None = None,
     ) -> None:
         if not _is_nonneg_int(iters):
             raise ValueError(f"iters must be a non-negative integer, got {iters!r}")
@@ -204,6 +326,13 @@ class RunCtx:
         self.iters = iters
         self.phase = phase
         self.round = round
+        self._timing_fd = _timing_fd
+
+    def _active_timing_fd(self) -> _TimingFd | None:
+        tfd = self._timing_fd
+        if self.phase is Phase.MEASURE and tfd is not None and tfd.enabled:
+            return tfd
+        return None
 
     def measure(self, work: Callable[[int], RunOut]) -> TimedOut:
         """Time `self.iters` contiguous calls to `work(iter_idx)` returning `RunOut`."""
@@ -218,10 +347,16 @@ class RunCtx:
         if self.iters == 0:
             return TimedOut(0, RunOut())
         last: Any = None
+        tfd = self._active_timing_fd()
+        opened = tfd.begin() if tfd is not None else False
         t0 = time.perf_counter_ns()
-        for i in range(self.iters):
-            last = work(i)
-        total_ns = time.perf_counter_ns() - t0
+        try:
+            for i in range(self.iters):
+                last = work(i)
+            total_ns = max(0, time.perf_counter_ns() - t0)
+        finally:
+            if opened and tfd is not None:
+                tfd.end()
         out = finish(last)
         if not isinstance(out, RunOut):
             raise TypeError(f"finish callback must return RunOut, got {type(out).__name__}")
@@ -237,6 +372,46 @@ class RunCtx:
         """Run untimed `setup(iter_idx)` and optional `teardown(state)` around each timed `work(state)`."""
         return self.measure_each_then(setup, work, _identity_run_out, teardown=teardown)
 
+    @staticmethod
+    def _run_each_iter(
+        i: int,
+        setup: Callable[[int], Any],
+        work: Callable[[Any], Any],
+        teardown: Callable[[Any], None] | None,
+        bracket_fd: _TimingFd | None,
+        measure_untimed: bool = False,
+    ) -> tuple[int, Any, int]:
+        u0 = time.perf_counter_ns() if measure_untimed else 0
+        state = setup(i)
+        untimed_ns = max(0, time.perf_counter_ns() - u0) if measure_untimed else 0
+        body_err: BaseException | None = None
+        try:
+            opened = bracket_fd.begin() if bracket_fd is not None else False
+            t0 = time.perf_counter_ns()
+            try:
+                val = work(state)
+                dt = max(0, time.perf_counter_ns() - t0)
+            finally:
+                if opened and bracket_fd is not None:
+                    bracket_fd.end()
+        except BaseException as exc:
+            body_err = exc
+            raise
+        finally:
+            if teardown is not None:
+                if body_err is None:
+                    td0 = time.perf_counter_ns() if measure_untimed else 0
+                    teardown(state)
+                    if measure_untimed:
+                        untimed_ns += max(0, time.perf_counter_ns() - td0)
+                else:
+                    try:
+                        teardown(state)
+                    except BaseException as td_err:
+                        body_err.add_note(f"suppressed teardown error: {td_err!r}")
+            del state
+        return dt, val, untimed_ns
+
     def measure_each_then(
         self,
         setup: Callable[[int], Any],
@@ -248,29 +423,92 @@ class RunCtx:
         """Run untimed `setup(iter_idx)` / `teardown(state)` per iteration and `finish(last)` after."""
         if self.iters == 0:
             return TimedOut(0, RunOut())
+        tfd = self._active_timing_fd()
         total_ns = 0
         last: Any = None
-        for i in range(self.iters):
-            state = setup(i)
-            body_err: BaseException | None = None
-            try:
-                t0 = time.perf_counter_ns()
-                val = work(state)
-                total_ns += time.perf_counter_ns() - t0
-                last = val
-            except BaseException as exc:
-                body_err = exc
-                raise
-            finally:
-                if teardown is not None:
-                    if body_err is None:
-                        teardown(state)
-                    else:
-                        try:
-                            teardown(state)
-                        except BaseException as td_err:
-                            body_err.add_note(f"suppressed teardown error: {td_err!r}")
-                del state
+        if tfd is None:
+            for i in range(self.iters):
+                dt, last, _ = self._run_each_iter(i, setup, work, teardown, None)
+                total_ns += dt
+        else:
+            work0_ns, last, untimed0_ns = self._run_each_iter(
+                0, setup, work, teardown, tfd, measure_untimed=True
+            )
+            total_ns += work0_ns
+            if self.iters > 1:
+                if _should_bracket_per_iter(self.iters, work0_ns, untimed0_ns):
+                    for i in range(1, self.iters):
+                        dt, last, _ = self._run_each_iter(i, setup, work, teardown, tfd)
+                        total_ns += dt
+                else:
+                    opened = tfd.begin()
+                    try:
+                        for i in range(1, self.iters):
+                            dt, last, _ = self._run_each_iter(i, setup, work, teardown, None)
+                            total_ns += dt
+                    finally:
+                        if opened:
+                            tfd.end()
+        out = finish(last)
+        if not isinstance(out, RunOut):
+            raise TypeError(f"finish callback must return RunOut, got {type(out).__name__}")
+        return TimedOut(total_ns, out)
+
+    @staticmethod
+    def _run_scoped_iter(
+        i: int,
+        work: Callable[[int, ScopeTimer], Any],
+        tfd: _TimingFd | None,
+        bracket_timing: bool,
+    ) -> tuple[int, Any, int]:
+        timer = ScopeTimer(timing_fd=tfd, bracket_timing=bracket_timing)
+        try:
+            val = work(i, timer)
+        finally:
+            timer._expire()
+        if timer._calls == 0:
+            raise RuntimeError("measure_scoped iteration completed without calling timer.time()")
+        return timer._elapsed_ns, val, timer._bracket_ns
+
+    def measure_scoped(self, work: Callable[[int, ScopeTimer], RunOut]) -> TimedOut:
+        """Run `work(iter_idx, timer)` per iteration, timing only sections bracketed by `timer`."""
+        return self.measure_scoped_then(work, _identity_run_out)
+
+    def measure_scoped_then(
+        self,
+        work: Callable[[int, ScopeTimer], Any],
+        finish: Callable[[Any], RunOut],
+    ) -> TimedOut:
+        """Run `work(iter_idx, timer)` per iteration and call `finish(last)` outside the timer."""
+        if self.iters == 0:
+            return TimedOut(0, RunOut())
+        tfd = self._active_timing_fd()
+        total_ns = 0
+        last: Any = None
+        if tfd is None:
+            for i in range(self.iters):
+                dt, last, _ = self._run_scoped_iter(i, work, None, False)
+                total_ns += dt
+        else:
+            s0 = time.perf_counter_ns()
+            work0_ns, last, bracket0_ns = self._run_scoped_iter(0, work, tfd, True)
+            iter0_ns = max(0, time.perf_counter_ns() - s0)
+            total_ns += work0_ns
+            if self.iters > 1:
+                untimed0_ns = max(0, iter0_ns - work0_ns - bracket0_ns)
+                if _should_bracket_per_iter(self.iters, work0_ns, untimed0_ns):
+                    for i in range(1, self.iters):
+                        dt, last, _ = self._run_scoped_iter(i, work, tfd, True)
+                        total_ns += dt
+                else:
+                    opened = tfd.begin()
+                    try:
+                        for i in range(1, self.iters):
+                            dt, last, _ = self._run_scoped_iter(i, work, None, False)
+                            total_ns += dt
+                    finally:
+                        if opened:
+                            tfd.end()
         out = finish(last)
         if not isinstance(out, RunOut):
             raise TypeError(f"finish callback must return RunOut, got {type(out).__name__}")
@@ -405,12 +643,6 @@ def _validate_opt_nonneg_int(name: str, val: Any) -> int | None:
     if not _is_nonneg_int(val):
         raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
     return int(val)
-
-
-def _emit_timing_signal(fd: int, msg: bytes) -> None:
-    if fd >= _MIN_TIMING_FD:
-        with suppress(OSError):
-            os.write(fd, msg)
 
 
 def _snapshot_callable(
@@ -951,16 +1183,22 @@ def _run_case(
     phase: Phase,
     round_val: int | None,
     use_fd_redirect: bool,
+    timing_fd: _TimingFd,
 ) -> dict[str, Any]:
     capture_out = phase in (Phase.MEASURE, Phase.SMOKE)
     redir = _FdRedirect(capture=capture_out) if use_fd_redirect else None
     cm = redir if redir is not None else nullcontext()
     u0, s0 = _cpu_times_ns()
+    active_tfd = timing_fd if (phase is Phase.MEASURE and timing_fd.enabled) else None
 
     if spec.is_timed:
-        ctx = RunCtx(id=case_id, iters=iters, phase=phase, round=round_val)
+        ctx = RunCtx(id=case_id, iters=iters, phase=phase, round=round_val, _timing_fd=active_tfd)
         with cm:
-            timed = run_fn(ctx)
+            try:
+                timed = run_fn(ctx)
+            finally:
+                if active_tfd is not None:
+                    active_tfd.end()
         sha, slen = redir.digest() if redir is not None else (None, 0)
         u1, s1 = _cpu_times_ns()
         if not isinstance(timed, TimedOut):
@@ -988,10 +1226,15 @@ def _run_case(
     else:
         last_res: Any = None
         with cm:
+            opened = active_tfd.begin() if active_tfd is not None else False
             t0 = time.perf_counter_ns()
-            for _ in range(iters):
-                last_res = run_fn()
-            total_ns = time.perf_counter_ns() - t0
+            try:
+                for _ in range(iters):
+                    last_res = run_fn()
+                total_ns = max(0, time.perf_counter_ns() - t0)
+            finally:
+                if opened and active_tfd is not None:
+                    active_tfd.end()
         sha, slen = redir.digest() if redir is not None else (None, 0)
         u1, s1 = _cpu_times_ns()
         if spec.expect is not _UNSET:
@@ -1043,7 +1286,7 @@ def _drive_worker_io(
 ) -> None:
     _install_pypy_compile_hook()
     is_jit = _is_py_jit()
-    timing_ready = False
+    tfd = _TimingFd(timing_fd)
     suite: Suite | None = None
 
     try:
@@ -1090,9 +1333,6 @@ def _drive_worker_io(
                             raise RuntimeError(
                                 f"cannot run skipped or metadata-only case {entry.meta['id']!r}"
                             )
-                        if phase is Phase.MEASURE and not timing_ready:
-                            _emit_timing_signal(timing_fd, b"READY\n")
-                            timing_ready = True
                         rep = _run_case(
                             entry.meta["id"],
                             entry.run_fn,
@@ -1101,6 +1341,7 @@ def _drive_worker_io(
                             phase=phase,
                             round_val=round_val,
                             use_fd_redirect=use_fd_redirect,
+                            timing_fd=tfd,
                         )
                         _write_json_line(out_stream, rep)
                     case "quit":
@@ -1111,9 +1352,7 @@ def _drive_worker_io(
                 _write_error_reply(out_stream, exc)
                 raise
     finally:
-        if timing_ready:
-            _emit_timing_signal(timing_fd, b"DONE\n")
-            timing_ready = False
+        tfd.close()
 
 
 class _HarnessFallbackFinder(importlib.abc.MetaPathFinder):

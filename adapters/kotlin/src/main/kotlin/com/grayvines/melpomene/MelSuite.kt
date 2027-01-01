@@ -46,6 +46,9 @@ import java.io.Reader
 import java.io.Writer
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
@@ -61,6 +64,10 @@ private const val REPLACEMENT_CHAR = '\uFFFD'
 private const val MAX_DIAGNOSTICS_BYTES = 16_384
 private const val MAX_JSON_DEPTH = 64
 private const val MAX_UINT32 = 0xFFFF_FFFFL
+private const val TIMING_PER_ITER_MAX_ITERS = 64
+private const val TIMING_MIN_UNTIMED_NS = 100_000L
+private const val TIMING_MIN_ITER_NS = 50_000L
+private const val TIMING_UNTIMED_RATIO_MUL = 10L
 private val GROUP_SEPARATORS = listOf("[", "::")
 
 class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
@@ -141,28 +148,107 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
 
     data class TimedOut(val totalNs: Long, val out: RunOut)
 
-    class RunCtx(
+    class ScopeTimer internal constructor(
+        private val timingFd: MelTimingFd?,
+        private val bracketTiming: Boolean,
+    ) {
+        private val elapsedNsAtomic = AtomicLong(0L)
+        private val bracketNsAtomic = AtomicLong(0L)
+        private val callsAtomic = AtomicInteger(0)
+        private val inTimeAtomic = AtomicBoolean(false)
+        private val expiredAtomic = AtomicBoolean(false)
+
+        internal val elapsedNs: Long
+            get() = elapsedNsAtomic.get()
+
+        internal val bracketNs: Long
+            get() = bracketNsAtomic.get()
+
+        internal val calls: Int
+            get() = callsAtomic.get()
+
+        internal fun expire() {
+            expiredAtomic.set(true)
+        }
+
+        suspend fun <R> time(block: suspend () -> R): R {
+            check(!expiredAtomic.get()) {
+                "ScopeTimer cannot be used outside its measureScoped iteration"
+            }
+            check(inTimeAtomic.compareAndSet(false, true)) {
+                "nested ScopeTimer.time() calls are not allowed"
+            }
+            val activeFd = timingFd?.takeIf { bracketTiming && it.isEnabled }
+            var opened = false
+            try {
+                if (activeFd != null) {
+                    val b0 = System.nanoTime()
+                    opened = activeFd.beginWindow()
+                    val bdt = (System.nanoTime() - b0).coerceAtLeast(0L)
+                    bracketNsAtomic.addAndGet(bdt)
+                }
+                val t0 = System.nanoTime()
+                try {
+                    val value = block()
+                    blackholeSink = value
+                    return value
+                } finally {
+                    val dt = (System.nanoTime() - t0).coerceAtLeast(0L)
+                    if (opened && activeFd != null) {
+                        val e0 = System.nanoTime()
+                        activeFd.endWindow()
+                        val edt = (System.nanoTime() - e0).coerceAtLeast(0L)
+                        bracketNsAtomic.addAndGet(edt)
+                    }
+                    elapsedNsAtomic.addAndGet(dt)
+                    callsAtomic.incrementAndGet()
+                }
+            } finally {
+                inTimeAtomic.set(false)
+            }
+        }
+    }
+
+    class RunCtx internal constructor(
         val id: String,
         val iters: Int,
         val phase: Phase,
         val round: Int?,
+        internal val timingFd: MelTimingFd?,
     ) {
+        constructor(
+            id: String,
+            iters: Int,
+            phase: Phase,
+            round: Int?,
+        ) : this(id = id, iters = iters, phase = phase, round = round, timingFd = null)
+
         init {
             require(iters >= 1) { "iters must be >= 1, got $iters" }
         }
+
+        private fun activeTimingFd(): MelTimingFd? =
+            timingFd?.takeIf { phase == Phase.MEASURE && it.isEnabled }
 
         suspend fun <T> measureThen(
             finish: (T) -> RunOut,
             body: suspend (Int) -> T,
         ): TimedOut {
             var last: Any? = null
+            val tfd = activeTimingFd()
+            val opened = tfd?.beginWindow() == true
             val t0 = System.nanoTime()
-            for (i in 0..<iters) {
-                val value = body(i)
-                blackholeSink = value
-                last = value
-            }
-            val totalNs = (System.nanoTime() - t0).coerceAtLeast(0L)
+            val totalNs =
+                try {
+                    for (i in 0..<iters) {
+                        val value = body(i)
+                        blackholeSink = value
+                        last = value
+                    }
+                    (System.nanoTime() - t0).coerceAtLeast(0L)
+                } finally {
+                    if (opened) tfd.endWindow()
+                }
             @Suppress("UNCHECKED_CAST")
             return TimedOut(totalNs = totalNs, out = finish(last as T))
         }
@@ -177,23 +263,89 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
             finish: (T) -> RunOut,
             body: suspend (S) -> T,
         ): TimedOut {
+            val tfd = activeTimingFd()
+            if (tfd == null) {
+                var totalNs = 0L
+                var last: Any? = null
+                for (i in 0..<iters) {
+                    val iterRes = runEachIter(i, setup, teardown, body, null)
+                    totalNs += iterRes.workNs
+                    last = iterRes.value
+                }
+                @Suppress("UNCHECKED_CAST")
+                return TimedOut(totalNs = totalNs, out = finish(last as T))
+            }
             var totalNs = 0L
-            var last: Any? = null
-            for (i in 0..<iters) {
-                val state = setup(i)
-                var bodyErr: Throwable? = null
+            val firstRes = runEachIter(0, setup, teardown, body, tfd, measureUntimed = true)
+            val work0Ns = firstRes.workNs
+            totalNs += work0Ns
+            var last: Any? = firstRes.value
+            if (iters > 1) {
+                if (shouldBracketPerIter(iters, work0Ns, firstRes.untimedNs)) {
+                    for (i in 1..<iters) {
+                        val iterRes = runEachIter(i, setup, teardown, body, tfd)
+                        totalNs += iterRes.workNs
+                        last = iterRes.value
+                    }
+                } else {
+                    val opened = tfd.beginWindow()
+                    try {
+                        for (i in 1..<iters) {
+                            val iterRes = runEachIter(i, setup, teardown, body, null)
+                            totalNs += iterRes.workNs
+                            last = iterRes.value
+                        }
+                    } finally {
+                        if (opened) tfd.endWindow()
+                    }
+                }
+            }
+            @Suppress("UNCHECKED_CAST")
+            return TimedOut(totalNs = totalNs, out = finish(last as T))
+        }
+
+        private class EachIterResult<T>(
+            val workNs: Long,
+            val value: T,
+            val untimedNs: Long,
+        )
+
+        @Suppress("TooGenericExceptionCaught")
+        private suspend fun <S, T> runEachIter(
+            iterIdx: Int,
+            setup: suspend (Int) -> S,
+            teardown: suspend (S) -> Unit,
+            body: suspend (S) -> T,
+            bracketFd: MelTimingFd?,
+            measureUntimed: Boolean = false,
+        ): EachIterResult<T> {
+            val u0 = if (measureUntimed) System.nanoTime() else 0L
+            val state = setup(iterIdx)
+            var untimedNs = if (measureUntimed) (System.nanoTime() - u0).coerceAtLeast(0L) else 0L
+            var bodyErr: Throwable? = null
+            var workNs = 0L
+            val resultValue: T =
                 try {
+                    val opened = bracketFd?.beginWindow() == true
                     val t0 = System.nanoTime()
-                    val value = body(state)
-                    blackholeSink = value
-                    totalNs += (System.nanoTime() - t0).coerceAtLeast(0L)
-                    last = value
+                    try {
+                        val value = body(state)
+                        blackholeSink = value
+                        workNs = (System.nanoTime() - t0).coerceAtLeast(0L)
+                        value
+                    } finally {
+                        if (opened) bracketFd.endWindow()
+                    }
                 } catch (err: Throwable) {
                     bodyErr = err
                     throw err
                 } finally {
                     if (bodyErr == null) {
+                        val td0 = if (measureUntimed) System.nanoTime() else 0L
                         teardown(state)
+                        if (measureUntimed) {
+                            untimedNs += (System.nanoTime() - td0).coerceAtLeast(0L)
+                        }
                     } else {
                         try {
                             teardown(state)
@@ -204,9 +356,11 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
                         }
                     }
                 }
-            }
-            @Suppress("UNCHECKED_CAST")
-            return TimedOut(totalNs = totalNs, out = finish(last as T))
+            return EachIterResult(
+                workNs = workNs,
+                value = resultValue,
+                untimedNs = untimedNs,
+            )
         }
 
         suspend fun <S> measureEach(
@@ -215,6 +369,87 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
             body: suspend (S) -> RunOut,
         ): TimedOut =
             measureEachThen(setup = setup, teardown = teardown, finish = { it }, body = body)
+
+        suspend fun <T> measureScopedThen(
+            finish: (T) -> RunOut,
+            body: suspend (Int, ScopeTimer) -> T,
+        ): TimedOut {
+            val tfd = activeTimingFd()
+            if (tfd == null) {
+                var totalNs = 0L
+                var last: Any? = null
+                for (i in 0..<iters) {
+                    val iterRes = runScopedIter(i, body, null, false)
+                    totalNs += iterRes.workNs
+                    last = iterRes.value
+                }
+                @Suppress("UNCHECKED_CAST")
+                return TimedOut(totalNs = totalNs, out = finish(last as T))
+            }
+            var totalNs = 0L
+            val s0 = System.nanoTime()
+            val firstRes = runScopedIter(0, body, tfd, true)
+            val iter0Ns = (System.nanoTime() - s0).coerceAtLeast(0L)
+            val work0Ns = firstRes.workNs
+            totalNs += work0Ns
+            var last: Any? = firstRes.value
+            if (iters > 1) {
+                val untimed0Ns = (iter0Ns - work0Ns - firstRes.bracketNs).coerceAtLeast(0L)
+                if (shouldBracketPerIter(iters, work0Ns, untimed0Ns)) {
+                    for (i in 1..<iters) {
+                        val iterRes = runScopedIter(i, body, tfd, true)
+                        totalNs += iterRes.workNs
+                        last = iterRes.value
+                    }
+                } else {
+                    val opened = tfd.beginWindow()
+                    try {
+                        for (i in 1..<iters) {
+                            val iterRes = runScopedIter(i, body, null, false)
+                            totalNs += iterRes.workNs
+                            last = iterRes.value
+                        }
+                    } finally {
+                        if (opened) tfd.endWindow()
+                    }
+                }
+            }
+            @Suppress("UNCHECKED_CAST")
+            return TimedOut(totalNs = totalNs, out = finish(last as T))
+        }
+
+        private class ScopedIterResult<T>(
+            val workNs: Long,
+            val value: T,
+            val bracketNs: Long,
+        )
+
+        private suspend fun <T> runScopedIter(
+            iterIdx: Int,
+            body: suspend (Int, ScopeTimer) -> T,
+            tfd: MelTimingFd?,
+            bracketTiming: Boolean,
+        ): ScopedIterResult<T> {
+            val timer = ScopeTimer(timingFd = tfd, bracketTiming = bracketTiming)
+            val value =
+                try {
+                    body(iterIdx, timer)
+                } finally {
+                    timer.expire()
+                }
+            check(timer.calls > 0) {
+                "measureScoped iteration completed without calling timer.time()"
+            }
+            blackholeSink = value
+            return ScopedIterResult(
+                workNs = timer.elapsedNs,
+                value = value,
+                bracketNs = timer.bracketNs,
+            )
+        }
+
+        suspend fun measureScoped(body: suspend (Int, ScopeTimer) -> RunOut): TimedOut =
+            measureScopedThen(finish = { it }, body = body)
     }
 
     private data class Entry(
@@ -323,11 +558,21 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
             MelJson.extractLong(line, "round")
                 ?.takeIf { it in 0L..Int.MAX_VALUE.toLong() }
                 ?.toInt()
-        if (phase == Phase.MEASURE) {
-            timingFd.emitReady()
-        }
-        val ctx = RunCtx(id = entry.id, iters = itersLong.toInt(), phase = phase, round = round)
-        val timed = fn(ctx)
+        val activeTiming = if (phase == Phase.MEASURE && timingFd.isEnabled) timingFd else null
+        val ctx =
+            RunCtx(
+                id = entry.id,
+                iters = itersLong.toInt(),
+                phase = phase,
+                round = round,
+                timingFd = activeTiming,
+            )
+        val timed =
+            try {
+                fn(ctx)
+            } finally {
+                activeTiming?.endWindow()
+            }
         require(timed.totalNs >= 0L) { "totalNs must be >= 0, got ${timed.totalNs}" }
         timed.out.diagnostics?.let(::validateDiagnosticsSize)
         return buildMap {
@@ -539,7 +784,7 @@ private suspend fun dispatchWorkerLine(
                 DispatchOutcome(suite = active, keepRunning = true)
             }
             "quit" -> {
-                timingFd.emitDone()
+                timingFd.close()
                 DispatchOutcome(suite = currentSuite, keepRunning = false)
             }
             else -> {
@@ -622,35 +867,62 @@ private fun runSyncSuspend(block: suspend () -> Unit) {
     outcome.get().getOrThrow()
 }
 
-internal class MelTimingFd(private val fd: Int?) : AutoCloseable {
-    private var stream: FileOutputStream? = null
-    private var sentReady = false
-    private var sentDone = false
-    private var disabled = false
+private fun shouldBracketPerIter(iters: Int, work0Ns: Long, untimed0Ns: Long): Boolean =
+    iters <= TIMING_PER_ITER_MAX_ITERS ||
+        untimed0Ns >= TIMING_MIN_UNTIMED_NS ||
+        (work0Ns + untimed0Ns >= TIMING_MIN_ITER_NS &&
+            untimed0Ns * TIMING_UNTIMED_RATIO_MUL >= work0Ns)
 
-    fun emitReady() {
-        if (sentReady || disabled || fd == null) return
-        if (writeSignal(fd, "READY\n")) {
-            sentReady = true
+internal class MelTimingFd(private val fd: Int?, initialStream: FileOutputStream? = null) :
+    AutoCloseable {
+    private var stream: FileOutputStream? = initialStream
+    private var activeDepth = 0
+    @Volatile private var disabled = fd == null
+
+    val isEnabled: Boolean
+        get() = !disabled && fd != null
+
+    @Synchronized
+    fun beginWindow(): Boolean {
+        val targetFd = fd ?: return false
+        if (disabled) return false
+        if (activeDepth > 0) {
+            activeDepth += 1
+            return true
+        }
+        return if (writeSignal(targetFd, "READY\n")) {
+            activeDepth = 1
+            true
         } else {
             disabled = true
+            false
         }
     }
 
-    fun emitDone() {
+    @Synchronized
+    fun endWindow() {
         val targetFd = fd ?: return
-        if (!sentReady || sentDone || disabled) return
+        if (activeDepth == 0) return
+        activeDepth -= 1
+        if (activeDepth == 0 && !disabled) {
+            if (!writeSignal(targetFd, "DONE\n")) {
+                disabled = true
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
         try {
-            writeSignal(targetFd, "DONE\n")
+            if (activeDepth > 0) {
+                activeDepth = 1
+                endWindow()
+            }
         } finally {
-            sentDone = true
+            activeDepth = 0
+            disabled = true
             closeStreamQuietly()
         }
-    }
-
-    override fun close() {
-        emitDone()
-        closeStreamQuietly()
     }
 
     private fun writeSignal(targetFd: Int, payload: String): Boolean =
@@ -678,8 +950,12 @@ internal class MelTimingFd(private val fd: Int?) : AutoCloseable {
     companion object {
         fun fromEnv(): MelTimingFd {
             val raw = System.getenv("MEL_TIMING_FD")?.trim().orEmpty()
-            val fd = raw.toIntOrNull()?.takeIf { it >= MIN_TIMING_FD }
-            return MelTimingFd(fd)
+            val fd = raw.toIntOrNull()?.takeIf { it >= MIN_TIMING_FD } ?: return MelTimingFd(null)
+            return try {
+                MelTimingFd(fd, FileOutputStream("/dev/fd/$fd", true))
+            } catch (_: IOException) {
+                MelTimingFd(null)
+            }
         }
     }
 }

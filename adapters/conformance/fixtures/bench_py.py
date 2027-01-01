@@ -33,11 +33,15 @@ def _setup(init: InitCtx, s: Suite) -> None:
     if init.is_list:
         s.case_meta("core[fast]", **fast_meta)
         s.case_meta("core[slow]", group="core", extra_info={"flavor": "slow"})
+        s.case_meta("core[scoped]", group="core", iters=2, warmup_iters=0, extra_info={"flavor": "scoped"})
         s.case_meta("math::sum", iters=3, warmup_iters=0)
         s.case_meta("meta[only]")
         s.skip("disabled[one]", "not enabled", group="disabled")
         s.case_meta("bad[diag]")
         s.case_meta("err[boom]")
+        s.case_meta("timing[coalesce]", group="timing", warmup_iters=0)
+        s.case_meta("timing[scoped_multi]", group="timing", iters=2, warmup_iters=0)
+        s.case_meta("err[scoped_boom]")
         return
 
     if os.environ.get("MEL_CONF_FAIL_ON_SETUP") == "1":
@@ -79,6 +83,30 @@ def _setup(init: InitCtx, s: Suite) -> None:
             extra_info={"flavor": "slow"},
         )
 
+    if init.selected("core[scoped]"):
+        def _run_scoped(ctx: RunCtx) -> TimedOut:
+            def _body(i: int, timer) -> int:
+                time.sleep(UNTIMED_SLEEP_S)
+                val = timer.time(lambda: (i + 1) * 7)
+                time.sleep(UNTIMED_SLEEP_S)
+                return val
+
+            def _finish(last: int) -> RunOut:
+                time.sleep(UNTIMED_SLEEP_S)
+                r = ctx.round if ctx.round is not None else 0
+                return RunOut(parity=f"scoped:{ctx.phase.value}:r{r}:s{init.seed}:v{last}")
+
+            return ctx.measure_scoped_then(_body, _finish)
+
+        s.case_timed(
+            "core[scoped]",
+            _run_scoped,
+            group="core",
+            iters=2,
+            warmup_iters=0,
+            extra_info={"flavor": "scoped"},
+        )
+
     if init.selected("math::sum"):
         s.case("math::sum", lambda: "sum=42", iters=3, warmup_iters=0)
 
@@ -109,6 +137,42 @@ def _setup(init: InitCtx, s: Suite) -> None:
             return ctx.measure_each(lambda i: i, _work, teardown=_td)
 
         s.case_timed("err[boom]", _run_err)
+
+    if init.selected("timing[coalesce]"):
+        s.case_timed(
+            "timing[coalesce]",
+            lambda ctx: ctx.measure_each_then(
+                lambda i: i,
+                lambda st: st,
+                lambda last: RunOut(parity=f"coalesce:{last}"),
+            ),
+            group="timing",
+            warmup_iters=0,
+        )
+
+    if init.selected("timing[scoped_multi]"):
+        def _run_scoped_multi(ctx: RunCtx) -> TimedOut:
+            def _body(i: int, timer) -> int:
+                def _first() -> int:
+                    time.sleep(0.001)
+                    return (i + 1) * 10
+                a = timer.time(_first)
+                time.sleep(UNTIMED_SLEEP_S)
+                b = timer.time(lambda: i + 1)
+                return a + b
+
+            return ctx.measure_scoped_then(_body, lambda last: RunOut(parity=f"multi:{last}"))
+
+        s.case_timed("timing[scoped_multi]", _run_scoped_multi, group="timing", iters=2, warmup_iters=0)
+
+    if init.selected("err[scoped_boom]"):
+        def _run_scoped_err(ctx: RunCtx) -> TimedOut:
+            def _boom() -> RunOut:
+                raise RuntimeError("scoped-primary-boom")
+
+            return ctx.measure_scoped(lambda _i, timer: timer.time(_boom))
+
+        s.case_timed("err[scoped_boom]", _run_scoped_err)
 
 
 if __name__ == "__main__":

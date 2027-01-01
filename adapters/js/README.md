@@ -34,7 +34,7 @@ await s.runMain();
 
 ### Lazy initialization, untimed setup/teardown, and in-process testing
 
-Use `runWith` (which accepts an `async` setup callback) to skip heavy fixture setup on `--list` or filtered runs, `caseMeta` for metadata-only discovery, and `caseTimed` (`RunCtx.measureThen` / `measureEach` / `measureEachThen`) to keep setup, teardown, and result finalization strictly outside the timer:
+Use `runWith` (which accepts an `async` setup callback) to skip heavy fixture setup on `--list` or filtered runs, `caseMeta` for metadata-only discovery, and `caseTimed` (`RunCtx.measureThen` / `measureEach` / `measureEachThen`, or `measureScoped` / `measureScopedThen` with `ScopeTimer.time` for structured try/finally scopes) to keep setup, teardown, and result finalization strictly outside both the timer and `MEL_TIMING_FD` profiling windows:
 
 ```js
 import { runWith } from 'mel-suite';

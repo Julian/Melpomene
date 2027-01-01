@@ -1152,20 +1152,104 @@ class MelSuiteTest {
     @Test
     fun `MelTimingFd null and invalid fds disable cleanly and are idempotent`() {
         val nullFd = MelTimingFd(null)
-        nullFd.emitReady()
-        nullFd.emitReady()
-        nullFd.emitDone()
-        nullFd.emitDone()
+        assertFalse(nullFd.isEnabled)
+        nullFd.beginWindow()
+        nullFd.beginWindow()
+        nullFd.endWindow()
+        nullFd.endWindow()
         nullFd.close()
         nullFd.close()
 
         val invalidFd = MelTimingFd(999_999)
-        invalidFd.emitReady()
-        invalidFd.emitReady()
-        invalidFd.emitDone()
-        invalidFd.emitDone()
+        invalidFd.beginWindow()
+        assertFalse(invalidFd.isEnabled)
+        invalidFd.beginWindow()
+        invalidFd.endWindow()
+        invalidFd.endWindow()
         invalidFd.close()
         invalidFd.close()
+    }
+
+    @Test
+    fun `measureScoped excludes untimed work, supports multiple sections and suspend, and guards misuse`() {
+        val ctx = MelSuite.RunCtx(id = "sc", iters = 2, phase = MelSuite.Phase.MEASURE, round = 1)
+        val events = mutableListOf<String>()
+        val timed = runSuspendBlocking {
+            ctx.measureScopedThen(
+                finish = { last ->
+                    Thread.sleep(30)
+                    events.add("finish:$last")
+                    MelSuite.RunOut(parity = "scoped=$last")
+                }
+            ) { idx, timer ->
+                Thread.sleep(30)
+                events.add("pre:$idx")
+                val a = timer.time {
+                    events.add("t1:$idx")
+                    suspendOnWorkerThread { idx + 1 }
+                }
+                Thread.sleep(30)
+                val b = timer.time {
+                    events.add("t2:$idx")
+                    a * 10
+                }
+                Thread.sleep(30)
+                events.add("post:$idx")
+                b
+            }
+        }
+        assertEquals("scoped=20", timed.out.parity)
+        assertTrue(
+            timed.totalNs < 25_000_000L,
+            "Expected scoped totalNs < 25ms, got ${timed.totalNs}",
+        )
+        assertEquals(
+            listOf("pre:0", "t1:0", "t2:0", "post:0", "pre:1", "t1:1", "t2:1", "post:1", "finish:20"),
+            events,
+        )
+
+        // Missing timer.time() call fails closed.
+        assertThrows(IllegalStateException::class.java) {
+            runSuspendBlocking {
+                ctx.measureScoped { _, _ -> MelSuite.RunOut(parity = "forgot") }
+            }
+        }
+
+        // Nested timer.time() call fails closed.
+        assertThrows(IllegalStateException::class.java) {
+            runSuspendBlocking {
+                ctx.measureScoped { _, timer ->
+                    timer.time {
+                        timer.time { MelSuite.RunOut(parity = "nested") }
+                    }
+                }
+            }
+        }
+
+        // Expired ScopeTimer used after iteration fails closed.
+        var leakedTimer: MelSuite.ScopeTimer? = null
+        runSuspendBlocking {
+            ctx.measureScoped { _, timer ->
+                leakedTimer = timer
+                timer.time { MelSuite.RunOut(parity = "ok") }
+            }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            val ignored =
+                runSuspendBlocking {
+                    checkNotNull(leakedTimer).time { "late" }
+                }
+            assertEquals("late", ignored)
+        }
+
+        // Exception before timer.time() propagates directly without being masked.
+        val setupErr =
+            assertThrows(IllegalArgumentException::class.java) {
+                runSuspendBlocking {
+                    ctx.measureScoped { _, _ -> throw IllegalArgumentException("pre-boom") }
+                }
+            }
+        assertEquals("pre-boom", setupErr.message)
     }
 
     @Test
