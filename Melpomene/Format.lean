@@ -574,14 +574,31 @@ public def printScaleEmergentReportText (r : ScaleEmergentReport) (indent : Stri
     IO.println s!"{indent}  Emergent External Hotspots (external={fmtFixed2 r.extMaxBps}% at N={r.nMax}):"
     printEmergentHotspotItems r.externalHotspots r.nMax (indent ++ "    ") 5 false
 
-/-- Metadata for a local non-git runtime/extras A/B comparison (`--base-runtime`/`--cand-runtime`
-    and/or `--base-extra`/`--cand-extra`). -/
+/-- Asymmetric side-specific CLI overrides (`--base-args`/`--cand-args`, `--base-env`/`--cand-env`)
+    applicable in both local non-git A/B mode and explicit git-ref mode. -/
+public structure SideOverrides where
+  baseArgs? : Option String := none
+  candArgs? : Option String := none
+  baseEnv   : Array (String × String) := #[]
+  candEnv   : Array (String × String) := #[]
+  deriving Repr, BEq, Inhabited
+
+public def SideOverrides.isEmpty (s : SideOverrides) : Bool :=
+  s.baseArgs?.isNone && s.candArgs?.isNone && s.baseEnv.isEmpty && s.candEnv.isEmpty
+
+/-- Metadata for a local non-git runtime/extras/args/env A/B comparison (`--base-runtime`/
+    `--cand-runtime`, `--base-extra`/`--cand-extra`, `--base-args`/`--cand-args`,
+    and/or `--base-env`/`--cand-env`). -/
 public structure RuntimePairMeta where
-  baseRt      : String
-  candRt      : String
+  baseRt      : String := ""
+  candRt      : String := ""
   benchId?    : Option String := none
   baseExtras? : Option MatrixExtrasOpt := none
   candExtras? : Option MatrixExtrasOpt := none
+  baseArgs?   : Option String := none
+  candArgs?   : Option String := none
+  baseEnv     : Array (String × String) := #[]
+  candEnv     : Array (String × String) := #[]
   deriving Repr, BEq
 
 public def extrasJsonFields (pfx : String) (ex? : Option MatrixExtrasOpt) : List (String × Json) :=
@@ -592,10 +609,40 @@ public def extrasJsonFields (pfx : String) (ex? : Option MatrixExtrasOpt) : List
     if c.allExtras then [(s!"{pfx}all_extras", Json.bool true)]
     else [(s!"{pfx}extras", Json.arr (c.extras.toArray.map Json.str))]
 
-public def formatRuntimeLabel (rt : String) (ex? : Option MatrixExtrasOpt) : String :=
-  match ex? with
-  | none    => rt
-  | some ex => s!"{rt}[{ex.display}]"
+private def sideOverrideBracketParts (ex? : Option MatrixExtrasOpt)
+    (args? : Option String) (env : Array (String × String)) : List String := Id.run do
+  let mut parts : Array String := #[]
+  if let some ex := ex? then
+    parts := parts.push ex.display
+  if let some a := args? then
+    let t := a.trimAscii.copy
+    if !t.isEmpty then parts := parts.push s!"args={t}"
+  for (k, v) in env do
+    parts := parts.push s!"{k}={v}"
+  return parts.toList
+
+public def formatRuntimeLabel (rt : String) (ex? : Option MatrixExtrasOpt)
+    (args? : Option String := none) (env : Array (String × String) := #[]) : String :=
+  let parts := sideOverrideBracketParts ex? args? env
+  if rt.isEmpty then
+    if parts.isEmpty then "default"
+    else String.intercalate "," parts
+  else
+    if parts.isEmpty then rt
+    else s!"{rt}[{String.intercalate "," parts}]"
+
+private def sideOverridesJsonFields (baseArgs? candArgs? : Option String)
+    (baseEnv candEnv : Array (String × String)) : List (String × Json) :=
+  let envObj (kvs : Array (String × String)) : Json :=
+    Json.mkObj (kvs.toList.map fun (k, v) => (k, Json.str v))
+  (match baseArgs? with
+   | some a => if a.trimAscii.isEmpty then [] else [("base_args", Json.str a)]
+   | none   => []) ++
+  (match candArgs? with
+   | some a => if a.trimAscii.isEmpty then [] else [("cand_args", Json.str a)]
+   | none   => []) ++
+  (if baseEnv.isEmpty then [] else [("base_env", envObj baseEnv)]) ++
+  (if candEnv.isEmpty then [] else [("cand_env", envObj candEnv)])
 
 /-- Canonical benchmark × runtime × extras cell label used uniformly across all commands:
     `bench[extras=tag]@rt` (or `bench[k=v,extras=tag]@rt` when `bench` already has bracketed axes,
@@ -661,12 +708,13 @@ public def formatTargetTag (benchId? runtime? : Option String) (isJit : Bool := 
 public def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option String))
     (runtime? : Option String := none) (isJit : Bool := false)
     (runtimePair? : Option RuntimePairMeta := none)
-    (extras? : Option MatrixExtrasOpt := none) :
+    (extras? : Option MatrixExtrasOpt := none)
+    (sideOv : SideOverrides := {}) :
     String × String × String :=
   match runtimePair? with
   | some rp =>
-    let bLbl := formatRuntimeLabel rp.baseRt rp.baseExtras?
-    let cLbl := formatRuntimeLabel rp.candRt rp.candExtras?
+    let bLbl := formatRuntimeLabel rp.baseRt rp.baseExtras? rp.baseArgs? rp.baseEnv
+    let cLbl := formatRuntimeLabel rp.candRt rp.candExtras? rp.candArgs? rp.candEnv
     let bTag := formatTargetTag rp.benchId? none isJit
     (s!"{verb} {bLbl} vs {cLbl}{bTag}",
      s!"baseline ({bLbl})",
@@ -677,21 +725,28 @@ public def makePairTags (verb : String) (gitMeta? : Option (GitRefPair × Option
       let tag := formatTargetTag none runtime? isJit extras?
       (s!"{verb}{tag}", "baseline", "candidate")
     | some (pair, benchId?) =>
+      let bParts := sideOverrideBracketParts none sideOv.baseArgs? sideOv.baseEnv
+      let cParts := sideOverrideBracketParts none sideOv.candArgs? sideOv.candEnv
+      let bLbl := if bParts.isEmpty then pair.baseLabel else s!"{pair.baseLabel}[{String.intercalate "," bParts}]"
+      let cLbl := if cParts.isEmpty then pair.candLabel else s!"{pair.candLabel}[{String.intercalate "," cParts}]"
       let bTag := formatTargetTag benchId? runtime? isJit extras?
-      (s!"{verb} {pair.baseLabel} vs {pair.candLabel}{bTag}",
-       s!"baseline ({pair.baseLabel})",
-       s!"candidate ({pair.candLabel})")
+      (s!"{verb} {bLbl} vs {cLbl}{bTag}",
+       s!"baseline ({bLbl})",
+       s!"candidate ({cLbl})")
 
 public def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String))
     (runtime? : Option String := none)
     (runtimePair? : Option RuntimePairMeta := none)
-    (extras? : Option MatrixExtrasOpt := none) :
+    (extras? : Option MatrixExtrasOpt := none)
+    (sideOv : SideOverrides := {}) :
     List (String × Json) :=
   match runtimePair? with
   | some rp =>
-    [("base_runtime", Json.str rp.baseRt), ("cand_runtime", Json.str rp.candRt)] ++
+    (if rp.baseRt.isEmpty then [] else [("base_runtime", Json.str rp.baseRt)]) ++
+    (if rp.candRt.isEmpty then [] else [("cand_runtime", Json.str rp.candRt)]) ++
     extrasJsonFields "base_" rp.baseExtras? ++
     extrasJsonFields "cand_" rp.candExtras? ++
+    sideOverridesJsonFields rp.baseArgs? rp.candArgs? rp.baseEnv rp.candEnv ++
     optField "benchmark_id" rp.benchId?
   | none =>
     let base := match gitMeta? with
@@ -703,7 +758,8 @@ public def makeGitJsonFields (gitMeta? : Option (GitRefPair × Option String))
         optField "benchmark_id" benchId?
     base ++
     optField "runtime" runtime? ++
-    extrasJsonFields "" extras?
+    extrasJsonFields "" extras? ++
+    sideOverridesJsonFields sideOv.baseArgs? sideOv.candArgs? sideOv.baseEnv sideOv.candEnv
 
 public def pCoreSkewWarning? (basePCore? candPCore? : Option Nat) : Option String :=
   match basePCore?, candPCore? with

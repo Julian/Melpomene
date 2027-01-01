@@ -939,20 +939,52 @@ public def resolvedBenchInput? (cmdTemplate : String) (scales : List String)
   else
     inputOverride?
 
-/-- Resolve a runtime identifier, `[runtimes]` alias, `[runtimes.<name>]` `uv` spec, or inline
-    `uv:<python>` spec (inheriting `[uv]` defaults and applying any orthogonal `extrasOverride?`
-    from `[benchmarks.matrix]` or CLI `--extra`/`--all-extras`/`--no-extras`) to
-    `(executable, uvSpec?)`. When `deferUvProvision = true`, validates the `uv` spec and confirms
-    `uv` is in `PATH` without creating a virtualenv yet. -/
-public def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := [])
+/-- Fully resolved runtime metadata (executable path plus optional `uv` or structured command
+    runtime `args`, `env`, and explicit `jit` setting). -/
+public structure ResolvedRuntime where
+  label?   : Option String := none
+  exe?     : Option String := none
+  uvSpec?  : Option UvRuntimeSpec := none
+  cmdSpec? : Option CommandRuntimeSpec := none
+  args     : Array String := #[]
+  env      : Array (String × String) := #[]
+  jit?     : Option Bool := none
+  deriving Repr, BEq, Inhabited
+
+/-- Resolve a runtime identifier, `[runtimes]` alias, `[runtimes.<name>]` `uv` or command runtime
+    table, or inline `uv:<python>` spec to a `ResolvedRuntime`. -/
+public def resolveRuntimeSpecWithUv (rt : String) (aliases : List (String × String) := [])
     (uvRuntimes : List (String × UvRuntimeSpec) := [])
+    (cmdRuntimes : List (String × CommandRuntimeSpec) := [])
     (projectDir : String := ".") (anchorDir : String := ".") (quiet : Bool := false)
     (deferUvProvision : Bool := false) (repoRootDir : String := "")
     (uvDefaults : UvDefaults := {}) (extrasOverride? : Option MatrixExtrasOpt := none) :
-    IO (Except String (String × Option UvRuntimeSpec)) := do
+    IO (Except String ResolvedRuntime) := do
   let trimmed := rt.trimAscii.copy
   if trimmed.isEmpty then return .error "runtime cannot be empty"
-  let resolveUvSpec (baseSpec : UvRuntimeSpec) : IO (Except String (String × Option UvRuntimeSpec)) := do
+  let resolvePlainExe (target : String) : IO (Except String String) := do
+    if let some ex := extrasOverride? then
+      if !ex.isEmpty then
+        return .error s!"runtime '{trimmed}': {ex.display} (--extra/--all-extras) requires a uv-managed runtime (e.g. 'uv:3.15' or [runtimes.<name>])"
+    if target.contains '/' then
+      if target.startsWith "/" then
+        if !(← isExecutable target) then
+          if target == trimmed then
+            return .error s!"runtime '{trimmed}' is not an executable file"
+          else
+            return .error s!"runtime '{trimmed}' ('{target}') is not an executable file"
+      return .ok target
+    if let some bin ← findInPath target then return .ok bin
+    if target.startsWith "cpython" then
+      let suffix := target.drop 7
+      let candidates := if suffix.isEmpty then ["python3", "python"] else ["python" ++ suffix.copy]
+      for cand in candidates do
+        if let some bin ← findInPath cand then return .ok bin
+      let tried := String.intercalate "' or '" candidates
+      return .error s!"runtime '{trimmed}' (resolved as '{tried}') not found in PATH"
+    if target == trimmed then return .error s!"runtime '{trimmed}' not found in PATH"
+    return .error s!"runtime '{trimmed}' (aliased to '{target}') not found in PATH"
+  let resolveUvSpec (baseSpec : UvRuntimeSpec) : IO (Except String ResolvedRuntime) := do
     let spec ← match extrasOverride? with
       | none    => pure baseSpec
       | some ex =>
@@ -962,12 +994,24 @@ public def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × Stri
     if deferUvProvision then
       if (← findInPath "uv").isNone then
         return .error s!"runtime '{trimmed}' ({spec.summary}) requires 'uv' for auto-provisioning, but 'uv' was not found in PATH"
-      return .ok (uvDeferredExe trimmed (uvEffectiveExtras? (some spec)), some spec)
+      return .ok {
+        label? := some trimmed,
+        exe? := some (uvDeferredExe trimmed (uvEffectiveExtras? (some spec))),
+        uvSpec? := some spec, jit? := spec.jit
+      }
     match ← provisionUvRuntime trimmed spec projectDir anchorDir quiet repoRootDir with
-    | .ok exe  => return .ok (exe, some spec)
+    | .ok exe  => return .ok { label? := some trimmed, exe? := some exe, uvSpec? := some spec, jit? := spec.jit }
     | .error e => return .error e
   if let some spec := uvRuntimes.find? (·.1 == trimmed) |>.map Prod.snd then
     return ← resolveUvSpec spec
+  if let some spec := cmdRuntimes.find? (·.1 == trimmed) |>.map Prod.snd then
+    match ← resolvePlainExe spec.exe with
+    | .error e => return .error e
+    | .ok exe  =>
+      return .ok {
+        label? := some trimmed, exe? := some exe, cmdSpec? := some spec,
+        args := spec.args.toArray, env := spec.env.toArray, jit? := spec.jit
+      }
   let target := (aliases.find? (·.1 == trimmed) |>.map Prod.snd).getD trimmed
   match parseInlineUvRuntimeSpec target with
   | .error e => return .error e
@@ -979,32 +1023,30 @@ public def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × Stri
     if !trimmed.contains '/' && (trimmed.contains '[' || trimmed.contains ']') then
       let basePart := ((trimmed.splitOn "[").headD "").trimAscii.copy
       let hint :=
-        if !basePart.isEmpty && (uvRuntimes.any (·.1 == basePart) || aliases.any (·.1 == basePart)) then
+        if !basePart.isEmpty && (uvRuntimes.any (·.1 == basePart) || aliases.any (·.1 == basePart) || cmdRuntimes.any (·.1 == basePart)) then
           s!" (pass '--runtime {basePart}' with '--extra <name>' / '--all-extras' / '--no-extras')"
         else
           " (pass '--extra <name>' / '--all-extras' / '--no-extras' separately from '--runtime')"
       return .error s!"runtime '{trimmed}': bracketed '[extras]' syntax is not supported{hint}"
-    if let some ex := extrasOverride? then
-      if !ex.isEmpty then
-        return .error s!"runtime '{trimmed}': {ex.display} (--extra/--all-extras) requires a uv-managed runtime (e.g. 'uv:3.15' or [runtimes.<name>])"
-    if target.contains '/' then
-      if target.startsWith "/" then
-        if !(← isExecutable target) then
-          if target == trimmed then
-            return .error s!"runtime '{trimmed}' is not an executable file"
-          else
-            return .error s!"runtime '{trimmed}' ('{target}') is not an executable file"
-      return .ok (target, none)
-    if let some bin ← findInPath target then return .ok (bin, none)
-    if target.startsWith "cpython" then
-      let suffix := target.drop 7
-      let candidates := if suffix.isEmpty then ["python3", "python"] else ["python" ++ suffix.copy]
-      for cand in candidates do
-        if let some bin ← findInPath cand then return .ok (bin, none)
-      let tried := String.intercalate "' or '" candidates
-      return .error s!"runtime '{trimmed}' (resolved as '{tried}') not found in PATH"
-    if target == trimmed then return .error s!"runtime '{trimmed}' not found in PATH"
-    return .error s!"runtime '{trimmed}' (aliased to '{target}') not found in PATH"
+    match ← resolvePlainExe target with
+    | .error e => return .error e
+    | .ok exe  => return .ok { label? := some trimmed, exe? := some exe }
+
+/-- Resolve a runtime identifier, `[runtimes]` alias, `[runtimes.<name>]` `uv` spec, or inline
+    `uv:<python>` spec (inheriting `[uv]` defaults and applying any orthogonal `extrasOverride?`
+    from `[benchmarks.matrix]` or CLI `--extra`/`--all-extras`/`--no-extras`) to
+    `(executable, uvSpec?)`. When `deferUvProvision = true`, validates the `uv` spec and confirms
+    `uv` is in `PATH` without creating a virtualenv yet. -/
+public def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := [])
+    (uvRuntimes : List (String × UvRuntimeSpec) := [])
+    (projectDir : String := ".") (anchorDir : String := ".") (quiet : Bool := false)
+    (deferUvProvision : Bool := false) (repoRootDir : String := "")
+    (uvDefaults : UvDefaults := {}) (extrasOverride? : Option MatrixExtrasOpt := none)
+    (cmdRuntimes : List (String × CommandRuntimeSpec) := []) :
+    IO (Except String (String × Option UvRuntimeSpec)) := do
+  match ← resolveRuntimeSpecWithUv rt aliases uvRuntimes cmdRuntimes projectDir anchorDir quiet deferUvProvision repoRootDir uvDefaults extrasOverride? with
+  | .error e => return .error e
+  | .ok r    => return .ok (r.exe?.getD "", r.uvSpec?)
 
 /-- Return the canonical PEP 405 virtualenv root directory for `exePath` when
     `<venv>/bin/<exe>` has a sibling `<venv>/pyvenv.cfg`, without dereferencing the final
@@ -1148,8 +1190,8 @@ public def detectRuntimeIsJit (explicitJit? : Option Bool) (rtLabel? rtExe? : Op
     name > resolved executable/pyvenv inspection > runtime label. -/
 public def detectUvRuntimeIsJit (benchJit? : Option Bool) (uvSpec? : Option UvRuntimeSpec)
     (rtLabel? resolvedExe? : Option String) (argv : Array String)
-    (anchorDir : String := ".") : IO (Option Bool × Bool) := do
-  let explicitJit? := benchJit? <|> uvSpec?.bind (·.jit)
+    (anchorDir : String := ".") (rtJit? : Option Bool := none) : IO (Option Bool × Bool) := do
+  let explicitJit? := benchJit? <|> uvSpec?.bind (·.jit) <|> rtJit?
   let jitOv := explicitJit? <|>
     (uvSpec?.bind fun s => if runtimeLooksLikeJit s.python then some true else none)
   let exeForJit := match resolvedExe? with
@@ -1167,6 +1209,54 @@ public def expandCommandTokens (toks : Array String) (repoRoot : String)
   let bindings := (if repoRoot.isEmpty then [] else [("repo_root", repoRoot)]) ++ vars
   if bindings.isEmpty then toks else toks.map (expandBracedPlaceholders · bindings)
 
+/-- Expand tokenized command `rawTokens` with `bindings`, splicing `rtArgs` right after `rtExe?`
+    whenever a standalone `"{runtime}"` token appears, and failing closed if `rtArgs` is non-empty
+    while `{runtime}` is embedded inside a larger token (e.g. `--bin={runtime}`). -/
+public def expandTokensWithRuntime (rawTokens : Array String) (bindings : List (String × String))
+    (rtExe? : Option String) (rtArgs : Array String) (rtLabel : String) :
+    Except String (Array String) := do
+  let mut out : Array String := Array.emptyWithCapacity (rawTokens.size + rtArgs.size)
+  for tok in rawTokens do
+    if tok == "{runtime}" then
+      match rtExe? with
+      | some exe =>
+        out := out.push exe
+        for a in rtArgs do out := out.push a
+      | none =>
+        out := out.push (expandBracedPlaceholders tok bindings)
+    else if containsPlaceholder tok "runtime" && !rtArgs.isEmpty then
+      throw s!"runtime '{rtLabel}' defines 'args' and requires a standalone '\{runtime}' token (cannot embed inside '{tok}')"
+    else
+      out := out.push (expandBracedPlaceholders tok bindings)
+  return out
+
+/-- Resolve `{runtime}` (including `uv`-managed and structured command runtimes) for a command
+    template's unexpanded tokens. -/
+public def resolveTemplateRuntimeSpecWithUvIO (rawTokens : Array String)
+    (runtimeName? : Option String) (explicitRuntime : Bool)
+    (aliases : List (String × String) := []) (uvRuntimes : List (String × UvRuntimeSpec) := [])
+    (cmdRuntimes : List (String × CommandRuntimeSpec) := [])
+    (repoRoot : String := "") (projectDir : String := ".") (anchorDir : String := ".")
+    (quiet : Bool := false) (deferUvProvision : Bool := false)
+    (uvDefaults : UvDefaults := {}) (extrasOverride? : Option MatrixExtrasOpt := none)
+    (cmdLabel : String := "benchmark command")
+    (runtimeFlagsHint : String := "--runtime/--base-runtime/--cand-runtime") :
+    IO (Except String ResolvedRuntime) := do
+  let hasRuntime := rawTokens.any (containsPlaceholder · "runtime")
+  if hasRuntime then
+    match runtimeName? with
+    | none =>
+      return .error s!"{cmdLabel} contains '\{runtime}' but neither --runtime nor runtimes is set"
+    | some rt =>
+      let trimmed := rt.trimAscii.copy
+      resolveRuntimeSpecWithUv trimmed aliases uvRuntimes cmdRuntimes projectDir anchorDir quiet deferUvProvision repoRoot uvDefaults extrasOverride?
+  else
+    if explicitRuntime then
+      return .error s!"a runtime flag ({runtimeFlagsHint}) was specified but {cmdLabel} does not contain '\{runtime}'"
+    if extrasOverride?.isSome then
+      return .error s!"an extras flag (--extra/--all-extras/--no-extras) was specified but {cmdLabel} does not contain '\{runtime}'"
+    return .ok {}
+
 /-- Resolve `{runtime}` (including uv-managed runtimes and extras validation) for a command
     template's unexpanded tokens. Shared between `resolveTemplateArgvWithUvIO` and
     `diagnose --scale` so runtime/extras diagnostics stay consistent. -/
@@ -1177,45 +1267,32 @@ public def resolveTemplateRuntimeWithUvIO (rawTokens : Array String)
     (quiet : Bool := false) (deferUvProvision : Bool := false)
     (uvDefaults : UvDefaults := {}) (extrasOverride? : Option MatrixExtrasOpt := none)
     (cmdLabel : String := "benchmark command")
-    (runtimeFlagsHint : String := "--runtime/--base-runtime/--cand-runtime") :
+    (runtimeFlagsHint : String := "--runtime/--base-runtime/--cand-runtime")
+    (cmdRuntimes : List (String × CommandRuntimeSpec) := []) :
     IO (Except String (Option String × Option String × Option UvRuntimeSpec)) := do
-  let hasRuntime := rawTokens.any (containsPlaceholder · "runtime")
-  if hasRuntime then
-    match runtimeName? with
-    | none =>
-      return .error s!"{cmdLabel} contains '\{runtime}' but neither --runtime nor runtimes is set"
-    | some rt =>
-      let trimmed := rt.trimAscii.copy
-      match ← resolveRuntimeExeWithUv trimmed aliases uvRuntimes projectDir anchorDir quiet deferUvProvision repoRoot uvDefaults extrasOverride? with
-      | .error e => return .error e
-      | .ok (exe, uvSpec?) => return .ok (some trimmed, some exe, uvSpec?)
-  else
-    if explicitRuntime then
-      return .error s!"a runtime flag ({runtimeFlagsHint}) was specified but {cmdLabel} does not contain '\{runtime}'"
-    if extrasOverride?.isSome then
-      return .error s!"an extras flag (--extra/--all-extras/--no-extras) was specified but {cmdLabel} does not contain '\{runtime}'"
-    return .ok (none, none, none)
+  match ← resolveTemplateRuntimeSpecWithUvIO rawTokens runtimeName? explicitRuntime aliases uvRuntimes cmdRuntimes repoRoot projectDir anchorDir quiet deferUvProvision uvDefaults extrasOverride? cmdLabel runtimeFlagsHint with
+  | .error e => return .error e
+  | .ok r    => return .ok (r.label?, r.exe?, r.uvSpec?)
 
-public def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
+/-- Full template expansion returning `(argv, ResolvedRuntime)`, supporting structured
+    `CommandRuntimeSpec` `args`, `env`, and `jit` alongside `uv` and string aliases. -/
+public def resolveTemplateArgvSpecWithUvIO (cmdTemplate : String) (scales : List String)
     (inputFlag? : Option String) (allowLastScale : Bool)
     (runtimeName? : Option String) (explicitRuntime : Bool)
     (aliases : List (String × String) := []) (uvRuntimes : List (String × UvRuntimeSpec) := [])
+    (cmdRuntimes : List (String × CommandRuntimeSpec) := [])
     (repoRoot : String := "") (projectDir : String := ".") (anchorDir : String := ".")
     (quiet : Bool := false) (deferUvProvision : Bool := false)
     (uvDefaults : UvDefaults := {}) (varSubsts : List (String × String) := [])
     (extraArgs : String := "") (extrasOverride? : Option MatrixExtrasOpt := none)
     (vars : List (String × String) := []) :
-    IO (Except String (Array String × Option String × Option String × Option UvRuntimeSpec)) := do
+    IO (Except String (Array String × ResolvedRuntime)) := do
   let rawTokens := splitArgv cmdTemplate
   if !hasValidExe rawTokens then
     return .error "benchmark command must be non-empty"
-  -- Check `{runtime}` and `{input}` on unexpanded `rawTokens` and perform a single
-  -- simultaneous placeholder pass so `[vars]`, `{repo_root}`, runtime paths, and matrix `{var}`
-  -- values can never inject or re-expand one another. `{harness_root}` stays late-bound.
-  let (resolvedRt?, resolvedExe?, uvSpec?) ←
-    match ← resolveTemplateRuntimeWithUvIO rawTokens runtimeName? explicitRuntime
-        aliases uvRuntimes repoRoot projectDir anchorDir quiet deferUvProvision uvDefaults
-        extrasOverride? with
+  let rt ← match ← resolveTemplateRuntimeSpecWithUvIO rawTokens runtimeName? explicitRuntime
+      aliases uvRuntimes cmdRuntimes repoRoot projectDir anchorDir quiet deferUvProvision uvDefaults
+      extrasOverride? with
     | .error e => return .error e
     | .ok res  => pure res
   let hasInput := rawTokens.any (containsPlaceholder · "input")
@@ -1237,16 +1314,35 @@ public def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List Str
     (if repoRoot.isEmpty then [] else [("repo_root", repoRoot)]) ++
     vars ++
     varSubsts ++
-    (match resolvedExe? with | some exe => [("runtime", exe)] | none => []) ++
+    (match rt.exe? with | some exe => [("runtime", exe)] | none => []) ++
     (match resolvedInputVal? with | some v => [("input", v)] | none => [])
-  let argv0 := rawTokens.map (expandBracedPlaceholders · bindings)
+  let argv0 ← match expandTokensWithRuntime rawTokens bindings rt.exe? rt.args (rt.label?.getD "") with
+    | .ok a    => pure a
+    | .error e => return .error e
   let trimmedExtra := extraArgs.trimAscii
   let argv :=
     if trimmedExtra.isEmpty then argv0
     else argv0 ++ splitArgv trimmedExtra.copy
   if !hasValidExe argv then
     return .error "benchmark command must be non-empty"
-  return .ok (argv, resolvedRt?, resolvedExe?, uvSpec?)
+  return .ok (argv, rt)
+
+public def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
+    (inputFlag? : Option String) (allowLastScale : Bool)
+    (runtimeName? : Option String) (explicitRuntime : Bool)
+    (aliases : List (String × String) := []) (uvRuntimes : List (String × UvRuntimeSpec) := [])
+    (repoRoot : String := "") (projectDir : String := ".") (anchorDir : String := ".")
+    (quiet : Bool := false) (deferUvProvision : Bool := false)
+    (uvDefaults : UvDefaults := {}) (varSubsts : List (String × String) := [])
+    (extraArgs : String := "") (extrasOverride? : Option MatrixExtrasOpt := none)
+    (vars : List (String × String) := [])
+    (cmdRuntimes : List (String × CommandRuntimeSpec) := []) :
+    IO (Except String (Array String × Option String × Option String × Option UvRuntimeSpec)) := do
+  match ← resolveTemplateArgvSpecWithUvIO cmdTemplate scales inputFlag? allowLastScale
+      runtimeName? explicitRuntime aliases uvRuntimes cmdRuntimes repoRoot projectDir anchorDir
+      quiet deferUvProvision uvDefaults varSubsts extraArgs extrasOverride? vars with
+  | .error e      => return .error e
+  | .ok (argv, r) => return .ok (argv, r.label?, r.exe?, r.uvSpec?)
 
 def dirHasProjectMarkers (dir : String) : IO Bool := do
   let (lang, _, _) ← detectLanguage dir
@@ -1483,22 +1579,218 @@ public def expandHarnessRootArgvEnv (argv : Array String) (env : Array (String �
   (argv.map (expandBracedPlaceholders · bindings),
    env.map fun (k, v) => (k, expandBracedPlaceholders v bindings))
 
+/-- Build-affecting ambient environment variables included in warm-worktree build-stamp epochs
+    whenever not scrubbed by Melpomene. -/
+def warmBuildAmbientEnvKeys : Array String := #[
+  "PATH", "CC", "CXX", "AR", "LD",
+  "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
+  "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET",
+  "RUSTUP_TOOLCHAIN", "CARGO_PROFILE_RELEASE_DEBUG",
+  "GOFLAGS", "CGO_ENABLED", "CGO_CFLAGS", "CGO_LDFLAGS", "GOOS", "GOARCH",
+  "CMAKE_BUILD_TYPE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "PKG_CONFIG_PATH",
+  "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME",
+  "LEAN_PATH", "ELAN_TOOLCHAIN",
+  "PYTHONPATH", "VIRTUAL_ENV", "PYPY_USESSION_DIR",
+  "SQLX_OFFLINE"
+]
+
+/-- Canonicalize an environment array by keeping the last value per key and sorting by key,
+    so build-task deduplication and build-stamp keys are invariant to key ordering and overrides. -/
+def canonicalizeEnv (env : Array (String × String)) : Array (String × String) := Id.run do
+  let mut dedup : Array (String × String) := Array.emptyWithCapacity env.size
+  for (k, v) in env do
+    match dedup.findIdx? (·.1 == k) with
+    | some idx => dedup := dedup.set! idx (k, v)
+    | none     => dedup := dedup.push (k, v)
+  return dedup.qsort fun a b => a.1 < b.1
+
+/-- Slot-wide build-stamp epoch keyed on `(sha, shareFingerprint, submoduleStamps, ambientToolchainEnv)`.
+    Any change to commit SHA, shared caches/`share_paths`, submodules, or ambient toolchain env
+    changes the epoch and evicts all prior stamps in that slot, preventing A -> B -> A poisoning. -/
+public def computeWarmSlotEpochKey (info : WarmSlotBuildInfo) : IO String := do
+  let mut h : UInt64 := 0xcbf29ce484222325
+  h := hashStrField h "mel-build-epoch-v2"
+  h := hashStrField h info.sha
+  h := hashStrField h info.shareFingerprint
+  let sortedSubs := info.submoduleStamps.qsort fun a b =>
+    if a.1 != b.1 then a.1 < b.1 else a.2 < b.2
+  h := hashStrField h (toString sortedSubs.size)
+  for (subRel, subSha) in sortedSubs do
+    h := hashStrField h subRel
+    h := hashStrField h subSha
+  for ak in warmBuildAmbientEnvKeys do
+    if scrubBuildAndVerifySuiteEnvKeys.contains ak then
+      continue
+    h := hashStrField h ak
+    match ← IO.getEnv ak with
+    | some av =>
+      h := hashStrField h "1"
+      h := hashStrField h av
+    | none =>
+      h := hashStrField h "0"
+  return s!"v2:{info.sha}:{u64ToHex16 h}"
+
+/-- Content-addressed build-stamp key for a single build task inside a locked warm worktree slot:
+    `<slotEpoch>:<taskHash>`, where `taskHash` covers `(buildCwd, execCwd, expandedArgv, canonicalEnv)`. -/
+public def computeWarmBuildStampKey (info : WarmSlotBuildInfo) (bArgv : Array String)
+    (buildCwd : String) (env : Array (String × String)) (execCwd : String := buildCwd) : IO String := do
+  let epochKey ← computeWarmSlotEpochKey info
+  let canonEnv := canonicalizeEnv env
+  let mut h : UInt64 := 0xcbf29ce484222325
+  h := hashStrField h "mel-build-task-v2"
+  h := hashStrField h buildCwd
+  h := hashStrField h execCwd
+  h := hashStrField h (toString bArgv.size)
+  for tok in bArgv do
+    h := hashStrField h tok
+  h := hashStrField h (toString canonEnv.size)
+  for (k, v) in canonEnv do
+    h := hashStrField h k
+    h := hashStrField h v
+  return s!"{epochKey}:{u64ToHex16 h}"
+
+private def warmBuildStampRecordKey (recStr : String) : String :=
+  match recStr.splitOn "\t" with
+  | k :: _ => k
+  | []     => recStr
+
+private def normWarmOutputRel (rel : String) : String :=
+  let rec stripDotSlash : Nat → String → String
+    | 0, s     => s
+    | n + 1, s => if s.startsWith "./" then stripDotSlash n (s.drop 2).copy else s
+  stripDotSlash 16 rel
+
+private def warmBuildStampConcreteOutputs (recStr : String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  match recStr.splitOn "\t" with
+  | [] | [_] => return #[]
+  | _ :: outs =>
+    for entry in outs do
+      if entry.startsWith "E:" || entry.startsWith "F:" then
+        let nr := normWarmOutputRel (entry.drop 2).copy
+        if !out.contains nr then out := out.push nr
+    return out
+
+private def warmBuildStampOutputsPresent (execCwd : String) (recStr : String)
+    (curExpectedExes curExpectedFiles : Array String) : IO Bool := do
+  let mut checkedExes : Array String := #[]
+  let mut absentExes : Array String := #[]
+  let mut checkedFiles : Array String := #[]
+  let mut absentFiles : Array String := #[]
+  match recStr.splitOn "\t" with
+  | [] | [_] => pure ()
+  | _ :: outs =>
+    for entry in outs do
+      if entry.startsWith "E:" then
+        let rel := (entry.drop 2).copy
+        if !(← isExecutable (System.FilePath.mk execCwd / rel).toString) then
+          return false
+        checkedExes := checkedExes.push (normWarmOutputRel rel)
+      else if entry.startsWith "AE:" then
+        absentExes := absentExes.push (normWarmOutputRel (entry.drop 3).copy)
+      else if entry.startsWith "F:" then
+        let rel := (entry.drop 2).copy
+        if !(← (System.FilePath.mk execCwd / rel).pathExists) then
+          return false
+        checkedFiles := checkedFiles.push (normWarmOutputRel rel)
+      else if entry.startsWith "AF:" then
+        absentFiles := absentFiles.push (normWarmOutputRel (entry.drop 3).copy)
+  -- Also verify the current invocation's expected outputs unless the recorded build explicitly
+  -- observed them as absent in `execCwd` (e.g. a `.nox/.../bin/python` venv resolved from anchor).
+  for rel in curExpectedExes do
+    let nr := normWarmOutputRel rel
+    if !checkedExes.contains nr && !absentExes.contains nr then
+      if !(← isExecutable (System.FilePath.mk execCwd / rel).toString) then
+        return false
+  for rel in curExpectedFiles do
+    let nr := normWarmOutputRel rel
+    if !checkedFiles.contains nr && !absentFiles.contains nr then
+      if !(← (System.FilePath.mk execCwd / rel).pathExists) then
+        return false
+  return true
+
+private def encodeWarmBuildStampRecord (stampKey execCwd : String)
+    (expectedExes expectedFiles : Array String) : IO String := do
+  let mut parts : Array String := #[stampKey]
+  for rel in expectedExes do
+    if !rel.contains '\t' && !rel.contains '\n' && !rel.contains '\r' then
+      if ← isExecutable (System.FilePath.mk execCwd / rel).toString then
+        parts := parts.push s!"E:{rel}"
+      else
+        parts := parts.push s!"AE:{rel}"
+  for rel in expectedFiles do
+    if !rel.contains '\t' && !rel.contains '\n' && !rel.contains '\r' then
+      if ← (System.FilePath.mk execCwd / rel).pathExists then
+        parts := parts.push s!"F:{rel}"
+      else
+        parts := parts.push s!"AF:{rel}"
+  return String.intercalate "\t" parts.toList
+
+private def runGitBuildSide (sideLabel : String) (bArgv : Array String)
+    (cleanEnv : Array (String × String)) (buildCwd execCwd : String)
+    (warmSlot? : Option WarmSlotBuildInfo) (minStackBytes timeoutMs : Nat)
+    (forceBuild : Bool) (expectedExes expectedFiles : Array String) :
+    IO (Except String Unit) := do
+  let (bArgvS, envS) := expandHarnessRootArgvEnv bArgv cleanEnv buildCwd
+  match warmSlot? with
+  | some info =>
+    let epochPrefix := (← computeWarmSlotEpochKey info) ++ ":"
+    let stampKey ← computeWarmBuildStampKey info bArgvS buildCwd envS execCwd
+    let existing ← readWarmBuildStamps info
+    let validStamps := existing.filter fun r => (warmBuildStampRecordKey r).startsWith epochPrefix
+    if !forceBuild then
+      if let some matched := validStamps.find? (fun r => warmBuildStampRecordKey r == stampKey) then
+        if ← warmBuildStampOutputsPresent execCwd matched expectedExes expectedFiles then
+          return .ok ()
+    -- Before rebuilding, evict stale epochs, this task's prior stamp, any opaque prior stamp
+    -- (zero concrete outputs), and any stamp whose concrete outputs overlap the current build's
+    -- expected outputs (or all stamps if the current build itself has no concrete output targets).
+    let curNormOuts := (expectedExes ++ expectedFiles).map normWarmOutputRel
+    let keptBeforeBuild :=
+      if curNormOuts.isEmpty then #[]
+      else
+        validStamps.filter fun r =>
+          if warmBuildStampRecordKey r == stampKey then false
+          else
+            let rOuts := warmBuildStampConcreteOutputs r
+            !rOuts.isEmpty && !rOuts.any (curNormOuts.contains ·)
+    if keptBeforeBuild != existing then
+      if let .error e := ← writeWarmBuildStamps info keptBeforeBuild then
+        return .error s!"{sideLabel} failed to invalidate warm build stamp before rebuild: {e}"
+    let res ← execTimed bArgvS buildCwd timeoutMs envS scrubBuildAndVerifySuiteEnvKeys (minStackBytes := minStackBytes)
+    if !res.succeeded then
+      return .error s!"{sideLabel} build failed {res.errSummary}"
+    let recStr ← encodeWarmBuildStampRecord stampKey execCwd expectedExes expectedFiles
+    let finalStamps :=
+      if (warmBuildStampConcreteOutputs recStr).isEmpty then #[recStr]
+      else keptBeforeBuild.push recStr
+    if let .error e := ← writeWarmBuildStamps info finalStamps then
+      return .error s!"{sideLabel} failed to record warm build stamp: {e}"
+    return .ok ()
+  | none =>
+    let res ← execTimed bArgvS buildCwd timeoutMs envS scrubBuildAndVerifySuiteEnvKeys (minStackBytes := minStackBytes)
+    if !res.succeeded then
+      return .error s!"{sideLabel} build failed {res.errSummary}"
+    return .ok ()
+
 public def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool)
-    (env : Array (String × String) := #[]) (minStackBytes : Nat := 0) (timeoutMs : Nat := 300000) :
+    (env : Array (String × String) := #[]) (minStackBytes : Nat := 0) (timeoutMs : Nat := 300000)
+    (forceBuild : Bool := false)
+    (expectedExes : Array String := #[]) (expectedFiles : Array String := #[]) :
     IO (Except String Unit) := do
   if let some bArgv := buildArgv? then
     let cleanEnv := stripBuildAndVerifySuiteEnv env
     let baseBuildCwd := if buildAtRoot then pair.baseRoot else pair.baseCwd
     let candBuildCwd := if buildAtRoot then pair.candRoot else pair.candCwd
-    let (bArgvB, envB) := expandHarnessRootArgvEnv bArgv cleanEnv baseBuildCwd
-    let bRes ← execTimed bArgvB baseBuildCwd timeoutMs envB scrubBuildAndVerifySuiteEnvKeys (minStackBytes := minStackBytes)
-    if !bRes.succeeded then
-      return .error s!"baseline ({pair.baseLabel}) build failed {bRes.errSummary}"
+    if let .error e := ← runGitBuildSide s!"baseline ({pair.baseLabel})" bArgv cleanEnv
+        baseBuildCwd pair.baseCwd pair.baseWarmSlot? minStackBytes timeoutMs forceBuild
+        expectedExes expectedFiles then
+      return .error e
     if candBuildCwd != baseBuildCwd then
-      let (bArgvC, envC) := expandHarnessRootArgvEnv bArgv cleanEnv candBuildCwd
-      let cRes ← execTimed bArgvC candBuildCwd timeoutMs envC scrubBuildAndVerifySuiteEnvKeys (minStackBytes := minStackBytes)
-      if !cRes.succeeded then
-        return .error s!"candidate ({pair.candLabel}) build failed {cRes.errSummary}"
+      if let .error e := ← runGitBuildSide s!"candidate ({pair.candLabel})" bArgv cleanEnv
+          candBuildCwd pair.candCwd pair.candWarmSlot? minStackBytes timeoutMs forceBuild
+          expectedExes expectedFiles then
+        return .error e
   return .ok ()
 
 public def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Array String)) := do
@@ -1517,6 +1809,8 @@ public structure BuildTask where
   timeoutMs     : Nat := 300000
   minStackBytes : Nat := 0
   buildAtRoot   : Bool := false
+  expectedExes  : Array String := #[]
+  expectedFiles : Array String := #[]
   deriving Repr, BEq, Inhabited
 
 public structure CompareCell where
@@ -1526,6 +1820,8 @@ public structure CompareCell where
   extras?         : Option MatrixExtrasOpt := none
   input?          : Option String := none
   runtimeExe?     : Option String
+  runtimeArgs     : Array String := #[]
+  runtimeEnv      : Array (String × String) := #[]
   uvSpec?         : Option UvRuntimeSpec := none
   argv            : Array String
   isJit           : Bool
@@ -1542,21 +1838,27 @@ public structure CompareCell where
   buildEnv        : Array (String × String) := #[]
   sharePaths      : List String := []
   ownedPrefixes?  : Option (List String) := none
-  layoutFloorBps? : Option Nat := none
+  objectives      : CellObjectives := {}
   env             : Array (String × String) := #[]
 
 public def CompareCell.isSuite (c : CompareCell) : Bool :=
   c.suite
 
-/-- Canonicalize an environment array by keeping the last value per key and sorting by key,
-    so build-task deduplication is invariant to key ordering and redundant overrides. -/
-def canonicalizeEnv (env : Array (String × String)) : Array (String × String) := Id.run do
-  let mut dedup : Array (String × String) := Array.emptyWithCapacity env.size
-  for (k, v) in env do
-    match dedup.findIdx? (·.1 == k) with
-    | some idx => dedup := dedup.set! idx (k, v)
-    | none     => dedup := dedup.push (k, v)
-  return dedup.qsort fun a b => a.1 < b.1
+private def extractExpectedBuildOutputs (argv : Array String) : Array String × Array String := Id.run do
+  let mut exes : Array String := #[]
+  let mut files : Array String := #[]
+  if let some exe := argv[0]? then
+    if !exe.isEmpty && exe.contains '/' && !exe.startsWith "/" && !exe.contains '{' && !isDeferredUvExe exe then
+      exes := exes.push exe
+  for tok in argv do
+    if tok.startsWith "@" then
+      let rel := (tok.drop 1).copy
+      if !rel.isEmpty && rel.contains '/' && !rel.startsWith "/" && !rel.contains '{' && !files.contains rel then
+        files := files.push rel
+  return (exes, files)
+
+private def mergeUniqueStrings (a b : Array String) : Array String :=
+  b.foldl (fun acc x => if acc.contains x then acc else acc.push x) a
 
 /-- Resolve a single local or per-benchmark `BuildTask` (used by `diagnose --build`).
     Per-benchmark `env` is merged only when the benchmark declares its own `build_cmd`;
@@ -1598,25 +1900,31 @@ public def resolveBuildTasks (cfg : Config) (cells : Array CompareCell)
       let bEnv := canonicalizeEnv (if cell.buildEnv.isEmpty then cfg.env.toArray else cell.buildEnv)
       let bStack := if cell.minStackBytes == 0 then baseStack else cell.minStackBytes
       let bTimeout := cell.buildTimeoutMs
+      let (cellExes, cellFiles) := extractExpectedBuildOutputs cell.argv
       match tasks.findIdx? (fun t => t.argv == bArgv && t.env == bEnv && t.buildAtRoot == buildAtRoot) with
       | some idx =>
         let prev := tasks[idx]!
         tasks := tasks.set! idx {
           prev with
           timeoutMs := max prev.timeoutMs bTimeout,
-          minStackBytes := max prev.minStackBytes bStack
+          minStackBytes := max prev.minStackBytes bStack,
+          expectedExes := mergeUniqueStrings prev.expectedExes cellExes,
+          expectedFiles := mergeUniqueStrings prev.expectedFiles cellFiles
         }
       | none =>
         tasks := tasks.push {
           argv := bArgv, env := bEnv, timeoutMs := bTimeout,
-          minStackBytes := bStack, buildAtRoot
+          minStackBytes := bStack, buildAtRoot,
+          expectedExes := cellExes, expectedFiles := cellFiles
         }
   return tasks
 
-/-- Execute deduplicated build tasks sequentially across baseline and candidate worktrees. -/
-public def buildGitPairTasks (tasks : Array BuildTask) (pair : GitRefPair) : IO (Except String Unit) := do
+/-- Execute deduplicated build tasks sequentially across baseline and candidate worktrees,
+    skipping cached builds on unchanged clean warm worktree slots unless `forceBuild = true`. -/
+public def buildGitPairTasks (tasks : Array BuildTask) (pair : GitRefPair)
+    (forceBuild : Bool := false) : IO (Except String Unit) := do
   for t in tasks do
-    if let .error e := ← buildGitPair (some t.argv) pair t.buildAtRoot t.env t.minStackBytes t.timeoutMs then
+    if let .error e := ← buildGitPair (some t.argv) pair t.buildAtRoot t.env t.minStackBytes t.timeoutMs forceBuild t.expectedExes t.expectedFiles then
       return .error e
   return .ok ()
 
@@ -1725,16 +2033,16 @@ public def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
   let cellMatchesVerify (v : VerifySpec) (c : CompareCell) : Bool :=
     v.benchmarks.isEmpty || c.benchGroup?.any (v.benchmarks.contains ·)
   let collectActiveRts (matchingCells : Array CompareCell) :
-      Array (String × Option MatrixExtrasOpt × String) := Id.run do
+      Array (String × Option MatrixExtrasOpt × String × Array String × Array (String × String)) := Id.run do
     -- Deduplicate active `(runtime, effectiveExtras)` pairs canonically so a cell with `extras? = none`
     -- and a cell with `extras? = some []` that resolve to the exact same effective `uvSpec` extras run
     -- each `[[verify]]` gate only once, with order-independent names, JSON metadata, and deferred keys.
-    let mut out : Array (String × Option MatrixExtrasOpt × String) := #[]
+    let mut out : Array (String × Option MatrixExtrasOpt × String × Array String × Array (String × String)) := #[]
     for cell in matchingCells do
       if let (some rt, some exe) := (cell.runtime?, cell.runtimeExe?) then
         let effEx? := uvEffectiveExtras? cell.uvSpec?
-        if !out.any (fun (r, e?, _) => r == rt && e? == effEx?) then
-          out := out.push (rt, effEx?, exe)
+        if !out.any (fun (r, e?, _, _, _) => r == rt && e? == effEx?) then
+          out := out.push (rt, effEx?, exe, cell.runtimeArgs, cell.runtimeEnv)
     return out
   let baseBindings : List (String × String) :=
     (if cfg.repoRoot.isEmpty then [] else [("repo_root", cfg.repoRoot)]) ++ cfg.vars
@@ -1754,7 +2062,7 @@ public def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
       let activeRts := collectActiveRts matchingCells
       if activeRts.isEmpty then
         return .error s!"[[verify]] entry '{vName}' contains '\{runtime}' but no active runtime is configured for this comparison"
-      for (rt, effEx?, exe) in activeRts do
+      for (rt, effEx?, exe, rtArgs, rtEnv) in activeRts do
         let expandedCmd := expandBracedPlaceholders v.command (baseBindings ++ [("runtime", rt)])
         let multiEx := activeRts.countP (·.1 == rt) > 1
         let showEx? : Option MatrixExtrasOpt := match effEx? with
@@ -1770,9 +2078,17 @@ public def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
               if exSuffix.isEmpty then expandedCmd else s!"{expandedCmd} {exSuffix}"
             else
               s!"{expandedCmd}{exSuffix}@{rt}"
-        let argv := rawToks.map (expandBracedPlaceholders · (baseBindings ++ [("runtime", exe)]))
-        let gEnv := vEnv.map fun (k, val) => (k, expandBracedPlaceholders val [("runtime", exe)])
-        if let .error e := ← checkExePreflight s!"verify gate '{gName}'" argv anchorDir checkLocalRelative then return .error e
+        let argv ← match expandTokensWithRuntime rawToks (baseBindings ++ [("runtime", exe)]) (some exe) rtArgs rt with
+          | .ok a    => pure a
+          | .error e => return .error s!"verify gate '{gName}': {e}"
+        if !rtArgs.isEmpty && v.env.any (fun (_, val) => containsPlaceholder val "runtime") then
+          return .error s!"verify gate '{gName}': runtime '{rt}' defines 'args' and cannot expand '\{runtime}' inside verify env"
+        let gEnv := rtEnv ++ vEnv.map fun (k, val) => (k, expandBracedPlaceholders val [("runtime", exe)])
+        let preflightHarnessRoot := if cfg.repoRoot.isEmpty then anchorDir else cfg.repoRoot
+        let preflightArgv :=
+          if checkLocalRelative then argv.map (expandBracedPlaceholders · [("harness_root", preflightHarnessRoot)])
+          else argv
+        if let .error e := ← checkExePreflight s!"verify gate '{gName}'" preflightArgv anchorDir checkLocalRelative then return .error e
         gates := gates.push {
           name := gName, benchmarks := v.benchmarks, runtime? := some rt, runtimeExe? := some exe,
           extras? := showEx?, effExtras? := effEx?,
@@ -1781,7 +2097,11 @@ public def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     else
       let argv := rawToks.map (expandBracedPlaceholders · baseBindings)
       let expandedCmd := expandBracedPlaceholders v.command baseBindings
-      if let .error e := ← checkExePreflight s!"verify gate '{vName}'" argv anchorDir checkLocalRelative then return .error e
+      let preflightHarnessRoot := if cfg.repoRoot.isEmpty then anchorDir else cfg.repoRoot
+      let preflightArgv :=
+        if checkLocalRelative then argv.map (expandBracedPlaceholders · [("harness_root", preflightHarnessRoot)])
+        else argv
+      if let .error e := ← checkExePreflight s!"verify gate '{vName}'" preflightArgv anchorDir checkLocalRelative then return .error e
       gates := gates.push {
         name := vName, benchmarks := v.benchmarks, runtime? := none, runtimeExe? := none,
         extras? := none, effExtras? := none,
@@ -1897,15 +2217,17 @@ public def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
     | none      => pts
   let mut cells : Array CompareCell := Array.emptyWithCapacity keptPts.size
   for pt in keptPts do
-    match ← resolveTemplateArgvWithUvIO b.command b.scales pt.inputOverride? true pt.runtime?
-        runtimeFlag?.isSome cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir
+    match ← resolveTemplateArgvSpecWithUvIO b.command b.scales pt.inputOverride? true pt.runtime?
+        runtimeFlag?.isSome cfg.runtimeAliases cfg.uvRuntimes cfg.cmdRuntimes cfg.repoRoot anchorDir anchorDir
         quiet deferUvProvision cfg.uvDefaults pt.varSubsts pt.extraArgs pt.extras? cfg.vars with
-    | .ok (argv, resolvedRt?, resolvedExe?, uvSpec?) =>
-      let (explicitJit?, isJit) ← detectUvRuntimeIsJit b.jit uvSpec? resolvedRt? resolvedExe? argv anchorDir
+    | .ok (argv, rt) =>
+      let (explicitJit?, isJit) ← detectUvRuntimeIsJit b.jit rt.uvSpec? rt.label? rt.exe? argv anchorDir rt.jit?
       let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
+      let cellEnv := (pt.mergeRuntimeEnv b rt.env.toList).toArray
       cells := cells.push {
-        benchId? := some pt.displayId, benchGroup? := some b.id, runtime? := resolvedRt?, extras? := pt.extras?,
-        input? := resolvedInput?, runtimeExe? := resolvedExe?, uvSpec?, argv, isJit, explicitJit?,
+        benchId? := some pt.displayId, benchGroup? := some b.id, runtime? := rt.label?, extras? := pt.extras?,
+        input? := resolvedInput?, runtimeExe? := rt.exe?, runtimeArgs := rt.args, runtimeEnv := rt.env,
+        uvSpec? := rt.uvSpec?, argv, isJit, explicitJit?,
         suite := b.suite, seedEnv? := b.seedEnv?.map List.toArray, timeoutSeconds := b.timeoutSeconds,
         minStackBytes := cfg.effectiveMinStackBytes (some b) cliMinStackMb?,
         blocks? := b.blocks,
@@ -1915,8 +2237,8 @@ public def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
         buildEnv := if b.buildCmd?.isSome then (cfg.env ++ b.env).toArray else cfg.env.toArray,
         sharePaths := b.sharePaths,
         ownedPrefixes? := b.ownedPrefixes?,
-        layoutFloorBps? := b.layoutFloorBps?,
-        env := pt.env.toArray
+        objectives := b.cellObjectives,
+        env := cellEnv
       }
     | .error e =>
       let label := (formatCellLabel (some pt.displayId) pt.runtime? pt.extras?).getD pt.displayId

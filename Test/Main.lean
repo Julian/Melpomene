@@ -13047,7 +13047,572 @@ private def testDoctorAndDeepProfiling : IO Unit := do
     check "importJfrJson strips native libs with DSO hints for demangling & default ownership while preserving Java .so packages"
       asprofNatOk
 
-def main : IO Unit := do
+private def testBatch1 : IO Unit := do
+  IO.println "\n=== Batch 1: Warm Build Stamps, Per-Bench Objectives/Memory Floor & Asymmetric Flag/Env A/B ==="
+  let melBin := ".lake/build/bin/mel"
+  if !(← isExecutable melBin) then
+    throw <| IO.userError s!"expected executable '{melBin}' (build 'mel' before running 'lake test')"
+  let some pyBin ← findInPath "python3" | return
+  let pyAdapter ← adapterPath "python/mel_suite.py"
+
+  -- 1. Unit tests: applyMemoryGate with memFloorBytes floor
+  let mib : Nat := 1048576
+  let memFloorUnitOk :=
+    -- +67% (> 25%) but only +4 MiB (<= 16 MiB floor) -> preserved
+    applyMemoryGate .dominantWin (6 * mib) (10 * mib) 2500 (16 * mib) == .dominantWin &&
+    applyMemoryGate .equivalent (6 * mib) (10 * mib) 2500 (16 * mib) == .equivalent &&
+    applyMemoryGate (.inconclusive "underpowered") (6 * mib) (10 * mib) 2500 (16 * mib) == .inconclusive "underpowered" &&
+    -- Exact boundary (+16 MiB == 16 MiB floor) -> preserved; +1 byte -> memRegression
+    applyMemoryGate .dominantWin (10 * mib) (26 * mib) 2500 (16 * mib) == .dominantWin &&
+    (match applyMemoryGate .dominantWin (10 * mib) (26 * mib + 1) 2500 (16 * mib) with
+     | .memRegression _ => true | _ => false) &&
+    -- Exceeds both pct (> 25%) and floor (> 16 MiB) -> promoted to memRegression
+    applyMemoryGate .dominantWin (6 * mib) (23 * mib) 2500 (16 * mib) == .memRegression (relDeltaBps (6 * mib) (23 * mib)) &&
+    -- Pure absolute cap via maxMemRegBps = 0 + floor = 16 MiB
+    applyMemoryGate .equivalent (100 * mib) (116 * mib) 0 (16 * mib) == .equivalent &&
+    (match applyMemoryGate .equivalent (100 * mib) (117 * mib) 0 (16 * mib) with
+     | .memRegression _ => true | _ => false) &&
+    -- Higher-priority verdicts always preserved
+    applyMemoryGate .regression (6 * mib) (30 * mib) 2500 (16 * mib) == .regression &&
+    applyMemoryGate .parityMismatch (6 * mib) (30 * mib) 2500 (16 * mib) == .parityMismatch &&
+    applyMemoryGate (.verifyFailed "t") (6 * mib) (30 * mib) 2500 (16 * mib) == .verifyFailed "t"
+  check "applyMemoryGate enforces memFloorBytes floor alongside maxMemRegBps while preserving higher-priority verdicts"
+    memFloorUnitOk
+
+  -- 2. Config parsing & validation: per-benchmark objectives, memory_floor_mb, and structured [runtimes.<name>]
+  let cfgToml :=
+    "[vars]\n" ++
+    "extra_dir = \"{repo_root}/dir with space\"\n" ++
+    "[runtimes]\n" ++
+    "plain = \"python3\"\n" ++
+    "[runtimes.py_opt]\n" ++
+    "exe = \"" ++ pyBin ++ "\"\n" ++
+    "args = [\"-O\", \"{extra_dir}\"]\n" ++
+    "env = { MODE = \"${MEL_TEST_RT_MODE:-fast}\", DATA = \"{repo_root}/d\" }\n" ++
+    "jit = false\n" ++
+    "[runtimes.java_zgc]\n" ++
+    "exe = \"/opt/jdk/bin/java\"\n" ++
+    "args = \"-XX:+UseZGC -Xmx1g\"\n" ++
+    "jit = true\n" ++
+    "[objectives]\n" ++
+    "rope_percent = 1.0\n" ++
+    "max_regression_percent = 2.0\n" ++
+    "layout_floor_percent = 3.0\n" ++
+    "max_memory_regression_pct = 25.0\n" ++
+    "memory_floor_mb = 16\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"tight\"\n" ++
+    "command = \"{runtime} run.py\"\n" ++
+    "runtimes = [\"py_opt\"]\n" ++
+    "rope_percent = 0.5\n" ++
+    "max_regression_percent = 1.5\n" ++
+    "layout_floor_percent = 0.0\n" ++
+    "max_memory_regression_pct = 10.0\n" ++
+    "memory_floor_mb = 0.5\n" ++
+    "[[benchmarks]]\n" ++
+    "id = \"jvm_b\"\n" ++
+    "command = \"{runtime} Main\"\n" ++
+    "runtimes = [\"java_zgc\"]\n"
+  let cfgOk ← match ← parseTomlString cfgToml "batch1.toml" with
+    | .error e => IO.eprintln s!"  batch1 parse err: {e}"; pure false
+    | .ok rawCfg =>
+      match ← rawCfg.expandPlaceholders "/tmp/my repo" "batch1.toml" (fun _ => pure none) with
+      | .error e => IO.eprintln s!"  batch1 expand err: {e}"; pure false
+      | .ok cfg =>
+        let bTight? := cfg.benchmarks.find? (·.id == "tight")
+        let bJvm? := cfg.benchmarks.find? (·.id == "jvm_b")
+        let rtPy? := cfg.lookupCmdRuntime "py_opt"
+        let rtJava? := cfg.lookupCmdRuntime "java_zgc"
+        let objOk :=
+          cfg.memFloorBytes == 16 * mib &&
+          cfg.effectiveRopeBps bTight? none == 50 &&
+          cfg.effectiveRopeBps bTight? (some 250) == 250 &&
+          cfg.effectiveRopeBps bJvm? none == 100 &&
+          cfg.effectiveRegBps bTight? none == 150 &&
+          cfg.effectiveRegBps bJvm? none == 200 &&
+          cfg.effectiveLayoutFloorBps bTight? none == 0 &&
+          cfg.effectiveMaxMemRegBps bTight? none == 1000 &&
+          cfg.effectiveMaxMemRegBps bJvm? none == 2500 &&
+          cfg.effectiveMemFloorBytes bTight? none == 524288 &&
+          cfg.effectiveMemFloorBytes bJvm? none == 16 * mib
+        let rtOk :=
+          (match rtPy? with
+           | some s =>
+             s.exe == pyBin &&
+             s.args == ["-O", "/tmp/my repo/dir with space"] &&
+             s.env == [("MODE", "fast"), ("DATA", "/tmp/my repo/d")] &&
+             s.jit == some false
+           | none => false) &&
+          (match rtJava? with
+           | some s => s.exe == "/opt/jdk/bin/java" && s.args == ["-XX:+UseZGC", "-Xmx1g"] && s.jit == some true
+           | none => false) &&
+          (match bJvm? with | some b => benchUsesJava cfg b | none => false) &&
+          (match bTight? with | some b => benchUsesPython cfg b | none => false)
+        pure (objOk && rtOk)
+  let doctorWrapCfg ← parseTomlString (
+    "[runtimes.env_java]\nexe = \"/usr/bin/env\"\nargs = [\"java\", \"-Xmx1g\"]\n" ++
+    "[[benchmarks]]\nid = \"j\"\ncommand = \"{runtime} -cp app.jar Main\"\nruntimes = [\"env_java\"]\n") "doc.toml"
+  let doctorWrapOk := match doctorWrapCfg with
+    | .ok c => match c.benchmarks.head? with | some b => benchUsesJava c b | none => false
+    | .error _ => false
+  check "Config parses per-benchmark objectives, memory_floor_mb, and structured command [runtimes.<name>] (and Doctor recognizes them)"
+    (cfgOk && doctorWrapOk)
+
+  let badTomls : List String := [
+    "[objectives]\nmemory_floor_mb = -1\n",
+    "[objectives]\nmemory_floor_mb = \"16\"\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"echo\"\nmemory_floor_mb = -0.5\n",
+    "[[benchmarks]]\nid = \"b\"\ncommand = \"echo\"\nmax_regression_percent = -1\n",
+    "[runtimes.both]\npython = \"3.14\"\nexe = \"python3\"\n",
+    "[runtimes.neither]\njit = true\n",
+    "[runtimes.bad_uv]\nexe = \"uv:3.14\"\n",
+    "[runtimes.bad_env]\nexe = \"python3\"\nenv = { MEL_SUITE_WORKER = \"0\" }\n",
+    "[runtimes.bad_args]\nexe = \"python3\"\nargs = 123\n"
+  ]
+  let mut badAllRejected := true
+  for bt in badTomls do
+    if (← parseTomlString bt "bad.toml").isOk then
+      IO.eprintln s!"  expected error for:\n{bt}"
+      badAllRejected := false
+  let embedErr ← resolveTemplateArgvSpecWithUvIO "--bin={runtime} foo" [] none false (some "r") true
+    [] [] [("r", { exe := pyBin, args := ["-O"] })]
+  check "Config rejects invalid memory_floor_mb / [runtimes.<name>] schemas and embedded {runtime} with non-empty args"
+    (badAllRejected && !embedErr.isOk)
+
+  IO.FS.withTempDir fun rawDir => do
+    let dir ← IO.FS.realPath rawDir
+    let runGitB (args : Array String) (cwd : String) : IO Unit := do
+      let r ← execTimed (#["git", "-c", "user.email=t@example.com", "-c", "user.name=Test",
+                           "-c", "commit.gpgsign=false"] ++ args) cwd 15000
+      if !r.succeeded then throw <| IO.userError s!"git {args} failed: {r.errSummary}"
+
+    -- 3. Warm worktree build-stamp caching & --force-build
+    let warmRepo := dir / "warm_stamp_repo"
+    IO.FS.createDirAll warmRepo
+    runGitB #["init", "-q"] warmRepo.toString
+    let buildLog := (dir / "warm_build_log.txt").toString
+    let failToggle := (dir / "warm_build_fail.flag").toString
+    IO.FS.writeFile (warmRepo / ".gitignore") "build_out/\n"
+    IO.FS.writeFile (warmRepo / "shared_cfg.txt") "cfg_v1\n"
+    IO.FS.writeFile (warmRepo / "build.py") (
+      "import os, sys, stat\n" ++
+      "target = sys.argv[1]\n" ++
+      "log_path = sys.argv[2]\n" ++
+      "fail_flag = sys.argv[3]\n" ++
+      "with open(log_path, 'a') as f:\n" ++
+      "    f.write(f'{target}:{os.path.realpath(os.getcwd())}\\n')\n" ++
+      "if os.path.exists(fail_flag):\n" ++
+      "    sys.exit(2)\n" ++
+      "os.makedirs('build_out', exist_ok=True)\n" ++
+      "out = f'build_out/{target}.sh'\n" ++
+      "with open(out, 'w') as f:\n" ++
+      "    f.write('#!/bin/sh\\necho ok_' + target + '\\n')\n" ++
+      "os.chmod(out, os.stat(out).st_mode | stat.S_IXUSR)\n")
+    let warmCfg := (warmRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨warmCfg⟩ (
+      "build_cmd = false\n" ++
+      "warm_worktrees = true\n" ++
+      "share_paths = [\"shared_cfg.txt\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"b1\"\n" ++
+      "command = \"./build_out/b1.sh\"\n" ++
+      "build_cmd = \"" ++ pyBin ++ " build.py b1 " ++ buildLog ++ " " ++ failToggle ++ "\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"b2\"\n" ++
+      "command = \"./build_out/b2.sh\"\n" ++
+      "build_cmd = \"" ++ pyBin ++ " build.py b2 " ++ buildLog ++ " " ++ failToggle ++ "\"\n")
+    runGitB #["add", ".gitignore", "build.py", "melpomene.toml"] warmRepo.toString
+    runGitB #["commit", "-q", "-m", "v1"] warmRepo.toString
+    runGitB #["tag", "v1"] warmRepo.toString
+    IO.FS.writeFile (warmRepo / "note.txt") "v2\n"
+    runGitB #["add", "note.txt"] warmRepo.toString
+    runGitB #["commit", "-q", "-m", "v2"] warmRepo.toString
+    runGitB #["tag", "v2"] warmRepo.toString
+
+    let countBuilds (exactLine : String) : IO Nat := do
+      if !(← System.FilePath.pathExists ⟨buildLog⟩) then return 0
+      let txt ← IO.FS.readFile ⟨buildLog⟩
+      return (txt.splitOn "\n").foldl (fun acc ln => if ln == exactLine then acc + 1 else acc) 0
+    let baseSlotPath := (worktreesDir warmRepo.toString / "base").toString
+    let candSlotPath := (worktreesDir warmRepo.toString / "cand").toString
+    let warmRootPath := warmRepo.toString
+
+    -- 3a. Run 1 builds base + WORKTREE; Run 2 skips base (stamp hit) while rebuilding WORKTREE
+    let rW1 ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Base1 ← countBuilds s!"b1:{baseSlotPath}"
+    let b1Live1 ← countBuilds s!"b1:{warmRootPath}"
+    let rW2 ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Base2 ← countBuilds s!"b1:{baseSlotPath}"
+    let b1Live2 ← countBuilds s!"b1:{warmRootPath}"
+    let warmHitOk := rW1.succeeded && rW2.succeeded && b1Base1 == 1 && b1Live1 == 1 && b1Base2 == 1 && b1Live2 == 2
+
+    -- 3b. --force-build bypasses stamp hit
+    let rWForce ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--force-build", "--json"] "" 30000
+    let b1Base3 ← countBuilds s!"b1:{baseSlotPath}"
+    let forceBuildOk := rWForce.succeeded && b1Base3 == 2
+
+    -- 3c. Deleting expected executable in base slot auto-invalidates cache
+    IO.FS.removeFile (System.FilePath.mk baseSlotPath / "build_out" / "b1.sh")
+    let rWDel ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Base4 ← countBuilds s!"b1:{baseSlotPath}"
+    let delInvalidateOk := rWDel.succeeded && b1Base4 == 3
+
+    -- 3d. Editing share_paths content auto-invalidates cache (and A -> B -> A revert ALSO rebuilds!)
+    IO.FS.writeFile (warmRepo / "shared_cfg.txt") "cfg_v2_changed\n"
+    let rWSh1 ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Base5 ← countBuilds s!"b1:{baseSlotPath}"
+    let rWSh2 ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Base6 ← countBuilds s!"b1:{baseSlotPath}"
+    -- Revert back to v1 (A -> B -> A): must NOT hit stale v1 stamp!
+    IO.FS.writeFile (warmRepo / "shared_cfg.txt") "cfg_v1\n"
+    let rWShRev ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1BaseRev ← countBuilds s!"b1:{baseSlotPath}"
+    -- Ambient CFLAGS A -> B -> A must also rebuild on both transitions (no poisoning)
+    let rWCflags1 ← execTimed #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000 #[("CFLAGS", "-O0")]
+    let b1BaseCf1 ← countBuilds s!"b1:{baseSlotPath}"
+    let rWCflags2 ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1BaseCf2 ← countBuilds s!"b1:{baseSlotPath}"
+    -- --no-share-caches on -> off -> on (A -> B -> A) must also rebuild on both transitions
+    let rWNoSh ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--no-share-caches", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1BaseNoSh1 ← countBuilds s!"b1:{baseSlotPath}"
+    let rWReSh ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1BaseNoSh2 ← countBuilds s!"b1:{baseSlotPath}"
+    let shareInvalidateOk := rWSh1.succeeded && rWSh2.succeeded && rWShRev.succeeded &&
+      rWCflags1.succeeded && rWCflags2.succeeded && rWNoSh.succeeded && rWReSh.succeeded &&
+      b1Base5 == 4 && b1Base6 == 4 && b1BaseRev == 5 && b1BaseCf1 == 6 && b1BaseCf2 == 7 &&
+      b1BaseNoSh1 == 8 && b1BaseNoSh2 == 9
+
+    -- 3e. Multi-task accumulation in same warm slot: building b2 keeps b1's stamp, so --all has 0 base rebuilds
+    let rWb2 ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b2", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b2Base1 ← countBuilds s!"b2:{baseSlotPath}"
+    let rWall ← execClean #[melBin, "probe", "--config", warmCfg, "--all", "--base", "v1", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Base7 ← countBuilds s!"b1:{baseSlotPath}"
+    let b2Base2 ← countBuilds s!"b2:{baseSlotPath}"
+    let multiTaskOk := rWb2.succeeded && rWall.succeeded && b2Base1 == 1 && b1Base7 == 9 && b2Base2 == 1
+
+    -- 3f. Two committed refs (v1 vs v2) cache independently; untracked stray file in base invalidates base only
+    let rW2Ref1 ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "v2", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Cand1 ← countBuilds s!"b1:{candSlotPath}"
+    let rW2Ref2 ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "v2", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Base8 ← countBuilds s!"b1:{baseSlotPath}"
+    let b1Cand2 ← countBuilds s!"b1:{candSlotPath}"
+    IO.FS.writeFile (System.FilePath.mk baseSlotPath / "stray_untracked.txt") "junk\n"
+    let rWStray ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "v2", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Base9 ← countBuilds s!"b1:{baseSlotPath}"
+    let b1Cand3 ← countBuilds s!"b1:{candSlotPath}"
+    let twoRefOk := rW2Ref1.succeeded && rW2Ref2.succeeded && rWStray.succeeded &&
+      b1Cand1 == 1 && b1Base8 == 9 && b1Cand2 == 1 && b1Base9 == 10 && b1Cand3 == 1
+
+    -- 3g. Failed --force-build clears stamp so next normal run rebuilds (never serves stale stamp);
+    --     --no-build + --force-build fails closed; store cache --clean removes .builds metadata
+    IO.FS.writeFile ⟨failToggle⟩ "fail\n"
+    let rWFail ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "v2", "--reps", "1", "--profiler", "none", "--force-build"] "" 30000
+    IO.FS.removeFile ⟨failToggle⟩
+    let rWAfterFail ← execClean #[melBin, "probe", "--config", warmCfg, "--bench", "b1", "--base", "v1", "--cand", "v2", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let b1Base10 ← countBuilds s!"b1:{baseSlotPath}"
+    let rConflictBuild ← execClean #[melBin, "compare", "--config", warmCfg, "--bench", "b1", "--no-build", "--force-build"] "" 10000
+    let rCleanW ← execClean #[melBin, "store", "cache", "--clean", "--config", warmCfg] "" 10000
+    let buildsFileGone := !(← (worktreesDir warmRepo.toString / ".base.builds").pathExists) &&
+                          !(← (worktreesDir warmRepo.toString / ".cand.builds").pathExists)
+    let failAndCleanOk := !rWFail.succeeded && rWAfterFail.succeeded && b1Base10 == 12 &&
+      rConflictBuild.exitCode == 1 && rConflictBuild.stderr.contains "--no-build and --force-build cannot be combined" &&
+      rCleanW.succeeded && buildsFileGone
+    if !(warmHitOk && forceBuildOk && delInvalidateOk && shareInvalidateOk && multiTaskOk && twoRefOk && failAndCleanOk) then
+      IO.eprintln s!"  warm stamp fail: hit={warmHitOk}({b1Base1},{b1Live1},{b1Base2},{b1Live2}) force={forceBuildOk}({b1Base3}) del={delInvalidateOk}({b1Base4}) share={shareInvalidateOk}({b1Base5},{b1Base6},{b1BaseRev},{b1BaseCf1},{b1BaseCf2},{b1BaseNoSh1},{b1BaseNoSh2}) multi={multiTaskOk}({b2Base1},{b1Base7},{b2Base2}) twoRef={twoRefOk}({b1Cand1},{b1Base8},{b1Cand2},{b1Base9},{b1Cand3}) failClean={failAndCleanOk}({b1Base10},gone={buildsFileGone})"
+    check "Warm worktree build-stamp caching skips unchanged base builds, supports multi-task stamps & --force-build, and invalidates on deleted artifacts, share_paths/CFLAGS A->B->A, untracked cleans, and failed rebuilds"
+      (warmHitOk && forceBuildOk && delInvalidateOk && shareInvalidateOk && multiTaskOk && twoRefOk && failAndCleanOk)
+
+    -- 3h. Regression tests for review findings #1 (cross-benchmark output clobbering) and #2 (shared build_cmd missing sibling exe)
+    let clobRepo := dir / "warm_clobber_repo"
+    IO.FS.createDirAll clobRepo
+    runGitB #["init", "-q"] clobRepo.toString
+    let clobLog := (dir / "clob_log.txt").toString
+    IO.FS.writeFile (clobRepo / ".gitignore") "out/\n"
+    IO.FS.writeFile (clobRepo / "mk.py") (
+      "import os, sys, stat\n" ++
+      "mode = sys.argv[1]\n" ++
+      "logp = sys.argv[2]\n" ++
+      "with open(logp, 'a') as f:\n" ++
+      "    f.write(f'{mode}:{os.path.realpath(os.getcwd())}\\n')\n" ++
+      "os.makedirs('out', exist_ok=True)\n" ++
+      "def mk(name, txt):\n" ++
+      "    p = f'out/{name}.sh'\n" ++
+      "    with open(p, 'w') as f: f.write('#!/bin/sh\\necho ' + txt + '\\n')\n" ++
+      "    os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR)\n" ++
+      "if mode == 'both':\n" ++
+      "    mk('s1', 's1'); mk('s2', 's2')\n" ++
+      "else:\n" ++
+      "    mk('shared', mode)\n")
+    let clobCfg := (clobRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨clobCfg⟩ (
+      "build_cmd = false\n" ++
+      "warm_worktrees = true\n" ++
+      "[[benchmarks]]\nid = \"clob_a\"\ncommand = \"./out/shared.sh\"\nbuild_cmd = \"" ++ pyBin ++ " mk.py fast " ++ clobLog ++ "\"\n" ++
+      "[[benchmarks]]\nid = \"clob_b\"\ncommand = \"./out/shared.sh\"\nbuild_cmd = \"" ++ pyBin ++ " mk.py safe " ++ clobLog ++ "\"\n" ++
+      "[[benchmarks]]\nid = \"sh_1\"\ncommand = \"./out/s1.sh\"\nbuild_cmd = \"" ++ pyBin ++ " mk.py both " ++ clobLog ++ "\"\n" ++
+      "[[benchmarks]]\nid = \"sh_2\"\ncommand = \"./out/s2.sh\"\nbuild_cmd = \"" ++ pyBin ++ " mk.py both " ++ clobLog ++ "\"\n")
+    runGitB #["add", ".gitignore", "mk.py", "melpomene.toml"] clobRepo.toString
+    runGitB #["commit", "-q", "-m", "init"] clobRepo.toString
+    let countClob (exactLine : String) : IO Nat := do
+      if !(← System.FilePath.pathExists ⟨clobLog⟩) then return 0
+      let txt ← IO.FS.readFile ⟨clobLog⟩
+      return (txt.splitOn "\n").foldl (fun acc ln => if ln == exactLine then acc + 1 else acc) 0
+    let clobBaseSlot := (worktreesDir clobRepo.toString / "base").toString
+    let rCA1 ← execClean #[melBin, "probe", "--config", clobCfg, "--bench", "clob_a", "--base", "HEAD", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none"] "" 30000
+    let rCB1 ← execClean #[melBin, "probe", "--config", clobCfg, "--bench", "clob_b", "--base", "HEAD", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none"] "" 30000
+    let rCA2 ← execClean #[melBin, "probe", "--config", clobCfg, "--bench", "clob_a", "--base", "HEAD", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none"] "" 30000
+    let fastBaseCnt ← countClob s!"fast:{clobBaseSlot}"
+    -- Shared build_cmd across sh_1 & sh_2: sh_1 caches stamp, deleting s2.sh must force sh_2 to rebuild
+    let rS1 ← execClean #[melBin, "probe", "--config", clobCfg, "--bench", "sh_1", "--base", "HEAD", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none"] "" 30000
+    let bothCnt1 ← countClob s!"both:{clobBaseSlot}"
+    IO.FS.removeFile (System.FilePath.mk clobBaseSlot / "out" / "s2.sh")
+    let rS2 ← execClean #[melBin, "probe", "--config", clobCfg, "--bench", "sh_2", "--base", "HEAD", "--cand", "WORKTREE", "--reps", "1", "--profiler", "none"] "" 30000
+    let bothCnt2 ← countClob s!"both:{clobBaseSlot}"
+    let clobAndSharedOk := rCA1.succeeded && rCB1.succeeded && rCA2.succeeded && fastBaseCnt == 2 &&
+      rS1.succeeded && rS2.succeeded && bothCnt1 == 1 && bothCnt2 == 2
+    if !clobAndSharedOk then
+      IO.eprintln s!"  warm clob/shared fail: fast={fastBaseCnt} both=({bothCnt1},{bothCnt2}) rcs=({rCA1.exitCode},{rCB1.exitCode},{rCA2.exitCode},{rS1.exitCode},{rS2.exitCode})"
+    check "Warm worktree stamps evict clobbered overlapping outputs (A->B->A) and verify current benchmark's expected outputs on shared build_cmd hits"
+      clobAndSharedOk
+
+    -- 4. End-to-end CLI: per-benchmark objectives + memory_floor_mb + CLI --memory-floor-mb / --max-memory-regression / --max-regression
+    let memRepo := dir / "mem_floor_repo"
+    IO.FS.createDirAll memRepo
+    let memPy := (memRepo / "alloc.py").toString
+    IO.FS.writeFile ⟨memPy⟩ (
+      "import os\n" ++
+      "mb = int(os.environ.get('ALLOC_MB', '0'))\n" ++
+      "buf = bytearray(mb * 1024 * 1024)\n" ++
+      "for i in range(0, len(buf), 4096): buf[i] = 1\n" ++
+      "print('ok')\n")
+    let memCfg := (memRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨memCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "max_memory_regression_pct = 20.0\n" ++
+      "memory_floor_mb = 0\n" ++
+      "blocks = 4\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"strict_mem\"\n" ++
+      "command = \"" ++ pyBin ++ " " ++ memPy ++ "\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"floored_mem\"\n" ++
+      "command = \"" ++ pyBin ++ " " ++ memPy ++ "\"\n" ++
+      "memory_floor_mb = 128\n")
+    let rMemFail ← execClean #[melBin, "compare", "--config", memCfg, "--bench", "strict_mem",
+      "--base-env", "ALLOC_MB=0", "--cand-env", "ALLOC_MB=24", "--json"] "" 30000
+    let memFailOk := rMemFail.exitCode == 4 && match Lean.Json.parse rMemFail.stdout with
+      | .ok j => (j.getObjValAs? String "verdict").toOption == some "MEMORY_REGRESSION"
+      | .error _ => false
+    let rMemBenchFloor ← execClean #[melBin, "compare", "--config", memCfg, "--bench", "floored_mem",
+      "--base-env", "ALLOC_MB=0", "--cand-env", "ALLOC_MB=24", "--json"] "" 30000
+    let memBenchFloorOk := rMemBenchFloor.succeeded && match Lean.Json.parse rMemBenchFloor.stdout with
+      | .ok j => (j.getObjValAs? String "verdict").toOption != some "MEMORY_REGRESSION"
+      | .error _ => false
+    let rMemCliFloor ← execClean #[melBin, "compare", "--config", memCfg, "--bench", "strict_mem",
+      "--base-env", "ALLOC_MB=0", "--cand-env", "ALLOC_MB=24", "--memory-floor-mb", "128", "--json"] "" 30000
+    let memCliFloorOk := rMemCliFloor.succeeded && match Lean.Json.parse rMemCliFloor.stdout with
+      | .ok j => (j.getObjValAs? String "verdict").toOption != some "MEMORY_REGRESSION"
+      | .error _ => false
+    let rMemCliPct ← execClean #[melBin, "compare", "--config", memCfg, "--bench", "strict_mem",
+      "--base-env", "ALLOC_MB=0", "--cand-env", "ALLOC_MB=24", "--max-memory-regression", "5000", "--json"] "" 30000
+    let memCliPctOk := rMemCliPct.succeeded && match Lean.Json.parse rMemCliPct.stdout with
+      | .ok j => (j.getObjValAs? String "verdict").toOption != some "MEMORY_REGRESSION"
+      | .error _ => false
+    -- Invalid --memory-floor-mb boundary inputs fail closed
+    let rBadMb1 ← execClean #[melBin, "compare", "--config", memCfg, "--bench", "strict_mem", "--memory-floor-mb", "-1"] "" 10000
+    let rBadMb2 ← execClean #[melBin, "compare", "--config", memCfg, "--bench", "strict_mem", "--memory-floor-mb", "1000000000.5"] "" 10000
+    let rBadMb3 ← execClean #[melBin, "compare", "--config", memCfg, "--bench", "strict_mem", "--memory-floor-mb", "1."] "" 10000
+    let badMbOk := rBadMb1.exitCode == 1 && rBadMb2.exitCode == 1 && rBadMb3.exitCode == 1
+    if !(memFailOk && memBenchFloorOk && memCliFloorOk && memCliPctOk && badMbOk) then
+      IO.eprintln s!"  mem floor cli fail: fail={rMemFail.exitCode}({rMemFail.stdout}|{rMemFail.stderr}) benchFloor={rMemBenchFloor.exitCode}({rMemBenchFloor.stdout}) cliFloor={rMemCliFloor.exitCode} cliPct={rMemCliPct.exitCode} badMb=({rBadMb1.exitCode},{rBadMb2.exitCode},{rBadMb3.exitCode})"
+    check "CLI compare: memory_floor_mb (per-benchmark & CLI --memory-floor-mb) and --max-memory-regression gate peak RSS cleanly"
+      (memFailOk && memBenchFloorOk && memCliFloorOk && memCliPctOk && badMbOk)
+
+    -- 5. End-to-end CLI: structured [runtimes.<name>] (args/env/jit/verify/diagnose/scale) & asymmetric --base-args/--cand-args/--base-env/--cand-env (local A/B + git-ref mode)
+    let abRepo := dir / "ab_flags_repo"
+    IO.FS.createDirAll abRepo
+    runGitB #["init", "-q"] abRepo.toString
+    let suitePy := (abRepo / "suite.py").toString
+    let suiteSideLog := (dir / "suite_side_log.txt").toString
+    IO.FS.writeFile ⟨suitePy⟩ (
+      "import os, sys\n" ++
+      "sys.path.insert(0, os.path.dirname('" ++ pyAdapter ++ "'))\n" ++
+      "import mel_suite\n" ++
+      "analyzed = '--analyze' in sys.argv\n" ++
+      "tag = os.environ.get('TAG', 'none')\n" ++
+      "lst = os.environ.get('LIST', 'none')\n" ++
+      "with open('" ++ suiteSideLog ++ "', 'a') as f:\n" ++
+      "    f.write(f'{analyzed}|{tag}|{lst}\\n')\n" ++
+      "s = mel_suite.Suite()\n" ++
+      "s.case('c1', lambda: 'ok', group='g', diagnostics={'analyzed': analyzed, 'tag': tag, 'list': lst})\n" ++
+      "s.run_main()\n")
+    let plainPy := (abRepo / "plain.py").toString
+    let plainVerifyLog := (dir / "plain_verify_log.txt").toString
+    IO.FS.writeFile ⟨plainPy⟩ (
+      "import os, sys\n" ++
+      "if '--verify' in sys.argv:\n" ++
+      "    with open('" ++ plainVerifyLog ++ "', 'a') as f:\n" ++
+      "        f.write(f'opt={sys.flags.optimize}|env={os.environ.get(\"RT_VAR\", \"\")}|ov={os.environ.get(\"OV\", \"\")}\\n')\n" ++
+      "    sys.exit(0)\n" ++
+      "if '--check-prec' in sys.argv:\n" ++
+      "    assert os.environ.get('OV') == sys.argv[sys.argv.index('--check-prec') + 1], f\"got {os.environ.get('OV')}\"\n" ++
+      "if '--scale' in sys.argv:\n" ++
+      "    n = int(sys.argv[sys.argv.index('--scale') + 1])\n" ++
+      "    assert sys.flags.optimize >= 1, 'expected -O from structured runtime'\n" ++
+      "    print(sum(range(n)))\n" ++
+      "else:\n" ++
+      "    print('parity_ok')\n")
+    let abCfg := (abRepo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨abCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "blocks = 4\n" ++
+      "[runtimes.py_o1]\n" ++
+      "exe = \"" ++ pyBin ++ "\"\n" ++
+      "args = [\"-O\"]\n" ++
+      "env = { RT_VAR = \"o1\", OV = \"from_rt\" }\n" ++
+      "jit = false\n" ++
+      "[runtimes.py_o2]\n" ++
+      "exe = \"" ++ pyBin ++ "\"\n" ++
+      "args = [\"-OO\"]\n" ++
+      "env = { RT_VAR = \"o2\", OV = \"from_rt\" }\n" ++
+      "jit = false\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"no_rt_suite\"\n" ++
+      "command = \"" ++ pyBin ++ " " ++ suitePy ++ "\"\n" ++
+      "suite = true\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"rt_plain\"\n" ++
+      "command = \"{runtime} " ++ plainPy ++ "\"\n" ++
+      "runtimes = [\"py_o1\"]\n" ++
+      "env = { OV = \"from_bench\" }\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"rt_scale\"\n" ++
+      "command = \"{runtime} " ++ plainPy ++ " --scale {input}\"\n" ++
+      "runtimes = [\"py_o1\"]\n" ++
+      "scales = [\"100\", \"200\", \"400\"]\n" ++
+      "[[verify]]\n" ++
+      "name = \"rt_check\"\n" ++
+      "benchmarks = [\"rt_plain\"]\n" ++
+      "command = \"{runtime} " ++ plainPy ++ " --verify\"\n")
+    runGitB #["add", "."] abRepo.toString
+    runGitB #["commit", "-q", "-m", "init"] abRepo.toString
+
+    -- 5a. Suite without {runtime} + --cand-args "--analyze" + repeatable --cand-env with commas & '='
+    let rSuiteAb ← execClean #[melBin, "probe", "--config", abCfg, "--bench", "no_rt_suite",
+      "--cand-args", "--analyze",
+      "--base-env", "TAG=base_tag",
+      "--cand-env", "TAG=cand_tag", "--cand-env", "LIST=a,b=c",
+      "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let sideLogTxt ← if ← System.FilePath.pathExists ⟨suiteSideLog⟩ then IO.FS.readFile ⟨suiteSideLog⟩ else pure ""
+    let suiteAbOk := rSuiteAb.succeeded &&
+      !rSuiteAb.stderr.contains "resolve to the same executable" &&
+      sideLogTxt.contains "False|base_tag|none" &&
+      sideLogTxt.contains "True|cand_tag|a,b=c" &&
+      match Lean.Json.parse rSuiteAb.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "cand_args").toOption == some "--analyze" &&
+        (j.getObjVal? "cand_env").toOption.bind (fun e => (e.getObjValAs? String "LIST").toOption) == some "a,b=c" &&
+        (j.getObjVal? "base_env").toOption.bind (fun e => (e.getObjValAs? String "TAG").toOption) == some "base_tag" &&
+        !(j.getObjVal? "base_runtime").isOk
+      | .error _ => false
+
+    -- 5b. Identical no-op --base-args / --cand-args DOES emit identical-executable warning
+    let rSameArgs ← execClean #[melBin, "probe", "--config", abCfg, "--bench", "no_rt_suite",
+      "--base-args", "--analyze", "--cand-args", "--analyze", "--reps", "1", "--profiler", "none"] "" 30000
+    let sameArgsWarnOk := rSameArgs.succeeded && rSameArgs.stderr.contains "resolve to the same executable"
+
+    -- 5c. Structured [runtimes.<name>]: diagnose, diagnose --scale, compare --base-runtime/--cand-runtime --verify,
+    --     and env precedence (b.env < rt.env < CLI --cand-env) without false identical-binary warning
+    let rDiagRt ← execClean #[melBin, "diagnose", "--config", abCfg, "--bench", "rt_plain", "--runtime", "py_o1", "--reps", "1", "--profiler", "none", "--json"] "" 25000
+    let rScaleRt ← execClean #[melBin, "diagnose", "--config", abCfg, "--bench", "rt_scale", "--scale", "--reps", "1", "--json"] "" 25000
+    let rCmpRt ← execClean #[melBin, "compare", "--config", abCfg, "--bench", "rt_plain",
+      "--base-runtime", "py_o1", "--cand-runtime", "py_o2",
+      "--base-args", "--check-prec from_rt", "--cand-args", "--check-prec from_cli",
+      "--cand-env", "OV=from_cli", "--verify", "--json"] "" 30000
+    let verifyLogTxt ← if ← System.FilePath.pathExists ⟨plainVerifyLog⟩ then IO.FS.readFile ⟨plainVerifyLog⟩ else pure ""
+    let structRtOk := rDiagRt.succeeded && rScaleRt.succeeded && rCmpRt.succeeded &&
+      !rCmpRt.stderr.contains "resolve to the same executable" &&
+      verifyLogTxt.contains "opt=2|env=o2|ov=from_rt"
+
+    -- 5d. Git-ref mode with explicit --base HEAD --cand WORKTREE + --cand-args / --cand-env
+    let rGitSide ← execClean #[melBin, "probe", "--config", abCfg, "--bench", "no_rt_suite",
+      "--base", "HEAD", "--cand", "WORKTREE",
+      "--cand-args", "--analyze", "--cand-env", "TAG=git_cand", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let gitSideOk := rGitSide.succeeded && match Lean.Json.parse rGitSide.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "base_ref").toOption == some "HEAD" &&
+        (j.getObjValAs? String "cand_ref").toOption == some "WORKTREE" &&
+        (j.getObjValAs? String "cand_args").toOption == some "--analyze" &&
+        (j.getObjVal? "cand_env").toOption.bind (fun e => (e.getObjValAs? String "TAG").toOption) == some "git_cand"
+      | .error _ => false
+
+    -- 5e. CLI conflict / validation checks fail closed
+    let rC1 ← execClean #[melBin, "compare", "--config", abCfg, "--bench", "no_rt_suite", "--cand-args", "--analyze", "--no-build"] "" 10000
+    let rC2 ← execClean #[melBin, "compare", "--cmd-base", "/bin/echo a", "--cmd-cand", "/bin/echo a", "--cand-args", "--x"] "" 10000
+    let rC3 ← execClean #[melBin, "compare", "--config", abCfg, "--bench", "no_rt_suite", "--cand-env", "NO_EQUALS"] "" 10000
+    let rC4 ← execClean #[melBin, "compare", "--config", abCfg, "--bench", "no_rt_suite", "--cand-env", "MEL_SUITE_WORKER=0"] "" 10000
+    let rC5 ← execClean #[melBin, "compare", "--config", abCfg, "--bench", "rt_plain", "--base-runtime", "py_o1", "--cand-runtime", "py_o2", "--force-build"] "" 10000
+    let conflictsOk :=
+      rC1.exitCode == 1 && rC2.exitCode == 1 && rC3.exitCode == 1 && rC4.exitCode == 1 && rC5.exitCode == 1
+    if !(suiteAbOk && sameArgsWarnOk && structRtOk && gitSideOk && conflictsOk) then
+      IO.eprintln s!"  ab flags fail: suiteAb={suiteAbOk}({rSuiteAb.exitCode}|{rSuiteAb.stdout}|{rSuiteAb.stderr}|log={sideLogTxt}) sameWarn={sameArgsWarnOk} structRt={structRtOk}(diag={rDiagRt.exitCode},scale={rScaleRt.exitCode},cmp={rCmpRt.exitCode}|{rCmpRt.stderr}|vlog={verifyLogTxt}) gitSide={gitSideOk}({rGitSide.exitCode}|{rGitSide.stdout}|{rGitSide.stderr}) conflicts={conflictsOk}({rC1.exitCode},{rC2.exitCode},{rC3.exitCode},{rC4.exitCode},{rC5.exitCode})"
+    check "CLI asymmetric --base-args/--cand-args/--base-env/--cand-env (local A/B & git-ref) and structured [runtimes.<name>] work end-to-end and fail closed on conflicts"
+      (suiteAbOk && sameArgsWarnOk && structRtOk && gitSideOk && conflictsOk)
+
+    -- 5f. Review regression tests:
+    --     (a) structured runtime with `{harness_root}` in `exe` + verify gate (Finding #4)
+    --     (b) literal `{harness_root}` in `--cand-env` across local & git-ref paths (Finding #8)
+    --     (c) duplicate `--cand-env K=1 --cand-env K=2` deduplicates in text & JSON (Low #1)
+    --     (d) repeatable `--cand-args` + `-- <suite_args>` + git-ref `--save` & `mel store diff` (Finding #6)
+    let harnessSh := abRepo / "h_runner.sh"
+    IO.FS.writeFile harnessSh ("#!/bin/sh\nexec " ++ pyBin ++ " \"$@\"\n")
+    let _ ← execTimed #["chmod", "+x", harnessSh.toString] "" 5000
+    let hrCfg := (abRepo / "hr.toml").toString
+    IO.FS.writeFile ⟨hrCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\nblocks = 4\n" ++
+      "[runtimes.hr_py]\nexe = \"{harness_root}/h_runner.sh\"\nargs = [\"-O\"]\n" ++
+      "[[benchmarks]]\nid = \"hr_plain\"\ncommand = \"{runtime} " ++ plainPy ++ "\"\nruntimes = [\"hr_py\"]\n" ++
+      "[[verify]]\nname = \"hr_v\"\nbenchmarks = [\"hr_plain\"]\ncommand = \"{runtime} " ++ plainPy ++ " --verify\"\n")
+    let rHrLocal ← execClean #[melBin, "compare", "--config", hrCfg, "--bench", "hr_plain",
+      "--cand-args=-O", "--cand-args", "--check-prec {harness_root}",
+      "--cand-env", "OV=first", "--cand-env", "OV={harness_root}", "--verify"] "" 30000
+    let hrLocalOk := rHrLocal.succeeded &&
+      !rHrLocal.stdout.contains "OV=first" &&
+      rHrLocal.stdout.contains "OV={harness_root}"
+
+    -- Git-ref --save persists suite --cand-args, non-suite extra_args, and extra_env; store diff warns on mismatch
+    let runSaveRetry (snapName : String) (extraFlags : Array String) : IO ExecResult := do
+      let dst := abRepo / ".melpomene" / "baselines" / s!"{snapName}.json"
+      let mut last : ExecResult := default
+      for _ in 0...<4 do
+        last ← execClean (#[melBin, "compare", "--config", abCfg, "--bench", "no_rt_suite",
+          "--base", "HEAD", "--cand", "WORKTREE", "--blocks", "12", "--min-win-blocks", "12",
+          "--save", snapName, "--overwrite", "--json"] ++ extraFlags) "" 30000
+        if !last.succeeded || (← dst.pathExists) then break
+      return last
+    let rSave1 ← runSaveRetry "snap_base_args" #[]
+    let rSave2 ← runSaveRetry "snap_cand_args" #["--cand-args", "--analyze", "--cand-env", "TAG=saved_env"]
+    let rDiffSnaps ← execClean #[melBin, "store", "diff", "snap_base_args", "snap_cand_args", "--config", abCfg, "--json"] "" 15000
+    let saveDiffOk := rSave1.succeeded && rSave2.succeeded && rDiffSnaps.succeeded &&
+      rDiffSnaps.stdout.contains "suite args differ" &&
+      rDiffSnaps.stdout.contains "extra env differs"
+    if !(hrLocalOk && saveDiffOk) then
+      IO.eprintln s!"  review reg fail: hrLocal={hrLocalOk}({rHrLocal.exitCode}|{rHrLocal.stdout}|{rHrLocal.stderr}) saveDiff={saveDiffOk}({rSave1.exitCode},{rSave2.exitCode},{rDiffSnaps.exitCode}|{rDiffSnaps.stdout}|{rDiffSnaps.stderr})"
+    check "Review regressions: {harness_root} in structured runtime exe/verify, literal & deduped --cand-env, repeatable --cand-args, and git-ref --save/store diff"
+      (hrLocalOk && saveDiffOk)
+
+def main (args : List String) : IO Unit := do
+  if args == ["batch1"] then
+    testBatch1
+    IO.println "\nBATCH 1 TESTS PASSED!"
+    return
   testExec
   testConfig
   testStats
@@ -13064,4 +13629,5 @@ def main : IO Unit := do
   testLanguageAgnosticWorkerProtocol
   testPolyglotAndWarmWorktrees
   testDoctorAndDeepProfiling
+  testBatch1
   IO.println "\nALL TESTS PASSED!"

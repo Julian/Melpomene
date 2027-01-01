@@ -52,6 +52,8 @@ public structure SavedBaseline where
   suiteMode      : Bool := false
   filter?        : Option String := none
   suiteArgs      : Array String := #[]
+  extraArgs      : Array String := #[]
+  extraEnv       : Array (String × String) := #[]
   verdict?       : Option String := none
   verdictReason? : Option String := none
   metric?        : Option String := none
@@ -190,6 +192,8 @@ public def SavedBaseline.toJsonObj (s : SavedBaseline) : Json :=
     optField "timing_mode" s.timingMode? ++
     optField "filter" s.filter? ++
     (if !s.suiteArgs.isEmpty then [("suite_args", Json.arr (s.suiteArgs.map Json.str))] else []) ++
+    (if !s.extraArgs.isEmpty then [("extra_args", Json.arr (s.extraArgs.map Json.str))] else []) ++
+    (if !s.extraEnv.isEmpty then [("extra_env", Json.mkObj (s.extraEnv.toList.map fun (k, v) => (k, Json.str v)))] else []) ++
     optField "verdict" s.verdict? ++
     optField "verdict_reason" s.verdictReason? ++
     optField "metric" (s.metric?.filter (· != "wall")) ++
@@ -266,6 +270,18 @@ def jsonOptStrArrOptionStrict (j : Json) (k : String) : Except String (Option (A
 def jsonOptStrArrStrict (j : Json) (k : String) : Except String (Array String) := do
   return (← jsonOptStrArrOptionStrict j k).getD #[]
 
+def jsonOptStrMapStrict (j : Json) (k : String) : Except String (Array (String × String)) := do
+  match jsonField? j k with
+  | none | some Json.null => return #[]
+  | some (Json.obj m) =>
+    let mut out : Array (String × String) := #[]
+    for (ek, ev) in m.toArray do
+      match ev with
+      | Json.str s => out := out.push (ek, s)
+      | _          => throw s!"baseline JSON field '{k}.{ek}' must be a string"
+    return out.qsort fun a b => a.1 < b.1
+  | some _ => throw s!"baseline JSON field '{k}' must be an object of strings"
+
 def parseSavedCase (j : Json) : Except String SavedCaseStat := do
   let some id := jsonStr? j "id" | throw "saved case missing string 'id'"
   if id.trimAscii.isEmpty then throw "saved case 'id' must be non-empty"
@@ -336,6 +352,8 @@ public def parseSavedBaseline (raw : String) : Except String SavedBaseline := do
     suiteMode,
     filter? := ← jsonOptStrStrict doc "filter",
     suiteArgs := ← jsonOptStrArrStrict doc "suite_args",
+    extraArgs := ← jsonOptStrArrStrict doc "extra_args",
+    extraEnv := ← jsonOptStrMapStrict doc "extra_env",
     verdict? := ← jsonOptStrStrict doc "verdict",
     verdictReason? := ← jsonOptStrStrict doc "verdict_reason",
     metric? := ← jsonOptStrStrict doc "metric",
@@ -490,6 +508,10 @@ def caseMetricNs (c : SavedCaseStat) (preferMedian : Bool) : Nat :=
 def fmtSuiteArgsSummary (args : Array String) : String :=
   if args.isEmpty then "none" else String.intercalate " " args.toList
 
+def fmtExtraEnvSummary (env : Array (String × String)) : String :=
+  if env.isEmpty then "none"
+  else String.intercalate "," (env.toList.map fun (k, v) => s!"{k}={v}")
+
 public def diffBaselines (a b : SavedBaseline) (filter? : Option String := none) :
     Except String BaselineDiffReport := do
   if a.suiteMode != b.suiteMode then
@@ -519,6 +541,10 @@ public def diffBaselines (a b : SavedBaseline) (filter? : Option String := none)
     warnings := warnings.push s!"suite filter differs ({a.filter?.getD "none"} vs {b.filter?.getD "none"})"
   if a.suiteArgs != b.suiteArgs then
     warnings := warnings.push s!"suite args differ ({fmtSuiteArgsSummary a.suiteArgs} vs {fmtSuiteArgsSummary b.suiteArgs})"
+  if a.extraArgs != b.extraArgs then
+    warnings := warnings.push s!"extra args differ ({fmtSuiteArgsSummary a.extraArgs} vs {fmtSuiteArgsSummary b.extraArgs})"
+  if a.extraEnv != b.extraEnv then
+    warnings := warnings.push s!"extra env differs ({fmtExtraEnvSummary a.extraEnv} vs {fmtExtraEnvSummary b.extraEnv})"
   if a.gitDirty? == some true then
     warnings := warnings.push s!"baseline '{a.name}' was captured from a dirty working tree"
   if b.gitDirty? == some true then
@@ -684,10 +710,12 @@ public def printBaselineShow (s : SavedBaseline) (filter? : Option String) (json
   let rsPart := match s.runtimeSpec? with | some rs => s!"spec={rs}" | none => ""
   let fPart := match s.filter? with | some f => s!"filter={f}" | none => ""
   let aPart := if s.suiteArgs.isEmpty then "" else s!"args={fmtSuiteArgsSummary s.suiteArgs}"
+  let eaPart := if s.extraArgs.isEmpty then "" else s!"extra_args={fmtSuiteArgsSummary s.extraArgs}"
+  let eePart := if s.extraEnv.isEmpty then "" else s!"extra_env={fmtExtraEnvSummary s.extraEnv}"
   let iPart := match s.input? with | some inp => s!"input={inp}" | none => ""
   let cPart := match s.cmd? with | some c => s!"cmd={c}" | none => ""
   let tPart := match s.timingMode? with | some tm => s!"timing={tm}" | none => ""
-  let metaParts := [rsPart, fPart, aPart, iPart, cPart, tPart].filter (!·.isEmpty)
+  let metaParts := [rsPart, fPart, aPart, eaPart, eePart, iPart, cPart, tPart].filter (!·.isEmpty)
   if !metaParts.isEmpty then
     IO.println s!"  Workload: {String.intercalate " | " metaParts}"
   if let some v := s.verdict? then

@@ -22,6 +22,12 @@ open Melpomene.Suite Melpomene.Format Melpomene.Store Melpomene.Runtime Melpomen
 
 /-- Extra arguments forwarded after `--` in `runCli` for suite benchmarks. -/
 private initialize suitePassArgsRef : IO.Ref (Array String) ← IO.mkRef #[]
+/-- Lossless repeatable `--base-args`, `--cand-args`, `--base-env`, and `--cand-env` values
+    captured in `runCli` before `Cli.Cmd.validate` (which enforces unique flags). -/
+private initialize baseArgsFlagRef : IO.Ref (Array String) ← IO.mkRef #[]
+private initialize candArgsFlagRef : IO.Ref (Array String) ← IO.mkRef #[]
+private initialize baseEnvFlagRef  : IO.Ref (Array String) ← IO.mkRef #[]
+private initialize candEnvFlagRef  : IO.Ref (Array String) ← IO.mkRef #[]
 
 private def getSuitePassArgs : IO (Array String) :=
   suitePassArgsRef.get
@@ -78,6 +84,119 @@ private def parsePercentToBps (s : String) : Option Nat :=
 instance : ParseableType PercentBps where
   name := "Percent"
   parse? s := (parsePercentToBps s).map PercentBps.mk
+
+/-- Non-negative MiB value (e.g. `"16"`, `"0.5"`, `"1.25"`) parsed cleanly to exact bytes. -/
+private structure MbBytes where
+  bytes : Nat
+  deriving BEq, Inhabited
+
+private def parseMbToBytes (s : String) : Option Nat :=
+  let t := s.trimAscii
+  if t.isEmpty then none
+  else match t.copy.splitOn "." with
+    | [whole] =>
+      match whole.toNat? with
+      | some w => if w <= 1000000000 then some (w * 1048576) else none
+      | none   => none
+    | [whole, frac] =>
+      match whole.toNat? with
+      | none => none
+      | some w =>
+        if w > 1000000000 || frac.isEmpty || !frac.all Char.isDigit then none
+        else if w == 1000000000 && frac.any (· != '0') then none
+        else
+          let padded := (frac ++ "000000").take 6
+          padded.toNat?.map fun f6 => w * 1048576 + (f6 * 1048576 + 500000) / 1000000
+    | _ => none
+
+instance : ParseableType MbBytes where
+  name := "MiB"
+  parse? s := (parseMbToBytes s).map MbBytes.mk
+
+private def parseCliObjectives (p : Parsed) : CellObjectives := {
+  ropeBps?        := p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)
+  regBps?         := p.flag? "max-regression" |>.map (fun f => (f.as! PercentBps).bps)
+  layoutFloorBps? := p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)
+  maxMemRegBps?   := p.flag? "max-memory-regression" |>.map (fun f => (f.as! PercentBps).bps)
+  memFloorBytes?  := p.flag? "memory-floor-mb" |>.map (fun f => (f.as! MbBytes).bytes)
+}
+
+private def isCliEnvVarName (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | c :: rest =>
+    (c.isAlpha || c == '_') && rest.all (fun x => x.isAlphanum || x == '_')
+
+private def parseSideEnvEntry (flagName raw : String) : Except String (String × String) := do
+  if raw.contains '\x00' then
+    throw s!"invalid {flagName}: cannot contain NUL"
+  match raw.splitOn "=" with
+  | key :: vFirst :: vRest =>
+    let val := String.intercalate "=" (vFirst :: vRest)
+    if !isCliEnvVarName key then
+      throw s!"invalid {flagName} '{raw}': variable name '{key}' must match [A-Za-z_][A-Za-z0-9_]*"
+    if key.startsWith "MEL_SUITE_" || key == "MEL_TIMING_FD" then
+      throw s!"invalid {flagName} '{raw}': cannot set Melpomene-managed key '{key}'"
+    return (key, val)
+  | _ =>
+    throw s!"invalid {flagName} '{raw}': expected KEY=VALUE"
+
+private def readRepeatableFlag (p : Parsed) (ref : IO.Ref (Array String)) (flagName : String) :
+    IO (Array String) := do
+  let captured ← ref.get
+  if !captured.isEmpty then return captured
+  match p.flag? flagName |>.map (·.as! String) with
+  | some v => return #[v]
+  | none   => return #[]
+
+private def canonicalizeCliEnv (env : Array (String × String)) : Array (String × String) := Id.run do
+  let mut dedup : Array (String × String) := Array.emptyWithCapacity env.size
+  for (k, v) in env do
+    match dedup.findIdx? (·.1 == k) with
+    | some idx => dedup := dedup.set! idx (k, v)
+    | none     => dedup := dedup.push (k, v)
+  return dedup.qsort fun a b => a.1 < b.1
+
+/-- Parse repeatable `--base-args`, `--cand-args`, `--base-env`, and `--cand-env` flags into
+    `(hasAnySideOverride, SideOverrides, baseArgsToks, candArgsToks)`. -/
+private def parseSideOverrides (p : Parsed) :
+    IO (Except String (Bool × SideOverrides × Array String × Array String)) := do
+  let hasAny :=
+    p.hasFlag "base-args" || p.hasFlag "cand-args" ||
+    p.hasFlag "base-env" || p.hasFlag "cand-env"
+  if !hasAny then return .ok (false, {}, #[], #[])
+  let rawBaseArgs ← readRepeatableFlag p baseArgsFlagRef "base-args"
+  let rawCandArgs ← readRepeatableFlag p candArgsFlagRef "cand-args"
+  let rawBaseEnv ← readRepeatableFlag p baseEnvFlagRef "base-env"
+  let rawCandEnv ← readRepeatableFlag p candEnvFlagRef "cand-env"
+  let parseArgsArr (flagName : String) (xs : Array String) : Except String (Array String × Option String) := do
+    let mut toks : Array String := #[]
+    let mut dispParts : Array String := #[]
+    for raw in xs do
+      if raw.contains '\x00' then
+        throw s!"invalid {flagName}: cannot contain NUL"
+      let t := raw.trimAscii.copy
+      if !t.isEmpty then
+        dispParts := dispParts.push t
+        toks := toks ++ splitArgv t
+    let disp? := if dispParts.isEmpty then none else some (String.intercalate " " dispParts.toList)
+    return (toks, disp?)
+  let parseEnvArr (flagName : String) (xs : Array String) : Except String (Array (String × String)) := do
+    let mut out : Array (String × String) := Array.emptyWithCapacity xs.size
+    for raw in xs do
+      let kv ← parseSideEnvEntry flagName raw
+      out := out.push kv
+    return canonicalizeCliEnv out
+  match parseArgsArr "--base-args" rawBaseArgs, parseArgsArr "--cand-args" rawCandArgs,
+        parseEnvArr "--base-env" rawBaseEnv, parseEnvArr "--cand-env" rawCandEnv with
+  | .error e, _, _, _ => return .error e
+  | _, .error e, _, _ => return .error e
+  | _, _, .error e, _ => return .error e
+  | _, _, _, .error e => return .error e
+  | .ok (baseToks, baseDisp?), .ok (candToks, candDisp?), .ok bEnv, .ok cEnv =>
+    return .ok (true, {
+      baseArgs? := baseDisp?, candArgs? := candDisp?, baseEnv := bEnv, candEnv := cEnv
+    }, baseToks, candToks)
 
 private inductive HarnessFrom where
   | base | cand
@@ -197,19 +316,21 @@ private def printListedSuites (cmdName : String) (jsonMode : Bool)
     of a git-ref pair, shared by `listSuiteCellsInRef` and `narrowGitSuiteCells`. -/
 private def materializeGitSide (cfg : Config) (pair : GitRefPair) (cell : CompareCell)
     (anchorDir : String) (shareCaches jsonMode fromBase : Bool)
-    (harnessFrom? : Option HarnessFrom) :
+    (harnessFrom? : Option HarnessFrom)
+    (baseArgsToks candArgsToks : Array String := #[]) (sideOv : SideOverrides := {}) :
     IO (Except String (Array String × String × Array (String × String))) := do
   let (tCwd, tRoot) := if fromBase then (pair.baseCwd, pair.baseRoot) else (pair.candCwd, pair.candRoot)
   let (argvUv, _) ← match ← resolveWorktreeUvArgv cell.argv cell.runtime? cell.runtimeExe? cell.uvSpec? tCwd anchorDir jsonMode tRoot pair.liveRoot with
     | .ok x    => pure x
     | .error e => return .error e
   let argv0 ← resolveWorktreeVenvArgv argvUv tCwd anchorDir shareCaches tRoot pair.liveRoot
-  let (argvB, cellEnvB, argvC, cellEnvC) := applyHarnessFrom harnessFrom? argv0 pair.baseCwd cell.env argv0 pair.candCwd cell.env
-  let (envB0, envC0) ← resolvePairEnvs cfg argvB argvC (some (pair, cell.benchId?)) cellEnvB (some cellEnvC)
-  let harnessRootB := if harnessFrom? == some .cand then pair.candCwd else pair.baseCwd
-  let harnessRootC := if harnessFrom? == some .base then pair.baseCwd else pair.candCwd
-  let (_, envB) := expandHarnessRootArgvEnv #[] envB0 harnessRootB
-  let (_, envC) := expandHarnessRootArgvEnv #[] envC0 harnessRootC
+  let baseRawEnv := cfg.env.toArray ++ cell.env
+  let (argvB0, envB0, argvC0, envC0) := applyHarnessFrom harnessFrom? argv0 pair.baseCwd baseRawEnv argv0 pair.candCwd baseRawEnv
+  let argvB := argvB0 ++ baseArgsToks
+  let argvC := argvC0 ++ candArgsToks
+  let cellEnvB := envB0 ++ sideOv.baseEnv
+  let cellEnvC := envC0 ++ sideOv.candEnv
+  let (envB, envC) ← resolvePairEnvs cfg argvB argvC (some (pair, cell.benchId?)) cellEnvB (some cellEnvC)
   return .ok (if fromBase then (argvB, tCwd, envB) else (argvC, tCwd, envC))
 
 /-- List worker-suite cases for `compare --list` and `probe --list`, honoring `--base`/`--cand`/
@@ -218,7 +339,9 @@ private def materializeGitSide (cfg : Config) (pair : GitRefPair) (cell : Compar
 private def listSuiteCellsInRef (cmdName : String) (cfg : Config) (anchorDir : String) (shareCaches : Bool)
     (noBuild buildAtRoot : Bool) (baseRef candRef : String)
     (explicitBase : Bool) (harnessFrom? : Option HarnessFrom) (cells : Array CompareCell)
-    (jsonMode : Bool) (cliStackMb? : Option Nat := none) (warmWorktrees : Bool := false) : IO UInt32 := do
+    (jsonMode : Bool) (cliStackMb? : Option Nat := none) (warmWorktrees : Bool := false)
+    (forceBuild : Bool := false)
+    (baseArgsToks candArgsToks : Array String := #[]) (sideOv : SideOverrides := {}) : IO UInt32 := do
   let suiteCells := cells.filter (·.isSuite)
   if suiteCells.isEmpty then
     IO.eprintln "error: --list requires a suite benchmark (suite = true or --suite)"
@@ -240,13 +363,16 @@ private def listSuiteCellsInRef (cmdName : String) (cfg : Config) (anchorDir : S
     let listCwd := if anchorDir != "." then anchorDir else ""
     let effProjDir := if listCwd.isEmpty then anchorDir else listCwd
     let effHarnessRoot := if cfg.repoRoot.isEmpty then effProjDir else cfg.repoRoot
+    let sideToks := if targetFromBase then baseArgsToks else candArgsToks
+    let sideEnv := if targetFromBase then sideOv.baseEnv else sideOv.candEnv
     for ((bid, rt?, _), cell) in uniqueCells do
       let lbl := labelFor bid rt? cell.extras?
       let (argvUv, _) ← match ← resolveWorktreeUvArgv cell.argv cell.runtime? cell.runtimeExe? cell.uvSpec? effProjDir anchorDir jsonMode cfg.repoRoot cfg.repoRoot with
         | .ok x    => pure x
         | .error e => IO.eprintln s!"error: benchmark '{lbl}': {e}"; return 1
-      let (argvH, rawEnvH) := expandHarnessRootArgvEnv argvUv (cfg.env.toArray ++ cell.env) effHarnessRoot
-      let argv0 ← resolveAnchorVenvArgv argvH anchorDir true
+      let (argvH, rawEnvH0) := expandHarnessRootArgvEnv argvUv (cfg.env.toArray ++ cell.env) effHarnessRoot
+      let rawEnvH := rawEnvH0 ++ sideEnv
+      let argv0 ← resolveAnchorVenvArgv (argvH ++ sideToks) anchorDir true
       let listEnv ← ensureUvProjectPythonPath cell.uvSpec? cfg.repoRoot effProjDir rawEnvH argv0
       let res ← listSuiteWorkerCases argv0 listCwd cell.filter? listEnv ((cell.timeoutSeconds.getD 300) * 1000) cell.minStackBytes cell.seedEnv?
       match res with
@@ -261,12 +387,12 @@ private def listSuiteCellsInRef (cmdName : String) (cfg : Config) (anchorDir : S
   let effSharePaths := cfg.effectiveSharePaths (listedCells.toList.map (·.sharePaths))
   match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches)
       (sharePaths := effSharePaths) (warmWorktrees := warmWorktrees) fun pair => do
-    if let .error e := ← buildGitPairTasks buildTasks pair then
+    if let .error e := ← buildGitPairTasks buildTasks pair forceBuild then
       return .error e
     let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.emptyWithCapacity uniqueCells.size
     for ((bid, rt?, _), cell) in uniqueCells do
       let lbl := labelFor bid rt? cell.extras?
-      let (tArgv, tCwd, tEnv) ← match ← materializeGitSide cfg pair cell anchorDir shareCaches jsonMode targetFromBase harnessFrom? with
+      let (tArgv, tCwd, tEnv) ← match ← materializeGitSide cfg pair cell anchorDir shareCaches jsonMode targetFromBase harnessFrom? baseArgsToks candArgsToks sideOv with
         | .ok x    => pure x
         | .error e => return .error s!"benchmark '{lbl}': {e}"
       let res ← listSuiteWorkerCases tArgv tCwd cell.filter? tEnv ((cell.timeoutSeconds.getD 300) * 1000) cell.minStackBytes cell.seedEnv?
@@ -375,10 +501,14 @@ private def savedExtrasFields (uvSpec? : Option UvRuntimeSpec) (extrasOverride? 
   | none => (none, none)
 
 private structure RuntimePairFlags where
-  baseRt      : String
-  candRt      : String
-  baseExtras? : Option MatrixExtrasOpt := none
-  candExtras? : Option MatrixExtrasOpt := none
+  baseRt?      : Option String := none
+  candRt?      : Option String := none
+  explicitRt   : Bool := false
+  baseExtras?  : Option MatrixExtrasOpt := none
+  candExtras?  : Option MatrixExtrasOpt := none
+  baseArgsToks : Array String := #[]
+  candArgsToks : Array String := #[]
+  sideOv       : SideOverrides := {}
 
 private def parseExplicitCmdPair (p : Parsed) (hasCompareFlags : Bool := false) :
     Except String (Option (Array String × Array String)) := do
@@ -391,13 +521,15 @@ private def parseExplicitCmdPair (p : Parsed) (hasCompareFlags : Bool := false) 
   let hasGitFlags :=
     p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "bench" || p.hasFlag "runtime" ||
     p.hasFlag "base-runtime" || p.hasFlag "cand-runtime" ||
+    p.hasFlag "base-args" || p.hasFlag "cand-args" ||
+    p.hasFlag "base-env" || p.hasFlag "cand-env" ||
     hasAnySharedExtrasFlag p || hasSideExtrasFlag p ||
-    p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build" ||
+    p.hasFlag "cmd" || p.hasFlag "input" || p.hasFlag "no-build" || p.hasFlag "force-build" ||
     p.hasFlag "no-share-caches" || p.hasFlag "warm-worktrees" || p.hasFlag "no-warm-worktrees" ||
     p.hasFlag "harness-from" || allMode || noVerify || forceVerify
   if hasGitFlags then
-    let flagList := if hasCompareFlags then "--base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --all, --cmd, --input, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --harness-from, --verify, --no-verify"
-                    else "--base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --all, --cmd, --input, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --harness-from"
+    let flagList := if hasCompareFlags then "--base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --base-args/--cand-args, --base-env/--cand-env, --all, --cmd, --input, --no-build, --force-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --harness-from, --verify, --no-verify"
+                    else "--base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --base-args/--cand-args, --base-env/--cand-env, --all, --cmd, --input, --no-build, --force-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --harness-from"
     throw s!"--cmd-base/--cmd-cand cannot be combined with git-ref/runtime flags ({flagList})"
   let (some cmdB, some cmdC) := (cmdB?, cmdC?)
     | throw "--cmd-base and --cmd-cand must be provided together"
@@ -416,14 +548,16 @@ private def parseOfflineProfilePair (p : Parsed) (suiteArgs : Array String) :
     p.hasFlag "all" ||
     p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "bench" || p.hasFlag "runtime" ||
     p.hasFlag "base-runtime" || p.hasFlag "cand-runtime" ||
+    p.hasFlag "base-args" || p.hasFlag "cand-args" ||
+    p.hasFlag "base-env" || p.hasFlag "cand-env" ||
     hasAnySharedExtrasFlag p || hasSideExtrasFlag p ||
     p.hasFlag "suite" || p.hasFlag "filter" || p.hasFlag "list" || p.hasFlag "harness-from" ||
     p.hasFlag "cmd" || p.hasFlag "cmd-base" || p.hasFlag "cmd-cand" || p.hasFlag "input" ||
-    p.hasFlag "no-build" || p.hasFlag "no-share-caches" ||
+    p.hasFlag "no-build" || p.hasFlag "force-build" || p.hasFlag "no-share-caches" ||
     p.hasFlag "warm-worktrees" || p.hasFlag "no-warm-worktrees" ||
     p.hasFlag "reps" || p.hasFlag "profiler" || p.hasFlag "profile-cases" || p.hasFlag "min-stack-mb" || p.hasFlag "verbose"
   if hasConflict then
-    throw "--profile-base/--profile-cand cannot be combined with execution, git-ref, runtime, suite, or timing flags (--all, --base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --suite, --filter, --list, --harness-from, --cmd, --cmd-base, --cmd-cand, --input, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --reps, --profiler, --profile-cases, --min-stack-mb, --verbose)"
+    throw "--profile-base/--profile-cand cannot be combined with execution, git-ref, runtime, suite, or timing flags (--all, --base, --cand, --bench, --runtime, --base-runtime, --cand-runtime, --extra/--all-extras/--no-extras, --base-extra/--cand-extra, --base-args/--cand-args, --base-env/--cand-env, --suite, --filter, --list, --harness-from, --cmd, --cmd-base, --cmd-cand, --input, --no-build, --force-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees, --reps, --profiler, --profile-cases, --min-stack-mb, --verbose)"
   if !suiteArgs.isEmpty then
     throw "extra arguments after '--' cannot be combined with --profile-base/--profile-cand"
   let (some pA, some pB) := (pA?, pB?)
@@ -435,43 +569,55 @@ private def parseOfflineProfilePair (p : Parsed) (suiteArgs : Array String) :
 private def parseRuntimeFlag (p : Parsed) : Option String :=
   p.flag? "runtime" |>.map fun f => (f.as! String).trimAscii.copy
 
-/-- Parse local non-git runtime/extras A/B flags (`--base-runtime`/`--cand-runtime` and/or
-    `--base-extra`/`--cand-extra`, `--base-all-extras`/`--cand-all-extras`,
-    `--base-no-extras`/`--cand-no-extras`). When `--base-runtime`/`--cand-runtime` are omitted
-    and side-specific extra flags are used (e.g. `--runtime cpython --cand-extra format`), both
-    sides share `--runtime`. -/
-private def parseRuntimePairFlags (p : Parsed) :
+/-- Parse local non-git runtime/extras/args/env A/B flags (`--base-runtime`/`--cand-runtime`,
+    `--base-extra`/`--cand-extra`, and `--base-args`/`--cand-args`/`--base-env`/`--cand-env`
+    when neither `--base` nor `--cand` is set). Returns `none` when standard git-ref mode applies
+    (including `--base`/`--cand` combined with `--base-args`/`--cand-args`/`--base-env`/`--cand-env`). -/
+private def parseRuntimePairFlags (p : Parsed)
+    (hasSideOv : Bool := false) (sideOv : SideOverrides := {})
+    (baseArgsToks candArgsToks : Array String := #[]) :
     Except String (Option RuntimePairFlags) := do
   let b? := p.flag? "base-runtime" |>.map fun f => (f.as! String).trimAscii.copy
   let c? := p.flag? "cand-runtime" |>.map fun f => (f.as! String).trimAscii.copy
   let sideEx := hasSideExtrasFlag p
-  if b?.isNone && c?.isNone && !sideEx then return none
   let hasPairRt := b?.isSome || c?.isSome
-  if p.hasFlag "base" || p.hasFlag "cand" || p.hasFlag "harness-from" ||
-     p.hasFlag "no-build" || p.hasFlag "no-share-caches" ||
-     p.hasFlag "warm-worktrees" || p.hasFlag "no-warm-worktrees" ||
-     (hasPairRt && p.hasFlag "runtime") then
-    let conflicts :=
-      if hasPairRt then
-        "--runtime, --base, --cand, --harness-from, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees"
-      else
-        "--base, --cand, --harness-from, --no-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees"
-    let subj := if hasPairRt then "--base-runtime/--cand-runtime" else "--base-extra/--cand-extra"
-    throw s!"{subj} cannot be combined with {conflicts}"
-  let (baseRt, candRt) ←
+  let hasGitRef := p.hasFlag "base" || p.hasFlag "cand"
+  if !hasPairRt && !sideEx && (!hasSideOv || hasGitRef) then return none
+  let hasGitOnlyFlags :=
+    p.hasFlag "harness-from" || p.hasFlag "no-build" || p.hasFlag "force-build" ||
+    p.hasFlag "no-share-caches" || p.hasFlag "warm-worktrees" || p.hasFlag "no-warm-worktrees"
+  if hasPairRt || sideEx then
+    if hasGitRef || hasGitOnlyFlags || (hasPairRt && p.hasFlag "runtime") then
+      let conflicts :=
+        if hasPairRt then
+          "--runtime, --base, --cand, --harness-from, --no-build, --force-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees"
+        else
+          "--base, --cand, --harness-from, --no-build, --force-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees"
+      let subj := if hasPairRt then "--base-runtime/--cand-runtime" else "--base-extra/--cand-extra"
+      throw s!"{subj} cannot be combined with {conflicts}"
+  else if hasGitOnlyFlags then
+    throw "--base-args/--cand-args/--base-env/--cand-env run in local non-git A/B mode unless --base or --cand is set (cannot combine with --harness-from, --no-build, --force-build, --no-share-caches, --warm-worktrees, --no-warm-worktrees)"
+  let (baseRt?, candRt?, explicitRt) ←
     if hasPairRt then
       let (some br, some cr) := (b?, c?)
         | throw "--base-runtime and --cand-runtime must be provided together"
       if br.isEmpty || cr.isEmpty then
         throw "--base-runtime and --cand-runtime must be non-empty"
-      pure (br, cr)
+      pure (some br, some cr, true)
+    else if sideEx then
+      match parseRuntimeFlag p with
+      | some rt =>
+        if rt.isEmpty then throw "--runtime must be non-empty"
+        pure (some rt, some rt, true)
+      | none =>
+        throw "--base-extra/--cand-extra (or --base-all-extras/--cand-all-extras/--base-no-extras/--cand-no-extras) requires --runtime <rt> or --base-runtime/--cand-runtime"
     else
       match parseRuntimeFlag p with
       | some rt =>
         if rt.isEmpty then throw "--runtime must be non-empty"
-        pure (rt, rt)
+        pure (some rt, some rt, true)
       | none =>
-        throw "--base-extra/--cand-extra (or --base-all-extras/--cand-all-extras/--base-no-extras/--cand-no-extras) requires --runtime <rt> or --base-runtime/--cand-runtime"
+        pure (none, none, false)
   let sharedEx? ← parseSharedExtrasFlags p
   let baseEx? ← parseExtrasSpecFromFlags p "base-extra" "base-all-extras" "base-no-extras"
   let candEx? ← parseExtrasSpecFromFlags p "cand-extra" "cand-all-extras" "cand-no-extras"
@@ -479,7 +625,11 @@ private def parseRuntimePairFlags (p : Parsed) :
     throw "cannot combine --extra/--all-extras/--no-extras with --base-extra/--cand-extra/--base-all-extras/--cand-all-extras/--base-no-extras/--cand-no-extras"
   let (effBaseEx?, effCandEx?) :=
     if sharedEx?.isSome then (sharedEx?, sharedEx?) else (baseEx?, candEx?)
-  return some { baseRt, candRt, baseExtras? := effBaseEx?, candExtras? := effCandEx? }
+  return some {
+    baseRt?, candRt?, explicitRt,
+    baseExtras? := effBaseEx?, candExtras? := effCandEx?,
+    baseArgsToks, candArgsToks, sideOv
+  }
 
 private def parseSaveFlags (p : Parsed) : Except String (Option String × Bool) := do
   let saveName? := p.flag? "save" |>.map fun f => (f.as! String).trimAscii.copy
@@ -1531,23 +1681,29 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
       return 1
     seenScales := seenScales.insert n
     parsedScales := parsedScales.push (n, s)
-  let (benchId?, defaultRt?, scaleExtras?, scaleEnv0, scaleTimeoutMs, scaleStackBytes, scaleVarSubsts, scaleExtraArgs, scaleBenchJit?, scaleSeedEnv) ← match bOpt? with
+  let (benchId?, defaultRt?, scaleExtras?, scalePt?, scaleTimeoutMs, scaleStackBytes, scaleVarSubsts, scaleExtraArgs, scaleBenchJit?, scaleSeedEnv) ← match bOpt? with
     | some b =>
       let pt ← match expandBenchmarkMatrix cfg b none runtimeFlag? extrasFlag? (ignoreInputAxis := true) with
         | .ok pts  => pickFirstMatrixPoint b pts jsonMode runtimeFlag? none extrasFlag? (allowInput := false)
         | .error e => IO.eprintln s!"error: {e}"; return 1
       let defSec := if scaleIsSuite then 300 else 120
-      pure (some pt.displayId, pt.runtime?, pt.extras?, (cfg.env ++ pt.env).toArray, (b.timeoutSeconds.getD defSec) * 1000, cfg.effectiveMinStackBytes (some b) cliStackMb?, pt.varSubsts, pt.extraArgs, b.jit, b.seedEnv?.map List.toArray)
+      pure (some pt.displayId, pt.runtime?, pt.extras?, some (b, pt), (b.timeoutSeconds.getD defSec) * 1000, cfg.effectiveMinStackBytes (some b) cliStackMb?, pt.varSubsts, pt.extraArgs, b.jit, b.seedEnv?.map List.toArray)
     | none =>
       let defMs := if scaleIsSuite then 300000 else 120000
-      pure (none, none, extrasFlag?, cfg.env.toArray, defMs, cfg.effectiveMinStackBytes none cliStackMb?, ([] : List (String × String)), "", none, (none : Option (Array String)))
+      pure (none, none, extrasFlag?, none, defMs, cfg.effectiveMinStackBytes none cliStackMb?, ([] : List (String × String)), "", none, (none : Option (Array String)))
   let chosenRt? := runtimeFlag? <|> defaultRt?
-  let (resolvedRt?, resolvedExe?, scaleUvSpec?) ←
-    match ← resolveTemplateRuntimeWithUvIO rawTemplateToks chosenRt? runtimeFlag?.isSome
-        cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot scaleAnchor scaleAnchor
+  let scaleRt ←
+    match ← resolveTemplateRuntimeSpecWithUvIO rawTemplateToks chosenRt? runtimeFlag?.isSome
+        cfg.runtimeAliases cfg.uvRuntimes cfg.cmdRuntimes cfg.repoRoot scaleAnchor scaleAnchor
         jsonMode false cfg.uvDefaults scaleExtras? "diagnose --scale command" "--runtime" with
     | .ok res  => pure res
     | .error e => IO.eprintln s!"error: {e}"; return 1
+  let resolvedRt? := scaleRt.label?
+  let resolvedExe? := scaleRt.exe?
+  let scaleUvSpec? := scaleRt.uvSpec?
+  let scaleEnv0 : Array (String × String) := match scalePt? with
+    | some (b, pt) => (cfg.env ++ pt.mergeRuntimeEnv b scaleRt.env.toList).toArray
+    | none         => cfg.env.toArray ++ scaleRt.env
   let baseBindings : List (String × String) :=
     (if cfg.repoRoot.isEmpty then [] else [("repo_root", cfg.repoRoot)]) ++
     cfg.vars ++
@@ -1557,11 +1713,17 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     let t := scaleExtraArgs.trimAscii
     if t.isEmpty then #[] else splitArgv t.copy
   let scaleHarnessRoot := if cfg.repoRoot.isEmpty then scaleAnchor else cfg.repoRoot
+  -- Validate runtime args splicing upfront before optional `--build`.
+  if let .error e := expandTokensWithRuntime rawTemplateToks (baseBindings ++ [("input", "1")]) resolvedExe? scaleRt.args (resolvedRt?.getD "") then
+    IO.eprintln s!"error: {e}"; return 1
   if p.hasFlag "build" then
     if let .error e := ← runDiagnoseLocalBuild p cfg bOpt? scaleAnchor cliStackMb? then
       IO.eprintln s!"error: {e}"; return 1
   let buildScaleArgv (s : String) : IO (Array String) := do
-    let expanded := (rawTemplateToks.map (expandBracedPlaceholders · (baseBindings ++ [("input", s)]))) ++ extraToks
+    let expanded0 := match expandTokensWithRuntime rawTemplateToks (baseBindings ++ [("input", s)]) resolvedExe? scaleRt.args (resolvedRt?.getD "") with
+      | .ok a    => a
+      | .error _ => rawTemplateToks.map (expandBracedPlaceholders · (baseBindings ++ [("input", s)]))
+    let expanded := expanded0 ++ extraToks
     let (expandedH, _) := expandHarnessRootArgvEnv expanded #[] scaleHarnessRoot
     resolveAnchorVenvArgv expandedH scaleAnchor benchId?.isSome
   let probeArgv ← buildScaleArgv (parsedScales[0]?.map Prod.snd |>.getD "1")
@@ -1575,7 +1737,7 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
   let scaleReps : Nat := repsFlag?.getD 3
   if scaleIsSuite then
     let (scaleExplicitJit?, scaleIsJit) ←
-      detectUvRuntimeIsJit scaleBenchJit? scaleUvSpec? resolvedRt? resolvedExe? probeArgv scaleAnchor
+      detectUvRuntimeIsJit scaleBenchJit? scaleUvSpec? resolvedRt? resolvedExe? probeArgv scaleAnchor scaleRt.jit?
     let profCfg : ScaleProfileConfig := {
       profilerOpt? := profilerFlag?, event := profileEvent, isOwned := scaleOwned,
       profileCasesN?, root? := normRoot?
@@ -1805,13 +1967,13 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       IO.eprintln s!"error: {e}"; return 1
   let resolveDiagVenv (a : Array String) (useAnchor : Bool) : IO (Array String) :=
     resolveAnchorVenvArgv a diagAnchor useAnchor
-  let (cmdArgvRaw, diagBenchSpec?, diagBenchId?, diagRuntime?, diagRtExe?, diagExtras?, diagInput?, diagUvSpec?, diagEnvRaw, diagIsSuite, diagSeedEnv, diagBenchJit?, diagTimeoutMs, diagStackBytes, diagUseAnchor, diagOwnedPrefixes?) ← match cmdFlag? with
+  let (cmdArgvRaw, diagBenchSpec?, diagBenchId?, diagRuntime?, diagRtExe?, diagRtJit?, diagExtras?, diagInput?, diagUvSpec?, diagEnvRaw, diagIsSuite, diagSeedEnv, diagBenchJit?, diagTimeoutMs, diagStackBytes, diagUseAnchor, diagOwnedPrefixes?) ← match cmdFlag? with
     | some c =>
-      match ← resolveTemplateArgvWithUvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome
-          cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot diagAnchor diagAnchor jsonMode false cfg.uvDefaults [] "" extrasFlag? cfg.vars with
-      | .ok (a, rt?, exe?, uvSpec?) =>
+      match ← resolveTemplateArgvSpecWithUvIO c [] inputFlag? false runtimeFlag? runtimeFlag?.isSome
+          cfg.runtimeAliases cfg.uvRuntimes cfg.cmdRuntimes cfg.repoRoot diagAnchor diagAnchor jsonMode false cfg.uvDefaults [] "" extrasFlag? cfg.vars with
+      | .ok (a, rt) =>
         let isSuite := suiteFlag
-        pure (a, (none : Option BenchmarkSpec), none, rt?, exe?, extrasFlag?, inputFlag?, uvSpec?, cfg.env.toArray, isSuite, (none : Option (Array String)), (none : Option Bool), if isSuite then 300000 else 120000, cfg.effectiveMinStackBytes none cliStackMb?, false, (none : Option (List String)))
+        pure (a, (none : Option BenchmarkSpec), none, rt.label?, rt.exe?, rt.jit?, extrasFlag?, inputFlag?, rt.uvSpec?, cfg.env.toArray ++ rt.env, isSuite, (none : Option (Array String)), (none : Option Bool), if isSuite then 300000 else 120000, cfg.effectiveMinStackBytes none cliStackMb?, false, (none : Option (List String)))
       | .error e        => IO.eprintln s!"error: {e}"; return 1
     | none =>
       let benchOpt? ← match benchFlag? with
@@ -1831,18 +1993,19 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         if extrasFlag?.isSome then
           IO.eprintln "error: --extra/--all-extras/--no-extras requires --cmd or a benchmark with '{runtime}'"
           return 1
-        pure (#[], none, none, none, none, none, none, none, cfg.env.toArray, false, (none : Option (Array String)), none, 120000, 0, false, none)
+        pure (#[], none, none, none, none, none, none, none, none, cfg.env.toArray, false, (none : Option (Array String)), none, 120000, 0, false, none)
       | some b =>
         let pt ← match expandBenchmarkMatrix cfg b inputFlag? runtimeFlag? extrasFlag? with
           | .ok pts  => pickFirstMatrixPoint b pts jsonMode runtimeFlag? inputFlag? extrasFlag?
           | .error e => IO.eprintln s!"error: {e}"; return 1
-        match ← resolveTemplateArgvWithUvIO b.command b.scales pt.inputOverride? true pt.runtime? runtimeFlag?.isSome
-            cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot diagAnchor diagAnchor jsonMode false cfg.uvDefaults pt.varSubsts pt.extraArgs pt.extras? cfg.vars with
-        | .ok (a, rt?, exe?, uvSpec?) =>
+        match ← resolveTemplateArgvSpecWithUvIO b.command b.scales pt.inputOverride? true pt.runtime? runtimeFlag?.isSome
+            cfg.runtimeAliases cfg.uvRuntimes cfg.cmdRuntimes cfg.repoRoot diagAnchor diagAnchor jsonMode false cfg.uvDefaults pt.varSubsts pt.extraArgs pt.extras? cfg.vars with
+        | .ok (a, rt) =>
           let isSuite := b.suite || suiteFlag
           let defSec := if isSuite then 300 else 120
           let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
-          pure (a, some b, some pt.displayId, rt?, exe?, pt.extras?, resolvedInput?, uvSpec?, (cfg.env ++ pt.env).toArray, isSuite, b.seedEnv?.map List.toArray, b.jit, (b.timeoutSeconds.getD defSec) * 1000, cfg.effectiveMinStackBytes (some b) cliStackMb?, true, b.ownedPrefixes?)
+          let mergedEnv := (cfg.env ++ pt.mergeRuntimeEnv b rt.env.toList).toArray
+          pure (a, some b, some pt.displayId, rt.label?, rt.exe?, rt.jit?, pt.extras?, resolvedInput?, rt.uvSpec?, mergedEnv, isSuite, b.seedEnv?.map List.toArray, b.jit, (b.timeoutSeconds.getD defSec) * 1000, cfg.effectiveMinStackBytes (some b) cliStackMb?, true, b.ownedPrefixes?)
         | .error e        => IO.eprintln s!"error: {e}"; return 1
   if !suiteArgs.isEmpty && !diagIsSuite then
     IO.eprintln "error: extra arguments after '--' require a suite benchmark (suite = true or --suite)"
@@ -1874,7 +2037,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
   let cmdArgv0 ← if hasValidExe cmdArgvRaw then resolveDiagVenv cmdArgvRaw diagUseAnchor else pure cmdArgvRaw
   let (diagExplicitJit?, diagIsJit) ←
     if hasValidExe cmdArgv0 then
-      detectUvRuntimeIsJit diagBenchJit? diagUvSpec? diagRuntime? diagRtExe? cmdArgv0 diagAnchor
+      detectUvRuntimeIsJit diagBenchJit? diagUvSpec? diagRuntime? diagRtExe? cmdArgv0 diagAnchor diagRtJit?
     else pure (none, false)
   let diagHarnessRoot := if cfg.repoRoot.isEmpty then diagAnchor else cfg.repoRoot
   let (cmdArgvH, diagEnv0) := expandHarnessRootArgvEnv cmdArgv0 diagEnvRaw diagHarnessRoot
@@ -2177,7 +2340,8 @@ private def saveCompareCandidateBaseline (anchor name : String) (overwrite : Boo
     (benchId? runtime? runtimeSpec? filter? : Option String) (suiteArgs : Array String)
     (gitSha? : Option String) (gitDirty? : Option Bool)
     (input? : Option String := none) (cmd? : Option String := none)
-    (extras? : Option (Array String) := none) (allExtras? : Option Bool := none) : IO (Except String SaveOutcome) := do
+    (extras? : Option (Array String) := none) (allExtras? : Option Bool := none)
+    (extraArgs : Array String := #[]) (extraEnv : Array (String × String) := #[]) : IO (Except String SaveOutcome) := do
   let refuse? : Option String :=
     match finalVerdict with
     | .parityMismatch | .verifyFailed _ =>
@@ -2220,6 +2384,7 @@ private def saveCompareCandidateBaseline (anchor name : String) (overwrite : Boo
       { name, createdEpochS := epochS, gitSha?, gitDirty?, os := osStr, arch := archStr,
         benchmarkId? := benchId?, runtime? := runtime?, extras?, allExtras?, runtimeSpec? := runtimeSpec?,
         input?, cmd?, timingMode?, suiteMode := true, filter? := filter?, suiteArgs := suiteArgs,
+        extraArgs := extraArgs, extraEnv := extraEnv,
         verdict? := some finalVerdict.name, verdictReason? := finalReason?,
         wallNs := approxWall, peakMemBytes := o.candPeakMemBytes,
         pCoreShareBps? := o.candPCoreBps?, cases, skippedCases := ss.skippedCases }
@@ -2227,6 +2392,7 @@ private def saveCompareCandidateBaseline (anchor name : String) (overwrite : Boo
       { name, createdEpochS := epochS, gitSha?, gitDirty?, os := osStr, arch := archStr,
         benchmarkId? := benchId?, runtime? := runtime?, extras?, allExtras?, runtimeSpec? := runtimeSpec?,
         input?, cmd?, timingMode?, suiteMode := false, suiteArgs := suiteArgs,
+        extraArgs := extraArgs, extraEnv := extraEnv,
         verdict? := some finalVerdict.name, verdictReason? := finalReason?,
         metric? := if o.metric == .wall then none else some o.metric.asStr,
         wallNs := o.candMeanNs,
@@ -2349,20 +2515,22 @@ private def resolveSingleCmdGitTarget (p : Parsed) (cfg : Config) (cmdStr : Stri
   let inputFlag? := p.flag? "input" |>.map (·.as! String)
   let runtimeFlag? := parseRuntimeFlag p
   let suiteFlag := p.hasFlag "suite"
-  match ← resolveTemplateArgvWithUvIO cmdStr [] inputFlag? false runtimeFlag? runtimeFlag?.isSome
-      cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir quiet deferUvProvision cfg.uvDefaults [] "" extrasFlag? cfg.vars with
+  match ← resolveTemplateArgvSpecWithUvIO cmdStr [] inputFlag? false runtimeFlag? runtimeFlag?.isSome
+      cfg.runtimeAliases cfg.uvRuntimes cfg.cmdRuntimes cfg.repoRoot anchorDir anchorDir quiet deferUvProvision cfg.uvDefaults [] "" extrasFlag? cfg.vars with
   | .error e => return .error e
-  | .ok (argv, resolvedRt?, resolvedExe?, uvSpec?) =>
-    let (explicitJit?, isJit) ← detectUvRuntimeIsJit none uvSpec? resolvedRt? resolvedExe? argv anchorDir
+  | .ok (argv, rt) =>
+    let (explicitJit?, isJit) ← detectUvRuntimeIsJit none rt.uvSpec? rt.label? rt.exe? argv anchorDir rt.jit?
     return .ok {
-      benchId? := none, runtime? := resolvedRt?, extras? := extrasFlag?,
-      input? := inputFlag?, runtimeExe? := resolvedExe?, uvSpec?,
+      benchId? := none, runtime? := rt.label?, extras? := extrasFlag?,
+      input? := inputFlag?, runtimeExe? := rt.exe?, runtimeArgs := rt.args, runtimeEnv := rt.env,
+      uvSpec? := rt.uvSpec?,
       argv, isJit, explicitJit?, suite := suiteFlag,
       minStackBytes := cfg.effectiveMinStackBytes none cliMinStackMb?,
       metric := cfg.effectiveMetric none cliMetric? (isSuite := suiteFlag),
       buildCmd? := cfg.buildCmd,
       buildTimeoutMs := cfg.effectiveBuildTimeoutMs none,
-      buildEnv := cfg.env.toArray
+      buildEnv := cfg.env.toArray,
+      env := rt.env
     }
 
 private structure PairTelemetryAcc where
@@ -2583,15 +2751,19 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     (metric : CompareMetric := .wall)
     (uMaxExplicit : Bool := false) (minWinExplicit : Bool := false)
     (benchGroup? : Option String := none)
-    (cellLayoutFloorBps? : Option Nat := none) :
+    (cellObj : CellObjectives := {})
+    (sideOv : SideOverrides := {}) :
     IO (Except String CompareOutcome) := do
   let (uMax, minWin, jitBlocksNote?, jitJsonFields) :=
     resolveJitComparePlan uMax0 minWin0 isJit uMaxExplicit minWinExplicit batchK
-  let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
-  let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD
-    (cellLayoutFloorBps?.getD cfg.layoutFloorBps)
-  let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras?
-  let (headerPrefix, baseTag, candTag) := makePairTags "Compare" gitMeta? runtime? isJit runtimePair? extras?
+  let cliObj := parseCliObjectives p
+  let ropeBps := (cliObj.ropeBps? <|> cellObj.ropeBps?).getD cfg.ropeBps
+  let regBps := (cliObj.regBps? <|> cellObj.regBps?).getD cfg.regBps
+  let floorBps := (cliObj.layoutFloorBps? <|> cellObj.layoutFloorBps?).getD cfg.layoutFloorBps
+  let maxMemBps := (cliObj.maxMemRegBps? <|> cellObj.maxMemRegBps?).getD cfg.maxMemRegBps
+  let memFloorBytes := (cliObj.memFloorBytes? <|> cellObj.memFloorBytes?).getD cfg.memFloorBytes
+  let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras? sideOv
+  let (headerPrefix, baseTag, candTag) := makePairTags "Compare" gitMeta? runtime? isJit runtimePair? extras? sideOv
   let cellLabel := (formatCellLabel (gitMeta?.bind Prod.snd <|> runtimePair?.bind RuntimePairMeta.benchId?) runtime? extras?).getD headerPrefix
 
   let mkParityOutcome (reason : String) (blocksUsed : Nat) : CompareOutcome :=
@@ -2675,7 +2847,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
     if lookIdx < plans.size then
       let plan := plans[lookIdx]!
       if basePrimary.size >= plan.u then
-        let ev := evalLook basePrimary.toList candPrimary.toList plan ropeBps cfg.regBps
+        let ev := evalLook basePrimary.toList candPrimary.toList plan ropeBps regBps
         lastEv := ev
         lookIdx := lookIdx + 1
         let (curBasePCore?, curCandPCore?) := tel.curPCores
@@ -2704,7 +2876,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   let ts := tel.summarize (useMeanForCpu := true)
   let pmuGapWarn? := taskScopedPmuWarning? metric ts.baseUser? ts.candUser? ts.baseCyc? ts.candCyc?
   let eCoreChecked := applyECoreGateForMetric metric dec0.verdict ts.basePCore? ts.candPCore?
-  let verdict := applyMemoryGate eCoreChecked ts.basePeakMem ts.candPeakMem cfg.maxMemRegBps
+  let verdict := applyMemoryGate eCoreChecked ts.basePeakMem ts.candPeakMem maxMemBps memFloorBytes
   let reasonOpt : Option String := verdictReason? verdict
   let steadyJsonFields : List (String × Json) :=
     if useSteady then
@@ -2791,14 +2963,18 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
     (benchGroup? : Option String := none)
     (explicitJitB? : Option Bool := none) (explicitJitC? : Option Bool := explicitJitB?)
     (seedEnvKeys? : Option (Array String) := none)
-    (cellLayoutFloorBps? : Option Nat := none) :
+    (cellObj : CellObjectives := {})
+    (sideOv : SideOverrides := {}) :
     IO (Except String CompareOutcome) := do
   let isJit0 := isJitB || isJitC
-  let ropeBps := (p.flag? "rope" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.ropeBps
-  let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD
-    (cellLayoutFloorBps?.getD cfg.layoutFloorBps)
-  let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras?
-  let (hp0, bt0, ct0) := makePairTags "Compare" gitMeta? runtime? isJit0 runtimePair? extras?
+  let cliObj := parseCliObjectives p
+  let ropeBps := (cliObj.ropeBps? <|> cellObj.ropeBps?).getD cfg.ropeBps
+  let regBps := (cliObj.regBps? <|> cellObj.regBps?).getD cfg.regBps
+  let floorBps := (cliObj.layoutFloorBps? <|> cellObj.layoutFloorBps?).getD cfg.layoutFloorBps
+  let maxMemBps := (cliObj.maxMemRegBps? <|> cellObj.maxMemRegBps?).getD cfg.maxMemRegBps
+  let memFloorBytes := (cliObj.memFloorBytes? <|> cellObj.memFloorBytes?).getD cfg.memFloorBytes
+  let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras? sideOv
+  let (hp0, bt0, ct0) := makePairTags "Compare" gitMeta? runtime? isJit0 runtimePair? extras? sideOv
   let cellLabel := (formatCellLabel (gitMeta?.bind Prod.snd <|> runtimePair?.bind RuntimePairMeta.benchId?) runtime? extras?).getD hp0
 
   let mkParityOutcome (hdr : String) (jFields : List (String × Json)) (reason : String) (blocksUsed : Nat) : CompareOutcome :=
@@ -2851,7 +3027,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       let (u2, mw2, note2, jFields2) :=
         resolveJitComparePlan uMax0 minWin0 isJit uMaxExplicit minWinExplicit batchK
       uMax := u2; minWin := mw2; jitBlocksNote? := note2; jitJsonFields := jFields2
-      let (hp2, bt2, ct2) := makePairTags "Compare" gitMeta? runtime? isJit runtimePair? extras?
+      let (hp2, bt2, ct2) := makePairTags "Compare" gitMeta? runtime? isJit runtimePair? extras? sideOv
       headerPrefix := hp2; baseTag := bt2; candTag := ct2
       progress.setLabel hp2
 
@@ -2971,7 +3147,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       if lookIdx < aggPlans.size then
         let aPlan := aggPlans[lookIdx]!
         if aggBaseNs.size >= aPlan.u then
-          let aggEv := evalLook aggBaseNs.toList aggCandNs.toList aPlan ropeBps cfg.regBps
+          let aggEv := evalLook aggBaseNs.toList aggCandNs.toList aPlan ropeBps regBps
           lastAggEv := aggEv
           let curBasePCore? : Option Nat := if basePCores.isEmpty then none else some (meanNat basePCores)
           let curCandPCore? : Option Nat := if candPCores.isEmpty then none else some (meanNat candPCores)
@@ -2991,11 +3167,11 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
           else
             let cPlan := casePlans[lookIdx]!
             let cEvals := evalSuiteCasesHolm (baseCaseNs.map Array.toList) (candCaseNs.map Array.toList)
-              cPlan ropeBps cfg.regBps
+              cPlan ropeBps regBps
             lastCaseEvals := cEvals
             lookIdx := lookIdx + 1
             if !skewedNow then
-              if let some v := suiteEarlyStopVerdict aggEv cEvals minWin cfg.regBps floorBps then
+              if let some v := suiteEarlyStopVerdict aggEv cEvals minWin regBps floorBps then
                 earlyDec? := some {
                   verdict := v, blocksUsed := aggEv.blocksUsed, looksEvaluated := lookIdx,
                   deltaBps := aggEv.deltaBps, rhoCorr := aggEv.rhoCorr,
@@ -3099,7 +3275,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
     let eCoreVerdict :=
       if verdict0 == .regression && hasCleanCaseReg then .regression
       else skewedCases.foldl (fun acc (_, scB, scC) => applyECoreGate acc (some scB) (some scC)) verdict0
-    let verdict := applyMemoryGate eCoreVerdict medBMem medCMem cfg.maxMemRegBps
+    let verdict := applyMemoryGate eCoreVerdict medBMem medCMem maxMemBps memFloorBytes
     let suiteUntest? := if m == 1 then none else suiteUntestableReason? lastAggEv lastCaseEvals
     let suiteDriftFlag := dec0.driftBlocked || suiteUntest? == some "differential_drift"
     let suiteInsuffDf := (if m == 1 then dec0.dfEff.isNone else suiteUntest? == some "insufficient_df_eff")
@@ -3161,20 +3337,25 @@ private structure ResolvedRuntimePair where
   benchId?             : Option String
   benchGroup?          : Option String := none
   input?               : Option String := none
-  baseRt               : String
-  candRt               : String
+  baseRt?              : Option String := none
+  candRt?              : Option String := none
   baseExtras?          : Option MatrixExtrasOpt := none
   candExtras?          : Option MatrixExtrasOpt := none
   baseExe?             : Option String := none
   baseRawExe?          : Option String := none
   baseUvSpec?          : Option UvRuntimeSpec := none
-  candExe?             : Option String
+  candExe?             : Option String := none
   candRawExe?          : Option String := none
   candUvSpec?          : Option UvRuntimeSpec := none
+  candRuntimeArgs      : Array String := #[]
+  candRuntimeEnv       : Array (String × String) := #[]
   candRuntimeSpec?     : Option String := none
   candUvPyPathRuntimes : Array (String × Option MatrixExtrasOpt) := #[]
   argvB                : Array String
   argvC                : Array String
+  baseArgsToks         : Array String := #[]
+  candArgsToks         : Array String := #[]
+  sideOv               : SideOverrides := {}
   suite                : Bool := false
   seedEnv?             : Option (Array String) := none
   filter?              : Option String := none
@@ -3189,69 +3370,98 @@ private structure ResolvedRuntimePair where
   blocks?              : Option Nat := none
   metric               : CompareMetric := .wall
   ownedPrefixes?       : Option (List String) := none
-  layoutFloorBps?      : Option Nat := none
+  objectives           : CellObjectives := {}
 
 private def ResolvedRuntimePair.isSuite (rp : ResolvedRuntimePair) : Bool :=
   rp.suite
+
+private def ResolvedRuntimePair.toMeta (rp : ResolvedRuntimePair) : RuntimePairMeta := {
+  baseRt := rp.baseRt?.getD "", candRt := rp.candRt?.getD "", benchId? := rp.benchId?,
+  baseExtras? := rp.baseExtras?, candExtras? := rp.candExtras?,
+  baseArgs? := rp.sideOv.baseArgs?, candArgs? := rp.sideOv.candArgs?,
+  baseEnv := rp.sideOv.baseEnv, candEnv := rp.sideOv.candEnv
+}
+
+private def RuntimePairFlags.toTopMeta (rpf : RuntimePairFlags) : RuntimePairMeta := {
+  baseRt := rpf.baseRt?.getD "", candRt := rpf.candRt?.getD "", benchId? := none,
+  baseExtras? := rpf.baseExtras?, candExtras? := rpf.candExtras?,
+  baseArgs? := rpf.sideOv.baseArgs?, candArgs? := rpf.sideOv.candArgs?,
+  baseEnv := rpf.sideOv.baseEnv, candEnv := rpf.sideOv.candEnv
+}
 
 private def rtIsUvManaged (cfg : Config) (rt : String) : Bool :=
   rt.trimAscii.startsWith "uv:" || (cfg.lookupUvRuntime rt).isSome
 
 /-- Resolve a single `(benchmark, matrixPoint)` or ad-hoc `--cmd` into a `ResolvedRuntimePair`
-    for local non-git runtime/extras A/B execution (`--base-runtime`/`--cand-runtime` and/or
-    `--base-extra`/`--cand-extra`), validating executables upfront so missing relative binaries
-    fail immediately rather than after baseline warmup. -/
+    for local non-git runtime/extras/args/env A/B execution, validating executables upfront so
+    missing relative binaries fail immediately rather than after baseline warmup. -/
 private def resolveRuntimePairPoint (cfg : Config) (anchorDir : String) (quiet : Bool)
     (rpf : RuntimePairFlags) (suiteFlag : Bool)
     (benchSpec? : Option BenchmarkSpec) (benchId? : Option String) (cmdTemplate : String)
     (scales : List String) (effInput? benchResolvedInput? : Option String)
-    (benchSuite : Bool) (benchSeedEnv? : Option (Array String)) (jitOv : Option Bool) (extraEnv : Array (String × String))
-    (timeoutSec? : Option Nat) (useAnchor : Bool)
+    (benchSuite : Bool) (benchSeedEnv? : Option (Array String)) (jitOv : Option Bool)
+    (benchEnv : List (String × String)) (timeoutSec? : Option Nat) (useAnchor : Bool)
     (varSubsts : List (String × String)) (extraArgs : String)
+    (ptRuntime? : Option String := none)
     (ptExtras? : Option MatrixExtrasOpt := none) (ptMatrixEnv : List (String × String) := [])
     (cellFilter? : Option String := none)
     (cliMinStackMb? : Option Nat := none) (cliMetric? : Option CompareMetric := none) :
     IO (Except String ResolvedRuntimePair) := do
-  let baseRt := rpf.baseRt
-  let candRt := rpf.candRt
+  let effBaseRt? := rpf.baseRt? <|> ptRuntime?
+  let effCandRt? := rpf.candRt? <|> ptRuntime?
   let hasExplicitSideExtras := rpf.baseExtras?.isSome || rpf.candExtras?.isSome
-  let inheritExtrasFor (rt : String) : Option MatrixExtrasOpt :=
-    if hasExplicitSideExtras || ptExtras?.isSome || !rtIsUvManaged cfg rt then none
-    else match benchSpec?.bind (cfg.effectiveMatrixFor ·) with
-      | some mat =>
-        if mat.extras.isEmpty then none
-        else
-          let argOpt? := if mat.args.isEmpty then none else some extraArgs
-          let matchVars := match effInput? with
-            | some inp => ("input", inp) :: varSubsts
-            | none     => varSubsts
-          mat.extras.findSome? fun ex =>
-            let cex := ex.canonical
-            let excluded := mat.exclude.any fun r =>
-              matrixRuleMatches r (some rt) (some cex) argOpt? ptMatrixEnv matchVars
-            if excluded then none else some cex
-      | none => none
-  let effBaseExtras? := rpf.baseExtras? <|> ptExtras? <|> inheritExtrasFor baseRt
-  let effCandExtras? := rpf.candExtras? <|> ptExtras? <|> inheritExtrasFor candRt
-  let (rawB, _, exeB?, uvSpecB?) ← match ← resolveTemplateArgvWithUvIO cmdTemplate scales effInput? useAnchor
-      (some baseRt) true cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir quiet false cfg.uvDefaults varSubsts extraArgs effBaseExtras? cfg.vars with
+  let inheritExtrasFor (rt? : Option String) : Option MatrixExtrasOpt :=
+    match rt? with
+    | none => none
+    | some rt =>
+      if hasExplicitSideExtras || ptExtras?.isSome || !rtIsUvManaged cfg rt then none
+      else match benchSpec?.bind (cfg.effectiveMatrixFor ·) with
+        | some mat =>
+          if mat.extras.isEmpty then none
+          else
+            let argOpt? := if mat.args.isEmpty then none else some extraArgs
+            let matchVars := match effInput? with
+              | some inp => ("input", inp) :: varSubsts
+              | none     => varSubsts
+            mat.extras.findSome? fun ex =>
+              let cex := ex.canonical
+              let excluded := mat.exclude.any fun r =>
+                matrixRuleMatches r (some rt) (some cex) argOpt? ptMatrixEnv matchVars
+              if excluded then none else some cex
+        | none => none
+  let effBaseExtras? := rpf.baseExtras? <|> ptExtras? <|> inheritExtrasFor effBaseRt?
+  let effCandExtras? := rpf.candExtras? <|> ptExtras? <|> inheritExtrasFor effCandRt?
+  let (rawB, rtB) ← match ← resolveTemplateArgvSpecWithUvIO cmdTemplate scales effInput? useAnchor
+      effBaseRt? rpf.explicitRt cfg.runtimeAliases cfg.uvRuntimes cfg.cmdRuntimes cfg.repoRoot anchorDir anchorDir quiet false cfg.uvDefaults varSubsts extraArgs effBaseExtras? cfg.vars with
     | .ok x    => pure x
     | .error e => return .error e
-  let (rawC, _, exeC?, uvSpecC?) ← match ← resolveTemplateArgvWithUvIO cmdTemplate scales effInput? useAnchor
-      (some candRt) true cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir quiet false cfg.uvDefaults varSubsts extraArgs effCandExtras? cfg.vars with
+  let (rawC, rtC) ← match ← resolveTemplateArgvSpecWithUvIO cmdTemplate scales effInput? useAnchor
+      effCandRt? rpf.explicitRt cfg.runtimeAliases cfg.uvRuntimes cfg.cmdRuntimes cfg.repoRoot anchorDir anchorDir quiet false cfg.uvDefaults varSubsts extraArgs effCandExtras? cfg.vars with
     | .ok x    => pure x
     | .error e => return .error e
+  let exeB? := rtB.exe?
+  let exeC? := rtC.exe?
+  let uvSpecB? := rtB.uvSpec?
+  let uvSpecC? := rtC.uvSpec?
+  let extraEnvB0 : Array (String × String) :=
+    (cfg.env ++ benchEnv ++ rtB.env.toList ++ ptMatrixEnv).toArray
+  let extraEnvC0 : Array (String × String) :=
+    (cfg.env ++ benchEnv ++ rtC.env.toList ++ ptMatrixEnv).toArray
   let harnessRoot := if cfg.repoRoot.isEmpty then anchorDir else cfg.repoRoot
-  let (rawBH, extraEnvH) := expandHarnessRootArgvEnv rawB extraEnv harnessRoot
-  let (rawCH, _) := expandHarnessRootArgvEnv rawC #[] harnessRoot
+  let (rawBH, extraEnvBH0) := expandHarnessRootArgvEnv rawB extraEnvB0 harnessRoot
+  let (rawCH, extraEnvCH0) := expandHarnessRootArgvEnv rawC extraEnvC0 harnessRoot
+  let extraEnvBH := extraEnvBH0 ++ rpf.sideOv.baseEnv
+  let extraEnvCH := extraEnvCH0 ++ rpf.sideOv.candEnv
   let argvB ← resolveAnchorVenvArgv rawBH anchorDir useAnchor
   let argvC ← resolveAnchorVenvArgv rawCH anchorDir useAnchor
-  let resolvedBaseExe? ← match exeB? with
+  let exeBH? := exeB?.map (expandBracedPlaceholders · [("harness_root", harnessRoot)])
+  let exeCH? := exeC?.map (expandBracedPlaceholders · [("harness_root", harnessRoot)])
+  let resolvedBaseExe? ← match exeBH? with
     | none => pure none
     | some e =>
       let resolved ← resolveAnchorVenvArgv #[e] anchorDir useAnchor
       pure (resolved[0]?)
-  let resolvedCandExe? ← match exeC? with
+  let resolvedCandExe? ← match exeCH? with
     | none => pure none
     | some e =>
       let resolved ← resolveAnchorVenvArgv #[e] anchorDir useAnchor
@@ -3259,34 +3469,42 @@ private def resolveRuntimePairPoint (cfg : Config) (anchorDir : String) (quiet :
   let cwd := if benchId?.isSome && anchorDir != "." then anchorDir else ""
   let effProjDir := if cwd.isEmpty then anchorDir else cwd
   let preflightDir := if useAnchor then effProjDir else "."
-  if let .error e := ← checkExePreflight s!"baseline runtime ('{baseRt}')" argvB preflightDir true then
+  let baseLbl := match rtB.label? with | some r => s!"baseline runtime ('{r}')" | none => "baseline command"
+  let candLbl := match rtC.label? with | some r => s!"candidate runtime ('{r}')" | none => "candidate command"
+  if let .error e := ← checkExePreflight baseLbl argvB preflightDir true then
     return .error e
-  if let .error e := ← checkExePreflight s!"candidate runtime ('{candRt}')" argvC preflightDir true then
+  if let .error e := ← checkExePreflight candLbl argvC preflightDir true then
     return .error e
   if let some eB := resolvedBaseExe? then
     if argvB[0]? != some eB then
-      if let .error e := ← checkExePreflight s!"baseline runtime ('{baseRt}')" #[eB] preflightDir true then
+      if let .error e := ← checkExePreflight baseLbl #[eB] preflightDir true then
         return .error e
   if let some eC := resolvedCandExe? then
     if argvC[0]? != some eC then
-      if let .error e := ← checkExePreflight s!"candidate runtime ('{candRt}')" #[eC] preflightDir true then
+      if let .error e := ← checkExePreflight candLbl #[eC] preflightDir true then
         return .error e
   let isSuite := benchSuite || suiteFlag
-  let (explicitJitB?, isJitB) ← detectUvRuntimeIsJit jitOv uvSpecB? (some baseRt) resolvedBaseExe? argvB anchorDir
-  let (explicitJitC?, isJitC) ← detectUvRuntimeIsJit jitOv uvSpecC? (some candRt) resolvedCandExe? argvC anchorDir
-  let envB ← ensureUvProjectPythonPath uvSpecB? cfg.repoRoot effProjDir extraEnvH argvB
-  let envC ← ensureUvProjectPythonPath uvSpecC? cfg.repoRoot effProjDir extraEnvH argvC
+  let (explicitJitB?, isJitB) ← detectUvRuntimeIsJit jitOv uvSpecB? rtB.label? resolvedBaseExe? argvB anchorDir rtB.jit?
+  let (explicitJitC?, isJitC) ← detectUvRuntimeIsJit jitOv uvSpecC? rtC.label? resolvedCandExe? argvC anchorDir rtC.jit?
+  let envB ← ensureUvProjectPythonPath uvSpecB? cfg.repoRoot effProjDir extraEnvBH argvB
+  let envC ← ensureUvProjectPythonPath uvSpecC? cfg.repoRoot effProjDir extraEnvCH argvC
   let candUvPyPathRuntimes :=
-    if (uvSpecC?.map (!·.noProject)).getD false then #[(candRt, uvEffectiveExtras? uvSpecC?)]
-    else #[]
+    match rtC.label? with
+    | some cr =>
+      if (uvSpecC?.map (!·.noProject)).getD false then #[(cr, uvEffectiveExtras? uvSpecC?)]
+      else #[]
+    | none => #[]
   let defSec := if isSuite then 300 else 120
   return .ok {
     cfg, anchorDir, cwd, preflightDir, benchId?, benchGroup? := benchSpec?.map (·.id),
-    input? := benchResolvedInput?, baseRt, candRt,
+    input? := benchResolvedInput?, baseRt? := rtB.label?, candRt? := rtC.label?,
     baseExtras? := effBaseExtras?, candExtras? := effCandExtras?,
-    baseExe? := resolvedBaseExe?, baseRawExe? := exeB?, baseUvSpec? := uvSpecB?,
-    candExe? := resolvedCandExe?, candRawExe? := exeC?, candUvSpec? := uvSpecC?,
-    candRuntimeSpec? := uvSpecC?.map UvRuntimeSpec.summary, candUvPyPathRuntimes, argvB, argvC,
+    baseExe? := resolvedBaseExe?, baseRawExe? := exeBH?, baseUvSpec? := uvSpecB?,
+    candExe? := resolvedCandExe?, candRawExe? := exeCH?, candUvSpec? := uvSpecC?,
+    candRuntimeArgs := rtC.args, candRuntimeEnv := rtC.env,
+    candRuntimeSpec? := uvSpecC?.map UvRuntimeSpec.summary, candUvPyPathRuntimes,
+    argvB, argvC, baseArgsToks := rpf.baseArgsToks, candArgsToks := rpf.candArgsToks,
+    sideOv := rpf.sideOv,
     suite := isSuite, seedEnv? := benchSeedEnv?,
     filter? := if isSuite then cellFilter? else none,
     isJitB, isJitC, explicitJitB?, explicitJitC?, envB, envC,
@@ -3295,14 +3513,14 @@ private def resolveRuntimePairPoint (cfg : Config) (anchorDir : String) (quiet :
     blocks? := benchSpec?.bind (·.blocks),
     metric := cfg.effectiveMetric benchSpec? cliMetric? (isSuite := isSuite),
     ownedPrefixes? := benchSpec?.bind (·.ownedPrefixes?),
-    layoutFloorBps? := benchSpec?.bind (·.layoutFloorBps?)
+    objectives := benchSpec?.map BenchmarkSpec.cellObjectives |>.getD {}
   }
 
 private def maybeWarnIdenticalRuntimePair (pairs : Array ResolvedRuntimePair) : IO Unit := do
   for rp in pairs do
     if rp.baseUvSpec?.isNone && rp.candUvSpec?.isNone &&
        rp.baseExtras? == rp.candExtras? &&
-       rp.envB == rp.envC then
+       canonicalizeCliEnv rp.envB == canonicalizeCliEnv rp.envC then
       if let (some baseExe, some candExe) :=
           (rp.baseExe? <|> rp.argvB[0]?, rp.candExe? <|> rp.argvC[0]?) then
         let argvMatchesResolved :=
@@ -3321,19 +3539,17 @@ private def maybeWarnIdenticalRuntimePair (pairs : Array ResolvedRuntimePair) : 
 
 private def attachSuiteArgsToPairs (pairs : Array ResolvedRuntimePair) (suiteArgs : Array String) :
     Except String (Array ResolvedRuntimePair) := do
-  if suiteArgs.isEmpty then return pairs
-  if !pairs.any (·.isSuite) then
+  if !suiteArgs.isEmpty && !pairs.any (·.isSuite) then
     throw "extra arguments after '--' require a suite benchmark (suite = true or --suite)"
   return pairs.map fun rp =>
-    if rp.isSuite then {
-      rp with
-      argvB := rp.argvB ++ suiteArgs
-      argvC := rp.argvC ++ suiteArgs
-    } else rp
+    let bWithSuite := if rp.isSuite then rp.argvB ++ suiteArgs else rp.argvB
+    let cWithSuite := if rp.isSuite then rp.argvC ++ suiteArgs else rp.argvC
+    { rp with
+      argvB := bWithSuite ++ rp.baseArgsToks
+      argvC := cWithSuite ++ rp.candArgsToks }
 
-/-- Resolve one or more non-git runtime/extras A/B comparison/probe cells
-    (supporting `--all`, `--all -k`, and multi-point `[benchmarks.matrix]` expansion symmetrically
-    across `baseRt` and `candRt`). -/
+/-- Resolve one or more non-git runtime/extras/args/env A/B comparison/probe cells
+    (supporting `--all`, `--all -k`, and multi-point `[benchmarks.matrix]` expansion symmetrically). -/
 private def resolveRuntimePairCells (p : Parsed) (rpf : RuntimePairFlags) (subcmd : String)
     (allMode : Bool) (suiteFlag : Bool) (filter? : Option String) (suiteArgs : Array String)
     (cliMinStackMb? : Option Nat := none) (cliMetric? : Option CompareMetric := none) :
@@ -3347,7 +3563,16 @@ private def resolveRuntimePairCells (p : Parsed) (rpf : RuntimePairFlags) (subcm
   let inputFlag? := p.flag? "input" |>.map (·.as! String)
   let ignoreExtrasAxis :=
     rpf.baseExtras?.isSome || rpf.candExtras?.isSome ||
-    !(rtIsUvManaged cfg rpf.baseRt && rtIsUvManaged cfg rpf.candRt)
+    match rpf.baseRt?, rpf.candRt? with
+    | some br, some cr => !(rtIsUvManaged cfg br && rtIsUvManaged cfg cr)
+    | _, _             => false
+  let expandPtsFor (b : BenchmarkSpec) (inp? : Option String) (allowEmpty : Bool) :
+      Except String (Array ExpandedBenchPoint) :=
+    match rpf.baseRt?, rpf.candRt? with
+    | some br, some cr =>
+      expandBenchmarkMatrixPair cfg b br cr inp? rpf.baseExtras? rpf.candExtras? ignoreExtrasAxis allowEmpty
+    | _, _ =>
+      expandBenchmarkMatrix cfg b inp? none rpf.baseExtras?
   if allMode then
     if p.hasFlag "bench" || p.hasFlag "cmd" || p.hasFlag "input" || suiteFlag then
       return .error "--all cannot be combined with --bench, --cmd, --input, or --suite"
@@ -3356,12 +3581,11 @@ private def resolveRuntimePairCells (p : Parsed) (rpf : RuntimePairFlags) (subcm
     let mut pairs : Array ResolvedRuntimePair := #[]
     for b in cfg.benchmarks do
       let bIsSuite := b.suite
-      -- Under `--all -k`, skip unrelated suite benchmarks that lack `{runtime}` so
-      -- filtering to plain `{runtime}` benchmarks succeeds (without `-k`, still fail closed).
-      if filter?.isSome && bIsSuite && !containsPlaceholder b.command "runtime" then
+      -- Under `--all -k` with explicit runtime or extras flags, skip unrelated suite benchmarks that
+      -- lack `{runtime}` so filtering to plain `{runtime}` benchmarks succeeds.
+      if (rpf.explicitRt || rpf.baseExtras?.isSome || rpf.candExtras?.isSome) && filter?.isSome && bIsSuite && !containsPlaceholder b.command "runtime" then
         continue
-      let pts ← match expandBenchmarkMatrixPair cfg b rpf.baseRt rpf.candRt none
-          rpf.baseExtras? rpf.candExtras? ignoreExtrasAxis (allowEmpty := true) with
+      let pts ← match expandPtsFor b none true with
         | .ok xs   => pure xs
         | .error e => return .error e
       for pt in pts do
@@ -3369,7 +3593,7 @@ private def resolveRuntimePairCells (p : Parsed) (rpf : RuntimePairFlags) (subcm
           | none     => true
           | some pat =>
             if !bIsSuite then
-              let ptLbl := (formatCellLabel (some pt.displayId) none pt.extras?).getD pt.displayId
+              let ptLbl := (formatCellLabel (some pt.displayId) pt.runtime? pt.extras?).getD pt.displayId
               matchesFilter pat ptLbl
             else true
         if !keep then continue
@@ -3377,8 +3601,8 @@ private def resolveRuntimePairCells (p : Parsed) (rpf : RuntimePairFlags) (subcm
         let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
         let rp ← match ← resolveRuntimePairPoint cfg anchorDir quiet rpf false
             (some b) (some pt.displayId) b.command b.scales pt.inputOverride? resolvedInput?
-            b.suite (b.seedEnv?.map List.toArray) b.jit (cfg.env ++ pt.env).toArray b.timeoutSeconds true
-            pt.varSubsts pt.extraArgs pt.extras? pt.matrixEnv cellFilt? cliMinStackMb? cliMetric? with
+            b.suite (b.seedEnv?.map List.toArray) b.jit b.env b.timeoutSeconds true
+            pt.varSubsts pt.extraArgs pt.runtime? pt.extras? pt.matrixEnv cellFilt? cliMinStackMb? cliMetric? with
           | .ok x    => pure x
           | .error e => return .error s!"benchmark '{pt.displayId}': {e}"
         pairs := pairs.push rp
@@ -3395,7 +3619,7 @@ private def resolveRuntimePairCells (p : Parsed) (rpf : RuntimePairFlags) (subcm
     match p.flag? "cmd" |>.map (·.as! String) with
     | some c =>
       let rp ← match ← resolveRuntimePairPoint cfg anchorDir quiet rpf suiteFlag
-          none none c [] inputFlag? inputFlag? false none none cfg.env.toArray none false [] "" none []
+          none none c [] inputFlag? inputFlag? false none none [] none false [] "" none none []
           filter? cliMinStackMb? cliMetric? with
         | .ok x    => pure x
         | .error e => return .error e
@@ -3413,9 +3637,8 @@ private def resolveRuntimePairCells (p : Parsed) (rpf : RuntimePairFlags) (subcm
         | none =>
           match cfg.benchmarks.head? with
           | some x => pure x
-          | none   => return .error s!"{subcmd} with --base-runtime/--cand-runtime or --base-extra/--cand-extra requires --cmd <template with \{runtime}> or a [[benchmarks]] entry in {cfgLabel}"
-      let pts ← match expandBenchmarkMatrixPair cfg b rpf.baseRt rpf.candRt inputFlag?
-          rpf.baseExtras? rpf.candExtras? ignoreExtrasAxis (allowEmpty := false) with
+          | none   => return .error s!"{subcmd} with local A/B flags requires --cmd <template> or a [[benchmarks]] entry in {cfgLabel}"
+      let pts ← match expandPtsFor b inputFlag? false with
         | .ok xs   => pure xs
         | .error e => return .error e
       let mut pairs : Array ResolvedRuntimePair := Array.emptyWithCapacity pts.size
@@ -3423,8 +3646,8 @@ private def resolveRuntimePairCells (p : Parsed) (rpf : RuntimePairFlags) (subcm
         let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
         let rp ← match ← resolveRuntimePairPoint cfg anchorDir quiet rpf suiteFlag
             (some b) (some pt.displayId) b.command b.scales pt.inputOverride? resolvedInput?
-            b.suite (b.seedEnv?.map List.toArray) b.jit (cfg.env ++ pt.env).toArray b.timeoutSeconds true
-            pt.varSubsts pt.extraArgs pt.extras? pt.matrixEnv filter? cliMinStackMb? cliMetric? with
+            b.suite (b.seedEnv?.map List.toArray) b.jit b.env b.timeoutSeconds true
+            pt.varSubsts pt.extraArgs pt.runtime? pt.extras? pt.matrixEnv filter? cliMinStackMb? cliMetric? with
           | .ok x    => pure x
           | .error e => return .error s!"benchmark '{pt.displayId}': {e}"
         pairs := pairs.push rp
@@ -3466,7 +3689,8 @@ private def narrowRuntimePairSuites (pairs : Array ResolvedRuntimePair) (allMode
     import/syntax errors propagate immediately. -/
 private def narrowGitSuiteCells (cfg : Config) (pair : GitRefPair) (anchorDir cfgLabel : String)
     (shareCaches jsonMode allMode : Bool) (filter? : Option String)
-    (harnessFrom? : Option HarnessFrom) (cells : Array CompareCell) :
+    (harnessFrom? : Option HarnessFrom) (cells : Array CompareCell)
+    (baseArgsToks candArgsToks : Array String := #[]) (sideOv : SideOverrides := {}) :
     IO (Except String (Array CompareCell)) := do
   if !(allMode && filter?.isSome && cells.any (·.isSuite)) then
     return .ok cells
@@ -3477,7 +3701,7 @@ private def narrowGitSuiteCells (cfg : Config) (pair : GitRefPair) (anchorDir cf
       let key := (cell.benchId?.getD "suite", cell.runtime?, cell.extras?.map MatrixExtrasOpt.tag)
       if !probed.contains key then
         let lbl := (formatCellLabel (some key.1) key.2.1 cell.extras?).getD key.1
-        let (pArgv, pCwd, pEnv) ← match ← materializeGitSide cfg pair cell anchorDir shareCaches jsonMode probeFromBase harnessFrom? with
+        let (pArgv, pCwd, pEnv) ← match ← materializeGitSide cfg pair cell anchorDir shareCaches jsonMode probeFromBase harnessFrom? baseArgsToks candArgsToks sideOv with
           | .ok x    => pure x
           | .error e => return .error s!"benchmark '{lbl}': {e}"
         match ← listSuiteWorkerCases pArgv pCwd cell.filter? pEnv ((cell.timeoutSeconds.getD 300) * 1000) cell.minStackBytes cell.seedEnv? with
@@ -3535,7 +3759,7 @@ private def listRuntimePairSuites (cmdName : String) (pairs : Array ResolvedRunt
     return 1
   let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.emptyWithCapacity suitePairs.size
   for rp in suitePairs do
-    let lbl := (formatCellLabel rp.benchId? (some rp.baseRt) rp.baseExtras?).getD rp.baseRt
+    let lbl := (formatCellLabel rp.benchId? rp.baseRt? rp.baseExtras?).getD (rp.baseRt?.getD "suite")
     match ← listSuiteWorkerCases rp.argvB rp.cwd rp.filter? rp.envB rp.timeoutMs rp.minStackBytes rp.seedEnv? with
     | .error e => IO.eprintln s!"error: {e}"; return 1
     | .ok cs   => listed := listed.push (lbl, cs)
@@ -3734,7 +3958,8 @@ private structure MaterializedGitCell where
   isJitC   : Bool
 
 private def materializeGitCell (cfg : Config) (pair : GitRefPair) (cell : CompareCell)
-    (anchorDir : String) (shareCaches jsonMode : Bool) (harnessFrom? : Option HarnessFrom) :
+    (anchorDir : String) (shareCaches jsonMode : Bool) (harnessFrom? : Option HarnessFrom)
+    (baseArgsToks candArgsToks : Array String := #[]) (sideOv : SideOverrides := {}) :
     IO (Except String MaterializedGitCell) := do
   let (argvBUv, newExeB?) ← match ← resolveWorktreeUvArgv cell.argv cell.runtime? cell.runtimeExe? cell.uvSpec? pair.baseCwd anchorDir jsonMode pair.baseRoot pair.liveRoot with
     | .ok x    => pure x
@@ -3745,7 +3970,11 @@ private def materializeGitCell (cfg : Config) (pair : GitRefPair) (cell : Compar
   let argvB0 ← resolveWorktreeVenvArgv argvBUv pair.baseCwd anchorDir shareCaches pair.baseRoot pair.liveRoot
   let argvC0 ← resolveWorktreeVenvArgv argvCUv pair.candCwd anchorDir shareCaches pair.candRoot pair.liveRoot
   let baseRawEnv := cfg.env.toArray ++ cell.env
-  let (argvB, envB, argvC, envC) := applyHarnessFrom harnessFrom? argvB0 pair.baseCwd baseRawEnv argvC0 pair.candCwd baseRawEnv
+  let (argvB1, envB1, argvC1, envC1) := applyHarnessFrom harnessFrom? argvB0 pair.baseCwd baseRawEnv argvC0 pair.candCwd baseRawEnv
+  let argvB := argvB1 ++ baseArgsToks
+  let argvC := argvC1 ++ candArgsToks
+  let envB := envB1 ++ sideOv.baseEnv
+  let envC := envC1 ++ sideOv.candEnv
   -- Recompute JIT classification from materialized `uv` venv executables so `pyvenv.cfg`
   -- inspection runs even when provisioning was deferred until worktree creation.
   let (isJitB, isJitC) ←
@@ -3784,6 +4013,12 @@ private def runCompare (p : Parsed) : IO UInt32 := do
   if p.hasFlag "warm-worktrees" && p.hasFlag "no-warm-worktrees" then
     IO.eprintln "error: --warm-worktrees and --no-warm-worktrees cannot be combined"
     return 1
+  if p.hasFlag "no-build" && p.hasFlag "force-build" then
+    IO.eprintln "error: --no-build and --force-build cannot be combined"
+    return 1
+  let (hasSideOv, sideOv, baseArgsToks, candArgsToks) ← match ← parseSideOverrides p with
+    | .ok x    => pure x
+    | .error e => IO.eprintln s!"error: {e}"; return 1
   if listMode && (smokeMode || saveName?.isSome) then
     IO.eprintln "error: --list cannot be combined with --smoke or --save"
     return 1
@@ -3845,9 +4080,9 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       return o.verdict.exitCode
   | .ok none => pure ()
 
-  -- Non-git runtime/extras A/B comparison (`--base-runtime`/`--cand-runtime` and/or `--base-extra`/`--cand-extra`,
-  -- supporting single-cell, multi-point `[benchmarks.matrix]`, and `--all` / `--all -k`)
-  match parseRuntimePairFlags p with
+  -- Non-git runtime/extras/args/env A/B comparison
+  -- (supporting single-cell, multi-point `[benchmarks.matrix]`, and `--all` / `--all -k`)
+  match parseRuntimePairFlags p hasSideOv sideOv baseArgsToks candArgsToks with
   | .error e => IO.eprintln s!"error: {e}"; return 1
   | .ok (some rpf) =>
     let (cfg, anchorDir, cfgLabel, isMultiCell, pairs) ←
@@ -3870,15 +4105,9 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       if pairs.any (fun rp => !rp.isSuite) then
         IO.eprintln "error: --smoke requires a suite benchmark (suite = true or --suite)"
         return 1
-      let topRtPair : Option RuntimePairMeta := some {
-        baseRt := rpf.baseRt, candRt := rpf.candRt, benchId? := none,
-        baseExtras? := rpf.baseExtras?, candExtras? := rpf.candExtras?
-      }
+      let topRtPair : Option RuntimePairMeta := some rpf.toTopMeta
       let prepPair (rp : ResolvedRuntimePair) : IO (Except String SmokeCellTask) := do
-        let rtPair : Option RuntimePairMeta := some {
-          baseRt := rp.baseRt, candRt := rp.candRt, benchId? := rp.benchId?,
-          baseExtras? := rp.baseExtras?, candExtras? := rp.candExtras?
-        }
+        let rtPair : Option RuntimePairMeta := some rp.toMeta
         let (hdr, tagB, tagC) := makePairTags "Compare" none none (rp.isJitB || rp.isJitC) rtPair
         return .ok {
           headerPrefix := hdr, baseTag := tagB, candTag := tagC,
@@ -3899,13 +4128,14 @@ private def runCompare (p : Parsed) : IO UInt32 := do
     for rp in activePairs do
       if let .error e := validateCompareCellConfig p rp.cfg rp.blocks? rp.isSuite rp.metric rp.benchId? then
         IO.eprintln s!"error: {e}"; return 1
-    -- In local A/B runtime/extras mode code is unchanged, so `[[verify]]` is opt-in via `--verify`.
+    -- In local A/B mode code is unchanged, so `[[verify]]` is opt-in via `--verify`.
     let runVerify := p.hasFlag "verify" && !cfg.verify.isEmpty
     let verifyGates ←
       if runVerify then
         let candCells : Array CompareCell := activePairs.map fun rp => {
-          benchId? := rp.benchId?, benchGroup? := rp.benchGroup?, runtime? := some rp.candRt, extras? := rp.candExtras?,
-          runtimeExe? := rp.candExe?, uvSpec? := rp.candUvSpec?, argv := rp.argvC,
+          benchId? := rp.benchId?, benchGroup? := rp.benchGroup?, runtime? := rp.candRt?, extras? := rp.candExtras?,
+          runtimeExe? := rp.candExe?, runtimeArgs := rp.candRuntimeArgs, runtimeEnv := rp.candRuntimeEnv,
+          uvSpec? := rp.candUvSpec?, argv := rp.argvC,
           isJit := rp.isJitC, explicitJit? := rp.explicitJitC?, suite := rp.suite, seedEnv? := rp.seedEnv?, timeoutSeconds := none, env := rp.envC
         }
         match ← expandVerifyGates cfg candCells anchorDir true cliStackMb? with
@@ -3917,16 +4147,15 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       let bp ← match resolveBlockParams p rp.cfg rp.blocks? rp.benchId? with
         | .ok x    => pure x
         | .error e => return .error e
-      let rtPair : Option RuntimePairMeta := some {
-        baseRt := rp.baseRt, candRt := rp.candRt, benchId? := rp.benchId?,
-        baseExtras? := rp.baseExtras?, candExtras? := rp.candExtras?
-      }
+      let rtPair : Option RuntimePairMeta := some rp.toMeta
+      let symRt? := if rp.baseRt? == rp.candRt? then rp.baseRt? else none
+      let symEx? := if rp.baseExtras? == rp.candExtras? then rp.baseExtras? else none
       if rp.isSuite then
         runPairedSuiteCompare rp.cfg p bp.uMax bp.minWin rp.argvB rp.cwd rp.argvC rp.cwd
-          none batchK none rp.isJitB rp.envB rp.filter? rp.timeoutMs rtPair rp.isJitC (some rp.envC) none rp.minStackBytes bp.uMaxExplicit bp.minWinExplicit rp.benchGroup? rp.explicitJitB? rp.explicitJitC? rp.seedEnv? rp.layoutFloorBps?
+          none batchK symRt? rp.isJitB rp.envB rp.filter? rp.timeoutMs rtPair rp.isJitC (some rp.envC) symEx? rp.minStackBytes bp.uMaxExplicit bp.minWinExplicit rp.benchGroup? rp.explicitJitB? rp.explicitJitC? rp.seedEnv? rp.objectives
       else
         runPairedCompare rp.cfg p bp.uMax bp.minWin rp.argvB rp.cwd rp.argvC rp.cwd
-          none batchK none (rp.isJitB || rp.isJitC) rp.envB rp.timeoutMs rtPair (some rp.envC) none rp.minStackBytes rp.metric bp.uMaxExplicit bp.minWinExplicit rp.benchGroup? rp.layoutFloorBps?
+          none batchK symRt? (rp.isJitB || rp.isJitC) rp.envB rp.timeoutMs rtPair (some rp.envC) symEx? rp.minStackBytes rp.metric bp.uMaxExplicit bp.minWinExplicit rp.benchGroup? rp.objectives
     let collectCandUvPyPath (ps : Array ResolvedRuntimePair) : Array (String × Option MatrixExtrasOpt) := Id.run do
       let mut out : Array (String × Option MatrixExtrasOpt) := #[]
       for rp in ps do
@@ -3955,10 +4184,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
             runVerifyGatesLocal cfg verifyGates verifyCwd anchorDir (collectCandUvPyPath activePairs)
           else pure (#[], none)
         let suiteVerdict := applyVerifyGate perfVerdict failedGate?
-        let topRtPair : Option RuntimePairMeta := some {
-          baseRt := rpf.baseRt, candRt := rpf.candRt, benchId? := none,
-          baseExtras? := rpf.baseExtras?, candExtras? := rpf.candExtras?
-        }
+        let topRtPair : Option RuntimePairMeta := some rpf.toTopMeta
         return ← emitMultiCellCompareOutcomes outcomes perfVerdict suiteVerdict verifyOutcomes
           batchK (sharedOutcomeFloorBps outcomes floorBps) (makeGitJsonFields none none topRtPair) jsonMode verbose
     else
@@ -3982,9 +4208,11 @@ private def runCompare (p : Parsed) : IO UInt32 := do
             let inputMeta? := rp.input? <|> (p.flag? "input" |>.map (·.as! String))
             let cmdMeta? := if rp.benchId?.isNone then p.flag? "cmd" |>.map (·.as! String) else none
             let (candSavedEx?, candSavedAllEx?) := savedExtrasFields rp.candUvSpec? rp.candExtras?
+            let savedSuiteArgs := if rp.isSuite then suiteArgs ++ rp.candArgsToks else suiteArgs
+            let savedExtraArgs := if rp.isSuite then #[] else rp.candArgsToks
             match ← saveCompareCandidateBaseline rp.anchorDir sn saveOverwrite o finalVerdict finalReason?
-                rp.benchId? (some rp.candRt) rp.candRuntimeSpec? rp.filter? suiteArgs gitSha? gitDirty?
-                inputMeta? cmdMeta? candSavedEx? candSavedAllEx? with
+                rp.benchId? rp.candRt? rp.candRuntimeSpec? rp.filter? savedSuiteArgs gitSha? gitDirty?
+                inputMeta? cmdMeta? candSavedEx? candSavedAllEx? savedExtraArgs rp.sideOv.candEnv with
             | .ok so   => pure (some so)
             | .error e => IO.eprintln s!"error: {e}"; return 1
         emitSingleCompareResult o finalVerdict finalReason? verifyOutcomes saveOut? jsonMode verbose
@@ -4027,9 +4255,11 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       if let .error e := validateCompareCellConfig p cfg cell.blocks? cell.isSuite cell.metric lbl? then
         IO.eprintln s!"error: {e}"; return 1
 
+  let forceBuild := p.hasFlag "force-build"
   if listMode then
     return ← listSuiteCellsInRef "compare" cfg anchorDir shareCaches (p.hasFlag "no-build") buildAtRoot
       baseRef candRef (p.hasFlag "base") harnessFrom? cells jsonMode cliStackMb? warmWorktrees
+      forceBuild baseArgsToks candArgsToks sideOv
 
   let buildTasks ← match resolveBuildTasks cfg cells (p.hasFlag "no-build") buildAtRoot cliStackMb? with
     | .ok ts   => pure ts
@@ -4042,17 +4272,17 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       return 1
     match ← withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches)
         (sharePaths := effSharePaths) (warmWorktrees := warmWorktrees) fun pair => do
-      if let .error e := ← buildGitPairTasks buildTasks pair then
+      if let .error e := ← buildGitPairTasks buildTasks pair forceBuild then
         return .error e
       let prepGitCell (cell : CompareCell) : IO (Except String SmokeCellTask) := do
-        let m ← match ← materializeGitCell cfg pair cell anchorDir shareCaches jsonMode harnessFrom? with
+        let m ← match ← materializeGitCell cfg pair cell anchorDir shareCaches jsonMode harnessFrom? baseArgsToks candArgsToks sideOv with
           | .ok x    => pure x
           | .error e => return .error e
         let (envB, envC) ← resolvePairEnvs cfg m.argvB m.argvC (some (pair, cell.benchId?)) m.envB (some m.envC)
-        let (hdr, tagB, tagC) := makePairTags "Compare" (some (pair, cell.benchId?)) cell.runtime? (m.isJitB || m.isJitC) none cell.extras?
+        let (hdr, tagB, tagC) := makePairTags "Compare" (some (pair, cell.benchId?)) cell.runtime? (m.isJitB || m.isJitC) none cell.extras? sideOv
         return .ok {
           headerPrefix := hdr, baseTag := tagB, candTag := tagC,
-          extraJson := makeGitJsonFields (some (pair, cell.benchId?)) cell.runtime? none cell.extras?,
+          extraJson := makeGitJsonFields (some (pair, cell.benchId?)) cell.runtime? none cell.extras? sideOv,
           argvB := m.argvB, cwdB := pair.baseCwd, envB,
           argvC := m.argvC, cwdC := pair.candCwd, envC,
           filter? := cell.filter?, timeoutMs := (cell.timeoutSeconds.getD 300) * 1000,
@@ -4060,7 +4290,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
           seedEnvKeysB? := cell.seedEnv?,
           seedEnvKeysC? := cell.seedEnv?
         }
-      runSmokeCellItems cells prepGitCell (makeGitJsonFields (some (pair, none))) jsonMode
+      runSmokeCellItems cells prepGitCell (makeGitJsonFields (some (pair, none)) none none none sideOv) jsonMode
     with
     | .ok rc   => return rc
     | .error e => IO.eprintln s!"error: {e}"; return 1
@@ -4078,9 +4308,9 @@ private def runCompare (p : Parsed) : IO UInt32 := do
 
   match ← withCaffeinate <| withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches)
       (sharePaths := effSharePaths) (warmWorktrees := warmWorktrees) fun pair => do
-    if let .error e := ← buildGitPairTasks buildTasks pair then
+    if let .error e := ← buildGitPairTasks buildTasks pair forceBuild then
       return .error e
-    let activeCells ← match ← narrowGitSuiteCells cfg pair anchorDir cfgLabel shareCaches jsonMode allMode filter? harnessFrom? cells with
+    let activeCells ← match ← narrowGitSuiteCells cfg pair anchorDir cfgLabel shareCaches jsonMode allMode filter? harnessFrom? cells baseArgsToks candArgsToks sideOv with
       | .ok cs   => pure cs
       | .error e => return .error e
     for cell in activeCells do
@@ -4100,7 +4330,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       let bp ← match resolveBlockParams p cfg cell.blocks? lbl? with
         | .ok x    => pure x
         | .error e => return .error e
-      let m ← match ← materializeGitCell cfg pair cell anchorDir shareCaches jsonMode harnessFrom? with
+      let m ← match ← materializeGitCell cfg pair cell anchorDir shareCaches jsonMode harnessFrom? baseArgsToks candArgsToks sideOv with
         | .ok x    => pure x
         | .error e => return .error e
       if let (some rt, some oldExe, some newExe) := (cell.runtime?, cell.runtimeExe?, m.newExeC?) then
@@ -4111,11 +4341,11 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       if cell.isSuite then
         let tMs := (cell.timeoutSeconds.getD 300) * 1000
         runPairedSuiteCompare cfg p bp.uMax bp.minWin m.argvB pair.baseCwd m.argvC pair.candCwd
-          (some (pair, cell.benchId?)) batchK cell.runtime? m.isJitB m.envB cell.filter? tMs none m.isJitC (some m.envC) cell.extras? cell.minStackBytes bp.uMaxExplicit bp.minWinExplicit cell.benchGroup? cell.explicitJit? cell.explicitJit? cell.seedEnv? cell.layoutFloorBps?
+          (some (pair, cell.benchId?)) batchK cell.runtime? m.isJitB m.envB cell.filter? tMs none m.isJitC (some m.envC) cell.extras? cell.minStackBytes bp.uMaxExplicit bp.minWinExplicit cell.benchGroup? cell.explicitJit? cell.explicitJit? cell.seedEnv? cell.objectives sideOv
       else
         let tMs := (cell.timeoutSeconds.getD 120) * 1000
         runPairedCompare cfg p bp.uMax bp.minWin m.argvB pair.baseCwd m.argvC pair.candCwd
-          (some (pair, cell.benchId?)) batchK cell.runtime? (m.isJitB || m.isJitC) m.envB tMs none (some m.envC) cell.extras? cell.minStackBytes cell.metric bp.uMaxExplicit bp.minWinExplicit cell.benchGroup? cell.layoutFloorBps?
+          (some (pair, cell.benchId?)) batchK cell.runtime? (m.isJitB || m.isJitC) m.envB tMs none (some m.envC) cell.extras? cell.minStackBytes cell.metric bp.uMaxExplicit bp.minWinExplicit cell.benchGroup? cell.objectives sideOv
     let resolveActiveVerifyGates : IO (Except String (Array ResolvedVerifyGate)) := do
       let kept := verifyGates.filter fun g =>
         let benchOk := g.benchmarks.isEmpty || g.benchmarks.any (activeBenchIds.contains ·)
@@ -4170,7 +4400,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
         else pure (#[], none)
       let suiteVerdict := applyVerifyGate perfVerdict failedGate?
       let rc ← emitMultiCellCompareOutcomes outcomes perfVerdict suiteVerdict verifyOutcomes
-        batchK (sharedOutcomeFloorBps outcomes floorBps) (makeGitJsonFields (some (pair, none))) jsonMode verbose
+        batchK (sharedOutcomeFloorBps outcomes floorBps) (makeGitJsonFields (some (pair, none)) none none none sideOv) jsonMode verbose
       return .ok rc
     else
       let some cell := activeCells[0]? | return .error "no benchmark cell to compare"
@@ -4196,9 +4426,11 @@ private def runCompare (p : Parsed) : IO UInt32 := do
             let inputMeta? := cell.input? <|> (p.flag? "input" |>.map (·.as! String))
             let cmdMeta? := if cell.benchId?.isNone then p.flag? "cmd" |>.map (·.as! String) else none
             let (cellSavedEx?, cellSavedAllEx?) := savedExtrasFields cell.uvSpec? cell.extras?
+            let savedSuiteArgs := if cell.isSuite then suiteArgs ++ candArgsToks else suiteArgs
+            let savedExtraArgs := if cell.isSuite then #[] else candArgsToks
             match ← saveCompareCandidateBaseline anchorDir sn saveOverwrite o finalVerdict finalReason?
-                cell.benchId? cell.runtime? (cell.uvSpec?.map UvRuntimeSpec.summary) cell.filter? suiteArgs gitSha? gitDirty?
-                inputMeta? cmdMeta? cellSavedEx? cellSavedAllEx? with
+                cell.benchId? cell.runtime? (cell.uvSpec?.map UvRuntimeSpec.summary) cell.filter? savedSuiteArgs gitSha? gitDirty?
+                inputMeta? cmdMeta? cellSavedEx? cellSavedAllEx? savedExtraArgs sideOv.candEnv with
             | .ok so   => pure (some so)
             | .error e => return .error e
         emitSingleCompareResult o finalVerdict finalReason? verifyOutcomes saveOut? jsonMode verbose
@@ -4440,10 +4672,11 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     (extras? : Option MatrixExtrasOpt := none)
     (minStackBytes : Nat := 0)
     (benchGroup? : Option String := none)
-    (benchOwnedPrefixes? : Option (List String) := none) :
+    (benchOwnedPrefixes? : Option (List String) := none)
+    (sideOv : SideOverrides := {}) :
     IO (Except String ProbeOutcome) := do
-  let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras?
-  let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta? runtime? isJit runtimePair? extras?
+  let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras? sideOv
+  let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta? runtime? isJit runtimePair? extras? sideOv
   let cellLabel := (formatCellLabel (gitMeta?.bind Prod.snd <|> runtimePair?.bind RuntimePairMeta.benchId?) runtime? extras?).getD headerPrefix
   let ownedPrefixes := parseOwnedPrefixes p cfg benchOwnedPrefixes?
   let cwdReal? ← resolveCwdReal?
@@ -4578,11 +4811,12 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
     (benchGroup? : Option String := none)
     (explicitJitB? : Option Bool := none) (explicitJitC? : Option Bool := explicitJitB?)
     (seedEnvKeys? : Option (Array String) := none)
-    (benchOwnedPrefixes? : Option (List String) := none) :
+    (benchOwnedPrefixes? : Option (List String) := none)
+    (sideOv : SideOverrides := {}) :
     IO (Except String ProbeOutcome) := do
   let isJit := isJitB || isJitC
-  let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras?
-  let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta? runtime? isJit runtimePair? extras?
+  let gitJsonFields := makeGitJsonFields gitMeta? runtime? runtimePair? extras? sideOv
+  let (headerPrefix, baseTag, candTag) := makePairTags "Probe" gitMeta? runtime? isJit runtimePair? extras? sideOv
   let cellLabel := (formatCellLabel (gitMeta?.bind Prod.snd <|> runtimePair?.bind RuntimePairMeta.benchId?) runtime? extras?).getD headerPrefix
   let ownedPrefixes := parseOwnedPrefixes p cfg benchOwnedPrefixes?
   let cwdReal? ← resolveCwdReal?
@@ -4866,6 +5100,12 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   if p.hasFlag "warm-worktrees" && p.hasFlag "no-warm-worktrees" then
     IO.eprintln "error: --warm-worktrees and --no-warm-worktrees cannot be combined"
     return 1
+  if p.hasFlag "no-build" && p.hasFlag "force-build" then
+    IO.eprintln "error: --no-build and --force-build cannot be combined"
+    return 1
+  let (hasSideOv, sideOv, baseArgsToks, candArgsToks) ← match ← parseSideOverrides p with
+    | .ok x    => pure x
+    | .error e => IO.eprintln s!"error: {e}"; return 1
   let explicitProfiler? := p.flag? "profiler" |>.map (·.as! ProfilerOpt)
   let profileCasesN? := p.flag? "profile-cases" |>.map (·.as! Nat)
   if profileCasesN? == some 0 then
@@ -4917,9 +5157,9 @@ private def runProbe (p : Parsed) : IO UInt32 := do
     | .error e => IO.eprintln s!"error: {e}"; return 1
   | .ok none => pure ()
 
-  -- Non-git runtime/extras A/B probe (`--base-runtime`/`--cand-runtime` and/or `--base-extra`/`--cand-extra`,
-  -- supporting single-cell, multi-point `[benchmarks.matrix]`, and `--all` / `--all -k`)
-  match parseRuntimePairFlags p with
+  -- Non-git runtime/extras/args/env A/B probe
+  -- (supporting single-cell, multi-point `[benchmarks.matrix]`, and `--all` / `--all -k`)
+  match parseRuntimePairFlags p hasSideOv sideOv baseArgsToks candArgsToks with
   | .error e => IO.eprintln s!"error: {e}"; return 1
   | .ok (some rpf) =>
     let (_, _, cfgLabel, isMultiCell, pairs) ←
@@ -4945,16 +5185,15 @@ private def runProbe (p : Parsed) : IO UInt32 := do
       return 1
     maybeWarnIdenticalRuntimePair activePairs
     let runPairCell (rp : ResolvedRuntimePair) (effProfiler : ProfilerOpt) : IO (Except String ProbeOutcome) := do
-      let rtPair : Option RuntimePairMeta := some {
-        baseRt := rp.baseRt, candRt := rp.candRt, benchId? := rp.benchId?,
-        baseExtras? := rp.baseExtras?, candExtras? := rp.candExtras?
-      }
+      let rtPair : Option RuntimePairMeta := some rp.toMeta
+      let symRt? := if rp.baseRt? == rp.candRt? then rp.baseRt? else none
+      let symEx? := if rp.baseExtras? == rp.candExtras? then rp.baseExtras? else none
       if rp.isSuite then
         runPairedSuiteProbe rp.cfg p reps effProfiler rp.argvB rp.cwd rp.argvC rp.cwd
-          none none rp.envB rp.filter? rp.timeoutMs rp.isJitB none rtPair rp.isJitC (some rp.envC) none rp.minStackBytes rp.benchGroup? rp.explicitJitB? rp.explicitJitC? rp.seedEnv? rp.ownedPrefixes?
+          none symRt? rp.envB rp.filter? rp.timeoutMs rp.isJitB none rtPair rp.isJitC (some rp.envC) symEx? rp.minStackBytes rp.benchGroup? rp.explicitJitB? rp.explicitJitC? rp.seedEnv? rp.ownedPrefixes?
       else
         runPairedProbe rp.cfg p reps effProfiler rp.argvB rp.cwd rp.argvC rp.cwd
-          none none rp.envB rp.timeoutMs rtPair (rp.isJitB || rp.isJitC) (some rp.envC) none rp.minStackBytes rp.benchGroup? rp.ownedPrefixes?
+          none symRt? rp.envB rp.timeoutMs rtPair (rp.isJitB || rp.isJitC) (some rp.envC) symEx? rp.minStackBytes rp.benchGroup? rp.ownedPrefixes?
     if isMultiCell then
       let effProfiler := explicitProfiler?.getD .none
       let multiProfileNote? : Option String :=
@@ -4972,10 +5211,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
       match res with
       | .error e => IO.eprintln s!"error: {e}"; return 1
       | .ok outcomes =>
-        let topRtPair : Option RuntimePairMeta := some {
-          baseRt := rpf.baseRt, candRt := rpf.candRt, benchId? := none,
-          baseExtras? := rpf.baseExtras?, candExtras? := rpf.candExtras?
-        }
+        let topRtPair : Option RuntimePairMeta := some rpf.toTopMeta
         return ← emitMultiCellProbeOutcomes outcomes (makeGitJsonFields none none topRtPair) multiProfileNote? jsonMode
     else
       let some rp := activePairs[0]? | do IO.eprintln "error: no benchmark cell to probe"; return 1
@@ -4997,6 +5233,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   let warmWorktrees ← match resolveWarmWorktreesFlag p cfg with
     | .ok w    => pure w
     | .error e => IO.eprintln s!"error: {e}"; return 1
+  let forceBuild := p.hasFlag "force-build"
 
   let (isMultiCell, cells) ←
     match ← resolveGitCells p cfg anchorDir cfgLabel
@@ -5008,6 +5245,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
   if listMode then
     return ← listSuiteCellsInRef "probe" cfg anchorDir shareCaches (p.hasFlag "no-build") buildAtRoot
       baseRef candRef (p.hasFlag "base") harnessFrom? cells jsonMode cliStackMb? warmWorktrees
+      forceBuild baseArgsToks candArgsToks sideOv
 
   if isMultiCell && p.hasFlag "profile-event" && explicitProfiler?.isNone then
     IO.eprintln "error: --profile-event in multi-cell probe requires --profiler <backend> (other than 'none')"
@@ -5026,25 +5264,25 @@ private def runProbe (p : Parsed) : IO UInt32 := do
 
   let runGitProbe := withGitRefPair baseRef candRef anchorDir (shareCaches := shareCaches)
       (sharePaths := effSharePaths) (warmWorktrees := warmWorktrees) fun pair => do
-    if let .error e := ← buildGitPairTasks buildTasks pair then
+    if let .error e := ← buildGitPairTasks buildTasks pair forceBuild then
       return .error e
-    let activeCells ← match ← narrowGitSuiteCells cfg pair anchorDir cfgLabel shareCaches jsonMode allMode filter? harnessFrom? cells with
+    let activeCells ← match ← narrowGitSuiteCells cfg pair anchorDir cfgLabel shareCaches jsonMode allMode filter? harnessFrom? cells baseArgsToks candArgsToks sideOv with
       | .ok cs   => pure cs
       | .error e => return .error e
     if profileCasesN?.isSome && activeCells.any (!·.isSuite) then
       return .error "--profile-cases requires a suite benchmark (suite = true or --suite)"
     let runCell (cell : CompareCell) (effProfiler : ProfilerOpt) : IO (Except String ProbeOutcome) := do
-      let m ← match ← materializeGitCell cfg pair cell anchorDir shareCaches jsonMode harnessFrom? with
+      let m ← match ← materializeGitCell cfg pair cell anchorDir shareCaches jsonMode harnessFrom? baseArgsToks candArgsToks sideOv with
         | .ok x    => pure x
         | .error e => return .error e
       if cell.isSuite then
         let tMs := (cell.timeoutSeconds.getD 300) * 1000
         runPairedSuiteProbe cfg p reps effProfiler m.argvB pair.baseCwd m.argvC pair.candCwd
-          (some (pair, cell.benchId?)) cell.runtime? m.envB cell.filter? tMs m.isJitB harnessFrom? none m.isJitC (some m.envC) cell.extras? cell.minStackBytes cell.benchGroup? cell.explicitJit? cell.explicitJit? cell.seedEnv? cell.ownedPrefixes?
+          (some (pair, cell.benchId?)) cell.runtime? m.envB cell.filter? tMs m.isJitB harnessFrom? none m.isJitC (some m.envC) cell.extras? cell.minStackBytes cell.benchGroup? cell.explicitJit? cell.explicitJit? cell.seedEnv? cell.ownedPrefixes? sideOv
       else
         let tMs := (cell.timeoutSeconds.getD 120) * 1000
         runPairedProbe cfg p reps effProfiler m.argvB pair.baseCwd m.argvC pair.candCwd
-          (some (pair, cell.benchId?)) cell.runtime? m.envB tMs none (m.isJitB || m.isJitC) (some m.envC) cell.extras? cell.minStackBytes cell.benchGroup? cell.ownedPrefixes?
+          (some (pair, cell.benchId?)) cell.runtime? m.envB tMs none (m.isJitB || m.isJitC) (some m.envC) cell.extras? cell.minStackBytes cell.benchGroup? cell.ownedPrefixes? sideOv
     if isMultiCell then
       let effProfiler := explicitProfiler?.getD .none
       let multiProfileNote? : Option String :=
@@ -5057,7 +5295,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
         | .error e =>
           let label := (formatCellLabel cell.benchId? cell.runtime? cell.extras?).getD "benchmark"
           return .error s!"benchmark '{label}': {e}"
-      let rc ← emitMultiCellProbeOutcomes outcomes (makeGitJsonFields (some (pair, none))) multiProfileNote? jsonMode
+      let rc ← emitMultiCellProbeOutcomes outcomes (makeGitJsonFields (some (pair, none)) none none none sideOv) multiProfileNote? jsonMode
       return .ok rc
     else
       let some cell := activeCells[0]? | return .error "no benchmark cell to probe"
@@ -5242,6 +5480,10 @@ private def compareCmd : Cmd := `[Cli|
     "cand-extra" : String;       "Candidate optional extra for local A/B comparison (repeatable or comma-separated)."
     "cand-all-extras";           "Install all optional extras on candidate in local A/B comparison."
     "cand-no-extras";            "Install no optional extras on candidate in local A/B comparison."
+    "base-args" : String;        "Extra CLI arguments appended to baseline command (repeatable; local A/B unless --base/--cand is set)."
+    "cand-args" : String;        "Extra CLI arguments appended to candidate command (repeatable; local A/B unless --base/--cand is set)."
+    "base-env" : String;         "Baseline environment override KEY=VAL (repeatable; local A/B unless --base/--cand is set)."
+    "cand-env" : String;         "Candidate environment override KEY=VAL (repeatable; local A/B unless --base/--cand is set)."
     all;                         "Compare every [[benchmarks]] x matrix cell from melpomene.toml."
     suite;                       "Treat command as a multi-case suite speaking Worker Protocol v1."
     k, filter : String;          "Filter suite cases (or --all benchmarks) by comma-separated OR / +-AND / !exclude substrings."
@@ -5253,10 +5495,11 @@ private def compareCmd : Cmd := `[Cli|
     cmd : String;                "Benchmark command to run in both git refs (overrides melpomene.toml)."
     input : String;              "Value to substitute for {input} in benchmark command."
     "no-build";                  "Skip build_cmd in git-ref comparison mode."
+    "force-build";               "Force running build_cmd even when warm worktree build stamps match."
     "no-share-caches";           "Disable sharing/cloning .lake/packages, .venv, and share_paths into worktrees."
     "warm-worktrees";            "Persist and reuse git worktree slots in .melpomene/worktrees/ for faster incremental builds."
     "no-warm-worktrees";         "Disable warm reusable worktrees even if warm_worktrees = true in melpomene.toml."
-    verify;                      "Run [[verify]] gates even in local runtime/extras A/B mode."
+    verify;                      "Run [[verify]] gates even in local A/B mode."
     "no-verify";                 "Skip [[verify]] post-compare gates."
     "cmd-base" : String;         "Explicit baseline command (bypasses git-ref mode)."
     "cmd-cand" : String;         "Explicit candidate command (bypasses git-ref mode)."
@@ -5265,7 +5508,10 @@ private def compareCmd : Cmd := `[Cli|
     metric : CompareMetric;      "Primary comparison metric for non-suite benchmarks (wall, instructions, cycles, user, or minor-faults)."
     "min-stack-mb" : Nat;        "Minimum child stack size in MiB (RLIMIT_STACK, clamped to rlim_max)."
     rope : PercentBps;           "Region of practical equivalence (percent, e.g. 1.0)."
+    "max-regression" : PercentBps; "Maximum tolerated slowdown before certifying REGRESSION (percent, e.g. 2.0)."
     "layout-floor" : PercentBps; "Minimum speedup floor for DOMINANT_WIN (percent)."
+    "max-memory-regression" : PercentBps; "Maximum tolerated peak-RSS increase before MEMORY_REGRESSION (percent, e.g. 25.0)."
+    "memory-floor-mb" : MbBytes; "Minimum absolute peak-RSS increase in MiB required before MEMORY_REGRESSION triggers."
     v, verbose;                  "Print full per-case suite table with medians, rho, and df."
     format : OutputFormat;       "Output format (text or json)."
     json;                        "Shorthand for --format json."
@@ -5291,6 +5537,10 @@ private def probeCmd : Cmd := `[Cli|
     "cand-extra" : String;   "Candidate optional extra for local A/B probe (repeatable or comma-separated)."
     "cand-all-extras";       "Install all optional extras on candidate in local A/B probe."
     "cand-no-extras";        "Install no optional extras on candidate in local A/B probe."
+    "base-args" : String;    "Extra CLI arguments appended to baseline command (repeatable; local A/B unless --base/--cand is set)."
+    "cand-args" : String;    "Extra CLI arguments appended to candidate command (repeatable; local A/B unless --base/--cand is set)."
+    "base-env" : String;     "Baseline environment override KEY=VAL (repeatable; local A/B unless --base/--cand is set)."
+    "cand-env" : String;     "Candidate environment override KEY=VAL (repeatable; local A/B unless --base/--cand is set)."
     all;                     "Probe every [[benchmarks]] x matrix cell from melpomene.toml."
     suite;                   "Treat command as a multi-case suite speaking Worker Protocol v1."
     k, filter : String;      "Filter suite cases (or --all benchmarks) by comma-separated OR / +-AND / !exclude substrings."
@@ -5299,6 +5549,7 @@ private def probeCmd : Cmd := `[Cli|
     cmd : String;            "Benchmark command to run in both git refs (overrides melpomene.toml)."
     input : String;          "Value to substitute for {input} in benchmark command."
     "no-build";              "Skip build_cmd in git-ref mode."
+    "force-build";           "Force running build_cmd even when warm worktree build stamps match."
     "no-share-caches";       "Disable sharing/cloning .lake/packages, .venv, and share_paths into worktrees."
     "warm-worktrees";        "Persist and reuse git worktree slots in .melpomene/worktrees/ for faster incremental builds."
     "no-warm-worktrees";     "Disable warm reusable worktrees even if warm_worktrees = true in melpomene.toml."
@@ -5513,6 +5764,62 @@ private def coalesceRepeatableExtraFlags (args : List String) : List String :=
         expectVal2 := valueTakingSuiteSubcmdFlag tok
     return out.toList
 
+/-- Extract repeatable `--base-args`, `--cand-args`, `--base-env`, and `--cand-env` flags
+    losslessly (preserving commas, quotes, spaces, and `=`) while collapsing 2+ occurrences to a
+    single flag token for `Cli.Cmd.validate` (which enforces unique flags). Single bare flags
+    missing a value are left untouched so `lean4-cli` emits its standard missing-value error. -/
+private def extractRepeatableSideFlags (args : List String) :
+    List String × Array String × Array String × Array String × Array String :=
+  match args.head? with
+  | some "compare" | some "probe" =>
+    let sideFlags : Array String := #["--base-args", "--cand-args", "--base-env", "--cand-env"]
+    let matchSideFlag? (tok : String) : Option (String × Option String) :=
+      sideFlags.findSome? fun sf =>
+        if tok == sf then some (sf, none)
+        else if tok.startsWith (sf ++ "=") then some (sf, some (tok.drop (sf.length + 1)).copy)
+        else none
+    Id.run do
+      let mut vals : Std.HashMap String (Array String) := {}
+      let mut expectVal := false
+      let mut xs := args
+      while !xs.isEmpty do
+        let tok := xs.head!
+        xs := xs.tail!
+        if expectVal then expectVal := false; continue
+        if tok == "--" then break
+        match matchSideFlag? tok with
+        | some (sf, some v) =>
+          vals := vals.insert sf ((vals.getD sf #[]).push v)
+        | some (sf, none) =>
+          if !xs.isEmpty then
+            vals := vals.insert sf ((vals.getD sf #[]).push xs.head!)
+            xs := xs.tail!
+        | none => expectVal := valueTakingSuiteSubcmdFlag tok
+      let mut emitted : Std.HashMap String Bool := {}
+      let mut out : Array String := #[]
+      let mut expectVal2 := false
+      let mut ys := args
+      while !ys.isEmpty do
+        let tok := ys.head!
+        ys := ys.tail!
+        if expectVal2 then out := out.push tok; expectVal2 := false; continue
+        if tok == "--" then out := out.push tok ++ ys.toArray; break
+        let mut handled := false
+        if let some (sf, inline?) := matchSideFlag? tok then
+          let collected := vals.getD sf #[]
+          if collected.size > 1 && (inline?.isSome || !ys.isEmpty) then
+            if inline?.isNone then ys := ys.tail!
+            if !emitted.contains sf then
+              emitted := emitted.insert sf true
+              out := out.push sf |>.push collected[0]!
+            handled := true
+        if !handled then
+          out := out.push tok
+          expectVal2 := valueTakingSuiteSubcmdFlag tok
+      return (out.toList, vals.getD "--base-args" #[], vals.getD "--cand-args" #[],
+              vals.getD "--base-env" #[], vals.getD "--cand-env" #[])
+  | _ => (args, #[], #[], #[], #[])
+
 /-- Split `-- <script_args...>` ONLY for `diagnose`, `compare`, and `probe` (leaving POSIX `--`
     intact for other subcommands such as `store`, and preserving `--` when it appears as the
     argument to a value-taking flag). -/
@@ -5534,12 +5841,21 @@ private def splitSuitePassthroughArgs (args : List String) : List String × Arra
 def runCli (args : List String) : IO UInt32 := do
   let version := Melpomene.buildVersion
   let (melArgs0, extraArgs) := splitSuitePassthroughArgs args
-  let melArgs := coalesceRepeatableExtraFlags melArgs0
+  let melArgs1 := coalesceRepeatableExtraFlags melArgs0
+  let (melArgs, baseArgsVals, candArgsVals, baseEnvVals, candEnvVals) := extractRepeatableSideFlags melArgs1
   suitePassArgsRef.set extraArgs
+  baseArgsFlagRef.set baseArgsVals
+  candArgsFlagRef.set candArgsVals
+  baseEnvFlagRef.set baseEnvVals
+  candEnvFlagRef.set candEnvVals
   try
     (mkMelCmd version).validate melArgs
   finally
     suitePassArgsRef.set #[]
+    baseArgsFlagRef.set #[]
+    candArgsFlagRef.set #[]
+    baseEnvFlagRef.set #[]
+    candEnvFlagRef.set #[]
     releaseUvUseLocks
 
 end Melpomene.Cli

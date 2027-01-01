@@ -600,16 +600,20 @@ def applyVerifyGate (perfVerdict : Verdict) (failedGate? : Option String) : Verd
     | .parityMismatch => .parityMismatch
     | _               => .verifyFailed gate
 
-/-- Apply peak-RSS memory-regression gate (`maxMemRegBps`).
+/-- Apply peak-RSS memory-regression gate (`maxMemRegBps` with optional `memFloorBytes` floor).
     Preserves higher-priority failures (`.parityMismatch`, `.verifyFailed`, `.regression`), while
     promoting wins, equivalence, and `.inconclusive _` (e.g. noisy/drifted wall time) to
-    `.memRegression` whenever `relDeltaCeilBps medBMem medCMem > maxMemRegBps`
-    (matching `REGRESSION > MEMORY_REGRESSION > INCONCLUSIVE`). -/
-def applyMemoryGate (v : Verdict) (medBMem medCMem maxMemRegBps : Nat) : Verdict :=
+    `.memRegression` whenever BOTH `relDeltaCeilBps medBMem medCMem > maxMemRegBps` AND
+    `medCMem > medBMem + memFloorBytes`
+    (matching `REGRESSION > MEMORY_REGRESSION > INCONCLUSIVE`). When `memFloorBytes = 0`,
+    `relDeltaCeilBps medBMem medCMem > maxMemRegBps` already implies `medCMem > medBMem`. -/
+def applyMemoryGate (v : Verdict) (medBMem medCMem maxMemRegBps : Nat)
+    (memFloorBytes : Nat := 0) : Verdict :=
   match v with
   | .parityMismatch | .verifyFailed _ | .regression | .memRegression _ => v
   | .dominantWin | .provisionalWin | .equivalent | .inconclusive _ =>
-    if relDeltaCeilBps medBMem medCMem > (maxMemRegBps : Int) then
+    if relDeltaCeilBps medBMem medCMem > (maxMemRegBps : Int) &&
+       medCMem > medBMem + memFloorBytes then
       .memRegression (relDeltaBps medBMem medCMem)
     else v
 

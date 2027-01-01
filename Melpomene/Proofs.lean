@@ -1099,18 +1099,25 @@ theorem applyVerifyGate_fail_blocks_win (v : Verdict) (gate : String) :
     (applyVerifyGate v (some gate)).exitCode ≠ 0 := by
   cases v <;> simp [applyVerifyGate, Verdict.exitCode]
 
-theorem applyMemoryGate_preserves_higher_priority (v : Verdict) (b c cap : Nat)
+theorem applyMemoryGate_preserves_higher_priority (v : Verdict) (b c cap floor : Nat)
     (hHigh : v = .parityMismatch ∨ (∃ g, v = .verifyFailed g) ∨ v = .regression ∨ (∃ d, v = .memRegression d)) :
-    applyMemoryGate v b c cap = v := by
+    applyMemoryGate v b c cap floor = v := by
   rcases hHigh with rfl | ⟨g, rfl⟩ | rfl | ⟨d, rfl⟩ <;> rfl
 
-theorem applyMemoryGate_promotes_on_exceed (v : Verdict) (b c cap : Nat)
+theorem applyMemoryGate_promotes_on_exceed (v : Verdict) (b c cap floor : Nat)
     (hLow : v = .dominantWin ∨ v = .provisionalWin ∨ v = .equivalent ∨ (∃ r, v = .inconclusive r))
-    (hEx : relDeltaCeilBps b c > (cap : Int)) :
-    applyMemoryGate v b c cap = .memRegression (relDeltaBps b c) ∧
-    (applyMemoryGate v b c cap).exitCode = 4 := by
+    (hEx : relDeltaCeilBps b c > (cap : Int))
+    (hFloor : c > b + floor) :
+    applyMemoryGate v b c cap floor = .memRegression (relDeltaBps b c) ∧
+    (applyMemoryGate v b c cap floor).exitCode = 4 := by
   rcases hLow with rfl | rfl | rfl | ⟨r, rfl⟩ <;>
-    simp [applyMemoryGate, hEx, Verdict.exitCode]
+    simp [applyMemoryGate, hEx, hFloor, Verdict.exitCode]
+
+theorem applyMemoryGate_respects_floor (v : Verdict) (b c cap floor : Nat)
+    (hWithin : c ≤ b + floor) :
+    applyMemoryGate v b c cap floor = v := by
+  have hNotGt : ¬ (c > b + floor) := by omega
+  cases v <;> simp [applyMemoryGate, hNotGt]
 
 theorem hasPersistentECoreSkew_iff (bp cp : Nat) :
     hasPersistentECoreSkew (some bp) (some cp) = true ↔
@@ -2236,6 +2243,45 @@ theorem relDeltaCeilBps_gt_iff (b c : Nat) (hb : 0 < b) (k : Int) :
     · exfalso
       have hRatLe := hIff.mp (by omega)
       exact Std.not_lt.mpr hRatLe hGt
+
+theorem applyMemoryGate_zero_floor_promotes (v : Verdict) (b c cap : Nat)
+    (hLow : v = .dominantWin ∨ v = .provisionalWin ∨ v = .equivalent ∨ (∃ r, v = .inconclusive r))
+    (hEx : relDeltaCeilBps b c > (cap : Int)) :
+    applyMemoryGate v b c cap 0 = .memRegression (relDeltaBps b c) ∧
+    (applyMemoryGate v b c cap 0).exitCode = 4 := by
+  have hbPos : 0 < b := by
+    by_cases hb : b = 0
+    · exfalso
+      have hZero : relDeltaCeilBps b c = 0 := by simp [relDeltaCeilBps, hb]
+      omega
+    · exact Nat.pos_of_ne_zero hb
+  have hRatGt : (mkRat (c : Int) b - 1) * 10000 > ((cap : Int) : Rat) :=
+    (relDeltaCeilBps_gt_iff b c hbPos (cap : Int)).mp hEx
+  have hFloor : c > b + 0 := by
+    by_cases hLe : c ≤ b
+    · exfalso
+      have hLe1 : mkRat (c : Int) b ≤ 1 := by
+        have h1 : mkRat (c : Int) b ≤ mkRat (b : Int) b := mkRat_nat_mono hbPos hLe
+        have hOne : mkRat (b : Int) b = 1 := by
+          rw [Rat.mkRat_eq_div, Rat.div_def]
+          have hNz : (b : Rat) ≠ 0 := Rat.ne_of_gt (Rat.natCast_pos.mpr hbPos)
+          grind
+        simpa [hOne] using h1
+      have hDiffLe : mkRat (c : Int) b - 1 ≤ 0 := by
+        have := Rat.add_le_add_right (c := (-1 : Rat)).mpr hLe1
+        have hL : mkRat (c : Int) b + -1 = mkRat (c : Int) b - 1 := by grind
+        have hR : (1 : Rat) + -1 = 0 := by grind
+        rw [hL, hR] at this; exact this
+      have hNonPos : (mkRat (c : Int) b - 1) * 10000 ≤ 0 := by
+        have hTen : (0 : Rat) ≤ 10000 := by decide
+        have := Rat.mul_le_mul_of_nonneg_right hDiffLe hTen
+        simpa using this
+      have hCapNonNeg : (0 : Rat) ≤ ((cap : Int) : Rat) := by
+        rw [Rat.intCast_natCast]
+        exact Rat.natCast_nonneg (a := cap)
+      exact Std.not_lt.mpr (Rat.le_trans hNonPos hCapNonNeg) hRatGt
+    · omega
+  exact applyMemoryGate_promotes_on_exceed v b c cap 0 hLow hEx hFloor
 
 theorem relDeltaBps_self (b : Nat) : relDeltaBps b b = 0 := by
   unfold relDeltaBps
@@ -5000,6 +5046,8 @@ run_cmd do
     ``applyVerifyGate_fail_blocks_win,
     ``applyMemoryGate_preserves_higher_priority,
     ``applyMemoryGate_promotes_on_exceed,
+    ``applyMemoryGate_respects_floor,
+    ``applyMemoryGate_zero_floor_promotes,
     ``hasPersistentECoreSkew_iff,
     ``hasCandDisadvantagedECoreSkew_iff,
     ``applyECoreGate_skew_blocks_perf_verdicts,

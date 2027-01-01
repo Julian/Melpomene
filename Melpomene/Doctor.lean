@@ -90,37 +90,68 @@ private def effectiveBenchRuntimes (cfg : Config) (b : BenchmarkSpec) : List Str
   b.runtimes ++ ((cfg.effectiveMatrixFor b).map (·.runtimes) |>.getD [])
 
 private def resolveRuntimeAlias (cfg : Config) (rt : String) : String :=
-  (cfg.runtimeAliases.find? (·.1 == rt)).map Prod.snd |>.getD rt
+  match cfg.lookupCmdRuntime rt with
+  | some spec => spec.exe
+  | none      => (cfg.runtimeAliases.find? (·.1 == rt)).map Prod.snd |>.getD rt
 
 private def expandBenchCommandForDoctor (cfg : Config) (b : BenchmarkSpec)
-    (rt? : Option String) : Array String :=
-  let bindings : List (String × String) :=
-    (if cfg.repoRoot.isEmpty then [] else [("repo_root", cfg.repoRoot)]) ++
-    cfg.vars ++
-    (match rt? with
-     | some rt => [("runtime", resolveRuntimeAlias cfg rt)]
-     | none    => [])
-  (splitArgv b.command).map (expandBracedPlaceholders · bindings)
+    (rt? : Option String) : Array String := Id.run do
+  let baseBindings : List (String × String) :=
+    (if cfg.repoRoot.isEmpty then [] else [("repo_root", cfg.repoRoot)]) ++ cfg.vars
+  let (rtExe?, rtArgs) := match rt? with
+    | some rt =>
+      match cfg.lookupCmdRuntime rt with
+      | some spec => (some spec.exe, spec.args.toArray)
+      | none      => (some (resolveRuntimeAlias cfg rt), #[])
+    | none => (none, #[])
+  let bindings := baseBindings ++ (match rtExe? with | some e => [("runtime", e)] | none => [])
+  let mut out : Array String := #[]
+  for tok in splitArgv b.command do
+    if tok == "{runtime}" then
+      match rtExe? with
+      | some e =>
+        out := out.push e
+        for a in rtArgs do out := out.push a
+      | none => out := out.push tok
+    else
+      out := out.push (expandBracedPlaceholders tok bindings)
+  return out
+
+private def unwrapEnvLauncher (argv : Array String) : Array String := Id.run do
+  let some exe := argv[0]? | return argv
+  let base := (System.FilePath.mk exe).fileName.getD exe
+  if base != "env" then return argv
+  let mut i : Nat := 1
+  while i < argv.size do
+    let tok := argv[i]!
+    if tok == "--" then
+      i := i + 1
+      break
+    else if tok.startsWith "-" || tok.contains '=' then
+      i := i + 1
+    else
+      break
+  return argv.extract i argv.size
 
 /-- Pure check: true when a benchmark command (including `[vars]`, `[runtimes]` aliases, and
     effective matrix runtimes) invokes a `java` launcher. -/
 def benchUsesJava (cfg : Config) (b : BenchmarkSpec) : Bool :=
   let rts := effectiveBenchRuntimes cfg b
-  if isJavaCommand (expandBenchCommandForDoctor cfg b none) then true
+  if isJavaCommand (unwrapEnvLauncher (expandBenchCommandForDoctor cfg b none)) then true
   else rts.any fun rt =>
     let resolved := resolveRuntimeAlias cfg rt
-    isJavaCommand #[resolved] || isJavaCommand (expandBenchCommandForDoctor cfg b (some rt))
+    isJavaCommand #[resolved] || isJavaCommand (unwrapEnvLauncher (expandBenchCommandForDoctor cfg b (some rt)))
 
 /-- Pure check: true when a benchmark invokes a Python interpreter, Python runtime alias, or `uv:`
     runtime (including effective matrix runtimes). -/
 def benchUsesPython (cfg : Config) (b : BenchmarkSpec) : Bool :=
   let rts := effectiveBenchRuntimes cfg b
   let isUvRt (rt : String) : Bool := rt.startsWith "uv:" || cfg.uvRuntimes.any (·.1 == rt)
-  if isPythonCommand (expandBenchCommandForDoctor cfg b none) then true
+  if isPythonCommand (unwrapEnvLauncher (expandBenchCommandForDoctor cfg b none)) then true
   else rts.any fun rt =>
     isUvRt rt ||
     let resolved := resolveRuntimeAlias cfg rt
-    isPythonCommand #[resolved] || isPythonCommand (expandBenchCommandForDoctor cfg b (some rt))
+    isPythonCommand #[resolved] || isPythonCommand (unwrapEnvLauncher (expandBenchCommandForDoctor cfg b (some rt)))
 
 /-- Pure check: true when any benchmark or matrix in `cfg` uses `uv:*` runtimes. -/
 def projectUsesUv (cfg : Config) : Bool :=

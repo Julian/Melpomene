@@ -16,16 +16,29 @@ so the caller's working tree is never modified and `.git/worktrees` never accumu
 
 public def worktreeRef : String := "WORKTREE"
 
+/-- Metadata enabling build-stamp caching on a persistent warm worktree slot (`base` or `cand`).
+    Populated only for locked persistent warm worktrees checked out to a committed SHA whose
+    shared-path fingerprint succeeded without error. -/
+public structure WarmSlotBuildInfo where
+  wtDir            : String
+  slotName         : String
+  sha              : String
+  shareFingerprint : String
+  submoduleStamps  : Array (String × String) := #[]
+  deriving Repr, BEq, Inhabited
+
 public structure GitRefPair where
-  baseRef  : String
-  candRef  : String
-  baseSha? : Option String
-  candSha? : Option String
-  baseRoot : String
-  candRoot : String
-  baseCwd  : String
-  candCwd  : String
-  liveRoot : String := ""
+  baseRef       : String
+  candRef       : String
+  baseSha?      : Option String
+  candSha?      : Option String
+  baseRoot      : String
+  candRoot      : String
+  baseCwd       : String
+  candCwd       : String
+  liveRoot      : String := ""
+  baseWarmSlot? : Option WarmSlotBuildInfo := none
+  candWarmSlot? : Option WarmSlotBuildInfo := none
   deriving Repr, BEq
 
 def formatRefLabel (ref : String) (sha? : Option String) : String :=
@@ -662,10 +675,10 @@ def clearDirContentsSafe (wtRoot relSubDir : String) : IO Bool := do
     tracked modifications/deletions, filters disabled, nested gitlinks ignored for recursive
     verification) and remove any stray untracked files without disturbing tracked file mtimes.
     Returns `true` iff the submodule is verified clean at `subSha`. -/
-def verifyWarmSubmoduleClean (subGitDir wtSubDir subSha tmpIdxPath : String) : IO Bool := do
+def verifyWarmSubmoduleClean (subGitDir wtSubDir subSha tmpIdxPath : String) : IO (Bool × Bool) := do
   let (filterArgs, filterEnv) ← match ← disableFilterOverrides subGitDir (isGitDir := true) with
     | .ok x    => pure x
-    | .error _ => return false
+    | .error _ => return (false, false)
   try IO.FS.removeFile ⟨tmpIdxPath⟩ catch _ => pure ()
   let idxEnv := filterEnv ++ #[("GIT_INDEX_FILE", tmpIdxPath)]
   let rtRes ← runGit (filterArgs ++ #["--git-dir", subGitDir, "--work-tree", wtSubDir,
@@ -673,7 +686,7 @@ def verifyWarmSubmoduleClean (subGitDir wtSubDir subSha tmpIdxPath : String) : I
                 wtSubDir 30000 idxEnv
   if !rtRes.succeeded then
     try IO.FS.removeFile ⟨tmpIdxPath⟩ catch _ => pure ()
-    return false
+    return (false, false)
   -- Refresh the fresh index's stat cache so `diff-index` compares real file contents instead of
   -- treating zeroed stat fields from `read-tree` as dirty.
   let refRes ← runGit (filterArgs ++ #["--git-dir", subGitDir, "--work-tree", wtSubDir,
@@ -681,18 +694,18 @@ def verifyWarmSubmoduleClean (subGitDir wtSubDir subSha tmpIdxPath : String) : I
                  wtSubDir 30000 idxEnv
   if !refRes.succeeded then
     try IO.FS.removeFile ⟨tmpIdxPath⟩ catch _ => pure ()
-    return false
+    return (false, false)
   let diRes ← runGit (filterArgs ++ #["--git-dir", subGitDir, "--work-tree", wtSubDir,
                                       "diff-index", "--quiet", "--ignore-submodules=all", subSha])
                 wtSubDir 30000 idxEnv
   if !diRes.succeeded then
     try IO.FS.removeFile ⟨tmpIdxPath⟩ catch _ => pure ()
-    return false
+    return (false, false)
   let clRes ← runGit (filterArgs ++ #["--git-dir", subGitDir, "--work-tree", wtSubDir,
                                       "clean", "-ffd"])
                 wtSubDir 30000 idxEnv
   try IO.FS.removeFile ⟨tmpIdxPath⟩ catch _ => pure ()
-  return clRes.succeeded
+  return (clRes.succeeded, !clRes.stdout.trimAscii.isEmpty)
 
 /-- Populate locally available tracked git submodules into a detached worktree at their exact
     committed `160000` SHAs using a temporary `GIT_INDEX_FILE` (`read-tree` + `checkout-index`)
@@ -700,14 +713,15 @@ def verifyWarmSubmoduleClean (subGitDir wtSubDir subSha tmpIdxPath : String) : I
     live submodule working trees, indexes, and `.git/modules` untouched.
     When `newStampsRef?` is provided (warm reusable worktrees), unchanged stamped submodules are
     verified clean without touching mtimes (`diff-index --quiet` + `clean -ffd`), while mutated or
-    SHA-changed submodules are cleared and repopulated cleanly. -/
+    SHA-changed submodules are cleared and repopulated cleanly (setting `mutatedRef?` to `true`). -/
 def populateSubmodulesRec :
     Nat → String → String → String → String → String → String →
     String → Array (String × String) → Option (IO.Ref (Array (String × String))) →
+    Option (IO.Ref Bool) →
     IO (Except String Unit)
-  | 0, _, _, _, _, _, _, _, _, _ => return .ok ()
+  | 0, _, _, _, _, _, _, _, _, _, _ => return .ok ()
   | fuel + 1, superGitCommonDir, superGitDir, liveRoot, wtRoot, treeSha, tmpIdxPath,
-    relPrefix, prevStamps, newStampsRef? => do
+    relPrefix, prevStamps, newStampsRef?, mutatedRef? => do
     let entries ← readGitmodulesEntries wtRoot
     if entries.isEmpty then return .ok ()
     for (subName, subPath) in entries do
@@ -720,6 +734,7 @@ def populateSubmodulesRec :
         -- If a warm slot previously populated this submodule and the new SHA is not locally
         -- available, clear the stale contents (failing closed on error instead of serving old code).
         if !isEmpty && newStampsRef?.isSome && prevStamps.any (·.1 == fullSubRel) then
+          if let some mr := mutatedRef? then mr.set true
           if !(← clearDirContentsSafe wtRoot subPath) then
             return .error s!"failed to clear stale submodule '{subPath}' in warm worktree"
         continue
@@ -727,7 +742,10 @@ def populateSubmodulesRec :
         newStampsRef?.isSome && !isEmpty &&
         prevStamps.any (fun (p, s) => p == fullSubRel && s == subSha)
       if stampMatches then
-        if ← verifyWarmSubmoduleClean subGitDir wtSubDir subSha tmpIdxPath then
+        let (cleanOk, cleanedAny) ← verifyWarmSubmoduleClean subGitDir wtSubDir subSha tmpIdxPath
+        if cleanOk then
+          if cleanedAny then
+            if let some mr := mutatedRef? then mr.set true
           if let some ref := newStampsRef? then
             ref.modify (·.push (fullSubRel, subSha))
           if fuel > 0 && (← lstatType? (System.FilePath.mk wtSubDir / ".gitmodules")) == some .file then
@@ -736,9 +754,10 @@ def populateSubmodulesRec :
                 (System.FilePath.mk liveRoot / subPath).toString
               else ""
             let nextGitCommon := (← resolveGitCommonDir subGitDir (isGitDir := true)).getD subGitDir
-            if let .error e := ← populateSubmodulesRec fuel nextGitCommon subGitDir nextLive wtSubDir subSha tmpIdxPath fullSubRel prevStamps newStampsRef? then
+            if let .error e := ← populateSubmodulesRec fuel nextGitCommon subGitDir nextLive wtSubDir subSha tmpIdxPath fullSubRel prevStamps newStampsRef? mutatedRef? then
               return .error e
           continue
+      if let some mr := mutatedRef? then mr.set true
       if !isEmpty then
         match newStampsRef? with
         | none => continue
@@ -768,7 +787,7 @@ def populateSubmodulesRec :
             (System.FilePath.mk liveRoot / subPath).toString
           else ""
         let nextGitCommon := (← resolveGitCommonDir subGitDir (isGitDir := true)).getD subGitDir
-        if let .error e := ← populateSubmodulesRec fuel nextGitCommon subGitDir nextLive wtSubDir subSha tmpIdxPath fullSubRel prevStamps newStampsRef? then
+        if let .error e := ← populateSubmodulesRec fuel nextGitCommon subGitDir nextLive wtSubDir subSha tmpIdxPath fullSubRel prevStamps newStampsRef? mutatedRef? then
           return .error e
     return .ok ()
 
@@ -944,7 +963,7 @@ public def cleanWarmWorktreeCacheAfter (dir : String) (beforeClean : IO (Except 
           catch e => return .error s!"failed to remove stray entry '{slotPath}': {e}"
           removed := removed + 1
         | none => pure ()
-        for sfx in [".shared", ".submodules"] do
+        for sfx in [".shared", ".submodules", ".builds"] do
           let metaName := s!".{slotName}{sfx}"
           let mp := wtDir / metaName
           match ← lstatType? mp with
@@ -952,6 +971,8 @@ public def cleanWarmWorktreeCacheAfter (dir : String) (beforeClean : IO (Except 
             try IO.FS.removeFile mp catch _ => pure ()
           | some .symlink =>
             let _ ← unlinkSymlinkSafeInDir wtDir.toString metaName
+          | some .dir =>
+            let _ ← removeRealDirSafe mp
           | _ => pure ()
       if repoCommon?.isSome then
         let _ ← runGit #["worktree", "prune"] rootStr 15000
@@ -1024,6 +1045,226 @@ def readSubmoduleStamps (p : System.FilePath) : IO (Array (String × String)) :=
 def writeSubmoduleStamps (dir : System.FilePath) (fileName : String)
     (stamps : Array (String × String)) : IO (Except String Unit) :=
   writeNulRecords dir fileName (stamps.map fun (p, s) => s!"{s} {p}")
+
+public def warmBuildStampsFile (slotName : String) : String :=
+  s!".{slotName}.builds"
+
+/-- Read recorded build-stamp keys for a locked persistent warm worktree slot. -/
+public def readWarmBuildStamps (info : WarmSlotBuildInfo) : IO (Array String) :=
+  readNulRecords (System.FilePath.mk info.wtDir / warmBuildStampsFile info.slotName)
+
+/-- Atomically write recorded build-stamp keys for a locked persistent warm worktree slot
+    (refuses symlinks / non-regular targets; removes the file when `stamps` is empty). -/
+public def writeWarmBuildStamps (info : WarmSlotBuildInfo) (stamps : Array String) :
+    IO (Except String Unit) :=
+  writeNulRecords (System.FilePath.mk info.wtDir) (warmBuildStampsFile info.slotName) stamps
+
+def clearWarmBuildStampsFile (wtDir : System.FilePath) (slotName : String) : IO Unit := do
+  let fn := warmBuildStampsFile slotName
+  let p := wtDir / fn
+  match ← lstatType? p with
+  | some .file    => try IO.FS.removeFile p catch _ => pure ()
+  | some .symlink => let _ ← unlinkSymlinkSafeInDir wtDir.toString fn
+  | some .dir     => let _ ← removeRealDirSafe p
+  | _             => pure ()
+
+private def gitFnv1a64Update (h : UInt64) (bs : ByteArray) : UInt64 := Id.run do
+  let mut acc := h
+  for b in bs.data do
+    acc := (acc ^^^ UInt64.ofNat b.toNat) * 0x100000001b3
+  return acc
+
+private def gitHashStr (h : UInt64) (s : String) : UInt64 :=
+  gitFnv1a64Update (gitFnv1a64Update h s.toUTF8) "\x00".toUTF8
+
+private def gitHexDigits : Array Char :=
+  #['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+private def gitU64ToHex16 (v : UInt64) : String := Id.run do
+  let mut out : List Char := []
+  let mut cur := v
+  for _ in 0...<16 do
+    out := gitHexDigits[(cur &&& 0xf).toNat]! :: out
+    cur := cur >>> 4
+  return String.ofList out
+
+private def hashFileForBuildStamp (fp : System.FilePath) (h : UInt64) (budgetRef : IO.Ref Nat) :
+    IO (Option UInt64) := do
+  let md ← try fp.symlinkMetadata catch _ => return none
+  let sz := md.byteSize.toNat
+  let rem ← budgetRef.get
+  if sz <= 4 * 1024 * 1024 && sz <= rem then
+    let bs ← try IO.FS.readBinFile fp catch _ => return none
+    budgetRef.set (rem - sz)
+    let h1 := gitHashStr h "F"
+    return some (gitFnv1a64Update (gitFnv1a64Update h1 bs) "\x00".toUTF8)
+  else
+    let h1 := gitHashStr h "FM"
+    let h2 := gitHashStr h1 (toString md.byteSize)
+    let h3 := gitHashStr h2 (toString md.modified.sec)
+    return some (gitHashStr h3 (toString md.modified.nsec))
+
+private def hashEntryStatMeta (fp : System.FilePath) (h : UInt64) : IO (Option UInt64) := do
+  let md ← try fp.symlinkMetadata catch _ => return none
+  let tTag := match md.type with
+    | .file    => "F"
+    | .dir     => "D"
+    | .symlink => "L"
+    | .other   => "O"
+  let h1 := gitHashStr h tTag
+  let h2 := gitHashStr h1 (toString md.byteSize)
+  let h3 := gitHashStr h2 (toString md.modified.sec)
+  return some (gitHashStr h3 (toString md.modified.nsec))
+
+private def hashDirEntriesMeta (dir : System.FilePath) (h0 : UInt64) (entriesRef : IO.Ref Nat) :
+    IO (Option UInt64) := do
+  let targetDir ← match ← lstatType? dir with
+    | none          => return some (gitHashStr h0 "NONE")
+    | some .dir     => pure dir
+    | some .symlink =>
+      let t ← try IO.FS.realPath dir catch _ => return none
+      if (← lstatType? t) != some .dir then
+        return some (gitHashStr (gitHashStr h0 "SL") t.toString)
+      pure t
+    | some _        => return some (gitHashStr h0 "NONDIR")
+  let entries ← try targetDir.readDir catch _ => return none
+  let sorted := entries.qsort (·.fileName < ·.fileName)
+  let mut h := gitHashStr (gitHashStr h0 "DM") (toString sorted.size)
+  for e in sorted do
+    let rem ← entriesRef.get
+    if rem == 0 then return none
+    entriesRef.set (rem - 1)
+    h := gitHashStr h e.fileName
+    match ← hashEntryStatMeta e.path h with
+    | some next => h := next
+    | none      => return none
+  return some h
+
+private def hashTreeForBuildStamp : Nat → System.FilePath → UInt64 → IO.Ref Nat → IO.Ref Nat → IO (Option UInt64)
+  | 0, _, _, _, _ => return none
+  | d + 1, cur, acc0, entriesRef, budgetRef => do
+    let remEntries ← entriesRef.get
+    if remEntries == 0 then return none
+    entriesRef.set (remEntries - 1)
+    match ← lstatType? cur with
+    | some .file => hashFileForBuildStamp cur acc0 budgetRef
+    | some .symlink =>
+      let target ← try IO.FS.realPath cur catch _ => return none
+      let acc1 := gitHashStr (gitHashStr acc0 "L") target.toString
+      match ← lstatType? target with
+      | some .file => hashFileForBuildStamp target acc1 budgetRef
+      | _          => return some acc1
+    | some .dir =>
+      let entries ← try cur.readDir catch _ => return none
+      let sorted := entries.qsort (·.fileName < ·.fileName)
+      let mut acc := gitHashStr (gitHashStr acc0 "D") (toString sorted.size)
+      for e in sorted do
+        acc := gitHashStr acc e.fileName
+        match ← hashTreeForBuildStamp d e.path acc entriesRef budgetRef with
+        | some next => acc := next
+        | none      => return none
+      return some acc
+    | _ => return none
+
+/-- Deterministic fingerprint of `shareCaches` and all paths materialized into a warm worktree
+    slot (`share_paths`, `.lake/packages`, `.venv`). Returns `none` (failing closed so `build_cmd`
+    re-runs) if any shared entry hits a stat/read error or exceeds the traversal budget. -/
+def fingerprintWarmSlotShares (slotDir : System.FilePath) (shareCaches : Bool)
+    (sharedPaths : Array String) : IO (Option String) := do
+  let mut h : UInt64 := 0xcbf29ce484222325
+  h := gitHashStr h "mel-warm-share-v2"
+  h := gitHashStr h (if shareCaches then "1" else "0")
+  let sorted := sharedPaths.qsort (· < ·)
+  let mut dedup : Array String := Array.emptyWithCapacity sorted.size
+  for rel in sorted do
+    if !dedup.contains rel then dedup := dedup.push rel
+  h := gitHashStr h (toString dedup.size)
+  let entriesRef ← IO.mkRef (4096 : Nat)
+  let budgetRef ← IO.mkRef (16 * 1024 * 1024 : Nat)
+  for rel in dedup do
+    h := gitHashStr h rel
+    let p := slotDir / rel
+    if rel == ".lake/packages" || rel.endsWith "/.lake/packages" then
+      h := gitHashStr h "LAKE"
+      let pkgDir ← match ← lstatType? p with
+        | some .dir =>
+          h := gitHashStr h "D"
+          pure p
+        | some .symlink =>
+          let target ← try IO.FS.realPath p catch _ => return none
+          h := gitHashStr (gitHashStr h "L") target.toString
+          pure target
+        | _ => return none
+      let projDir := (p.parent.bind (·.parent)).getD slotDir
+      let mf := projDir / "lake-manifest.json"
+      if (← lstatType? mf) == some .file then
+        match ← hashFileForBuildStamp mf h budgetRef with
+        | some next => h := next
+        | none      => return none
+      else
+        h := gitHashStr h "NOMF"
+      -- Include shallow package directory metadata so in-place path-dep edits invalidate stamps.
+      match ← hashDirEntriesMeta pkgDir h entriesRef with
+      | some next => h := next
+      | none      => return none
+      if (← lstatType? pkgDir) == some .dir then
+        let pkgEntries ← try pkgDir.readDir catch _ => return none
+        for pe in pkgEntries.qsort (·.fileName < ·.fileName) do
+          if (← lstatType? pe.path) == some .dir then
+            for marker in ["lakefile.toml", "lakefile.lean", "lean-toolchain", ".lake/build"] do
+              let mp := pe.path / marker
+              if (← lstatType? mp).isSome then
+                h := gitHashStr (gitHashStr h pe.fileName) marker
+                match ← hashEntryStatMeta mp h with
+                | some next => h := next
+                | none      => return none
+    else if rel == ".venv" || rel.endsWith "/.venv" then
+      h := gitHashStr h "VENV"
+      let venvDir ← match ← lstatType? p with
+        | some .dir =>
+          h := gitHashStr h "D"
+          pure p
+        | some .symlink =>
+          let target ← try IO.FS.realPath p catch _ => return none
+          h := gitHashStr (gitHashStr h "L") target.toString
+          pure target
+        | _ => return none
+      let cfg := venvDir / "pyvenv.cfg"
+      if (← lstatType? cfg) == some .file then
+        match ← hashFileForBuildStamp cfg h budgetRef with
+        | some next => h := next
+        | none      => return none
+      else
+        h := gitHashStr h "NOCFG"
+      -- Include shallow bin/ and site-packages/ entry metadata so in-place installs invalidate stamps.
+      match ← hashDirEntriesMeta (venvDir / "bin") h entriesRef with
+      | some next => h := next
+      | none      => return none
+      let libDir := venvDir / "lib"
+      if (← lstatType? libDir) == some .dir then
+        let libEntries ← try libDir.readDir catch _ => return none
+        for le in libEntries.qsort (·.fileName < ·.fileName) do
+          if le.fileName.startsWith "python" || le.fileName.startsWith "pypy" then
+            h := gitHashStr h le.fileName
+            match ← hashDirEntriesMeta (le.path / "site-packages") h entriesRef with
+            | some next => h := next
+            | none      => return none
+    else
+      -- Explicit `share_paths` entry: follow a top-level fallback symlink once so edits to the
+      -- live target invalidate the stamp, then walk boundedly (hashing inner file symlinks' targets).
+      match ← lstatType? p with
+      | some .symlink =>
+        let target ← try IO.FS.realPath p catch _ => return none
+        h := gitHashStr (gitHashStr h "TL") target.toString
+        match ← hashTreeForBuildStamp 16 target h entriesRef budgetRef with
+        | some next => h := next
+        | none      => return none
+      | some .file | some .dir =>
+        match ← hashTreeForBuildStamp 16 p h entriesRef budgetRef with
+        | some next => h := next
+        | none      => return none
+      | _ => return none
+  return some (gitU64ToHex16 h)
 
 def unlockDirOwnerRwx (d : System.FilePath) : IO Unit := do
   if (← lstatType? d) != some .dir then return
@@ -1297,7 +1538,8 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
               if let .error e := ← shareInto liveCwd wtSub relPrefix then return .error e
             return .ok ()
 
-          let prepareSlot (slot refLabel sha : String) (useWarm : Bool) : IO (Except String String) := do
+          let prepareSlot (slot refLabel sha : String) (useWarm : Bool) :
+              IO (Except String (String × Option WarmSlotBuildInfo)) := do
             if !useWarm then
               let wtPath := (tmpDir / slot).toString
               -- Register before `worktree add` so partial checkout/timeout failures still get removed and pruned.
@@ -1310,13 +1552,13 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
               if (← lstatType? (System.FilePath.mk wtPath / ".gitmodules")) == some .file then
                 if let some (gitCommon, gitDir) ← getRepoGitDirs then
                   let tmpIdxPath := (tmpDir / s!"sub_{slot}.index").toString
-                  if let .error e := ← populateSubmodulesRec 8 gitCommon gitDir repoRoot wtPath sha tmpIdxPath "" #[] none then
+                  if let .error e := ← populateSubmodulesRec 8 gitCommon gitDir repoRoot wtPath sha tmpIdxPath "" #[] none none then
                     return .error e
               if !(← verifyContainedDir wtPath relPrefix) then
                 return .error s!"directory '{relPrefix}' does not exist (or escapes worktree via symlink) in {slot} ref '{refLabel}'"
               if let .error e := ← shareIntoWorktree wtPath none then
                 return .error e
-              return .ok wtPath
+              return .ok (wtPath, none)
             else
               let some wtDir := warmDir? | return .error "internal error: missing warm worktrees directory"
               let slotDir := wtDir / slot
@@ -1332,6 +1574,7 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
               let repoCommon? := (← getRepoGitDirs).map Prod.fst
               let mut reused := false
               let mut prevSubStamps : Array (String × String) := #[]
+              let mut invalidateBuilds := false
               let valid? ← match repoCommon? with
                 | some gc => isValidWarmWorktree gc slotDir
                 | none    => pure none
@@ -1343,8 +1586,12 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                 -- Invalidate submodule stamp before mutating the slot so SIGKILL never leaves stale stamps.
                 try IO.FS.removeFile subMeta catch _ => pure ()
                 if sharedCleanOk then
+                  let cleanedUntrackedRef ← IO.mkRef false
+                  let didCheckoutRef ← IO.mkRef false
                   let runCleanCheckout (needCheckout : Bool) : IO Bool := do
                     if needCheckout then
+                      didCheckoutRef.set true
+                      clearWarmBuildStampsFile wtDir slot
                       -- Clear any previously populated top-level submodule that is no longer a 160000
                       -- gitlink in `sha` so replacing a submodule with a file/dir does not evict
                       -- build caches. Skip entries nested under another stamped submodule (those
@@ -1366,7 +1613,10 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                       return clPost.succeeded
                     else
                       let clRes ← runGit #["clean", "-ffd"] slotDir.toString 30000
-                      return clRes.succeeded
+                      if !clRes.succeeded then return false
+                      if !clRes.stdout.trimAscii.isEmpty then
+                        cleanedUntrackedRef.set true
+                      return true
                   let stRes ← if curHead == sha && isDetached then
                       runGit (wtFilterArgs ++ #["status", "--porcelain", "--untracked-files=no"])
                         slotDir.toString 10000 wtFilterEnv
@@ -1376,6 +1626,8 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                   let needCheckout := !(curHead == sha && isDetached && stRes.succeeded && stRes.stdout.isEmpty)
                   if ← runCleanCheckout needCheckout then
                     reused := true
+                    if (← didCheckoutRef.get) || (← cleanedUntrackedRef.get) then
+                      invalidateBuilds := true
                   else
                     -- Recover from read-only build artifacts (`0555`) or stale SIGKILL `index.lock`
                     -- without evicting incremental build caches (safe: `sharedCleanOk` verified no symlinks).
@@ -1383,8 +1635,11 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                     let _ ← chmodTreeNoFollow slotDir.toString
                     if ← runCleanCheckout true then
                       reused := true
+                      invalidateBuilds := true
               if !reused then
+                invalidateBuilds := true
                 prevSubStamps := #[]
+                clearWarmBuildStampsFile wtDir slot
                 if (← lstatType? slotDir) == some .dir then
                   let _ ← removeWorktreeForce repoRoot slotDir.toString (allowChmod := true)
                   if (← lstatType? slotDir) == some .dir then
@@ -1402,16 +1657,23 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                   needPruneRef.set true
                   return .error s!"failed to create warm git worktree for '{sha.take 7}': {addRes.errSummary}"
               let wtPath := slotDir.toString
+              let mut curSubStamps : Array (String × String) := #[]
+              let subMutatedRef ← IO.mkRef false
               if (← lstatType? (slotDir / ".gitmodules")) == some .file then
                 if let some (gitCommon, gitDir) ← getRepoGitDirs then
                   let newStampsRef ← IO.mkRef (#[] : Array (String × String))
                   let tmpIdxPath := (tmpDir / s!"sub_{slot}.index").toString
-                  if let .error e := ← populateSubmodulesRec 8 gitCommon gitDir repoRoot wtPath sha tmpIdxPath "" prevSubStamps (some newStampsRef) then
+                  if let .error e := ← populateSubmodulesRec 8 gitCommon gitDir repoRoot wtPath sha tmpIdxPath "" prevSubStamps (some newStampsRef) (some subMutatedRef) then
                     return .error e
-                  if let .error e := ← writeSubmoduleStamps wtDir subFile (← newStampsRef.get) then
+                  curSubStamps ← newStampsRef.get
+                  if let .error e := ← writeSubmoduleStamps wtDir subFile curSubStamps then
                     return .error e
               else
                 try IO.FS.removeFile subMeta catch _ => pure ()
+              if (← subMutatedRef.get) || curSubStamps != prevSubStamps then
+                invalidateBuilds := true
+              if invalidateBuilds then
+                clearWarmBuildStampsFile wtDir slot
               -- Validate `relPrefix` containment BEFORE `shareIntoWorktree` so `share_paths`
               -- can never fabricate a missing subdirectory in `baseRef`/`candRef`.
               if !(← verifyContainedDir wtPath relPrefix) then
@@ -1427,16 +1689,26 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                 return .ok ()
               if let .error e := ← shareIntoWorktree wtPath (some preRecord) then
                 return .error e
-              return .ok wtPath
+              let warmInfo? : Option WarmSlotBuildInfo ←
+                match ← fingerprintWarmSlotShares slotDir shareCaches (← warmSharedRef.get) with
+                | some shareFp =>
+                  pure (some {
+                    wtDir := wtDir.toString, slotName := slot, sha,
+                    shareFingerprint := shareFp, submoduleStamps := curSubStamps
+                  })
+                | none =>
+                  clearWarmBuildStampsFile wtDir slot
+                  pure none
+              return .ok (wtPath, warmInfo?)
 
-          let baseRoot ← match baseSha? with
-            | none => pure repoRoot
+          let (baseRoot, baseWarmSlot?) ← match baseSha? with
+            | none => pure (repoRoot, none)
             | some sha =>
               match ← prepareSlot "base" baseRef sha baseWarm with
               | .ok wt   => pure wt
               | .error e => return .error e
-          let candRoot ← match candSha? with
-            | none => pure repoRoot
+          let (candRoot, candWarmSlot?) ← match candSha? with
+            | none => pure (repoRoot, none)
             | some sha =>
               match ← prepareSlot "cand" candRef sha candWarm with
               | .ok wt   => pure wt
@@ -1447,7 +1719,7 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
             return .error s!"directory '{relPrefix}' does not exist in baseline ref '{baseRef}'"
           if candSha?.isNone && !(← (System.FilePath.mk candCwd).isDir) then
             return .error s!"directory '{relPrefix}' does not exist in candidate ref '{candRef}'"
-          let res ← action { baseRef, candRef, baseSha?, candSha?, baseRoot, candRoot, baseCwd, candCwd, liveRoot := repoRoot }
+          let res ← action { baseRef, candRef, baseSha?, candSha?, baseRoot, candRoot, baseCwd, candCwd, liveRoot := repoRoot, baseWarmSlot?, candWarmSlot? }
           actionResRef.set (some res)
           return res
         finally

@@ -1,11 +1,12 @@
 module
 
 import Lake.Toml
+import Melpomene.Exec
 public import Melpomene.Stats
 
 namespace Melpomene.Config
 
-open Melpomene.Stats
+open Melpomene.Stats Melpomene.Exec
 
 public section
 
@@ -24,6 +25,16 @@ structure UvRuntimeSpec where
   noInstallProject : Bool := false
   offline          : Bool := false
   jit              : Option Bool := none
+  deriving Repr, BEq
+
+/-- Declarative non-`uv` command runtime specification (`[runtimes.<name>]` with `exe` and
+    optional `args`, `env`, and `jit`), allowing reusable flag/env configurations such as
+    `./rpylean-c --jit off` or `java -XX:+UseZGC`. -/
+structure CommandRuntimeSpec where
+  exe  : String
+  args : List String := []
+  env  : List (String × String) := []
+  jit  : Option Bool := none
   deriving Repr, BEq
 
 def UvRuntimeSpec.summary (s : UvRuntimeSpec) : String :=
@@ -163,6 +174,16 @@ structure ExpandedBenchPoint where
   matrixEnv      : List (String × String) := []
   deriving Repr, BEq, Inhabited
 
+/-- Optional per-benchmark statistical/memory objective overrides (`[[benchmarks]]`),
+    overriding `[objectives]` defaults while still yielding to explicit CLI flags. -/
+structure CellObjectives where
+  ropeBps?        : Option Nat := none
+  regBps?         : Option Nat := none
+  layoutFloorBps? : Option Nat := none
+  maxMemRegBps?   : Option Nat := none
+  memFloorBytes?  : Option Nat := none
+  deriving Repr, BEq, Inhabited
+
 structure BenchmarkSpec where
   id                  : String
   command             : String
@@ -180,9 +201,21 @@ structure BenchmarkSpec where
   buildTimeoutSeconds : Option Nat := none
   sharePaths          : List String := []
   ownedPrefixes?      : Option (List String) := none
+  ropeBps?            : Option Nat := none
+  regBps?             : Option Nat := none
   layoutFloorBps?     : Option Nat := none
+  maxMemRegBps?       : Option Nat := none
+  memFloorBytes?      : Option Nat := none
   env                 : List (String × String) := []
   deriving Repr, BEq
+
+def BenchmarkSpec.cellObjectives (b : BenchmarkSpec) : CellObjectives := {
+  ropeBps? := b.ropeBps?
+  regBps? := b.regBps?
+  layoutFloorBps? := b.layoutFloorBps?
+  maxMemRegBps? := b.maxMemRegBps?
+  memFloorBytes? := b.memFloorBytes?
+}
 
 structure VerifySpec where
   name           : Option String := none
@@ -224,6 +257,7 @@ structure Config where
   matrix?             : Option MatrixSpec := none
   runtimeAliases      : List (String × String) := []
   uvRuntimes          : List (String × UvRuntimeSpec) := []
+  cmdRuntimes         : List (String × CommandRuntimeSpec) := []
   env                 : List (String × String) := []
   benchmarks          : List BenchmarkSpec := []
   verify              : List VerifySpec := []
@@ -233,6 +267,7 @@ structure Config where
   regBps              : Nat := 200
   layoutFloorBps      : Nat := 0
   maxMemRegBps        : Nat := 2500
+  memFloorBytes       : Nat := 0
   blocks              : Nat := 32
   deriving Repr, BEq
 
@@ -245,9 +280,25 @@ def Config.effectiveBuildTimeoutMs (cfg : Config) (bench? : Option BenchmarkSpec
   let secs? := bench?.bind (·.buildTimeoutSeconds) <|> cfg.buildTimeoutSeconds
   (secs?.getD 300) * 1000
 
+def Config.effectiveRopeBps (cfg : Config) (bench? : Option BenchmarkSpec := none)
+    (cliRopeBps? : Option Nat := none) : Nat :=
+  (cliRopeBps? <|> bench?.bind (·.ropeBps?)).getD cfg.ropeBps
+
+def Config.effectiveRegBps (cfg : Config) (bench? : Option BenchmarkSpec := none)
+    (cliRegBps? : Option Nat := none) : Nat :=
+  (cliRegBps? <|> bench?.bind (·.regBps?)).getD cfg.regBps
+
 def Config.effectiveLayoutFloorBps (cfg : Config) (bench? : Option BenchmarkSpec := none)
     (cliFloorBps? : Option Nat := none) : Nat :=
   (cliFloorBps? <|> bench?.bind (·.layoutFloorBps?)).getD cfg.layoutFloorBps
+
+def Config.effectiveMaxMemRegBps (cfg : Config) (bench? : Option BenchmarkSpec := none)
+    (cliMaxMemBps? : Option Nat := none) : Nat :=
+  (cliMaxMemBps? <|> bench?.bind (·.maxMemRegBps?)).getD cfg.maxMemRegBps
+
+def Config.effectiveMemFloorBytes (cfg : Config) (bench? : Option BenchmarkSpec := none)
+    (cliMemFloorBytes? : Option Nat := none) : Nat :=
+  (cliMemFloorBytes? <|> bench?.bind (·.memFloorBytes?)).getD cfg.memFloorBytes
 
 def Config.effectiveOwnedPrefixes (cfg : Config) (bench? : Option BenchmarkSpec := none) : List String :=
   (bench?.bind (·.ownedPrefixes?)).getD cfg.ownedPrefixes
@@ -291,6 +342,16 @@ def Config.effectiveMetric (cfg : Config) (bench? : Option BenchmarkSpec := none
 
 def Config.lookupUvRuntime (cfg : Config) (name : String) : Option UvRuntimeSpec :=
   cfg.uvRuntimes.find? (·.1 == name) |>.map Prod.snd
+
+def Config.lookupCmdRuntime (cfg : Config) (name : String) : Option CommandRuntimeSpec :=
+  cfg.cmdRuntimes.find? (·.1 == name) |>.map Prod.snd
+
+/-- Merge benchmark default `env`, optional runtime `env`, and matrix cell `env` with precedence
+    `b.env < rtEnv < pt.matrixEnv` (and top-level `[env]` sits below `b.env`, CLI `--base-env`/
+    `--cand-env` sits above everything). -/
+def ExpandedBenchPoint.mergeRuntimeEnv (b : BenchmarkSpec) (pt : ExpandedBenchPoint)
+    (rtEnv : List (String × String)) : List (String × String) :=
+  if rtEnv.isEmpty then pt.env else b.env ++ rtEnv ++ pt.matrixEnv
 
 end
 
@@ -570,6 +631,15 @@ def asBps? : Value → Option Nat
   | .integer _ n => if n >= 0 then some (n.toNat * 100) else none
   | _            => none
 
+def asMbToBytes? : Value → Option Nat
+  | .float _ f   =>
+    if !f.isNaN && !f.isInf && f >= 0.0 && f <= 1.0e9 then
+      some (f * 1048576.0 + 0.5).toUInt64.toNat
+    else none
+  | .integer _ n =>
+    if n >= 0 && n.toNat <= 1000000000 then some (n.toNat * 1048576) else none
+  | _            => none
+
 def checkAllowedKeys (fileName ctx : String) (tbl : Table) (allowed : List String) :
     Except String Unit := do
   for (rawKey, _) in tbl.items do
@@ -619,6 +689,15 @@ def parseBpsField (fileName fieldName : String) (tbl : Table) (key : String) (de
     match asBps? v with
     | some bps => return bps
     | none     => throw s!"{fileName}: '{fieldName}.{key}' must be a non-negative number"
+
+def parseMbToBytesField (fileName fieldName : String) (tbl : Table) (key : String) (default : Nat) :
+    Except String Nat := do
+  match tblGet tbl key with
+  | none   => return default
+  | some v =>
+    match asMbToBytes? v with
+    | some bytes => return bytes
+    | none       => throw s!"{fileName}: '{fieldName}.{key}' must be a non-negative number (MiB)"
 
 def asTable? : Value → Option Table
   | .table _ t => some t | _ => none
@@ -791,15 +870,60 @@ def parseUvRuntimeTable (fileName name : String) (tbl : Table) (d : UvDefaults :
     offline := common.offline, jit
   }
 
-/-- Parse `[runtimes]` supporting both string executable aliases (`cpython = "/path/to/python"`,
-    or `"uv:3.15"`) and structured `[runtimes.<name>]` `uv` provisioning tables,
-    inheriting shared defaults from `[uv]`. -/
+def parseCmdRuntimeTable (fileName name : String) (tbl : Table) :
+    Except String CommandRuntimeSpec := do
+  let ctx := s!"[runtimes.{name}]"
+  checkAllowedKeys fileName ctx tbl ["exe", "args", "env", "jit"]
+  let some rawExe := tblGet tbl "exe" >>= asStr?
+    | throw s!"{fileName}: {ctx} missing string 'exe'"
+  if rawExe.contains '\x00' then
+    throw s!"{fileName}: '{ctx}.exe' cannot contain NUL"
+  let exe := rawExe.trimAscii.copy
+  if exe.isEmpty then
+    throw s!"{fileName}: '{ctx}.exe' must be a non-empty string"
+  if exe.startsWith "uv:" then
+    throw s!"{fileName}: '{ctx}.exe' cannot start with 'uv:' (use 'python = ...' for uv-managed runtimes)"
+  let args ← match tblGet tbl "args" with
+    | none => pure ([] : List String)
+    | some (.string _ s) =>
+      if s.contains '\x00' then
+        throw s!"{fileName}: '{ctx}.args' cannot contain NUL"
+      pure (splitArgv s).toList
+    | some (.array _ xs) =>
+      let mut out : Array String := Array.emptyWithCapacity xs.size
+      for x in xs do
+        let some s := asStr? x
+          | throw s!"{fileName}: '{ctx}.args' array elements must be strings"
+        if s.contains '\x00' then
+          throw s!"{fileName}: '{ctx}.args' elements cannot contain NUL"
+        out := out.push s
+      pure out.toList
+    | some _ =>
+      throw s!"{fileName}: '{ctx}.args' must be a string or an array of strings"
+  let env ← match tblGet tbl "env" with
+    | none => pure ([] : List (String × String))
+    | some ev =>
+      let kvs ← parseStringTable fileName s!"runtimes.{name}.env" ev (allowEmptyVal := true) (isEnv := true)
+      for (ek, _) in kvs do
+        if ek.startsWith "MEL_SUITE_" || ek == "MEL_TIMING_FD" then
+          throw s!"{fileName}: '{ctx}.env' cannot set Melpomene-managed key '{ek}'"
+      pure kvs
+  let jit ← match tblGet tbl "jit" with
+    | none                => pure none
+    | some (.boolean _ b) => pure (some b)
+    | some _              => throw s!"{fileName}: '{ctx}.jit' must be a boolean"
+  return { exe, args, env, jit }
+
+/-- Parse `[runtimes]` supporting string executable aliases (`cpython = "/path/to/python"` or
+    `"uv:3.15"`), structured `[runtimes.<name>]` `uv` tables (`python = ...`, inheriting `[uv]`
+    defaults), and structured command runtime tables (`exe = ...`, optional `args`/`env`/`jit`). -/
 def parseRuntimesSection (fileName : String) (v : Value) (uvDefaults : UvDefaults := {}) :
-    Except String (List (String × String) × List (String × UvRuntimeSpec)) := do
+    Except String (List (String × String) × List (String × UvRuntimeSpec) × List (String × CommandRuntimeSpec)) := do
   let some tbl := asTable? v
     | throw s!"{fileName}: 'runtimes' must be a table"
   let mut aliases : Array (String × String) := #[]
   let mut uvRts : Array (String × UvRuntimeSpec) := #[]
+  let mut cmdRts : Array (String × CommandRuntimeSpec) := #[]
   let mut seen : Array String := #[]
   for (rawKey, val) in tbl.items do
     let keyStr ← match rawKey with
@@ -826,11 +950,21 @@ def parseRuntimesSection (fileName : String) (v : Value) (uvDefaults : UvDefault
       else
         aliases := aliases.push (k, trimmed)
     | .table _ subTbl =>
-      let spec ← parseUvRuntimeTable fileName k subTbl uvDefaults
-      uvRts := uvRts.push (k, spec)
+      let hasPy := (tblGet subTbl "python").isSome
+      let hasExe := (tblGet subTbl "exe").isSome
+      if hasPy && hasExe then
+        throw s!"{fileName}: [runtimes.{k}] cannot set both 'python' (uv runtime) and 'exe' (command runtime)"
+      else if hasExe then
+        let spec ← parseCmdRuntimeTable fileName k subTbl
+        cmdRts := cmdRts.push (k, spec)
+      else if hasPy then
+        let spec ← parseUvRuntimeTable fileName k subTbl uvDefaults
+        uvRts := uvRts.push (k, spec)
+      else
+        throw s!"{fileName}: [runtimes.{k}] must set either 'python' (uv runtime) or 'exe' (command runtime)"
     | _ =>
-      throw s!"{fileName}: 'runtimes.{k}' must be a string or a uv runtime table"
-  return (aliases.toList, uvRts.toList)
+      throw s!"{fileName}: 'runtimes.{k}' must be a string or a runtime table"
+  return (aliases.toList, uvRts.toList, cmdRts.toList)
 
 def parseMatrixExtrasItem (fileName ctx : String) (v : Value) :
     Except String MatrixExtrasOpt := do
@@ -1299,6 +1433,25 @@ public def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
       groups := grps
       packages := pkgs
     })
+  let mut cmdRts : Array (String × CommandRuntimeSpec) := #[]
+  for (k, s) in cfg.cmdRuntimes do
+    let ctx := s!"[runtimes.{k}]"
+    let expExe ← match ← expChecked s!"{ctx}.exe" s.exe with
+      | .ok ev   => pure ev.trimAscii.copy
+      | .error e => return .error e
+    if expExe.isEmpty then
+      return .error s!"{fileName}: '{ctx}.exe' expanded to an invalid empty string"
+    if expExe.startsWith "uv:" then
+      return .error s!"{fileName}: '{ctx}.exe' expanded to a 'uv:' spec (use 'python = ...' for uv-managed runtimes)"
+    let mut expArgs : Array String := Array.emptyWithCapacity s.args.length
+    for a in s.args do
+      match ← expChecked s!"{ctx}.args" a with
+      | .ok ea   => expArgs := expArgs.push ea
+      | .error e => return .error e
+    let expEnv ← match ← expandCheckedKvList s.env s!"runtimes.{k}.env" expChecked with
+      | .ok xs   => pure xs
+      | .error e => return .error e
+    cmdRts := cmdRts.push (k, { s with exe := expExe, args := expArgs.toList, env := expEnv })
   let cfgMatrix'? ← match cfg.matrix? with
     | none   => pure none
     | some m =>
@@ -1334,6 +1487,7 @@ public def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
     matrix? := cfgMatrix'?
     runtimeAliases := rts.toList
     uvRuntimes := uvRts.toList
+    cmdRuntimes := cmdRts.toList
     env := gEnv
     benchmarks := benches.toList
     verify := verifies.toList
@@ -1424,8 +1578,8 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
             return .error s!"{fileName}: [matrix] sets 'extras' without 'runtime'"
           pure (some m)
         | .error e => return .error e
-    let (runtimeAliases, uvRuntimes) ← match tblGet t "runtimes" with
-      | none => pure (([] : List (String × String)), ([] : List (String × UvRuntimeSpec)))
+    let (runtimeAliases, uvRuntimes, cmdRuntimes) ← match tblGet t "runtimes" with
+      | none => pure (([] : List (String × String)), ([] : List (String × UvRuntimeSpec)), ([] : List (String × CommandRuntimeSpec)))
       | some rv =>
         match parseRuntimesSection fileName rv uvDefaults with
         | .ok xs   => pure xs
@@ -1436,13 +1590,13 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
         match parseStringTable fileName "env" ev (allowEmptyVal := true) (isEnv := true) with
         | .ok xs   => pure xs
         | .error e => return .error e
-    let (ropeBps, regBps, floorBps, maxMemBps, blocks, objMetric) ← match tblGet t "objectives" with
-      | none => pure (100, 200, defaultFloorBps, 2500, 32, CompareMetric.wall)
+    let (ropeBps, regBps, floorBps, maxMemBps, memFloorBytes, blocks, objMetric) ← match tblGet t "objectives" with
+      | none => pure (100, 200, defaultFloorBps, 2500, 0, 32, CompareMetric.wall)
       | some ov =>
         let some objTbl := asTable? ov
           | return .error s!"{fileName}: 'objectives' must be a table"
         if let .error e := checkAllowedKeys fileName "[objectives]" objTbl
-            ["rope_percent", "max_regression_percent", "layout_floor_percent", "max_memory_regression_pct", "blocks", "metric"] then
+            ["rope_percent", "max_regression_percent", "layout_floor_percent", "max_memory_regression_pct", "memory_floor_mb", "blocks", "metric"] then
           return .error e
         let rope ← match parseBpsField fileName "objectives" objTbl "rope_percent" 100 with
           | .ok x => pure x | .error e => return .error e
@@ -1451,6 +1605,8 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
         let flr ← match parseBpsField fileName "objectives" objTbl "layout_floor_percent" defaultFloorBps with
           | .ok x => pure x | .error e => return .error e
         let mem ← match parseBpsField fileName "objectives" objTbl "max_memory_regression_pct" 2500 with
+          | .ok x => pure x | .error e => return .error e
+        let memFloor ← match parseMbToBytesField fileName "objectives" objTbl "memory_floor_mb" 0 with
           | .ok x => pure x | .error e => return .error e
         let blks ← match tblGet objTbl "blocks" with
           | none    => pure 32
@@ -1464,7 +1620,7 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
             match parseMetricField fileName "objectives.metric" mv with
             | .ok m    => pure m
             | .error e => return .error e
-        pure (rope, reg, flr, mem, blks, met)
+        pure (rope, reg, flr, mem, memFloor, blks, met)
     let mut benches : Array BenchmarkSpec := #[]
     match tblGet t "benchmarks" with
     | none => pure ()
@@ -1473,7 +1629,7 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
-            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "seed_env", "timeout_seconds", "min_stack_mb", "blocks", "metric", "build_cmd", "build_timeout_seconds", "share_paths", "owned_prefixes", "layout_floor_percent", "env"] then
+            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "seed_env", "timeout_seconds", "min_stack_mb", "blocks", "metric", "build_cmd", "build_timeout_seconds", "share_paths", "owned_prefixes", "rope_percent", "max_regression_percent", "layout_floor_percent", "max_memory_regression_pct", "memory_floor_mb", "env"] then
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
@@ -1613,12 +1769,36 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
             match parseStrListStrict fileName s!"benchmarks.{id}.owned_prefixes" v with
             | .ok xs   => pure (some xs)
             | .error e => return .error e
+        let bRopeBps? ← match tblGet bt "rope_percent" with
+          | none   => pure none
+          | some v =>
+            match asBps? v with
+            | some bps => pure (some bps)
+            | none     => return .error s!"{fileName}: 'benchmarks.{id}.rope_percent' must be a non-negative number"
+        let bRegBps? ← match tblGet bt "max_regression_percent" with
+          | none   => pure none
+          | some v =>
+            match asBps? v with
+            | some bps => pure (some bps)
+            | none     => return .error s!"{fileName}: 'benchmarks.{id}.max_regression_percent' must be a non-negative number"
         let bLayoutFloorBps? ← match tblGet bt "layout_floor_percent" with
           | none   => pure none
           | some v =>
             match asBps? v with
             | some bps => pure (some bps)
             | none     => return .error s!"{fileName}: 'benchmarks.{id}.layout_floor_percent' must be a non-negative number"
+        let bMaxMemRegBps? ← match tblGet bt "max_memory_regression_pct" with
+          | none   => pure none
+          | some v =>
+            match asBps? v with
+            | some bps => pure (some bps)
+            | none     => return .error s!"{fileName}: 'benchmarks.{id}.max_memory_regression_pct' must be a non-negative number"
+        let bMemFloorBytes? ← match tblGet bt "memory_floor_mb" with
+          | none   => pure none
+          | some v =>
+            match asMbToBytes? v with
+            | some bytes => pure (some bytes)
+            | none       => return .error s!"{fileName}: 'benchmarks.{id}.memory_floor_mb' must be a non-negative number (MiB)"
         let bEnv ← match tblGet bt "env" with
           | none => pure ([] : List (String × String))
           | some ev =>
@@ -1630,7 +1810,9 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
           timeoutSeconds, minStackMb := bMinStackMb, blocks := bBlocks, metric := bMetric,
           buildCmd? := bBuildCmd?, buildTimeoutSeconds := bBuildTimeoutSeconds,
           sharePaths := bSharePaths, ownedPrefixes? := bOwnedPrefixes?,
-          layoutFloorBps? := bLayoutFloorBps?, env := bEnv
+          ropeBps? := bRopeBps?, regBps? := bRegBps?,
+          layoutFloorBps? := bLayoutFloorBps?, maxMemRegBps? := bMaxMemRegBps?,
+          memFloorBytes? := bMemFloorBytes?, env := bEnv
         }
     | some _ => return .error s!"{fileName}: 'benchmarks' must be an array of tables"
     let mut verifies : Array VerifySpec := #[]
@@ -1703,12 +1885,13 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
       matrix? := topMatrix?
       runtimeAliases
       uvRuntimes
+      cmdRuntimes
       env := globalEnv
       benchmarks := benches.toList
       verify := verifies.toList
       minStackMb := topMinStackMb
       metric := objMetric
-      ropeBps, regBps, layoutFloorBps := floorBps, maxMemRegBps := maxMemBps, blocks
+      ropeBps, regBps, layoutFloorBps := floorBps, maxMemRegBps := maxMemBps, memFloorBytes, blocks
     }
 
 public def loadConfig (pathOpt : Option String := none) (dir : String := ".") : IO (Except String Config) := do
