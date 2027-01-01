@@ -61,9 +61,9 @@ private structure PercentBps where
   deriving BEq, Inhabited
 
 private def parsePercentToBps (s : String) : Option Nat :=
-  let t := s.trimAscii.toString
+  let t := s.trimAscii
   if t.isEmpty then none
-  else match t.splitOn "." with
+  else match t.copy.splitOn "." with
     | [whole] => whole.toNat?.map (· * 100)
     | [whole, frac] =>
       match whole.toNat? with
@@ -72,7 +72,7 @@ private def parsePercentToBps (s : String) : Option Nat :=
         if frac.isEmpty || !frac.all Char.isDigit then none
         else
           let padded := (frac ++ "00").take 2
-          padded.toString.toNat?.map (fun f => w * 100 + f)
+          padded.toNat?.map (fun f => w * 100 + f)
     | _ => none
 
 instance : ParseableType PercentBps where
@@ -156,15 +156,15 @@ private def applyHarnessFrom (hf? : Option HarnessFrom) (argvB : Array String) (
 
 private def suiteListObjFields (label : String) (cases : Array SuiteWorkerCaseMeta) :
     List (String × Json) :=
-  let active := cases.filter (·.skipped.isNone)
-  let skipped := cases.filter (·.skipped.isSome)
+  let activeCount := cases.countP (·.skipped.isNone)
+  let skippedCount := cases.countP (·.skipped.isSome)
   let cJson := cases.map fun c =>
     let fs : List (String × Json) := [
       ("id", Json.str c.id), ("group", Json.str c.group), ("active", Json.bool c.skipped.isNone)
     ] ++ (match c.skipped with | some r => [("skipped", Json.str r)] | none => [])
     Json.mkObj fs
-  [("target", Json.str label), ("active_cases", toJson active.size),
-   ("skipped_cases", toJson skipped.size), ("cases", Json.arr cJson)]
+  [("target", Json.str label), ("active_cases", toJson activeCount),
+   ("skipped_cases", toJson skippedCount), ("cases", Json.arr cJson)]
 
 private def printListedSuiteCases (cmdName : String) (jsonMode : Bool) (label : String)
     (cases : Array SuiteWorkerCaseMeta) : IO Unit := do
@@ -172,9 +172,9 @@ private def printListedSuiteCases (cmdName : String) (jsonMode : Bool) (label : 
     IO.println <| (Json.mkObj ([("command", Json.str cmdName), ("list", Json.bool true)] ++
       suiteListObjFields label cases)).pretty
   else
-    let active := cases.filter (·.skipped.isNone)
-    let skipped := cases.filter (·.skipped.isSome)
-    IO.println s!"Suite Cases [{label}] ({active.size} active, {skipped.size} skipped):"
+    let activeCount := cases.countP (·.skipped.isNone)
+    let skippedCount := cases.countP (·.skipped.isSome)
+    IO.println s!"Suite Cases [{label}] ({activeCount} active, {skippedCount} skipped):"
     for c in cases do
       match c.skipped with
       | none   => IO.println s!"  {c.id}"
@@ -229,14 +229,14 @@ private def listSuiteCellsInRef (cmdName : String) (cfg : Config) (anchorDir : S
     if !uniqueCells.any (·.1 == key) then
       uniqueCells := uniqueCells.push (key, cell)
   let labelFor (bid : String) (rt? : Option String) (ex? : Option MatrixExtrasOpt) : String :=
-    let hasMultiRt := (uniqueCells.filter (·.1.1 == bid)).size > 1
+    let hasMultiRt := uniqueCells.countP (·.1.1 == bid) > 1
     let effRt? := if hasMultiRt then rt? else none
     (formatCellLabel (some bid) effRt? ex?).getD bid
   let targetFromBase := harnessFrom? == some .base
   let targetRef := if targetFromBase then baseRef else candRef
   let needGit := targetRef != worktreeRef || (explicitBase && baseRef != worktreeRef)
   if !needGit then
-    let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.mkEmpty uniqueCells.size
+    let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.emptyWithCapacity uniqueCells.size
     let listCwd := if anchorDir != "." then anchorDir else ""
     let effProjDir := if listCwd.isEmpty then anchorDir else listCwd
     let effHarnessRoot := if cfg.repoRoot.isEmpty then effProjDir else cfg.repoRoot
@@ -263,7 +263,7 @@ private def listSuiteCellsInRef (cmdName : String) (cfg : Config) (anchorDir : S
       (sharePaths := effSharePaths) (warmWorktrees := warmWorktrees) fun pair => do
     if let .error e := ← buildGitPairTasks buildTasks pair then
       return .error e
-    let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.mkEmpty uniqueCells.size
+    let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.emptyWithCapacity uniqueCells.size
     for ((bid, rt?, _), cell) in uniqueCells do
       let lbl := labelFor bid rt? cell.extras?
       let (tArgv, tCwd, tEnv) ← match ← materializeGitSide cfg pair cell anchorDir shareCaches jsonMode targetFromBase harnessFrom? with
@@ -282,7 +282,7 @@ private def listSuiteCellsInRef (cmdName : String) (cfg : Config) (anchorDir : S
 private def parseOwnedPrefixes (p : Parsed) (cfg : Config)
     (benchOwned? : Option (List String) := none) : List String :=
   match p.flag? "owned-prefix" |>.map (·.as! String) with
-  | some s => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+  | some s => s.splitOn "," |>.map (·.trimAscii.copy) |>.filter (!·.isEmpty)
   | none   => match benchOwned? with
     | some ps => ps
     | none    => cfg.ownedPrefixes
@@ -346,7 +346,7 @@ private def parseExtrasSpecFromFlags (p : Parsed) (extraFlag allFlag noFlag : St
       throw s!"invalid --{extraFlag}: cannot contain NUL"
     let mut exs : Array String := #[]
     for part in raw.splitOn "," do
-      let ex := part.trimAscii.toString
+      let ex := part.trimAscii.copy
       if ex.isEmpty then
         throw s!"invalid --{extraFlag}: empty extra name"
       if ex.startsWith "-" || ex.any (fun c => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '*' || c == '[' || c == ']') then
@@ -433,7 +433,7 @@ private def parseOfflineProfilePair (p : Parsed) (suiteArgs : Array String) :
   return some (pA, pB)
 
 private def parseRuntimeFlag (p : Parsed) : Option String :=
-  p.flag? "runtime" |>.map fun f => (f.as! String).trimAscii.toString
+  p.flag? "runtime" |>.map fun f => (f.as! String).trimAscii.copy
 
 /-- Parse local non-git runtime/extras A/B flags (`--base-runtime`/`--cand-runtime` and/or
     `--base-extra`/`--cand-extra`, `--base-all-extras`/`--cand-all-extras`,
@@ -442,8 +442,8 @@ private def parseRuntimeFlag (p : Parsed) : Option String :=
     sides share `--runtime`. -/
 private def parseRuntimePairFlags (p : Parsed) :
     Except String (Option RuntimePairFlags) := do
-  let b? := p.flag? "base-runtime" |>.map fun f => (f.as! String).trimAscii.toString
-  let c? := p.flag? "cand-runtime" |>.map fun f => (f.as! String).trimAscii.toString
+  let b? := p.flag? "base-runtime" |>.map fun f => (f.as! String).trimAscii.copy
+  let c? := p.flag? "cand-runtime" |>.map fun f => (f.as! String).trimAscii.copy
   let sideEx := hasSideExtrasFlag p
   if b?.isNone && c?.isNone && !sideEx then return none
   let hasPairRt := b?.isSome || c?.isSome
@@ -482,7 +482,7 @@ private def parseRuntimePairFlags (p : Parsed) :
   return some { baseRt, candRt, baseExtras? := effBaseEx?, candExtras? := effCandEx? }
 
 private def parseSaveFlags (p : Parsed) : Except String (Option String × Bool) := do
-  let saveName? := p.flag? "save" |>.map fun f => (f.as! String).trimAscii.toString
+  let saveName? := p.flag? "save" |>.map fun f => (f.as! String).trimAscii.copy
   let overwrite := p.hasFlag "overwrite"
   if overwrite && saveName?.isNone then
     throw "--overwrite requires --save <name>"
@@ -537,7 +537,7 @@ private def parseFilterFlag (p : Parsed) : Except String (Option String) :=
   match p.flag? "filter" |>.map (·.as! String) with
   | none => .ok none
   | some raw =>
-    let t := raw.trimAscii.toString
+    let t := raw.trimAscii.copy
     if t.isEmpty || !hasEffectiveFilterTerms t then
       .error "--filter must contain at least one non-empty include or !exclude term"
     else .ok (some t)
@@ -754,7 +754,7 @@ def isBetterPCorePair (b1 c1 b2 c2 : Option Nat) : Bool :=
 def waveCaseDipCount (bDeltas cDeltas : Array (Option (Nat × Nat)))
     (wavePCoreActive : Bool) : Nat := Id.run do
   let mut dips : Nat := 0
-  for i in [0:max bDeltas.size cDeltas.size] do
+  for i in 0...<(max bDeltas.size cDeltas.size) do
     let bp? : Option Nat := match bDeltas[i]?.join with
       | some (bC, bP) => if bC >= 2000000 then some (min 10000 ((bP * 10000) / bC)) else none
       | none          => none
@@ -770,7 +770,7 @@ def waveCaseDipCount (bDeltas cDeltas : Array (Option (Nat × Nat)))
     asymmetric skew (`|bp - cp| ≥ eCoreSkewThresholdBps`). -/
 def waveCaseSkewCount (bDeltas cDeltas : Array (Option (Nat × Nat))) : Nat := Id.run do
   let mut skewed : Nat := 0
-  for i in [0:max bDeltas.size cDeltas.size] do
+  for i in 0...<(max bDeltas.size cDeltas.size) do
     match bDeltas[i]?.join, cDeltas[i]?.join with
     | some (bC, bP), some (cC, cP) =>
       if bC >= 2000000 && cC >= 2000000 then
@@ -792,7 +792,7 @@ private def minMeasuredCasePCore? (bDeltas cDeltas : Array (Option (Nat × Nat))
         match cur with | some w => some (min w share) | none => some share
       else cur
     | none => cur
-  for i in [0:max bDeltas.size cDeltas.size] do
+  for i in 0...<(max bDeltas.size cDeltas.size) do
     worst? := upd (bDeltas[i]?.join) worst?
     worst? := upd (cDeltas[i]?.join) worst?
   return worst?
@@ -860,7 +860,7 @@ def shouldAcceptRetryWave (bP1 cP1 : Option Nat) (bD1 cD1 : Array (Option (Nat �
 def findWorstLowPCoreCase (ids : Array String) (deltas : Array (Option (Nat × Nat)))
     (minCyc : Nat := 2000000) : Option (String × Nat) := Id.run do
   let mut worst? : Option (String × Nat) := none
-  for i in [0:min ids.size deltas.size] do
+  for i in 0...<(min ids.size deltas.size) do
     if let some (c, p) := deltas[i]! then
       if c >= minCyc then
         let share := min 10000 ((p * 10000) / c)
@@ -875,7 +875,7 @@ def summarizeProbeCasePCore (ids : Array String)
     (baseDeltas candDeltas : Array (Option (Nat × Nat))) :
     Array (String × Nat × Nat) × Option (String × Nat × String) := Id.run do
   let mut skewed : Array (String × Nat × Nat) := #[]
-  for i in [0:min ids.size (min baseDeltas.size candDeltas.size)] do
+  for i in 0...<(min ids.size (min baseDeltas.size candDeltas.size)) do
     match baseDeltas[i]!, candDeltas[i]! with
     | some (bC, bP), some (cC, cP) =>
       if bC >= 2000000 && cC >= 2000000 then
@@ -978,19 +978,12 @@ private def renderDiagnoseOutput (jsonMode : Bool) (diagBenchId? diagRuntime? : 
     if let some stNs := startupWallNs? then fields := fields ++ [("startup_wall_ns", toJson stNs)]
     let aggPCore? := medExec?.bind (·.pCoreShareBps)
     let diagPCoreWarn? : Option String :=
-      match aggPCore? with
-      | some pBps =>
+      (aggPCore?.bind fun pBps =>
         if pBps < 9000 then
           some s!"P-core share {fmtFixed2 pBps}% (macOS may have scheduled run on E-cores)"
-        else match minCasePCore? with
-          | some (cid, cp) =>
-            some s!"case '{cid}' P-core share {fmtFixed2 cp}% (macOS may have scheduled case on E-cores)"
-          | none => none
-      | none =>
-        match minCasePCore? with
-        | some (cid, cp) =>
-          some s!"case '{cid}' P-core share {fmtFixed2 cp}% (macOS may have scheduled case on E-cores)"
-        | none => none
+        else none) <|>
+      (minCasePCore?.map fun (cid, cp) =>
+        s!"case '{cid}' P-core share {fmtFixed2 cp}% (macOS may have scheduled case on E-cores)")
     if let some med := medExec? then
       if let some inst := med.usage.instructions then fields := fields ++ [("instructions", toJson inst)]
       if let some cyc := med.usage.cycles then fields := fields ++ [("cycles", toJson cyc)]
@@ -1189,7 +1182,7 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
     (benchId? resolvedRt? : Option String) (scaleExtras? : Option MatrixExtrasOpt)
     (jsonMode verbose : Bool)
     (profCfg : ScaleProfileConfig := {}) : IO UInt32 := do
-  let mut scaleRuns : Array (Nat × SuiteSingleResult) := Array.mkEmpty parsedScales.size
+  let mut scaleRuns : Array (Nat × SuiteSingleResult) := Array.emptyWithCapacity parsedScales.size
   for (n, s) in parsedScales do
     let argv := (← buildScaleArgv s) ++ suiteArgs
     match ← runSingleSuiteWorker argv scaleCwd filter? scaleEnv scaleReps scaleTimeoutMs
@@ -1200,8 +1193,8 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
     | .ok sr =>
       scaleRuns := scaleRuns.push (n, sr)
   -- Index active and skipped cases per scale and preserve canonical case order from earliest scale seen.
-  let mut activeMaps : Array (Std.HashMap String (Nat × SuiteCaseSample)) := Array.mkEmpty scaleRuns.size
-  let mut skippedMaps : Array (Std.HashMap String String) := Array.mkEmpty scaleRuns.size
+  let mut activeMaps : Array (Std.HashMap String (Nat × SuiteCaseSample)) := Array.emptyWithCapacity scaleRuns.size
+  let mut skippedMaps : Array (Std.HashMap String String) := Array.emptyWithCapacity scaleRuns.size
   let mut orderedCases : Array (String × String) := #[]
   let mut seenActive : Std.HashSet String := {}
   let mut skippedById : Std.HashMap String (String × String) := {}
@@ -1210,7 +1203,7 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
   for (n, sr) in scaleRuns do
     let mut actMp : Std.HashMap String (Nat × SuiteCaseSample) := {}
     let mut skMp : Std.HashMap String String := {}
-    for idx in [0:sr.active.size] do
+    for idx in 0...<sr.active.size do
       let c := sr.active[idx]!
       actMp := actMp.insert c.id (idx, c)
       if !seenActive.contains c.id then
@@ -1243,10 +1236,10 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
       else skippedById.get? sid |>.map fun (grp, rsn) => (sid, grp, rsn)
   let scalePerMaps := activeMaps.zip skippedMaps
   let scaleRunMaps := scaleRuns.zip scalePerMaps
-  let mut summaries : Array SuiteScaleCaseSummary := Array.mkEmpty orderedCases.size
+  let mut summaries : Array SuiteScaleCaseSummary := Array.emptyWithCapacity orderedCases.size
   for (cid, grp) in orderedCases do
-    let mut pts : Array (Nat × Rat) := Array.mkEmpty scaleRuns.size
-    let mut cells : Array SuiteScaleCell := Array.mkEmpty scaleRuns.size
+    let mut pts : Array (Nat × Rat) := Array.emptyWithCapacity scaleRuns.size
+    let mut cells : Array SuiteScaleCell := Array.emptyWithCapacity scaleRuns.size
     for ((n, sr), (actMp, skMp)) in scaleRunMaps do
       if let some (idx, c) := actMp.get? cid then
         let iters := max 1 c.iters
@@ -1312,8 +1305,8 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
           let profRes : Except String (Array ScaleEmergentReport) ← IO.FS.withTempDir fun tmpDir => do
             let mut repsOut : Array ScaleEmergentReport := #[]
             if !targetCaseIds.isEmpty then
-              for hIdx : i in [0:targetCaseIds.size] do
-                let cid := targetCaseIds[i]
+              for i in 0...<targetCaseIds.size do
+                let some cid := targetCaseIds[i]? | continue
                 if let (some pcMin, some pcMax) := (minProfMap.get? cid, maxProfMap.get? cid) then
                   let pMin ← writeProfileReplayFile tmpDir s!"scale_min_{i}.jsonl" #[pcMin] filter? srMin.effIsJit srMin.hasGc srMin.seed
                   let pMax ← writeProfileReplayFile tmpDir s!"scale_max_{i}.jsonl" #[pcMax] filter? srMax.effIsJit srMax.hasGc srMax.seed
@@ -1380,27 +1373,27 @@ private def runDiagnoseScaleSuite (parsedScales : Array (Nat × String))
     let shown := if verbose || summaries.size <= 30 then summaries else summaries.extract 0 30
     let idW := min 44 (colWidth 12 (shown.map (·.id)))
     let colHdrs := parsedScales.map fun (n, _) => s!"N={n}"
-    let mut colCells : Array (Array String) := Array.mkEmpty shown.size
+    let mut colCells : Array (Array String) := Array.emptyWithCapacity shown.size
     for s in shown do
       let row := s.cells.map fun
         | .active _ medTot iters => fmtPerIterNs medTot iters
         | .skipped _ _           => "skip"
         | .absent _              => "-"
       colCells := colCells.push row
-    let mut colWs : Array Nat := Array.mkEmpty parsedScales.size
-    for ci in [0:parsedScales.size] do
+    let mut colWs : Array Nat := Array.emptyWithCapacity parsedScales.size
+    for ci in 0...<parsedScales.size do
       let mut w := colHdrs[ci]!.length
       for row in colCells do
         w := max w row[ci]!.length
       colWs := colWs.push w
     let mut hdr := s!"  {padRight "Case" idW}"
-    for ci in [0:parsedScales.size] do
+    for ci in 0...<parsedScales.size do
       hdr := hdr ++ s!"  {padLeft colHdrs[ci]! colWs[ci]!}"
     hdr := hdr ++ "  Scaling"
     IO.println hdr
     for (s, row) in shown.zip colCells do
       let mut line := s!"  {truncRight s.id idW}"
-      for ci in [0:parsedScales.size] do
+      for ci in 0...<parsedScales.size do
         line := line ++ s!"  {padLeft row[ci]! colWs[ci]!}"
       line := line ++ s!"  {s.diag.cls.toString}"
       IO.println line
@@ -1517,7 +1510,7 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
       IO.eprintln "error: extra arguments after '--' require a suite benchmark (suite = true or --suite)"
       return 1
   let scales : List String := match p.flag? "scales" |>.map (·.as! String) with
-    | some (s : String) => s.splitOn "," |>.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+    | some (s : String) => s.splitOn "," |>.map (·.trimAscii.copy) |>.filter (!·.isEmpty)
     | none              => defaultScales
   let rawTemplateToks := splitArgv cmd
   if !hasValidExe rawTemplateToks then
@@ -1530,7 +1523,7 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     IO.eprintln "error: diagnose --scale requires at least 3 input sizes (via --scales n1,n2,n3,... or benchmark 'scales')"
     return 1
   let mut seenScales : Std.HashSet Nat := {}
-  let mut parsedScales : Array (Nat × String) := Array.mkEmpty scales.length
+  let mut parsedScales : Array (Nat × String) := Array.emptyWithCapacity scales.length
   for s in scales do
     let some n := s.toNat? | do IO.eprintln s!"error: scale '{s}' is not a natural number"; return 1
     if seenScales.contains n then
@@ -1548,7 +1541,7 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     | none =>
       let defMs := if scaleIsSuite then 300000 else 120000
       pure (none, none, extrasFlag?, cfg.env.toArray, defMs, cfg.effectiveMinStackBytes none cliStackMb?, ([] : List (String × String)), "", none, (none : Option (Array String)))
-  let chosenRt? := runtimeFlag?.orElse fun _ => defaultRt?
+  let chosenRt? := runtimeFlag? <|> defaultRt?
   let (resolvedRt?, resolvedExe?, scaleUvSpec?) ←
     match ← resolveTemplateRuntimeWithUvIO rawTemplateToks chosenRt? runtimeFlag?.isSome
         cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot scaleAnchor scaleAnchor
@@ -1561,8 +1554,8 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     scaleVarSubsts ++
     (match resolvedExe? with | some exe => [("runtime", exe)] | none => [])
   let extraToks :=
-    let t := scaleExtraArgs.trimAscii.toString
-    if t.isEmpty then #[] else splitArgv t
+    let t := scaleExtraArgs.trimAscii
+    if t.isEmpty then #[] else splitArgv t.copy
   let scaleHarnessRoot := if cfg.repoRoot.isEmpty then scaleAnchor else cfg.repoRoot
   if p.hasFlag "build" then
     if let .error e := ← runDiagnoseLocalBuild p cfg bOpt? scaleAnchor cliStackMb? then
@@ -1602,13 +1595,13 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
         IO.eprintln s!"error: scale command failed during warmup at N={n0} {warmRes.errSummary}"
         return 1
       expectedSteady? := some warmRes.phaseTiming.isSome
-  let mut pts : Array (Nat × Rat) := Array.mkEmpty parsedScales.size
-  let mut wallByScale : Array (Nat × String × Nat) := Array.mkEmpty parsedScales.size
-  let mut obsJson : Array Json := Array.mkEmpty parsedScales.size
+  let mut pts : Array (Nat × Rat) := Array.emptyWithCapacity parsedScales.size
+  let mut wallByScale : Array (Nat × String × Nat) := Array.emptyWithCapacity parsedScales.size
+  let mut obsJson : Array Json := Array.emptyWithCapacity parsedScales.size
   for (n, s) in parsedScales do
     let argv ← buildScaleArgv s
-    let mut reps : Array Nat := Array.mkEmpty scaleReps
-    for _ in [0:scaleReps] do
+    let mut reps : Array Nat := Array.emptyWithCapacity scaleReps
+    for _ in 0...<scaleReps do
       let res ← execTimed argv scaleCwd scaleTimeoutMs scaleEnv #[] (timingPipe := true) (minStackBytes := scaleStackBytes)
       if !res.succeeded then
         IO.eprintln s!"error: scale command failed at N={n} {res.errSummary}"
@@ -1663,7 +1656,7 @@ private def runDiagnoseScale (p : Parsed) (cfg : Config) (repsFlag? : Option Nat
     let tStrs := pts.map fun (_, t) => fmtDurationNs t.floor.toNat
     let nW := colWidth 1 nStrs
     let tW := colWidth 1 tStrs
-    for i in [0:pts.size] do
+    for i in 0...<pts.size do
       IO.println s!"  N={padLeft nStrs[i]! nW}: {padLeft tStrs[i]! tW}"
     if let some sp := scaleProfile? then
       printScaleEmergentReportText sp "  "
@@ -1679,12 +1672,12 @@ private def saveDiagnoseBaseline (anchor : String) (saveName? : Option String) (
   let some sn := saveName? | return .ok none
   let diagPCore? := medExec?.bind (·.pCoreShareBps)
   let refuseWhy? : Option String :=
-    if diagPCore?.any (· < 9000) then
-      some s!"P-core share was {fmtFixed2 (diagPCore?.getD 0)}% (< 90%; E-core contaminated)"
-    else match minCasePCore? with
-      | some (cid, cp) =>
-        some s!"case '{cid}' P-core share was {fmtFixed2 cp}% (< 90%; E-core contaminated)"
-      | none => none
+    (diagPCore?.bind fun pBps =>
+      if pBps < 9000 then
+        some s!"P-core share was {fmtFixed2 pBps}% (< 90%; E-core contaminated)"
+      else none) <|>
+    (minCasePCore?.map fun (cid, cp) =>
+      s!"case '{cid}' P-core share was {fmtFixed2 cp}% (< 90%; E-core contaminated)")
   if let some why := refuseWhy? then
     IO.eprintln s!"warning: baseline '{sn}' not saved because {why}"
     return .ok (some (.refused sn why))
@@ -1929,9 +1922,9 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
       let medExec? : Option ExecResult := some medExec
       let bd := WallTimeBreakdown.fromExec medExec
       let peakMem := medExec.peakMemBytes
-      let mut caseSummaries : Array (String × String × Nat × Nat × Nat × Option DiagnosticsEntries) := Array.mkEmpty refActive.size
-      let mut savedCases : Array SavedCaseStat := Array.mkEmpty refActive.size
-      for idx in [0:refActive.size] do
+      let mut caseSummaries : Array (String × String × Nat × Nat × Nat × Option DiagnosticsEntries) := Array.emptyWithCapacity refActive.size
+      let mut savedCases : Array SavedCaseStat := Array.emptyWithCapacity refActive.size
+      for idx in 0...<refActive.size do
         let c := refActive[idx]!
         let iters := max 1 c.iters
         let tots := caseTotals[idx]!
@@ -1968,8 +1961,8 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
             let mut lockedOpt := profilerOpt
             let mut lockedSub? : Option ProfilerSubBackend := none
             let mut firstCaptured := false
-            for hIdx : ti in [0:targets.size] do
-              let (cid, _, _, _, perIter, _) := targets[ti]
+            for ti in 0...<targets.size do
+              let some (cid, _, _, _, perIter, _) := targets[ti]? | continue
               if let some pc := profCaseMap.get? cid then
                 let replayPath ← writeProfileReplayFile tmpDir s!"diag_replay_case_{ti}.jsonl"
                   #[pc] filter? sr.effIsJit sr.hasGc sr.seed
@@ -2055,7 +2048,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
     let mut expectedSteady? : Option Bool := none
     match repsFlag? with
     | some n =>
-      for i in [0:n] do
+      for i in 0...<n do
         let lbl := if n == 1 then "" else s!" on rep {i + 1}/{n}"
         match ← runDiagOne lbl expectedSteady? with
         | .error e => IO.eprintln s!"error: {e}"; return 1
@@ -2072,7 +2065,7 @@ private def runDiagnose (p : Parsed) : IO UInt32 := do
         | .ok (res, _) => pure res
       runs := runs.push r0
       if r0.wallNs <= 2000000000 then
-        for i in [1:3] do
+        for i in 1...<3 do
           match ← runDiagOne s!" on rep {i + 1}/3" expectedSteady? with
           | .error e => IO.eprintln s!"error: {e}"; return 1
           | .ok (res, _) => runs := runs.push res
@@ -2194,22 +2187,18 @@ private def saveCompareCandidateBaseline (anchor name : String) (overwrite : Boo
         some s!"verdict was INCONCLUSIVE ({fmtVerdictReason r})"
       else none
     | _ => none
-  let refuse? := refuse?.orElse fun _ =>
-    if o.driftBlocked then some "measurement exhibited differential drift"
-    else if o.insufficientDf then some "measurement had insufficient effective degrees of freedom"
-    else none
-  let refuse? := refuse?.orElse fun _ =>
-    match o.candPCoreBps? with
-    | some cp =>
+  let refuse? := refuse? <|>
+    (if o.driftBlocked then some "measurement exhibited differential drift"
+     else if o.insufficientDf then some "measurement had insufficient effective degrees of freedom"
+     else none)
+  let refuse? := refuse? <|>
+    (o.candPCoreBps?.bind fun cp =>
       if cp < 9000 then
         some s!"candidate P-core share was {fmtFixed2 cp}% (< 90%; E-core contaminated)"
-      else none
-    | none => none
-  let refuse? := refuse?.orElse fun _ =>
-    match o.candMinCasePCore? with
-    | some (cid, cp) =>
-      some s!"case '{cid}' candidate P-core share was {fmtFixed2 cp}% (< 90%; E-core contaminated)"
-    | none => none
+      else none)
+  let refuse? := refuse? <|>
+    (o.candMinCasePCore?.map fun (cid, cp) =>
+      s!"case '{cid}' candidate P-core share was {fmtFixed2 cp}% (< 90%; E-core contaminated)")
   if let some why := refuse? then
     IO.eprintln s!"warning: baseline '{name}' not saved because {why}"
     return .ok (.refused name why)
@@ -2401,18 +2390,18 @@ private structure PairTelemetryAcc where
   basePCores    : Array Nat := #[]
   candPCores    : Array Nat := #[]
 
-private def PairTelemetryAcc.mkEmpty (cap : Nat) : PairTelemetryAcc := {
-  baseUsers := Array.mkEmpty cap, candUsers := Array.mkEmpty cap,
-  baseSyss := Array.mkEmpty cap, candSyss := Array.mkEmpty cap,
-  baseInsts := Array.mkEmpty cap, candInsts := Array.mkEmpty cap,
-  baseCycs := Array.mkEmpty cap, candCycs := Array.mkEmpty cap,
-  baseMinFlts := Array.mkEmpty cap, candMinFlts := Array.mkEmpty cap,
-  baseMajFlts := Array.mkEmpty cap, candMajFlts := Array.mkEmpty cap,
-  baseVolCsws := Array.mkEmpty cap, candVolCsws := Array.mkEmpty cap,
-  baseInvolCsws := Array.mkEmpty cap, candInvolCsws := Array.mkEmpty cap,
-  baseMems := Array.mkEmpty cap, candMems := Array.mkEmpty cap,
-  baseStartups := Array.mkEmpty cap, candStartups := Array.mkEmpty cap,
-  basePCores := Array.mkEmpty cap, candPCores := Array.mkEmpty cap
+private def PairTelemetryAcc.emptyWithCapacity (cap : Nat) : PairTelemetryAcc := {
+  baseUsers := Array.emptyWithCapacity cap, candUsers := Array.emptyWithCapacity cap,
+  baseSyss := Array.emptyWithCapacity cap, candSyss := Array.emptyWithCapacity cap,
+  baseInsts := Array.emptyWithCapacity cap, candInsts := Array.emptyWithCapacity cap,
+  baseCycs := Array.emptyWithCapacity cap, candCycs := Array.emptyWithCapacity cap,
+  baseMinFlts := Array.emptyWithCapacity cap, candMinFlts := Array.emptyWithCapacity cap,
+  baseMajFlts := Array.emptyWithCapacity cap, candMajFlts := Array.emptyWithCapacity cap,
+  baseVolCsws := Array.emptyWithCapacity cap, candVolCsws := Array.emptyWithCapacity cap,
+  baseInvolCsws := Array.emptyWithCapacity cap, candInvolCsws := Array.emptyWithCapacity cap,
+  baseMems := Array.emptyWithCapacity cap, candMems := Array.emptyWithCapacity cap,
+  baseStartups := Array.emptyWithCapacity cap, candStartups := Array.emptyWithCapacity cap,
+  basePCores := Array.emptyWithCapacity cap, candPCores := Array.emptyWithCapacity cap
 }
 
 private def PairTelemetryAcc.push (a : PairTelemetryAcc) (resB resC : ExecResult)
@@ -2564,8 +2553,8 @@ private structure SuiteRatioRollup where
   groups     : Array SuiteGroupSummary
 
 private def computeSuiteRatioRollup (items : Array (String × Nat × Nat)) : SuiteRatioRollup := Id.run do
-  let mut gmPairs : Array (Nat × Nat) := Array.mkEmpty items.size
-  let mut grpItems : Array (String × Nat × Nat) := Array.mkEmpty items.size
+  let mut gmPairs : Array (Nat × Nat) := Array.emptyWithCapacity items.size
+  let mut grpItems : Array (String × Nat × Nat) := Array.emptyWithCapacity items.size
   let mut minFac? : Option Float := none
   let mut maxFac? : Option Float := none
   for (grp, b, c) in items do
@@ -2619,11 +2608,11 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   let mut lookIdx : Nat := 0
   let mut earlyDec? : Option CompareDecision := none
   let mut lastEv : LookEval := default
-  let mut basePrimary : Array Nat := Array.mkEmpty uMax
-  let mut candPrimary : Array Nat := Array.mkEmpty uMax
-  let mut baseNs : Array Nat := Array.mkEmpty uMax
-  let mut candNs : Array Nat := Array.mkEmpty uMax
-  let mut tel : PairTelemetryAcc := PairTelemetryAcc.mkEmpty uMax
+  let mut basePrimary : Array Nat := Array.emptyWithCapacity uMax
+  let mut candPrimary : Array Nat := Array.emptyWithCapacity uMax
+  let mut baseNs : Array Nat := Array.emptyWithCapacity uMax
+  let mut candNs : Array Nat := Array.emptyWithCapacity uMax
+  let mut tel : PairTelemetryAcc := PairTelemetryAcc.emptyWithCapacity uMax
 
   let (envB, envC) ← resolvePairEnvs cfg argvB argvC gitMeta? extraEnv extraEnvC?
   -- Discard randomized warmup pair(s) so OS page cache, .pyc bytecode cache, Gatekeeper, and CPU
@@ -2640,7 +2629,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
   if (extractMetricSample metric warmB0).isNone || (extractMetricSample metric warmC0).isNone then
     return .error (metricUnavailableError metric)
   if isJit && !useSteady && max warmB0.wallNs warmC0.wallNs < 500000000 then
-    for _ in [0:2] do
+    for _ in 0...<2 do
       let (warmB, warmC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag " during warmup" envB envC timeoutMs minStackBytes with
         | .ok pair => pure pair
         | .error e => return .error e
@@ -2650,7 +2639,7 @@ private def runPairedCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : Nat)
         return .ok (mkParityOutcome reason 0)
 
   let mut eCoreRetriesLeft : Nat := max 2 (uMax / 4)
-  for blk in [0:uMax] do
+  for blk in 0...<uMax do
     let runOneBlock : IO (Except String (Except String (ExecResult × ExecResult))) := do
       match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag "" envB envC timeoutMs minStackBytes with
       | .error e => return .error e
@@ -2876,20 +2865,20 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
         let (aPs, cPs) := buildSuiteLookPlan uMax minWin (batchK := batchK)
         (aPs.toArray, cPs.toArray)
 
-    let mut baseCaseNs : Array (Array Nat) := Array.replicate m (Array.mkEmpty uMax)
-    let mut candCaseNs : Array (Array Nat) := Array.replicate m (Array.mkEmpty uMax)
+    let mut baseCaseNs : Array (Array Nat) := Array.replicate m (Array.emptyWithCapacity uMax)
+    let mut candCaseNs : Array (Array Nat) := Array.replicate m (Array.emptyWithCapacity uMax)
     let mut lastBaseDiag : Array (Option DiagnosticsEntries) := baseAct0.map (·.diagnostics?)
     let mut lastCandDiag : Array (Option DiagnosticsEntries) := Array.replicate m none
     let mut baseCaseCyc : Array Nat := Array.replicate m 0
     let mut baseCasePCyc : Array Nat := Array.replicate m 0
     let mut candCaseCyc : Array Nat := Array.replicate m 0
     let mut candCasePCyc : Array Nat := Array.replicate m 0
-    let mut aggBaseNs : Array Nat := Array.mkEmpty uMax
-    let mut aggCandNs : Array Nat := Array.mkEmpty uMax
-    let mut baseMems : Array Nat := Array.mkEmpty uMax
-    let mut candMems : Array Nat := Array.mkEmpty uMax
-    let mut basePCores : Array Nat := Array.mkEmpty uMax
-    let mut candPCores : Array Nat := Array.mkEmpty uMax
+    let mut aggBaseNs : Array Nat := Array.emptyWithCapacity uMax
+    let mut aggCandNs : Array Nat := Array.emptyWithCapacity uMax
+    let mut baseMems : Array Nat := Array.emptyWithCapacity uMax
+    let mut candMems : Array Nat := Array.emptyWithCapacity uMax
+    let mut basePCores : Array Nat := Array.emptyWithCapacity uMax
+    let mut candPCores : Array Nat := Array.emptyWithCapacity uMax
     let mut lookIdx : Nat := 0
     let mut earlyDec? : Option CompareDecision := none
     let mut lastAggEv : LookEval := default
@@ -2899,7 +2888,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
     -- P-core waves are never dropped while slower E-core waves are kept (zero selection bias).
     let findSkewedCases (bCycArr bPCycArr cCycArr cPCycArr : Array Nat) : Array (String × Nat × Nat) := Id.run do
       let mut out : Array (String × Nat × Nat) := #[]
-      for i in [0:m] do
+      for i in 0...<m do
         let bC := bCycArr[i]!; let cC := cCycArr[i]!
         if bC >= 20000000 && cC >= 20000000 then
           let bp := min 10000 ((bPCycArr[i]! * 10000) / bC)
@@ -2910,7 +2899,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
 
     progress.resetBlockClock
     let mut eCoreRetriesLeft : Nat := max 2 (uMax / 4)
-    for blk in [0:uMax] do
+    for blk in 0...<uMax do
       let runOneWave : IO (Except String (Except String SuiteWaveSample)) := do
         let subProg (done tot : Nat) : IO Unit :=
           if tot >= 10 then progress.note s!"block {blk + 1}/{uMax} (case {done}/{tot})" else pure ()
@@ -2959,7 +2948,7 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       let cCaseDeltas := wave.candCasePCoreDeltas
       let bRow := bAct.map (·.totalNs)
       let cRow := cAct.map (·.totalNs)
-      for i in [0:m] do
+      for i in 0...<m do
         baseCaseNs := baseCaseNs.modify i (·.push bRow[i]!)
         candCaseNs := candCaseNs.modify i (·.push cRow[i]!)
         lastBaseDiag := lastBaseDiag.set! i bAct[i]!.diagnostics?
@@ -3028,9 +3017,9 @@ private def runPairedSuiteCompare (cfg : Config) (p : Parsed) (uMax0 minWin0 : N
       let f := speedupRatio aggBaseSum aggCandSum
       if f > 0.0 then some f else none
 
-    let mut caseReports : Array SuiteCaseReport := Array.mkEmpty m
-    let mut ratioItems : Array (String × Nat × Nat) := Array.mkEmpty m
-    for i in [0:m] do
+    let mut caseReports : Array SuiteCaseReport := Array.emptyWithCapacity m
+    let mut ratioItems : Array (String × Nat × Nat) := Array.emptyWithCapacity m
+    for i in 0...<m do
       let metaCase := baseAct0[i]!
       let bArr := baseCaseNs[i]!
       let cArr := candCaseNs[i]!
@@ -3206,7 +3195,7 @@ private def ResolvedRuntimePair.isSuite (rp : ResolvedRuntimePair) : Bool :=
   rp.suite
 
 private def rtIsUvManaged (cfg : Config) (rt : String) : Bool :=
-  rt.trimAscii.toString.startsWith "uv:" || (cfg.lookupUvRuntime rt).isSome
+  rt.trimAscii.startsWith "uv:" || (cfg.lookupUvRuntime rt).isSome
 
 /-- Resolve a single `(benchmark, matrixPoint)` or ad-hoc `--cmd` into a `ResolvedRuntimePair`
     for local non-git runtime/extras A/B execution (`--base-runtime`/`--cand-runtime` and/or
@@ -3242,8 +3231,8 @@ private def resolveRuntimePairPoint (cfg : Config) (anchorDir : String) (quiet :
               matrixRuleMatches r (some rt) (some cex) argOpt? ptMatrixEnv matchVars
             if excluded then none else some cex
       | none => none
-  let effBaseExtras? := rpf.baseExtras?.orElse fun _ => ptExtras?.orElse fun _ => inheritExtrasFor baseRt
-  let effCandExtras? := rpf.candExtras?.orElse fun _ => ptExtras?.orElse fun _ => inheritExtrasFor candRt
+  let effBaseExtras? := rpf.baseExtras? <|> ptExtras? <|> inheritExtrasFor baseRt
+  let effCandExtras? := rpf.candExtras? <|> ptExtras? <|> inheritExtrasFor candRt
   let (rawB, _, exeB?, uvSpecB?) ← match ← resolveTemplateArgvWithUvIO cmdTemplate scales effInput? useAnchor
       (some baseRt) true cfg.runtimeAliases cfg.uvRuntimes cfg.repoRoot anchorDir anchorDir quiet false cfg.uvDefaults varSubsts extraArgs effBaseExtras? cfg.vars with
     | .ok x    => pure x
@@ -3315,7 +3304,7 @@ private def maybeWarnIdenticalRuntimePair (pairs : Array ResolvedRuntimePair) : 
        rp.baseExtras? == rp.candExtras? &&
        rp.envB == rp.envC then
       if let (some baseExe, some candExe) :=
-          (rp.baseExe?.orElse fun _ => rp.argvB[0]?, rp.candExe?.orElse fun _ => rp.argvC[0]?) then
+          (rp.baseExe? <|> rp.argvB[0]?, rp.candExe? <|> rp.argvC[0]?) then
         let argvMatchesResolved :=
           !baseExe.isEmpty && !candExe.isEmpty &&
           rp.argvB.map (·.replace baseExe candExe) == rp.argvC
@@ -3429,7 +3418,7 @@ private def resolveRuntimePairCells (p : Parsed) (rpf : RuntimePairFlags) (subcm
           rpf.baseExtras? rpf.candExtras? ignoreExtrasAxis (allowEmpty := false) with
         | .ok xs   => pure xs
         | .error e => return .error e
-      let mut pairs : Array ResolvedRuntimePair := Array.mkEmpty pts.size
+      let mut pairs : Array ResolvedRuntimePair := Array.emptyWithCapacity pts.size
       for pt in pts do
         let resolvedInput? := resolvedBenchInput? b.command b.scales pt.inputOverride? true
         let rp ← match ← resolveRuntimePairPoint cfg anchorDir quiet rpf suiteFlag
@@ -3452,7 +3441,7 @@ private def narrowRuntimePairSuites (pairs : Array ResolvedRuntimePair) (allMode
     IO (Except String (Array ResolvedRuntimePair)) := do
   if !(allMode && filter?.isSome && pairs.any (·.isSuite)) then
     return .ok pairs
-  let mut kept : Array ResolvedRuntimePair := Array.mkEmpty pairs.size
+  let mut kept : Array ResolvedRuntimePair := Array.emptyWithCapacity pairs.size
   for rp in pairs do
     if rp.isSuite then
       let lbl := rp.benchId?.getD "suite"
@@ -3544,7 +3533,7 @@ private def listRuntimePairSuites (cmdName : String) (pairs : Array ResolvedRunt
   if suitePairs.isEmpty then
     IO.eprintln "error: --list requires a suite benchmark (suite = true or --suite)"
     return 1
-  let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.mkEmpty suitePairs.size
+  let mut listed : Array (String × Array SuiteWorkerCaseMeta) := Array.emptyWithCapacity suitePairs.size
   for rp in suitePairs do
     let lbl := (formatCellLabel rp.benchId? (some rp.baseRt) rp.baseExtras?).getD rp.baseRt
     match ← listSuiteWorkerCases rp.argvB rp.cwd rp.filter? rp.envB rp.timeoutMs rp.minStackBytes rp.seedEnv? with
@@ -3593,7 +3582,7 @@ private def runSmokeCellItems (items : Array α) (prepare : α → IO (Except St
     let (t, res) ← match ← runOne first with | .ok x => pure x | .error e => return .error e
     return .ok (← printSmokePairedResult jsonMode t.headerPrefix t.extraJson res)
   | _ =>
-  let mut cellObjs : Array Json := Array.mkEmpty items.size
+  let mut cellObjs : Array Json := Array.emptyWithCapacity items.size
   let mut anyMismatch := false
   for item in items do
     let (t, res) ← match ← runOne item with | .ok x => pure x | .error e => return .error e
@@ -3644,9 +3633,10 @@ private def emitMultiCellCompareOutcomes (outcomes : Array CompareOutcome)
     ] ++ gitOrRtFields ++ multiCellRollupJsonFields summaryRows ++ extra
     IO.println <| (Json.mkObj fields).pretty
   else
-    for h : i in [0:outcomes.size] do
+    for i in 0...<outcomes.size do
+      let some o := outcomes[i]? | continue
       if i > 0 then IO.println ""
-      printCompareOutcome outcomes[i] verbose
+      printCompareOutcome o verbose
     if !verifyOutcomes.isEmpty then
       IO.println ""
       IO.println "Verification:"
@@ -3947,7 +3937,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
       let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.layoutFloorBps
       let batchK : PosNat := ⟨max 1 activePairs.size, by omega⟩
       let res : Except String (Array CompareOutcome) ← withCaffeinate do
-        let mut outcomes : Array CompareOutcome := Array.mkEmpty activePairs.size
+        let mut outcomes : Array CompareOutcome := Array.emptyWithCapacity activePairs.size
         for rp in activePairs do
           match ← runPairCell rp batchK with
           | .ok o    => outcomes := outcomes.push o
@@ -3989,7 +3979,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
           | none => pure none
           | some sn =>
             let (gitSha?, gitDirty?) ← captureGitSnapshotMeta rp.anchorDir
-            let inputMeta? := rp.input?.orElse fun _ => p.flag? "input" |>.map (·.as! String)
+            let inputMeta? := rp.input? <|> (p.flag? "input" |>.map (·.as! String))
             let cmdMeta? := if rp.benchId?.isNone then p.flag? "cmd" |>.map (·.as! String) else none
             let (candSavedEx?, candSavedAllEx?) := savedExtrasFields rp.candUvSpec? rp.candExtras?
             match ← saveCompareCandidateBaseline rp.anchorDir sn saveOverwrite o finalVerdict finalReason?
@@ -4163,7 +4153,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
     if isMultiCell then
       let floorBps := (p.flag? "layout-floor" |>.map (fun f => (f.as! PercentBps).bps)).getD cfg.layoutFloorBps
       let batchK : PosNat := ⟨max 1 activeCells.size, by omega⟩
-      let mut outcomes : Array CompareOutcome := Array.mkEmpty activeCells.size
+      let mut outcomes : Array CompareOutcome := Array.emptyWithCapacity activeCells.size
       for cell in activeCells do
         match ← runCell cell batchK with
         | .ok o    => outcomes := outcomes.push o
@@ -4203,7 +4193,7 @@ private def runCompare (p : Parsed) : IO UInt32 := do
             let (gitSha?, gitDirty?) ←
               if candRef == worktreeRef then captureGitSnapshotMeta anchorDir
               else pure (pair.candSha?, some false)
-            let inputMeta? := cell.input?.orElse fun _ => p.flag? "input" |>.map (·.as! String)
+            let inputMeta? := cell.input? <|> (p.flag? "input" |>.map (·.as! String))
             let cmdMeta? := if cell.benchId?.isNone then p.flag? "cmd" |>.map (·.as! String) else none
             let (cellSavedEx?, cellSavedAllEx?) := savedExtrasFields cell.uvSpec? cell.extras?
             match ← saveCompareCandidateBaseline anchorDir sn saveOverwrite o finalVerdict finalReason?
@@ -4289,9 +4279,10 @@ private def emitMultiCellProbeOutcomes (outcomes : Array ProbeOutcome)
     ] ++ gitOrRtFields ++ multiCellRollupJsonFields summaryRows ++ noteFields
     IO.println <| (Json.mkObj fields).pretty
   else
-    for h : i in [0:outcomes.size] do
+    for i in 0...<outcomes.size do
+      let some o := outcomes[i]? | continue
       if i > 0 then IO.println ""
-      outcomes[i].renderText
+      o.renderText
     if let some note := multiProfileNote? then
       IO.println ""
       IO.println s!"Note: {note}"
@@ -4483,12 +4474,12 @@ private def runPairedProbe (cfg : Config) (p : Parsed) (reps : Nat) (profilerOpt
     | .ok s         => pure s
     | .error reason => return .ok (mkParityOutcome reason)
 
-  let mut baseWalls : Array Nat := Array.mkEmpty reps
-  let mut candWalls : Array Nat := Array.mkEmpty reps
-  let mut baseFullWalls : Array Nat := Array.mkEmpty reps
-  let mut candFullWalls : Array Nat := Array.mkEmpty reps
-  let mut tel : PairTelemetryAcc := PairTelemetryAcc.mkEmpty reps
-  for _ in [0:reps] do
+  let mut baseWalls : Array Nat := Array.emptyWithCapacity reps
+  let mut candWalls : Array Nat := Array.emptyWithCapacity reps
+  let mut baseFullWalls : Array Nat := Array.emptyWithCapacity reps
+  let mut candFullWalls : Array Nat := Array.emptyWithCapacity reps
+  let mut tel : PairTelemetryAcc := PairTelemetryAcc.emptyWithCapacity reps
+  for _ in 0...<reps do
     let (resB, resC) ← match ← runRandomizedPair argvB cwdB argvC cwdC baseTag candTag "" envB envC timeoutMs minStackBytes with
       | .ok pair => pure pair
       | .error e => return .error e
@@ -4645,9 +4636,9 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
     let probeCandCaseDeltas := w.candCasePCoreDeltas
 
     let m := baseAct0.size
-    let mut caseReports : Array SuiteCaseReport := Array.mkEmpty m
-    let mut ratioItems : Array (String × Nat × Nat) := Array.mkEmpty m
-    for i in [0:m] do
+    let mut caseReports : Array SuiteCaseReport := Array.emptyWithCapacity m
+    let mut ratioItems : Array (String × Nat × Nat) := Array.emptyWithCapacity m
+    for i in 0...<m do
       let metaCase := baseAct0[i]!
       let bArr := baseCaseNs[i]!
       let cArr := candCaseNs[i]!
@@ -4710,8 +4701,8 @@ private def runPairedSuiteProbe (cfg : Config) (p : Parsed) (reps : Nat) (profil
         let mut lockedOpt := profilerOpt
         let mut lockedSub? : Option ProfilerSubBackend := none
         let mut firstCaptured := false
-        for hIdx : ti in [0:targets.size] do
-          let cr := targets[ti]
+        for ti in 0...<targets.size do
+          let some cr := targets[ti]? | continue
           if let (some pcB, some pcC) := (baseProfMap.get? cr.id, candProfMap.get? cr.id) then
             let caseCycleNs := #[max pcB.estCycleNs pcC.estCycleNs]
             let caseAllCold := pcB.cold || pcC.cold
@@ -4970,7 +4961,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
         if explicitProfiler?.isNone then some multiCellProfileDisabledNote
         else none
       let res : Except String (Array ProbeOutcome) ← withCaffeinate do
-        let mut outcomes : Array ProbeOutcome := Array.mkEmpty activePairs.size
+        let mut outcomes : Array ProbeOutcome := Array.emptyWithCapacity activePairs.size
         for rp in activePairs do
           match ← runPairCell rp effProfiler with
           | .ok o    => outcomes := outcomes.push o
@@ -5059,7 +5050,7 @@ private def runProbe (p : Parsed) : IO UInt32 := do
       let multiProfileNote? : Option String :=
         if explicitProfiler?.isNone then some multiCellProfileDisabledNote
         else none
-      let mut outcomes : Array ProbeOutcome := Array.mkEmpty activeCells.size
+      let mut outcomes : Array ProbeOutcome := Array.emptyWithCapacity activeCells.size
       for cell in activeCells do
         match ← runCell cell effProfiler with
         | .ok o    => outcomes := outcomes.push o
@@ -5481,7 +5472,7 @@ private def coalesceRepeatableExtraFlags (args : List String) : List String :=
     let matchExtraFlag? (tok : String) : Option (String × Option String) :=
       extraFlags.findSome? fun ef =>
         if tok == ef then some (ef, none)
-        else if tok.startsWith (ef ++ "=") then some (ef, some (tok.drop (ef.length + 1)).toString)
+        else if tok.startsWith (ef ++ "=") then some (ef, some (tok.drop (ef.length + 1)).copy)
         else none
     let mut vals : Std.HashMap String (Array String) := {}
     let mut expectVal := false

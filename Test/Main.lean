@@ -41,7 +41,7 @@ private def lstatMode? (path : String) : IO (Option UInt32) := do
     else #["stat", "-c", "%a", "--", path]
   let r ← execTimed argv "" 5000
   if !r.succeeded then return none
-  let s := r.stdout.trimAscii.toString
+  let s := r.stdout.trimAscii.copy
   if s.isEmpty then return none
   let mut acc : UInt32 := 0
   for c in s.toList do
@@ -51,7 +51,7 @@ private def lstatMode? (path : String) : IO (Option UInt32) := do
 
 private def testExec : IO Unit := do
   let r ← execTimed #["/bin/echo", "hello"]
-  check "exec basic echo" (r.exitCode == 0 && !r.timedOut && r.wallNs > 0 && r.stdout.trimAscii.toString == "hello")
+  check "exec basic echo" (r.exitCode == 0 && !r.timedOut && r.wallNs > 0 && r.stdout.trimAscii.copy == "hello")
 
   -- Process telemetry helpers: IO.Process.getPID, stderr.isTty, pidRusage (live self + pid=0 safe zero)
   let myPid ← IO.Process.getPID
@@ -96,11 +96,11 @@ private def testExec : IO Unit := do
 
   -- Detached grandchild holding stdout open does not hang AND is killed when child exits
   let rGc ← execTimed #["/bin/sh", "-c", "/bin/sleep 10 & echo $!; echo done"] "" 2000
-  let gcLines := rGc.stdout.trimAscii.toString.splitOn "\n"
+  let gcLines := rGc.stdout.trimAscii.copy.splitOn "\n"
   let gcPid := gcLines.headD ""
   let mut gcGone := false
   if !gcPid.isEmpty && gcPid.all Char.isDigit then
-    for _ in [0:40] do
+    for _ in 0...<40 do
       let chk ← execTimed #["/bin/sh", "-c", s!"kill -0 {gcPid} 2>/dev/null"] "" 2000
       if chk.exitCode != 0 then
         gcGone := true
@@ -122,7 +122,7 @@ private def testExec : IO Unit := do
     IO.FS.writeFile ⟨script⟩ "#!/bin/sh\necho rel_ok\n"
     let _ ← execTimed #["/bin/chmod", "+x", script]
     let rRel ← execTimed #["./run.sh"] sub 5000
-    check "exec relative executable in cwd" (rRel.exitCode == 0 && rRel.spawnErrno == 0 && rRel.stdout.trimAscii.toString == "rel_ok")
+    check "exec relative executable in cwd" (rRel.exitCode == 0 && rRel.spawnErrno == 0 && rRel.stdout.trimAscii.copy == "rel_ok")
 
   -- Child environment overrides & unsets (add, override, unset inherited key, unset+set last-wins, invalid keys ignored)
   let rEnv ← execTimed #["/bin/sh", "-c", "printf '%s|%s|%s|%s|%s' \"$MEL_TEST_A\" \"$MEL_TEST_EMPTY\" \"${HOME-UNSET}\" \"$MEL_TEST_B\" \"${PATH:+SET}\""] "" 5000
@@ -203,7 +203,7 @@ private def testExec : IO Unit := do
         rReadyDone.wallNs >= 250000000 && pt.sawDone
       | none => false
     check "execTimed READY+DONE excludes both startup and teardown on parent monotonic clock"
-      (rReadyDone.succeeded && rReadyDone.stdout.trimAscii.toString == "rd_ok" && rdOk)
+      (rReadyDone.succeeded && rReadyDone.stdout.trimAscii.copy == "rd_ok" && rdOk)
 
     let rPartial ← execTimed #[pyBin, "-c",
       "import os, time\nfd = int(os.environ['MEL_TIMING_FD'])\nos.write(fd, b'X'*200 + b'\\n')\nos.write(fd, b'RE')\ntime.sleep(0.05)\nos.write(fd, b'ADY\\r\\n')\ntime.sleep(0.06)\nos.write(fd, b'READY\\n')\nprint('p_ok')\n"
@@ -212,7 +212,7 @@ private def testExec : IO Unit := do
       | some pt => pt.steadyNs >= 40000000 && pt.startupNs >= 40000000 && pt.startupNs + pt.steadyNs == rPartial.wallNs && !pt.sawDone
       | none => false
     check "execTimed handles oversized junk lines, partial CRLF READY writes, duplicate READY, and exit-as-DONE"
-      (rPartial.succeeded && rPartial.stdout.trimAscii.toString == "p_ok" && partOk)
+      (rPartial.succeeded && rPartial.stdout.trimAscii.copy == "p_ok" && partOk)
 
   -- Hardware counter helpers (IPC + Apple Silicon P-core share clamping + live check on macOS arm64)
   let mkDummyExec (inst? cyc? pCyc? : Option Nat) : ExecResult := {
@@ -234,12 +234,12 @@ private def testExec : IO Unit := do
   check "pre-exec spawn failure omits hardware counters"
     (rSpawnFail.spawnErrno != 0 && rSpawnFail.usage.instructions.isNone && rSpawnFail.usage.cycles.isNone && rSpawnFail.pCoreShareBps.isNone)
   let rUname ← execTimed #["/usr/bin/uname", "-sm"] "" 5000
-  if rUname.succeeded && rUname.stdout.trimAscii.toString == "Darwin arm64" then
+  if rUname.succeeded && rUname.stdout.trimAscii.copy == "Darwin arm64" then
     let rVmm ← execTimed #["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"] "" 5000
-    let isVm := rVmm.succeeded && rVmm.stdout.trimAscii.toString == "1"
+    let isVm := rVmm.succeeded && rVmm.stdout.trimAscii.copy == "1"
     if !isVm then
       let rPerf ← execTimed #["/usr/sbin/sysctl", "-n", "hw.nperflevels"] "" 5000
-      let nLevels := (rPerf.stdout.trimAscii.toString.toNat?).getD 0
+      let nLevels := (rPerf.stdout.trimAscii.toNat?).getD 0
       let rCpu ← execTimed #["/bin/sh", "-c", "i=0; while [ $i -lt 200 ]; do i=$((i+1)); done"] "" 5000
       let pOk :=
         if nLevels > 1 then
@@ -425,13 +425,13 @@ private def testExec : IO Unit := do
     match ← workerSpawn #["/bin/sh", "-c", "/bin/sleep 10 >&2 & echo $!; exit 0"] "" #[] #[] with
     | .ok w =>
       let rReady ← workerReadLine w 5000
-      let gcPid := match rReady with | .line s => s.trimAscii.toString | _ => ""
+      let gcPid := match rReady with | .line s => s.trimAscii.copy | _ => ""
       let tGc0 ← IO.monoNanosNow
       let (rcGc, _) ← workerClose w 2000
       let gcEl := (← IO.monoNanosNow) - tGc0
       let mut gcDead := false
       if !gcPid.isEmpty && gcPid.all Char.isDigit then
-        for _ in [0:40] do
+        for _ in 0...<40 do
           let chk ← execTimed #["/bin/sh", "-c", s!"kill -0 {gcPid} 2>/dev/null"] "" 2000
           if chk.exitCode != 0 then
             gcDead := true
@@ -455,7 +455,7 @@ private def testExec : IO Unit := do
       let rEof ← workerReadLine w 5000
       -- Worker has exited; subsequent write must fail cleanly (EPIPE) without throwing
       let mut wAfterExit := true
-      for _ in [0:5] do
+      for _ in 0...<5 do
         if !(← workerWriteLine w "after_exit" 1000) then
           wAfterExit := false
           break
@@ -545,7 +545,7 @@ private def testExec : IO Unit := do
       | .error _ => pure false
     let wBadCwdFail := (← workerSpawn #["/bin/sh", "-c", "echo no"] (pDir / "no_such_cwd").toString #[] #[]).toOption.isNone
     check "execTimed and workerSpawn honor child PATH override/unset, refuse empty PATH cwd exec, and validate relative exe/cwd"
-      (rFound.succeeded && rFound.stdout.trimAscii.toString == "custom_path_ok" && rUnset.spawnErrno != 0 &&
+      (rFound.succeeded && rFound.stdout.trimAscii.copy == "custom_path_ok" && rUnset.spawnErrno != 0 &&
        rEmptyPathFail && wFoundOk && wUnsetFail && wEmptyPathFail && wRelExeOk && wBadCwdFail)
 
   -- execTimedToFile timeout kills process group promptly, captures stderr, strips MEL_TIMING_FD
@@ -599,7 +599,7 @@ private def testExec : IO Unit := do
           let chk ← execTimed #[pyBin, "-c",
             "import fcntl, sys\nf = open(sys.argv[1], 'a')\ntry:\n    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n    print('ACQUIRED')\nexcept BlockingIOError:\n    print('BLOCKED')\n",
             lockPath] "" 5000
-          return chk.succeeded && chk.stdout.trimAscii.toString == "BLOCKED"
+          return chk.succeeded && chk.stdout.trimAscii.copy == "BLOCKED"
         pure (rCont.toOption == some true)
       else pure true
     -- acquireSharedFileLock allows concurrent shared readers, blocks tryWithFileLock, and releases cleanly
@@ -642,7 +642,7 @@ private def testExec : IO Unit := do
     if let some pyBin ← findInPath "python3" then
       let probePy := "import resource; s, h = resource.getrlimit(resource.RLIMIT_STACK); print(s, h)"
       let parseLimits (out : String) : Option (Int × Int) :=
-        match out.trimAscii.toString.splitOn " " with
+        match out.trimAscii.copy.splitOn " " with
         | [s, h] => match s.toInt?, h.toInt? with | some sn, some hn => some (sn, hn) | _, _ => none
         | _      => none
       let rDef0 ← execTimed #[pyBin, "-c", probePy] "" 5000
@@ -1596,7 +1596,7 @@ private def testStats : IO Unit := do
   let wideW := suiteCaseWeights wideWarm
   let mut wideBaseAgg : List Nat := []
   let mut wideCandAgg : List Nat := []
-  for blk in [0:16] do
+  for blk in 0...<16 do
     let jitter : Nat := if blk % 2 == 0 then 101 else 99
     let bRow := wideWarm.map fun w => (w * jitter) / 100
     let cRow := wideWarm.map fun w => (w * (jitter - 10)) / 100
@@ -2795,7 +2795,7 @@ private def testProfileTimingAndJvm : IO Unit := do
       let rPerfCrash ← execClean #[melBin, "diagnose", "--reps", "1", "--profiler", "perf", "--owned-prefix", ownArg, "--json", "--cmd", targetCmd]
         "" 30000 (samplyBaseEnv ++ #[("MOCK_PERF_MODE", "mono_ok"), ("MOCK_PERF_CNT", cntCrash),
           ("MOCK_CRASH_ON_SECOND", "1"), ("MOCK_CRASH_MARKER", crashMarker)])
-      let crashCount ← try pure ((← IO.FS.readFile ⟨cntCrash⟩).trimAscii.toString) catch _ => pure ""
+      let crashCount ← try pure ((← IO.FS.readFile ⟨cntCrash⟩).trimAscii.copy) catch _ => pure ""
       let perfOk :=
         (match parseDiag rPerfMono with
           | some (p, n, tot, syms) => p == "perf" && n.contains "scoped to steady-state" && tot == 2000000 && syms == #["steady_fn"]
@@ -3303,11 +3303,11 @@ private def testGoalProfilingUpgrades : IO Unit := do
             if c > 0 then ir.symbols[sid]?.map Symbol.name else none
           let activeFrames := (computeHotCallPaths ir).flatMap fun hp =>
             hp.frames.filterMap fun sid => ir.symbols[sid]?.map Symbol.name
-          let hasA := ownedNames.any (· == "phase_steady_a")
-          let hasB := ownedNames.any (· == "phase_steady_b")
-          let noStart := !ownedNames.any (· == "phase_startup") && !activeFrames.any (· == "phase_startup")
-          let noMid := !ownedNames.any (· == "phase_middle") && !activeFrames.any (· == "phase_middle")
-          let noTear := !ownedNames.any (· == "phase_teardown") && !activeFrames.any (· == "phase_teardown")
+          let hasA := ownedNames.contains "phase_steady_a"
+          let hasB := ownedNames.contains "phase_steady_b"
+          let noStart := !ownedNames.contains "phase_startup" && !activeFrames.contains "phase_startup"
+          let noMid := !ownedNames.contains "phase_middle" && !activeFrames.contains "phase_middle"
+          let noTear := !ownedNames.contains "phase_teardown" && !activeFrames.contains "phase_teardown"
           check "live samply captureLiveProfile (timingScope := true) scopes repeatable 2-window [READY, DONE] excluding startup, middle, & teardown"
             (attr.totalCost > 0 && hasA && hasB && noStart && noMid && noTear)
         | .captured opt _ _ sub? isScoped =>
@@ -3776,10 +3776,10 @@ private def testProfile : IO Unit := do
   IO.FS.withTempDir fun tmpDir => do
     let bigPath := (tmpDir / "big.folded").toString
     let mut chunk := ""
-    for _ in [0:100] do
+    for _ in 0...<100 do
       chunk := chunk ++ "main;app::work_function_with_long_name_for_padding_bytes;libc::memcpy 1\n"
     IO.FS.withFile ⟨bigPath⟩ .write fun h => do
-      for _ in [0:800] do h.putStr chunk
+      for _ in 0...<800 do h.putStr chunk
     let _ ← execTimed #["gzip", "-f", bigPath]
     match ← loadProfileFile s!"{bigPath}.gz" defaultSymbolIsOwned with
     | .ok bigIr =>
@@ -4418,10 +4418,10 @@ private def testGit : IO Unit := do
     let runGit (args : Array String) : IO String := do
       let r ← execTimed (#["git"] ++ args) repoDir 15000
       if !r.succeeded then throw <| IO.userError s!"git {args} failed: {r.errSummary}"
-      return r.stdout.trimAscii.toString
+      return r.stdout.trimAscii.copy
     let countWorktrees : IO Nat := do
       let out ← runGit #["worktree", "list", "--porcelain"]
-      return (out.splitOn "\n").filter (·.startsWith "worktree ") |>.length
+      return (out.splitOn "\n").countP (·.startsWith "worktree ")
 
     let _ ← runGit #["init", "--template="]
     let _ ← runGit #["config", "user.email", "test@mel.local"]
@@ -4677,7 +4677,7 @@ private def testGit : IO Unit := do
             let nonPyExec ← execTimed #[wtNonPy, "arg1"] "" 5000
             let nonPyRewritten :=
               !nonPyTxt.contains "'''exec'" && nonPyTxt.contains s!"{wtVenvReal}/bin/{longInterpName}" &&
-              nonPyExec.succeeded && nonPyExec.stdout.trimAscii.toString == "nonpy:.mynonpy.mel_target:arg1"
+              nonPyExec.succeeded && nonPyExec.stdout.trimAscii.copy == "nonpy:.mynonpy.mel_target:arg1"
             pure (toolRewritten && trampRewritten && nonPyRewritten &&
                   (← isExecutable wtTool) && (← isExecutable wtTramp) && (← isExecutable wtNonPy))
           else pure true
@@ -4743,7 +4743,7 @@ private def testGit : IO Unit := do
     let gitIn (dir : String) (args : Array String) : IO String := do
       let r ← execTimed (#["git"] ++ args) dir 15000
       if !r.succeeded then throw <| IO.userError s!"git {args} in {dir} failed: {r.errSummary}"
-      return r.stdout.trimAscii.toString
+      return r.stdout.trimAscii.copy
     let initRepo (dir : String) : IO Unit := do
       let _ ← gitIn dir #["init", "--template="]
       let _ ← gitIn dir #["config", "user.email", "test@mel.local"]
@@ -4783,7 +4783,7 @@ private def testGit : IO Unit := do
 
     let countSupWts : IO Nat := do
       let out ← gitIn supDir #["worktree", "list", "--porcelain"]
-      return (out.splitOn "\n").filter (·.startsWith "worktree ") |>.length
+      return (out.splitOn "\n").countP (·.startsWith "worktree ")
 
     -- 7a. Pinned SHA + nested submodule + spaces + dirty live submodule untouched + shareCaches := false
     match ← withGitRefPair supV1 "WORKTREE" supDir (shareCaches := false) fun pair => do
@@ -5005,7 +5005,7 @@ private def testCli : IO Unit := do
       let runGit (args : Array String) : IO String := do
         let r ← execTimed (#["git"] ++ args) repoDir 15000
         if !r.succeeded then throw <| IO.userError s!"git {args} failed: {r.errSummary}"
-        return r.stdout.trimAscii.toString
+        return r.stdout.trimAscii.copy
       let _ ← runGit #["init", "--template="]
       let _ ← runGit #["config", "user.email", "test@mel.local"]
       let _ ← runGit #["config", "user.name", "Mel Test"]
@@ -5086,7 +5086,7 @@ private def testCli : IO Unit := do
         "--no-share-caches", "--blocks", "4", "--min-win-blocks", "4", "--json"
       ]
       let wtOut ← runGit #["worktree", "list", "--porcelain"]
-      let wtCount := (wtOut.splitOn "\n").filter (fun s : String => s.startsWith "worktree ") |>.length
+      let wtCount := (wtOut.splitOn "\n").countP (·.startsWith "worktree ")
       -- Timing-mode parity & consistency across compare, probe, diagnose, and diagnose --scale
       let rcTimingMismatch ← Melpomene.Cli.runCli [
         "compare", "--config", cfgPath, "--blocks", "4", "--min-win-blocks", "4", "--json",
@@ -5228,7 +5228,7 @@ private def testSuite : IO Unit := do
       let ok ← match ← runSingleSuiteWorker #[pyBin, pyAdapter, scriptFile] sd.toString none #[] 1 15000 false with
         | .error _ => pure false
         | .ok sr =>
-          let cnt := (← try IO.FS.readFile ⟨countFile⟩ catch _ => pure "").trimAscii.toString
+          let cnt := (← try IO.FS.readFile ⟨countFile⟩ catch _ => pure "").trimAscii.copy
           pure (cnt == "14" && sr.active.size == 1 && sr.active[0]!.id == "bench_lw[case1]" && sr.active[0]!.group == "grp")
       check "Python adapter honors explicit warmup + iters (7 + 7 = 14) and strips whitespace in _full_id" ok
 
@@ -5539,7 +5539,7 @@ private def testSuite : IO Unit := do
         "        _f.write(str(c2_calls[0]))\n" ++
         "atexit.register(_write_calls)\n")
       let res ← runSingleSuiteWorker #[pyBin, pyAdapter, benchFile] "" none #[("PYTHONPATH", fakeModDir.toString), ("MEL_SUITE_WARMUP_MS", "2000")] 1 30000 true
-      let calls := (← try IO.FS.readFile ⟨logFile⟩ catch _ => pure "0").trimAscii.toString.toNat?.getD 0
+      let calls := (← try IO.FS.readFile ⟨logFile⟩ catch _ => pure "0").trimAscii.toNat?.getD 0
       return res.isOk && calls >= 1650
   check "PyPy warmup has no suite-wide _jit_compiles_total/600ms bailout and warms Case #2 past 1650 calls after Case #1 compiles"
     (pypyScriptClean && pypyCase2Warmed)
@@ -5552,7 +5552,7 @@ private def testSuite : IO Unit := do
       let runGit (args : Array String) : IO String := do
         let r ← execTimed (#["git"] ++ args) repoDir 15000
         if !r.succeeded then throw <| IO.userError s!"git {args} failed: {r.errSummary}"
-        return r.stdout.trimAscii.toString
+        return r.stdout.trimAscii.copy
       let _ ← runGit #["init", "--template="]
       let _ ← runGit #["config", "user.email", "test@mel.local"]
       let _ ← runGit #["config", "user.name", "Mel Test"]
@@ -5908,7 +5908,7 @@ private def testSuite : IO Unit := do
         "compare", "--cmd-base", "/bin/echo hi", "--cmd-cand", "/bin/echo hi", "-k", "foo"
       ]
       let wtOut ← runGit #["worktree", "list", "--porcelain"]
-      let wtCount := (wtOut.splitOn "\n").filter (fun s : String => s.startsWith "worktree ") |>.length
+      let wtCount := (wtOut.splitOn "\n").countP (·.startsWith "worktree ")
       check "CLI suite mode (adapters/python/mel_suite.py) runs diagnose/probe/compare, locks auto-calibration, reports measured reps, supports --list, mixed --all -k, --harness-from cand, relative verify preflight, external --config, detects parity (exit 5) & Holm regression (exit 3), and cleans all worktrees"
         (rcDiag == 0 && diagMeasuredOk && rcProbeJson == 0 && rcProbeText == 0 &&
          rcCmpAll == 0 && rcCmpAllFilt == 0 && rcCmpOne == 0 &&
@@ -6360,7 +6360,7 @@ private def testStoreAndWorkflow : IO Unit := do
       -- Retry up to 4 times if a noisy shared CI VM transiently hits INCONCLUSIVE (differential_drift)
       -- and refuses saving 0002_cmp (drift-refusal behavior is tested deterministically in Section 3b below).
       let mut rcRtCompareSave : UInt32 := 1
-      for _ in [0:4] do
+      for _ in 0...<4 do
         rcRtCompareSave ← Melpomene.Cli.runCli [
           "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b",
           "--blocks", "16", "--min-win-blocks", "16", "--save", "0002_cmp", "--json", "--", "--scale", "2"
@@ -6404,7 +6404,7 @@ private def testStoreAndWorkflow : IO Unit := do
         if ← isExecutable melBin then
           let r ← execTimed #[melBin, "compare", "--config", cfgPath, "--base-runtime", "rt_a", "--cand-runtime", "rt_b",
             "--blocks", "4", "--min-win-blocks", "4", "--save", "0002_cmp", "--json"] "" 30000
-          pure (r.exitCode == 1 && r.stdout.trimAscii.toString.isEmpty)
+          pure (r.exitCode == 1 && r.stdout.trimAscii.isEmpty)
         else pure false
       let driftCtr := (projDir / "drift_ctr.txt").toString
       let driftScript := (projDir / "drift_suite.py").toString
@@ -6668,7 +6668,7 @@ private def testStoreAndWorkflow : IO Unit := do
         let wReal ← runSingleSuiteWorker #[pyBin, medRealScript] "" none
           #[("MEL_SUITE_JIT", "1")] 1 30000 true
         let tElapsed := (← IO.monoNanosNow) - tStart
-        let warmCalls := (← (try pure (← IO.FS.readFile ⟨medJitLog⟩) catch _ => pure "0")).trimAscii.toString.toNat?.getD 9999
+        let warmCalls := (← (try pure (← IO.FS.readFile ⟨medJitLog⟩) catch _ => pure "0")).trimAscii.toNat?.getD 9999
         -- 3. Single transient wall-time stall (80 ms) on a fast JIT case must NOT poison `loopUnreachable`
         --    and exit before `jit_loop_iters` (1000).
         let spikeScript := (projDir / "bench_spike_jit.py").toString
@@ -6694,7 +6694,7 @@ private def testStoreAndWorkflow : IO Unit := do
           "        break\n")
         let wSpike ← runSingleSuiteWorker #[pyBin, spikeScript] "" none
           #[("MEL_SUITE_JIT", "1")] 1 30000 true
-        let spikeCalls := (← (try pure (← IO.FS.readFile ⟨spikeLog⟩) catch _ => pure "0")).trimAscii.toString.toNat?.getD 0
+        let spikeCalls := (← (try pure (← IO.FS.readFile ⟨spikeLog⟩) catch _ => pure "0")).trimAscii.toNat?.getD 0
         pure (replayOrderOk && wReal.isOk && warmCalls >= 6 && warmCalls < 300 && tElapsed < 1_700_000_000 && wSpike.isOk && spikeCalls >= 1000)
       check "CLI Section 3d2: medium-latency (4 ms) JIT warmup converges before 2 s cap, transient stall resilient & replay case-major" medJitOk
       -- `mel store` list / show / diff / delete end-to-end + skipped_corrupt JSON + missing explicit --config error
@@ -7340,7 +7340,7 @@ private def testCliUvLive : IO Unit := do
       "diagnose", "--config", subNatCfg, "--bench", "sn1", "--runtime", "py",
       "--reps", "1", "--profiler", "none", "--json"
     ]
-    let subBuilds1 ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.filter (!·.isEmpty) |>.length) catch _ => pure 0
+    let subBuilds1 ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.countP (!·.isEmpty)) catch _ => pure 0
     -- Verify relocated venv `bin/activate` points to the relocated `natDir` (not the deleted `baseKey` dir)
     let subActivateRewrittenOk ← do
       match ← listUvVenvCache subNatDir.toString with
@@ -7354,7 +7354,7 @@ private def testCliUvLive : IO Unit := do
         else pure false
       | .error _ => pure false
     -- Seed 10 dummy old source-keyed venvs so the next build triggers LRU eviction down to `maxSourceKeyedUvVenvs`!
-    for i in [0:10] do
+    for i in 0...<10 do
       let d := subNatDir / ".melpomene" / "venvs" / s!"py_old_{i}"
       IO.FS.createDirAll d
       IO.FS.writeFile (d / ".mel_uv_source_keyed") "subpkg\n"
@@ -7369,14 +7369,14 @@ private def testCliUvLive : IO Unit := do
       | .error _ => false
     -- Cold rebuild after `mel store cache --clean` (deletes `.native` marker!) + source edit without touching
     -- `pyproject.toml`: MUST bypass `~/.cache/uv` (building fresh `u3`) AND compile only ONCE!
-    let subBuildsBeforeClean ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.filter (!·.isEmpty) |>.length) catch _ => pure 0
+    let subBuildsBeforeClean ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.countP (!·.isEmpty)) catch _ => pure 0
     let _ ← cleanUvVenvCache subNatDir.toString
     IO.FS.writeFile (subNatDir / "subpkg" / "untracked_ver.txt") "u3\n"
     let rcSubNat3 ← Melpomene.Cli.runCli [
       "diagnose", "--config", subNatCfg, "--bench", "sn3", "--runtime", "py",
       "--reps", "1", "--profiler", "none", "--json"
     ]
-    let subBuildsAfterClean ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.filter (!·.isEmpty) |>.length) catch _ => pure 0
+    let subBuildsAfterClean ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.countP (!·.isEmpty)) catch _ => pure 0
     let subPostCleanFreshSingleBuild := rcSubNat3 == 0 && subBuildsAfterClean == subBuildsBeforeClean + 1
     -- Verify `discoverLocalReinstallPackages` handles hyphenated/dotted `[tool.uv.sources]` keys
     -- without `Name.toString` guillemet escaping!
@@ -8773,7 +8773,7 @@ private def testCliSimplification : IO Unit := do
     let mut inSubs := false
     let mut subs : Array String := #[]
     for line in helpOut.splitOn "\n" do
-      if line.trimAscii.toString == "SUBCOMMANDS:" then
+      if line.trimAscii.copy == "SUBCOMMANDS:" then
         inSubs := true
       else if inSubs then
         if line.isEmpty then
@@ -8781,7 +8781,7 @@ private def testCliSimplification : IO Unit := do
         else if !line.startsWith " " then
           break
         else if line.startsWith "    " && !line.startsWith "     " then
-          let trimmed := line.trimAsciiStart.toString
+          let trimmed := line.trimAsciiStart.copy
           let name := String.ofList (trimmed.toList.takeWhile fun c => c != ' ' && c != '\t')
           if !name.isEmpty then subs := subs.push name
     return subs.toList
@@ -8831,7 +8831,7 @@ private def testCliSimplification : IO Unit := do
         rVer.succeeded &&
         !Melpomene.buildVersion.isEmpty &&
         Melpomene.buildVersion.toList.all validVerChar &&
-        rVer.stdout.trimAscii.toString == Melpomene.buildVersion
+        rVer.stdout.trimAscii.copy == Melpomene.buildVersion
       if !vOk then
         IO.eprintln s!"  cliSimp fail: mel --version rc={rVer.exitCode} out={repr rVer.stdout} expected={repr Melpomene.buildVersion}"
       pure (hOk, shOk, vOk)
@@ -9734,7 +9734,7 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
     let verifySeenOk ← do
       if !(← verifyFlag.pathExists) then pure false
       else
-        let got := (← IO.FS.readFile verifyFlag).trimAscii.toString
+        let got := (← IO.FS.readFile verifyFlag).trimAscii.copy
         let exp := (← IO.FS.realPath ⟨mRtCand⟩).toString
         pure (got == exp)
     let mixJsonOk := rMixJson.succeeded && verifySeenOk && match Lean.Json.parse rMixJson.stdout with
@@ -10106,7 +10106,7 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
     let gvSeenOk ← do
       if !(← gvSeen.pathExists) then pure false
       else
-        let got := (← IO.FS.readFile gvSeen).trimAscii.toString
+        let got := (← IO.FS.readFile gvSeen).trimAscii.copy
         let exp := (← IO.FS.realPath ⟨gvRt⟩).toString
         pure (got == exp)
     let gvOk := rGv.succeeded && gvSeenOk && match Lean.Json.parse rGv.stdout with
@@ -10222,7 +10222,7 @@ private def testMultiCellProbeAndOverrides : IO Unit := do
 
     -- 11. `pmu_warning` end-to-end on macOS / task-scoped PMU (child subprocess CPU work omitted from task-scoped counters)
     let rUname ← execTimed #["/usr/bin/uname", "-s"] "" 5000
-    let isDarwin := rUname.succeeded && rUname.stdout.trimAscii.toString == "Darwin"
+    let isDarwin := rUname.succeeded && rUname.stdout.trimAscii.copy == "Darwin"
     let pmuHostProbe ← execTimed #[pyBin, "-c", "sum(range(50000))"] "" 10000
     if isDarwin && pmuHostProbe.usage.instructions.isSome && pmuHostProbe.usage.cycles.isSome then
       let pmuDir := dir / "pmu_warn_repo"
@@ -10764,7 +10764,7 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
       let saveNodeBaseline (name : String) : IO ExecResult := do
         let mut last ← execClean #[melBin, "diagnose", "--config", nodeSubCfg, "--reps", "1", "--profiler", "none",
           "--save", name, "--json"] "" 25000
-        for _ in [0:2] do
+        for _ in 0...<2 do
           let savedOk := last.succeeded && match Lean.Json.parse last.stdout with
             | .ok j => (j.getObjValAs? Bool "baseline_saved").toOption == some true
             | .error _ => false
@@ -11147,7 +11147,7 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
       let outText := String.fromUTF8! (← outRef.get).data
       let mut replies : Array Lean.Json := #[]
       for raw in outText.splitOn "\n" do
-        let t := raw.trimAscii.toString
+        let t := raw.trimAscii.copy
         if !t.isEmpty then
           match Lean.Json.parse t with
           | .ok j    => replies := replies.push j
@@ -11728,7 +11728,7 @@ private def testPolyglotAndWarmWorktrees : IO Unit := do
     let rCleanJson ← execTimed #[melBin, "store", "cache", "--clean", "--json"] repo.toString 10000
     let listAfterClean ← listWarmWorktreeCache repo.toString
     let wtListAfter ← execTimed #["git", "worktree", "list", "--porcelain"] repo.toString 5000
-    let wtCountAfter := (wtListAfter.stdout.splitOn "\n").filter (·.startsWith "worktree ") |>.length
+    let wtCountAfter := (wtListAfter.stdout.splitOn "\n").countP (·.startsWith "worktree ")
     let cacheCleanCliOk :=
       rCleanJson.succeeded && listAfterClean.toOption == some #[] && wtCountAfter == 1 &&
       match Lean.Json.parse rCleanJson.stdout with
@@ -11767,7 +11767,7 @@ private def testPolyglotAndWarmWorktrees : IO Unit := do
       let symSecOk := symRefused && victimIntact1 && symListedOk && symCleaned.isOk && victimIntact2 && symGone
 
       -- 3b. Forged .git pointing to main repo's .git must NOT detach main repo HEAD
-      let origMainBranch := (← execTimed #["git", "symbolic-ref", "-q", "HEAD"] repo.toString 5000).stdout.trimAscii.toString
+      let origMainBranch := (← execTimed #["git", "symbolic-ref", "-q", "HEAD"] repo.toString 5000).stdout.trimAscii.copy
       IO.FS.createDirAll wtBase
       IO.FS.writeFile (wtBase / ".git") s!"gitdir: {(repo / ".git").toString}\n"
       let forgeOk ← match ← withGitRefPair "v1" "WORKTREE" repo.toString (warmWorktrees := true) fun pair => do
@@ -11776,7 +11776,7 @@ private def testPolyglotAndWarmWorktrees : IO Unit := do
       with
       | .ok ok => pure ok
       | .error _ => pure false
-      let postMainBranch := (← execTimed #["git", "symbolic-ref", "-q", "HEAD"] repo.toString 5000).stdout.trimAscii.toString
+      let postMainBranch := (← execTimed #["git", "symbolic-ref", "-q", "HEAD"] repo.toString 5000).stdout.trimAscii.copy
       let mainHeadSafe := !origMainBranch.isEmpty && postMainBranch == origMainBranch
 
       -- 3c. Attached branch HEAD in warm slot gets detached cleanly on next run
@@ -12743,9 +12743,9 @@ private def testDoctorAndDeepProfiling : IO Unit := do
           (allocOk && lockOk && wallRejOk && pairedAllocOk)
 
     -- 6. Binary-search window filtering, xctrace coalescing, Python per-iter READY/DONE, & probe --profile-cases
-    let mut bigEpochRaw : Array (Int × Int) := Array.mkEmpty 500
-    let mut bigOffRaw : Array OffsetWindow := Array.mkEmpty 500
-    for i in [0:500] do
+    let mut bigEpochRaw : Array (Int × Int) := Array.emptyWithCapacity 500
+    let mut bigOffRaw : Array OffsetWindow := Array.emptyWithCapacity 500
+    for i in 0...<500 do
       let s : Int := Int.ofNat (i * 2000)
       bigEpochRaw := bigEpochRaw.push (s, s + 1000)
       bigOffRaw := bigOffRaw.push { startNs := i * 2000, endNs := i * 2000 + 1000 }
@@ -12778,13 +12778,13 @@ private def testDoctorAndDeepProfiling : IO Unit := do
       (binMatchOk && ovBig == 2500 && edgeBinOk)
 
     -- xctrace window coalescing bridges <1ms gaps and caps spans at maxWindows in O(W log W) while preserving superset coverage
-    let mut manySpans : Array OffsetWindow := Array.mkEmpty 2000
-    for i in [0:2000] do
+    let mut manySpans : Array OffsetWindow := Array.emptyWithCapacity 2000
+    for i in 0...<2000 do
       -- 2ms apart (>1ms gap) so pass 2 cap (32) must merge smallest gaps
       manySpans := manySpans.push { startNs := i * 3_000_000, endNs := i * 3_000_000 + 1_000_000 }
     let (cappedSpans, bridged1) := coalesceOffsetWindowsForXctrace manySpans 1_000_000 32
     let mut supersetOk := bridged1 && cappedSpans.size == 32
-    for i in [0:2000] do
+    for i in 0...<2000 do
       let mid := i * 3_000_000 + 500_000
       if !inSortedOffsetWindows mid cappedSpans then supersetOk := false
     let subMsRaw : Array OffsetWindow := #[
