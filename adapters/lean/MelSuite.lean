@@ -1,4 +1,6 @@
-import Lean.Data.Json
+module
+
+public import Lean.Data.Json
 
 /-!
 Zero-dependency Melpomene Worker Protocol v1 adapter for Lean 4.
@@ -42,80 +44,84 @@ namespace MelSuite
 
 open Lean
 
-def protocolVersion : Nat := 1
-def maxDiagnosticsBytes : Nat := 16384
-private def minTimingFd : Nat := 3
-private def maxUint32 : Nat := 4294967295
+public def protocolVersion : Nat := 1
+public def maxDiagnosticsBytes : Nat := 16384
+def minTimingFd : Nat := 3
+def maxUint32 : Nat := 4294967295
 
 /-- Execution phase requested by Melpomene in a `run` command. -/
-inductive Phase where
+public inductive Phase where
   | warm
   | calibrate
   | measure
   | smoke
   deriving Repr, BEq, Inhabited
 
-def Phase.fromWire : Option String → Phase
+public def Phase.fromWire : Option String → Phase
   | some "warm"      => .warm
   | some "calibrate" => .calibrate
   | some "smoke"     => .smoke
   | _                => .measure
 
 /-- Session mode requested by Melpomene in the `init` command. -/
-inductive InitMode where
+public inductive InitMode where
   | bench
   | list
   | smoke
   deriving Repr, BEq, Inhabited
 
-def InitMode.fromWire : Option String → InitMode
+public def InitMode.fromWire : Option String → InitMode
   | some "list"  => .list
   | some "smoke" => .smoke
   | _            => .bench
 
-private def parseFilterClauses (pattern : String) : List (List String) × List String :=
-  let parts := (pattern.splitOn ",").map (·.trimAscii.toString) |>.filter (!·.isEmpty)
-  let neg := parts.filterMap fun p =>
-    if p.startsWith "!" then
-      let rest := (p.drop 1).trimAscii.toString.toLower
-      if rest.isEmpty then none else some rest
-    else none
-  let pos := parts.filterMap fun p =>
-    if p.startsWith "!" then none
-    else
-      let subs := (p.splitOn "+").map (·.trimAscii.toString.toLower) |>.filter (!·.isEmpty)
-      if subs.isEmpty then none else some subs
-  (pos, neg)
+def parseFilterClauses (pattern : String) : List (List String) × List String := Id.run do
+  let mut pos : List (List String) := []
+  let mut neg : List String := []
+  for raw in pattern.splitOn "," do
+    let t := raw.trimAscii
+    if !t.isEmpty then
+      if t.startsWith "!" then
+        let rest := (t.drop 1).trimAscii
+        if !rest.isEmpty then
+          neg := rest.copy.toLower :: neg
+      else
+        let subs := (raw.splitOn "+").filterMap fun s =>
+          let st := s.trimAscii
+          if st.isEmpty then none else some st.copy.toLower
+        if !subs.isEmpty then
+          pos := subs :: pos
+  return (pos, neg)
 
 /-- Match `target` against Melpomene's case-insensitive filter syntax (`,` OR, `+` AND, `!` NOT). -/
-def matchesFilter (pattern target : String) : Bool :=
+public def matchesFilter (pattern target : String) : Bool :=
   let tLow := target.toLower
   let (pos, neg) := parseFilterClauses pattern
   (pos.isEmpty || pos.any (fun clause => clause.all (fun term => tLow.contains term))) &&
   neg.all (fun n => !tLow.contains n)
 
 /-- Context parsed from Melpomene's `init` command before case registration. -/
-structure InitCtx where
+public structure InitCtx where
   mode    : InitMode := .bench
   filter? : Option String := none
   jit     : Bool := false
   seed    : UInt32 := 1
   deriving Repr, BEq, Inhabited
 
-def InitCtx.isList (ctx : InitCtx) : Bool :=
+public def InitCtx.isList (ctx : InitCtx) : Bool :=
   ctx.mode == .list
 
-def InitCtx.isSmoke (ctx : InitCtx) : Bool :=
+public def InitCtx.isSmoke (ctx : InitCtx) : Bool :=
   ctx.mode == .smoke
 
 /-- Returns `true` when `id` matches the active Melpomene filter (or when no filter is set). -/
-def InitCtx.selected (ctx : InitCtx) (id : String) : Bool :=
+public def InitCtx.selected (ctx : InitCtx) (id : String) : Bool :=
   match ctx.filter? with
   | some pat => matchesFilter pat id
   | none     => true
 
 /-- Optional runtime hints advertised by the worker in its `init` reply. -/
-structure RuntimeOpts where
+public structure RuntimeOpts where
   jit?          : Option Bool := none
   jitMinIters?  : Option Nat := none
   jitLoopIters? : Option Nat := none
@@ -123,7 +129,7 @@ structure RuntimeOpts where
   minWarmMs?    : Option Nat := none
   deriving Repr, BEq, Inhabited
 
-def RuntimeOpts.isEmpty (rt : RuntimeOpts) : Bool :=
+public def RuntimeOpts.isEmpty (rt : RuntimeOpts) : Bool :=
   rt.jit?.isNone &&
   rt.jitMinIters?.isNone &&
   rt.jitLoopIters?.isNone &&
@@ -131,29 +137,29 @@ def RuntimeOpts.isEmpty (rt : RuntimeOpts) : Bool :=
   rt.minWarmMs?.isNone
 
 /-- Per-iteration / per-run parity and telemetry payload returned by a case. -/
-structure RunOut where
+public structure RunOut where
   parity?      : Option String := none
   extraInfo?   : Option Json := none
   diagnostics? : Option Json := none
   deriving Inhabited
 
-def RunOut.parity (p : String) : RunOut :=
+public def RunOut.parity (p : String) : RunOut :=
   { parity? := some p }
 
-def RunOut.withExtraInfo (out : RunOut) (info : Json) : RunOut :=
+public def RunOut.withExtraInfo (out : RunOut) (info : Json) : RunOut :=
   { out with extraInfo? := some info }
 
-def RunOut.withDiagnostics (out : RunOut) (diag : Json) : RunOut :=
+public def RunOut.withDiagnostics (out : RunOut) (diag : Json) : RunOut :=
   { out with diagnostics? := some diag }
 
 /-- Explicitly timed case result returned by `MelSuite.caseTimed`. -/
-structure TimedOut where
+public structure TimedOut where
   totalNs : Nat := 0
   out     : RunOut := {}
   deriving Inhabited
 
 /-- Per-command timing context passed to `MelSuite.caseTimed` callbacks. -/
-structure RunCtx where
+public structure RunCtx where
   id     : String
   iters  : Nat
   phase  : Phase
@@ -162,14 +168,14 @@ structure RunCtx where
 
 /-- Time `ctx.iters` contiguous calls to `work`, then invoke `finish` once with the final
     iteration's output strictly outside the timer. Returns default `TimedOut` when `iters == 0`. -/
-def RunCtx.measureThen (ctx : RunCtx)
+public def RunCtx.measureThen (ctx : RunCtx)
     (work : Nat → IO α)
     (finish : α → IO RunOut) : IO TimedOut := do
   if ctx.iters == 0 then
     return {}
   let mut last? : Option α := none
   let t0 ← IO.monoNanosNow
-  for i in [0:ctx.iters] do
+  for i in 0...<ctx.iters do
     let val ← work i
     last? := some val
   let t1 ← IO.monoNanosNow
@@ -181,13 +187,13 @@ def RunCtx.measureThen (ctx : RunCtx)
   | none => pure { totalNs }
 
 /-- Time `ctx.iters` contiguous calls to `work`. Returns default `TimedOut` when `iters == 0`. -/
-def RunCtx.measure (ctx : RunCtx) (work : Nat → IO RunOut) : IO TimedOut :=
+public def RunCtx.measure (ctx : RunCtx) (work : Nat → IO RunOut) : IO TimedOut :=
   ctx.measureThen work pure
 
 /-- Run untimed `setup i` before each iteration, time only `work state`, run untimed `teardown state`
     after each iteration (preserving any primary `work` error), and invoke `finish` once with the
     final iteration's output strictly outside the timer. -/
-def RunCtx.measureEachThen (ctx : RunCtx)
+public def RunCtx.measureEachThen (ctx : RunCtx)
     (setup : Nat → IO σ)
     (work : σ → IO α)
     (finish : α → IO RunOut)
@@ -196,7 +202,7 @@ def RunCtx.measureEachThen (ctx : RunCtx)
     return {}
   let mut totalNs : Nat := 0
   let mut last? : Option α := none
-  for i in [0:ctx.iters] do
+  for i in 0...<ctx.iters do
     let state ← setup i
     let res ←
       try
@@ -224,14 +230,14 @@ def RunCtx.measureEachThen (ctx : RunCtx)
   | none => pure { totalNs }
 
 /-- Run untimed `setup i` and `teardown state` around each timed `work state`. -/
-def RunCtx.measureEach (ctx : RunCtx)
+public def RunCtx.measureEach (ctx : RunCtx)
     (setup : Nat → IO σ)
     (work : σ → IO RunOut)
     (teardown : σ → IO Unit := fun _ => pure ()) : IO TimedOut :=
   ctx.measureEachThen setup work pure teardown
 
 /-- Optional per-case hints advertised in the `init` reply. -/
-structure CaseOpts where
+public structure CaseOpts where
   group?       : Option String := none
   cold         : Bool := false
   iters?       : Option Nat := none
@@ -244,50 +250,54 @@ structure CaseOpts where
   extraInfo?   : Option Json := none
   diagnostics? : Option Json := none
 
-structure CaseSpec where
+public structure CaseSpec where
   id        : String
   opts      : CaseOpts := {}
   skipped?  : Option String := none
   runTimed? : Option (RunCtx → IO TimedOut) := none
 
 /-- Composable suite returned from `MelSuite.runWith` / `MelSuite.runWithIO`. -/
-structure Suite where
+public structure Suite where
   cases   : Array CaseSpec := #[]
   runtime : RuntimeOpts := {}
 
-def Suite.withRuntime (s : Suite) (rt : RuntimeOpts) : Suite :=
+public def Suite.withRuntime (s : Suite) (rt : RuntimeOpts) : Suite :=
   { s with runtime := rt }
 
-def Suite.add (s : Suite) (c : CaseSpec) : Suite :=
+public def Suite.add (s : Suite) (c : CaseSpec) : Suite :=
   { s with cases := s.cases.push c }
 
 /-- Register a synchronous benchmark case timed across `iters` iterations. -/
-def case (id : String) (run : IO RunOut) (opts : CaseOpts := {}) : CaseSpec :=
+public def case (id : String) (run : IO RunOut) (opts : CaseOpts := {}) : CaseSpec :=
   { id, opts, skipped? := none, runTimed? := some (fun ctx => ctx.measure (fun _ => run)) }
 
 /-- Register a benchmark case with explicit per-round / per-iteration timing control via `RunCtx`. -/
-def caseTimed (id : String) (run : RunCtx → IO TimedOut) (opts : CaseOpts := {}) : CaseSpec :=
+public def caseTimed (id : String) (run : RunCtx → IO TimedOut) (opts : CaseOpts := {}) : CaseSpec :=
   { id, opts, skipped? := none, runTimed? := some run }
 
 /-- Register metadata for a case without a runnable body (for fast `init.isList` discovery). -/
-def caseMeta (id : String) (opts : CaseOpts := {}) : CaseSpec :=
+public def caseMeta (id : String) (opts : CaseOpts := {}) : CaseSpec :=
   { id, opts, skipped? := none, runTimed? := none }
 
 /-- Register a skipped case with an explanatory reason. -/
-def skip (id : String) (reason : String := "skipped") (opts : CaseOpts := {}) : CaseSpec :=
-  let clean := reason.trimAscii.toString
-  { id, opts, skipped? := some (if clean.isEmpty then "skipped" else clean), runTimed? := none }
+public def skip (id : String) (reason : String := "skipped") (opts : CaseOpts := {}) : CaseSpec :=
+  let clean := reason.trimAscii
+  { id, opts, skipped? := some (if clean.isEmpty then "skipped" else clean.copy), runTimed? := none }
 
-private def defaultGroup (id : String) : String :=
+def defaultGroup (id : String) : String :=
   let trySplit (sep : String) (cur : String) : String :=
     match cur.splitOn sep with
     | pfx :: _ :: _ =>
-      let t := pfx.trimAscii.toString
-      if t.isEmpty then cur else t
+      let t := pfx.trimAscii
+      if t.isEmpty then cur else t.copy
     | _             => cur
   trySplit "::" (trySplit "[" id)
 
-private def validateDiagnostics (ctx : String) (diag : Json) : IO Json := do
+def optField {α : Type} [ToJson α] (key : String) : Option α → List (String × Json)
+  | some v => [(key, toJson v)]
+  | none   => []
+
+def validateDiagnostics (ctx : String) (diag : Json) : IO Json := do
   match diag with
   | Json.obj _ =>
     let bytes := diag.compress.utf8ByteSize
@@ -297,43 +307,39 @@ private def validateDiagnostics (ctx : String) (diag : Json) : IO Json := do
   | _ =>
     throw <| IO.userError s!"MelSuite: {ctx} must be a JSON object"
 
-private def caseMetaJson (c : CaseSpec) : IO Json := do
+def caseMetaJson (c : CaseSpec) : IO Json := do
   let grp := match c.opts.group? with
     | some g =>
-      let t := g.trimAscii.toString
-      if t.isEmpty then defaultGroup c.id else t
+      let t := g.trimAscii
+      if t.isEmpty then defaultGroup c.id else t.copy
     | none => defaultGroup c.id
-  let diagFields ← match c.opts.diagnostics? with
-    | some v =>
-      let clean ← validateDiagnostics s!"case '{c.id}' diagnostics" v
-      pure [("diagnostics", clean)]
-    | none => pure []
+  let diag? ← c.opts.diagnostics?.mapM (validateDiagnostics s!"case '{c.id}' diagnostics")
   let fs : List (String × Json) :=
     [("id", Json.str c.id), ("group", Json.str grp)] ++
-    (match c.skipped? with | some r => [("skipped", Json.str r)] | none => []) ++
+    optField "skipped" c.skipped? ++
     (if c.opts.cold then [("cold", Json.bool true)] else []) ++
-    (match c.opts.iters? with | some n => [("iters", toJson n)] | none => []) ++
-    (match c.opts.minIters? with | some n => [("min_iters", toJson n)] | none => []) ++
-    (match c.opts.maxIters? with | some n => [("max_iters", toJson n)] | none => []) ++
-    (match c.opts.warmupIters? with | some n => [("warmup_iters", toJson n)] | none => []) ++
-    (match c.opts.maxWarmupMs? with | some n => [("max_warmup_ms", toJson n)] | none => []) ++
-    (match c.opts.rounds? with | some n => [("rounds", toJson n)] | none => []) ++
-    (match c.opts.targetMs? with | some n => [("target_ms", toJson n)] | none => []) ++
-    (match c.opts.extraInfo? with | some v => [("extra_info", v)] | none => []) ++
-    diagFields
+    optField "iters" c.opts.iters? ++
+    optField "min_iters" c.opts.minIters? ++
+    optField "max_iters" c.opts.maxIters? ++
+    optField "warmup_iters" c.opts.warmupIters? ++
+    optField "max_warmup_ms" c.opts.maxWarmupMs? ++
+    optField "rounds" c.opts.rounds? ++
+    optField "target_ms" c.opts.targetMs? ++
+    optField "extra_info" c.opts.extraInfo? ++
+    optField "diagnostics" diag?
   pure (Json.mkObj fs)
 
-private def runtimeOptsJson (rt : RuntimeOpts) : Json :=
-  let fs : List (String × Json) :=
-    (match rt.jit? with | some b => [("jit", Json.bool b)] | none => []) ++
-    (match rt.jitMinIters? with | some n => [("jit_min_iters", toJson n)] | none => []) ++
-    (match rt.jitLoopIters? with | some n => [("jit_loop_iters", toJson n)] | none => []) ++
-    (match rt.minWarmIters? with | some n => [("min_warm_iters", toJson n)] | none => []) ++
-    (match rt.minWarmMs? with | some n => [("min_warm_ms", toJson n)] | none => [])
-  Json.mkObj fs
+def runtimeOptsJson (rt : RuntimeOpts) : Json :=
+  Json.mkObj (
+    optField "jit" rt.jit? ++
+    optField "jit_min_iters" rt.jitMinIters? ++
+    optField "jit_loop_iters" rt.jitLoopIters? ++
+    optField "min_warm_iters" rt.minWarmIters? ++
+    optField "min_warm_ms" rt.minWarmMs?
+  )
 
-private def validateSuite (suite : Suite) : IO Unit := do
-  let mut seen : Array String := Array.mkEmpty suite.cases.size
+def validateSuite (suite : Suite) : IO Unit := do
+  let mut seen : Array String := Array.emptyWithCapacity suite.cases.size
   for c in suite.cases do
     if c.id.trimAscii.isEmpty then
       throw <| IO.userError "MelSuite: suite case id must be non-blank"
@@ -341,12 +347,12 @@ private def validateSuite (suite : Suite) : IO Unit := do
       throw <| IO.userError s!"MelSuite: duplicate suite case id '{c.id}'"
     seen := seen.push c.id
 
-private def parseInitCtx (req : Json) : InitCtx :=
+def parseInitCtx (req : Json) : InitCtx :=
   let mode := InitMode.fromWire (req.getObjValAs? String "mode").toOption
   let filter? :=
     (req.getObjValAs? String "filter").toOption.bind fun s =>
-      let t := s.trimAscii.toString
-      if t.isEmpty then none else some t
+      let t := s.trimAscii
+      if t.isEmpty then none else some t.copy
   let jit := (req.getObjValAs? Bool "jit").toOption.getD false
   let seed : UInt32 :=
     match (req.getObjValAs? Nat "seed").toOption with
@@ -354,21 +360,17 @@ private def parseInitCtx (req : Json) : InitCtx :=
     | none   => 1
   { mode, filter?, jit, seed }
 
-private structure TimingFdState where
+structure TimingFdState where
   fd?       : Option Nat := none
   handle?   : Option IO.FS.Handle := none
   sentReady : Bool := false
   sentDone  : Bool := false
 
-private def parseTimingFdFromEnv : IO (Option Nat) := do
-  match ← IO.getEnv "MEL_TIMING_FD" with
-  | none => pure none
-  | some raw =>
-    match raw.trimAscii.toString.toNat? with
-    | some fd => pure (if fd >= minTimingFd then some fd else none)
-    | none    => pure none
+def parseTimingFdFromEnv : IO (Option Nat) := do
+  let some raw ← IO.getEnv "MEL_TIMING_FD" | return none
+  return raw.trimAscii.toNat?.filter (· >= minTimingFd)
 
-private def writeTimingSignal (stRef : IO.Ref TimingFdState) (payload : String) : IO Bool := do
+def writeTimingSignal (stRef : IO.Ref TimingFdState) (payload : String) : IO Bool := do
   let st ← stRef.get
   let some fd := st.fd? | return false
   try
@@ -385,20 +387,20 @@ private def writeTimingSignal (stRef : IO.Ref TimingFdState) (payload : String) 
     stRef.modify fun s => { s with fd? := none, handle? := none }
     pure false
 
-private def emitTimingReady (stRef : IO.Ref TimingFdState) : IO Unit := do
+def emitTimingReady (stRef : IO.Ref TimingFdState) : IO Unit := do
   let st ← stRef.get
   if st.sentReady || st.fd?.isNone then return
   let ok ← writeTimingSignal stRef "READY\n"
   if ok then
     stRef.modify fun s => { s with sentReady := true }
 
-private def emitTimingDone (stRef : IO.Ref TimingFdState) : IO Unit := do
+def emitTimingDone (stRef : IO.Ref TimingFdState) : IO Unit := do
   let st ← stRef.get
   if !st.sentReady || st.sentDone then return
   let _ ← writeTimingSignal stRef "DONE\n"
   stRef.modify fun s => { s with sentDone := true, handle? := none }
 
-private def writeErrorReply (output : IO.FS.Stream) (err : IO.Error) : IO Unit := do
+def writeErrorReply (output : IO.FS.Stream) (err : IO.Error) : IO Unit := do
   let rawMsg := toString err
   let msg := if rawMsg.trimAscii.isEmpty then "worker error" else rawMsg
   let reply := Json.mkObj [("ok", Json.bool false), ("error", Json.str msg)]
@@ -408,7 +410,7 @@ private def writeErrorReply (output : IO.FS.Stream) (err : IO.Error) : IO Unit :
   catch _ =>
     pure ()
 
-private def dispatchWorkerLine (line : String) (output : IO.FS.Stream)
+def dispatchWorkerLine (line : String) (output : IO.FS.Stream)
     (timingRef : IO.Ref TimingFdState) (suiteRef : IO.Ref (Option Suite))
     (onInit : InitCtx → IO Suite) : IO Bool := do
   let req ← match Json.parse line with
@@ -461,16 +463,12 @@ private def dispatchWorkerLine (line : String) (output : IO.FS.Stream)
     let ctx : RunCtx := { id := c.id, iters, phase, round? }
     let timed ← fn ctx
     let effExtra? := timed.out.extraInfo? <|> c.opts.extraInfo?
-    let diagFields ← match timed.out.diagnostics? with
-      | some v =>
-        let clean ← validateDiagnostics s!"case '{c.id}' diagnostics" v
-        pure [("diagnostics", clean)]
-      | none => pure []
+    let diag? ← timed.out.diagnostics?.mapM (validateDiagnostics s!"case '{c.id}' diagnostics")
     let rep := Json.mkObj (
       [("iters", toJson iters), ("total_ns", toJson timed.totalNs)] ++
-      (match timed.out.parity? with | some p => [("parity", Json.str p)] | none => []) ++
-      (match effExtra? with | some v => [("extra_info", v)] | none => []) ++
-      diagFields
+      optField "parity" timed.out.parity? ++
+      optField "extra_info" effExtra? ++
+      optField "diagnostics" diag?
     )
     output.putStrLn rep.compress
     output.flush
@@ -481,7 +479,7 @@ private def dispatchWorkerLine (line : String) (output : IO.FS.Stream)
   | other =>
     throw <| IO.userError s!"MelSuite: unknown command '{other}'"
 
-private def handleWorkerLine (line : String) (output : IO.FS.Stream)
+def handleWorkerLine (line : String) (output : IO.FS.Stream)
     (timingRef : IO.Ref TimingFdState) (suiteRef : IO.Ref (Option Suite))
     (onInit : InitCtx → IO Suite) : IO Bool := do
   try
@@ -490,7 +488,7 @@ private def handleWorkerLine (line : String) (output : IO.FS.Stream)
     writeErrorReply output err
     throw err
 
-private def driveWorkerIO (input output : IO.FS.Stream) (timingFd? : Option Nat)
+def driveWorkerIO (input output : IO.FS.Stream) (timingFd? : Option Nat)
     (onInit : InitCtx → IO Suite) : IO Unit := do
   let timingRef ← IO.mkRef ({ fd? := timingFd? } : TimingFdState)
   let suiteRef ← IO.mkRef (none : Option Suite)
@@ -501,35 +499,32 @@ private def driveWorkerIO (input output : IO.FS.Stream) (timingFd? : Option Nat)
       if raw.isEmpty then
         keepRunning := false
       else
-        let line := raw.trimAscii.toString
+        let line := raw.trimAscii
         if !line.isEmpty then
-          keepRunning ← handleWorkerLine line output timingRef suiteRef onInit
+          keepRunning ← handleWorkerLine line.copy output timingRef suiteRef onInit
   finally
     emitTimingDone timingRef
 
-/-- Run the Worker Protocol v1 loop against custom streams (`MEL_TIMING_FD` disabled).
-    Useful for deterministic in-process testing. -/
-def runIO (input output : IO.FS.Stream) (cases : Array CaseSpec)
-    (runtime : RuntimeOpts := {}) : IO Unit :=
-  driveWorkerIO input output none (fun _ => pure { cases, runtime })
-
 /-- Run a lazy Worker Protocol v1 session against custom streams (`MEL_TIMING_FD` disabled). -/
-def runWithIO (input output : IO.FS.Stream) (setup : InitCtx → IO Suite) : IO Unit :=
+public def runWithIO (input output : IO.FS.Stream) (setup : InitCtx → IO Suite) : IO Unit :=
   driveWorkerIO input output none setup
 
-/-- Run the Worker Protocol v1 loop on stdio with `MEL_TIMING_FD` support. -/
-def runMain (cases : Array CaseSpec) (runtime : RuntimeOpts := {}) : IO Unit := do
-  let stdin ← IO.getStdin
-  let stdout ← IO.getStdout
-  let timingFd? ← parseTimingFdFromEnv
-  driveWorkerIO stdin stdout timingFd? (fun _ => pure { cases, runtime })
+/-- Run the Worker Protocol v1 loop against custom streams (`MEL_TIMING_FD` disabled).
+    Useful for deterministic in-process testing. -/
+public def runIO (input output : IO.FS.Stream) (cases : Array CaseSpec)
+    (runtime : RuntimeOpts := {}) : IO Unit :=
+  runWithIO input output (fun _ => pure { cases, runtime })
 
 /-- Run a lazy Worker Protocol v1 session on stdio with `MEL_TIMING_FD` support, invoking `setup`
     after reading Melpomene's `init` request (`mode`, `filter?`, `jit`, `seed`). -/
-def runWith (setup : InitCtx → IO Suite) : IO Unit := do
+public def runWith (setup : InitCtx → IO Suite) : IO Unit := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
   let timingFd? ← parseTimingFdFromEnv
   driveWorkerIO stdin stdout timingFd? setup
+
+/-- Run the Worker Protocol v1 loop on stdio with `MEL_TIMING_FD` support. -/
+public def runMain (cases : Array CaseSpec) (runtime : RuntimeOpts := {}) : IO Unit :=
+  runWith (fun _ => pure { cases, runtime })
 
 end MelSuite

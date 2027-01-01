@@ -26,6 +26,19 @@ private def fastOpts : MelSuite.CaseOpts := {
   diagnostics? := some (Json.mkObj [("static_key", toJson (1 : Nat))])
 }
 
+private def slowOpts : MelSuite.CaseOpts := {
+  group?     := some "core"
+  extraInfo? := some (Json.mkObj [("flavor", Json.str "slow")])
+}
+
+private def sumOpts : MelSuite.CaseOpts := {
+  iters?       := some 3
+  warmupIters? := some 0
+}
+
+private def disabledCase : MelSuite.CaseSpec :=
+  MelSuite.skip "disabled[one]" "not enabled" { group? := some "disabled" }
+
 def main : IO Unit :=
   MelSuite.runWith fun init => do
     let rt : MelSuite.RuntimeOpts := {
@@ -37,13 +50,10 @@ def main : IO Unit :=
       return {
         cases := #[
           MelSuite.caseMeta "core[fast]" fastOpts,
-          MelSuite.caseMeta "core[slow]" {
-            group? := some "core",
-            extraInfo? := some (Json.mkObj [("flavor", Json.str "slow")])
-          },
-          MelSuite.caseMeta "math::sum" { iters? := some 3, warmupIters? := some 0 },
+          MelSuite.caseMeta "core[slow]" slowOpts,
+          MelSuite.caseMeta "math::sum" sumOpts,
           MelSuite.caseMeta "meta[only]",
-          MelSuite.skip "disabled[one]" "not enabled" { group? := some "disabled" },
+          disabledCase,
           MelSuite.caseMeta "bad[diag]",
           MelSuite.caseMeta "err[boom]"
         ],
@@ -53,7 +63,7 @@ def main : IO Unit :=
     if (← IO.getEnv "MEL_CONF_FAIL_ON_SETUP") == some "1" then
       throw <| IO.userError "setup-failed: heavy init disabled"
 
-    let mut cases : Array MelSuite.CaseSpec := #[]
+    let mut cases : Array MelSuite.CaseSpec := Array.emptyWithCapacity 7
 
     if init.selected "core[fast]" then
       cases := cases.push (
@@ -79,26 +89,22 @@ def main : IO Unit :=
             pure (
               (MelSuite.RunOut.parity "slow_ok")
                 |>.withExtraInfo (Json.mkObj [("override", Json.bool true)])))
-          {
-            group? := some "core",
-            extraInfo? := some (Json.mkObj [("flavor", Json.str "slow")])
-          }
+          slowOpts
       )
 
     if init.selected "math::sum" then
       cases := cases.push (
-        MelSuite.case "math::sum" (pure (MelSuite.RunOut.parity "sum=42"))
-          { iters? := some 3, warmupIters? := some 0 }
+        MelSuite.case "math::sum" (pure (MelSuite.RunOut.parity "sum=42")) sumOpts
       )
 
     if init.selected "meta[only]" then
       cases := cases.push (MelSuite.caseMeta "meta[only]")
 
     if init.selected "disabled[one]" then
-      cases := cases.push (MelSuite.skip "disabled[one]" "not enabled" { group? := some "disabled" })
+      cases := cases.push disabledCase
 
     if init.selected "bad[diag]" then
-      let huge := Json.mkObj [("blob", Json.str (String.ofList (List.replicate 16500 'x')))]
+      let huge := Json.mkObj [("blob", Json.str ("".pushn 'x' 16500))]
       cases := cases.push (
         MelSuite.caseTimed "bad[diag]" (fun _ =>
           pure { totalNs := 1, out := { diagnostics? := some huge } })
