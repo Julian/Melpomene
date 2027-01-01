@@ -1,12 +1,11 @@
 [package]
 name = "mel-suite"
 version = "0.0.0-dev"
-edition = "2021"
-rust-version = "1.66"
+edition = "2024"
+rust-version = "1.85"
 license = "MIT"
 description = "Zero-dependency Melpomene Worker Protocol v1 benchmark suite adapter for Rust"
 repository = "https://github.com/Julian/Melpomene"
-homepage = "https://github.com/Julian/Melpomene"
 readme = "README.md"
 keywords = ["benchmark", "performance", "melpomene", "profiling"]
 categories = ["development-tools::profiling"]

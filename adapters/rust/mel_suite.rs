@@ -2,7 +2,7 @@
 //! Zero-dependency, `#![forbid(unsafe_code)]` Melpomene Worker Protocol v1 adapter for Rust.
 //!
 //! Works identically as a Cargo library crate (`mel-suite`) or as a drop-in single file
-//! (`mod mel_suite;`) with MSRV 1.66 and zero dependencies.
+//! (`mod mel_suite;`) with MSRV 1.85 (Edition 2024) and zero dependencies.
 //!
 //! # Cargo usage (`mel-suite`)
 //! ```no_run
@@ -132,12 +132,10 @@ impl InitCtx {
 
     /// Returns `true` when `id` matches the active Melpomene filter (or when no filter is set).
     #[must_use]
-    #[allow(clippy::option_if_let_else)] // MSRV 1.66+: avoids Option::is_none_or (1.82)
     pub fn selected(&self, id: &str) -> bool {
-        match self.filter.as_deref() {
-            Some(pat) => matches_filter(pat, id),
-            None => true,
-        }
+        self.filter
+            .as_deref()
+            .is_none_or(|pat| matches_filter(pat, id))
     }
 }
 
@@ -444,8 +442,8 @@ impl Suite {
     }
 
     /// Configures optional runtime hints reported in the `init` reply.
-    #[allow(dead_code, clippy::missing_const_for_fn)]
-    pub fn set_runtime(&mut self, runtime: RuntimeOpts) -> &mut Self {
+    #[allow(dead_code)]
+    pub const fn set_runtime(&mut self, runtime: RuntimeOpts) -> &mut Self {
         self.runtime = runtime;
         self
     }
@@ -621,41 +619,46 @@ where
     })
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    needle.is_empty()
+        || haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Matches `target` against Melpomene's case-insensitive filter syntax (comma-separated OR
 /// clauses, `+`-separated AND terms within a clause, leading `!` NOT exclusions).
 #[allow(dead_code)]
 #[must_use]
 pub fn matches_filter(pattern: &str, target: &str) -> bool {
-    let mut pos: Vec<Vec<String>> = Vec::new();
-    let mut neg: Vec<String> = Vec::new();
+    let mut has_pos = false;
+    let mut pos_matched = false;
     for raw_part in pattern.split(',') {
         let part = raw_part.trim();
         if part.is_empty() {
             continue;
         }
         if let Some(rest) = part.strip_prefix('!') {
-            let term = rest.trim().to_ascii_lowercase();
-            if !term.is_empty() {
-                neg.push(term);
+            let term = rest.trim();
+            if !term.is_empty() && contains_ignore_ascii_case(target, term) {
+                return false;
             }
         } else {
-            let subs: Vec<String> = part
-                .split('+')
-                .map(|t| t.trim().to_ascii_lowercase())
-                .filter(|t| !t.is_empty())
-                .collect();
-            if !subs.is_empty() {
-                pos.push(subs);
+            let mut terms = part.split('+').map(str::trim).filter(|t| !t.is_empty());
+            if let Some(first) = terms.next() {
+                has_pos = true;
+                if !pos_matched
+                    && contains_ignore_ascii_case(target, first)
+                    && terms.all(|term| contains_ignore_ascii_case(target, term))
+                {
+                    pos_matched = true;
+                }
             }
         }
     }
-    let target_low = target.to_ascii_lowercase();
-    let pos_ok = pos.is_empty()
-        || pos
-            .iter()
-            .any(|clause| clause.iter().all(|term| target_low.contains(term.as_str())));
-    let neg_ok = neg.iter().all(|term| !target_low.contains(term.as_str()));
-    pos_ok && neg_ok
+    !has_pos || pos_matched
 }
 
 fn drive_worker_io<R, W, F>(
@@ -757,7 +760,7 @@ fn format_init_reply(suite: &Suite) -> Result<String, String> {
         push_json_str(&mut buf, &entry.id);
         buf.push_str(",\"group\":");
         push_json_str(&mut buf, &entry.group);
-        if let Some(ref reason) = entry.skipped {
+        if let Some(reason) = &entry.skipped {
             buf.push_str(",\"skipped\":");
             push_json_str(&mut buf, reason);
         }
@@ -785,12 +788,12 @@ fn append_case_opts_json(buf: &mut String, opts: &CaseOpts) -> Result<(), String
     push_opt_u64(buf, "max_warmup_ms", opts.max_warmup_ms);
     push_opt_u64(buf, "rounds", opts.rounds);
     push_opt_u64(buf, "target_ms", opts.target_ms);
-    if let Some(ref ei) = opts.extra_info_json {
+    if let Some(ei) = &opts.extra_info_json {
         let clean = validate_raw_json_obj("extra_info", ei, None)?;
         buf.push_str(",\"extra_info\":");
         buf.push_str(clean);
     }
-    if let Some(ref diag) = opts.diagnostics_json {
+    if let Some(diag) = &opts.diagnostics_json {
         let clean = validate_raw_json_obj("diagnostics", diag, Some(MAX_DIAGNOSTICS_BYTES))?;
         buf.push_str(",\"diagnostics\":");
         buf.push_str(clean);
@@ -801,11 +804,11 @@ fn append_case_opts_json(buf: &mut String, opts: &CaseOpts) -> Result<(), String
 fn append_runtime_opts_json(buf: &mut String, rt: RuntimeOpts) {
     buf.push_str(",\"runtime\":{");
     let mut first = true;
-    push_obj_opt_bool(buf, &mut first, "jit", rt.jit);
-    push_obj_opt_u64(buf, &mut first, "jit_min_iters", rt.jit_min_iters);
-    push_obj_opt_u64(buf, &mut first, "jit_loop_iters", rt.jit_loop_iters);
-    push_obj_opt_u64(buf, &mut first, "min_warm_iters", rt.min_warm_iters);
-    push_obj_opt_u64(buf, &mut first, "min_warm_ms", rt.min_warm_ms);
+    push_obj_opt(buf, &mut first, "jit", rt.jit);
+    push_obj_opt(buf, &mut first, "jit_min_iters", rt.jit_min_iters);
+    push_obj_opt(buf, &mut first, "jit_loop_iters", rt.jit_loop_iters);
+    push_obj_opt(buf, &mut first, "min_warm_iters", rt.min_warm_iters);
+    push_obj_opt(buf, &mut first, "min_warm_ms", rt.min_warm_ms);
     buf.push('}');
 }
 
@@ -849,7 +852,7 @@ fn format_run_reply(
     default_extra_info: Option<&str>,
 ) -> Result<String, String> {
     let mut buf = format!("{{\"iters\":{iters},\"total_ns\":{}", timed.total_ns);
-    if let Some(ref parity) = timed.out.parity {
+    if let Some(parity) = &timed.out.parity {
         buf.push_str(",\"parity\":");
         push_json_str(&mut buf, parity);
     }
@@ -858,7 +861,7 @@ fn format_run_reply(
         buf.push_str(",\"extra_info\":");
         buf.push_str(clean);
     }
-    if let Some(ref diag) = timed.out.diagnostics_json {
+    if let Some(diag) = &timed.out.diagnostics_json {
         let clean = validate_raw_json_obj("diagnostics", diag, Some(MAX_DIAGNOSTICS_BYTES))?;
         buf.push_str(",\"diagnostics\":");
         buf.push_str(clean);
@@ -924,17 +927,7 @@ fn push_opt_u64(buf: &mut String, key: &str, val: Option<u64>) {
     }
 }
 
-fn push_obj_opt_bool(buf: &mut String, first: &mut bool, key: &str, val: Option<bool>) {
-    if let Some(v) = val {
-        if !*first {
-            buf.push(',');
-        }
-        let _ = write!(buf, "\"{key}\":{v}");
-        *first = false;
-    }
-}
-
-fn push_obj_opt_u64(buf: &mut String, first: &mut bool, key: &str, val: Option<u64>) {
+fn push_obj_opt<T: Display>(buf: &mut String, first: &mut bool, key: &str, val: Option<T>) {
     if let Some(v) = val {
         if !*first {
             buf.push(',');
@@ -1046,8 +1039,8 @@ impl TimingFd {
     }
 
     #[cfg(not(unix))]
-    #[allow(clippy::unused_self, clippy::missing_const_for_fn)]
-    fn write_signal(&mut self, _fd: u32, _payload: &[u8]) -> bool {
+    #[allow(clippy::unused_self)]
+    const fn write_signal(&mut self, _fd: u32, _payload: &[u8]) -> bool {
         false
     }
 }
@@ -1139,10 +1132,9 @@ const fn skip_ws(s: &str, mut i: usize) -> usize {
 }
 
 fn is_json_delim(s: &str, idx: usize) -> bool {
-    match s.as_bytes().get(idx) {
-        None => true,
-        Some(&b) => matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'),
-    }
+    s.as_bytes()
+        .get(idx)
+        .is_none_or(|&b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 fn skip_json_number(s: &str, start: usize) -> Option<usize> {
@@ -1244,16 +1236,12 @@ fn skip_json_value(s: &str, start: usize, depth: usize) -> Option<usize> {
     }
 }
 
-#[allow(clippy::option_if_let_else)] // MSRV 1.66+: avoids Option::is_some_and (1.70)
 fn validate_json_object(s: &str) -> bool {
     let i = skip_ws(s, 0);
     if s.as_bytes().get(i) != Some(&b'{') {
         return false;
     }
-    match skip_json_object(s, i, 0) {
-        Some(end) => skip_ws(s, end) == s.len(),
-        None => false,
-    }
+    skip_json_object(s, i, 0).is_some_and(|end| skip_ws(s, end) == s.len())
 }
 
 /// Top-level JSON object scanner that respects string literals and nested `{}`/`[]`.
@@ -1416,6 +1404,10 @@ mod tests {
         assert!(matches_filter(pat, "encode_fast"));
         assert!(!matches_filter(pat, "parse_small_legacy"));
         assert!(!matches_filter(pat, "encode_small"));
+        assert!(matches_filter(" + ,   + ", "anything"));
+        assert!(!matches_filter("!beta, alpha", "alpha_beta"));
+        assert!(!matches_filter("very_long_needle", "short"));
+        assert!(matches_filter("\u{1F600}+emoji", "my_EMOJI_\u{1F600}"));
 
         let ctx_none = InitCtx {
             mode: InitMode::Bench,
@@ -1600,11 +1592,7 @@ mod tests {
         let err = ctx.measure_try_then(
             |i| {
                 seen.push(i);
-                if i == 1 {
-                    Err("work_err")
-                } else {
-                    Ok(i)
-                }
+                if i == 1 { Err("work_err") } else { Ok(i) }
             },
             |_| {
                 finish_on_err = true;
@@ -1823,11 +1811,7 @@ mod tests {
         let prep_err = ctx.measure_each_try_then(
             |i| {
                 prep_seen.push(i);
-                if i == 1 {
-                    Err("prep_fail")
-                } else {
-                    Ok(i)
-                }
+                if i == 1 { Err("prep_fail") } else { Ok(i) }
             },
             |s| {
                 work_seen.push(*s);
@@ -1972,7 +1956,7 @@ mod tests {
     #[test]
     fn suite_run_io_parity_extra_info_and_diagnostics() {
         let mut suite = Suite::new();
-        let phases = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let phases = Rc::new(RefCell::new(Vec::new()));
         let phases_cb = Rc::clone(&phases);
 
         suite.case_timed(
@@ -2295,7 +2279,9 @@ mod tests {
         assert!(out.contains("\"id\":\"blank_grp[1]\",\"group\":\"blank_grp\""));
         assert!(out.contains("\"id\":\"empty_grp::sub\",\"group\":\"empty_grp\""));
         assert!(out.contains("\"id\":\"skip_ws\",\"group\":\"skip_ws\",\"skipped\":\"skipped\""));
-        assert!(out.contains("\"id\":\"skip_trim\",\"group\":\"skip_trim\",\"skipped\":\"no gpu\""));
+        assert!(
+            out.contains("\"id\":\"skip_trim\",\"group\":\"skip_trim\",\"skipped\":\"no gpu\"")
+        );
     }
 
     #[test]

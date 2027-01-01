@@ -4,7 +4,7 @@ Zero-dependency, `#![forbid(unsafe_code)]` Rust adapter for the [**Melpomene Wor
 
 - **Zero dependencies** (`std` only, no dev-dependencies)
 - **`#![forbid(unsafe_code)]`**
-- **MSRV**: Rust **1.66** (for `std::hint::black_box`)
+- **MSRV**: Rust **1.85** (Edition 2024)
 - **Single source of truth**: `mel_suite.rs` works identically as a Cargo library crate (`mel-suite`) or as a drop-in single file (`mod mel_suite;`)
 
 ## Usage
