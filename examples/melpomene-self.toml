@@ -4,13 +4,6 @@ build_cmd = "lake build"
 share_caches = true
 owned_prefixes = ["Melpomene"]
 
-[objectives]
-rope_percent = 1.0
-max_regression_percent = 2.0
-layout_floor_percent = 3.0
-max_memory_regression_pct = 25.0
-blocks = 32
-
 [[benchmarks]]
 id = "diff_profiles"
 command = "./.lake/build/bin/mel probe --profile-base fixtures/{input}_a.folded --profile-cand fixtures/{input}_b.folded"

@@ -34,21 +34,21 @@ lka_tests = "${LEAN_KERNEL_ARENA_TESTS:-{lka}/_build/tests}"
 [runtimes]
 rpylean = "./rpylean-c"
 
+[matrix]
+runtime = ["rpylean"]
+
 [env]
 # Melpomene already raises RLIMIT_STACK via min_stack_mb = 64, so skip rpylean-c's self-re-exec.
 RPYLEAN_STACK_GROWN = "1"
 
 [objectives]
 rope_percent = 0.5
-max_regression_percent = 2.0
 layout_floor_percent = 3.0
 max_memory_regression_pct = 20.0
-blocks = 32
 
 [[benchmarks]]
 id = "check_st"
 command = "{runtime} check -j 1 {lka_tests}/good/{input}.ndjson"
-runtimes = ["rpylean"]
 jit = true
 metric = "instructions"
 blocks = 8
@@ -60,7 +60,6 @@ input = ["init", "std", "cedar", "cslib", "navier-stokes-euler"]
 [[benchmarks]]
 id = "check_parallel"
 command = "{runtime} check -j auto {lka_tests}/good/{input}.ndjson"
-runtimes = ["rpylean"]
 jit = true
 # Forked `-j auto` workers are excluded from macOS task-scoped `instructions`, so parallel runs
 # use `wall` (or override with `--metric user` / `--metric minor-faults`).
@@ -74,7 +73,6 @@ input = ["cslib", "navier-stokes-euler"]
 [[benchmarks]]
 id = "jit_perf"
 command = "{runtime} check -j 1 {lka_tests}/perf/{input}.ndjson"
-runtimes = ["rpylean"]
 jit = true
 metric = "instructions"
 blocks = 8

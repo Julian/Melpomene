@@ -3,13 +3,6 @@
 build_cmd = "cargo build --release --bins"
 owned_prefixes = ["my_crate::", "src/"]
 
-[objectives]
-rope_percent = 1.0
-max_regression_percent = 2.0
-layout_floor_percent = 3.0
-max_memory_regression_pct = 25.0
-blocks = 32
-
 [[benchmarks]]
 id = "parse_and_index"
 command = "./target/release/bench_parse --n {input}"
