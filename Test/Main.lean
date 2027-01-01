@@ -11211,15 +11211,16 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
     -- 9a2. `ScopeTimer`, `measureScoped` / `measureScopedThen`, nesting/expiry/missing-call guards, & `shouldBracketPerIter`
     let rScoped ← ctx3.measureScopedThen
       (work := fun i timer => do
-        IO.sleep 10
+        IO.sleep 15
         let a ← timer.time do
-          IO.sleep 1
+          let tStart ← IO.monoNanosNow
+          while (← IO.monoNanosNow) == tStart do pure ()
           pure ((i + 1) * 10)
-        IO.sleep 10
+        IO.sleep 15
         let b ← timer.time (pure (i + 1))
         pure (a + b))
       (finish := fun last => do
-        IO.sleep 10
+        IO.sleep 15
         pure (MelSuite.RunOut.parity s!"sc:{last}"))
     let missingMsg ←
       try
@@ -11254,12 +11255,15 @@ private def testLanguageAgnosticWorkerProtocol : IO Unit := do
       !MelSuite.shouldBracketPerIter 500 60000 5999 &&
       MelSuite.shouldBracketPerIter 500 10000 50000 &&
       !MelSuite.shouldBracketPerIter 500 10000 10000
-    check "Lean MelSuite adapter: measureScoped / ScopeTimer guards (missing/nested/expired) & shouldBracketPerIter"
-      (rScoped.out.parity? == some "sc:33" && rScoped.totalNs > 0 && rScoped.totalNs < 25_000_000 &&
-       missingMsg.contains "without calling timer.time()" &&
-       nestedMsg.contains "nested" &&
-       expiredMsg.contains "outside its measureScoped" &&
-       bracketThreshOk)
+    let scopedOk :=
+      rScoped.out.parity? == some "sc:33" && rScoped.totalNs > 0 && rScoped.totalNs < 25_000_000 &&
+      missingMsg.contains "without calling timer.time()" &&
+      nestedMsg.contains "nested" &&
+      expiredMsg.contains "outside its measureScoped" &&
+      bracketThreshOk
+    if !scopedOk then
+      IO.eprintln s!"  lean_adapter_scoped fail: totalNs={rScoped.totalNs} parity={repr rScoped.out.parity?} missing={repr missingMsg} nested={repr nestedMsg} expired={repr expiredMsg} thresh={bracketThreshOk}"
+    check "Lean MelSuite adapter: measureScoped / ScopeTimer guards (missing/nested/expired) & shouldBracketPerIter" scopedOk
 
     -- 9b. `runWithIO` lazy list / filter / `caseMeta` / `caseTimed` / `RuntimeOpts` / `extra_info` fallback
     let heavyRunsRef ← IO.mkRef (0 : Nat)
