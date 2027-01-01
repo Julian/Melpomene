@@ -41,17 +41,13 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.io.PrintStream
 import java.io.Reader
 import java.io.Writer
-import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.Continuation
-import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.startCoroutine
 
@@ -65,9 +61,7 @@ private const val REPLACEMENT_CHAR = '\uFFFD'
 private const val MAX_DIAGNOSTICS_BYTES = 16_384
 private const val MAX_JSON_DEPTH = 64
 private const val MAX_UINT32 = 0xFFFF_FFFFL
-private const val TRUE_LITERAL_LEN = 4
-private const val FALSE_LITERAL_LEN = 5
-private const val NULL_LITERAL_LEN = 4
+private val GROUP_SEPARATORS = listOf("[", "::")
 
 class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
     enum class Phase {
@@ -163,12 +157,10 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
         ): TimedOut {
             var last: Any? = null
             val t0 = System.nanoTime()
-            var i = 0
-            while (i < iters) {
+            for (i in 0..<iters) {
                 val value = body(i)
                 blackholeSink = value
                 last = value
-                i += 1
             }
             val totalNs = (System.nanoTime() - t0).coerceAtLeast(0L)
             @Suppress("UNCHECKED_CAST")
@@ -187,8 +179,7 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
         ): TimedOut {
             var totalNs = 0L
             var last: Any? = null
-            var i = 0
-            while (i < iters) {
+            for (i in 0..<iters) {
                 val state = setup(i)
                 var bodyErr: Throwable? = null
                 try {
@@ -213,7 +204,6 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
                         }
                     }
                 }
-                i += 1
             }
             @Suppress("UNCHECKED_CAST")
             return TimedOut(totalNs = totalNs, out = finish(last as T))
@@ -324,10 +314,8 @@ class MelSuite(private val runtime: RuntimeOpts = RuntimeOpts()) {
     internal suspend fun executeRun(line: String, timingFd: MelTimingFd): Map<String, Any?> {
         val idxLong = MelJson.extractLong(line, "idx") ?: error("missing idx")
         val itersLong = MelJson.extractLong(line, "iters") ?: error("missing iters")
-        require(idxLong in 0L until entries.size.toLong()) { "case idx out of range: $idxLong" }
-        require(itersLong >= 1L && itersLong <= Int.MAX_VALUE.toLong()) {
-            "invalid iters: $itersLong"
-        }
+        require(idxLong in 0L..<entries.size.toLong()) { "case idx out of range: $idxLong" }
+        require(itersLong in 1L..Int.MAX_VALUE.toLong()) { "invalid iters: $itersLong" }
         val entry = entries[idxLong.toInt()]
         val fn = entry.body ?: error("cannot run skipped or metadata-only case '${entry.id}'")
         val phase = Phase.fromWire(MelJson.extractString(line, "phase"))
@@ -439,7 +427,7 @@ private fun singleInit(
 }
 
 private fun validateDiagnosticsSize(diagnostics: Map<String, Any?>) {
-    val bytes = MelJson.encode(diagnostics).toByteArray(StandardCharsets.UTF_8).size
+    val bytes = MelJson.encode(diagnostics).toByteArray(Charsets.UTF_8).size
     require(bytes <= MAX_DIAGNOSTICS_BYTES) {
         "diagnostics JSON exceeds maximum size of $MAX_DIAGNOSTICS_BYTES bytes (got $bytes)"
     }
@@ -450,11 +438,9 @@ private suspend fun driveWorkerStreams(
     output: Writer,
     onInit: suspend (MelSuite.InitCtx) -> MelSuite,
 ) {
-    val reader = (input as? BufferedReader) ?: BufferedReader(input)
-    val writer = (output as? BufferedWriter) ?: BufferedWriter(output)
     driveWorkerIo(
-        reader = reader,
-        writer = writer,
+        reader = input.buffered(),
+        writer = output.buffered(),
         timingFd = MelTimingFd(null),
         onInit = onInit,
     )
@@ -466,8 +452,8 @@ private suspend fun driveWorkerStdio(onInit: suspend (MelSuite.InitCtx) -> MelSu
     // Redirect user `println(...)` calls to stderr so JSONL replies on real stdout stay clean.
     System.setOut(System.err)
     try {
-        val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
-        val writer = BufferedWriter(OutputStreamWriter(protoOut, StandardCharsets.UTF_8))
+        val reader = System.`in`.bufferedReader(Charsets.UTF_8)
+        val writer = protoOut.bufferedWriter(Charsets.UTF_8)
         val timingFd = MelTimingFd.fromEnv()
         driveWorkerIo(reader = reader, writer = writer, timingFd = timingFd, onInit = onInit)
     } finally {
@@ -485,23 +471,18 @@ private suspend fun driveWorkerIo(
     try {
         var keepRunning = true
         while (keepRunning) {
-            val raw = reader.readLine()
-            if (raw == null) {
-                keepRunning = false
-            } else {
-                val line = raw.trim()
-                if (line.isNotEmpty()) {
-                    val outcome =
-                        dispatchWorkerLine(
-                            line = line,
-                            currentSuite = suite,
-                            timingFd = timingFd,
-                            writer = writer,
-                            onInit = onInit,
-                        )
-                    suite = outcome.suite
-                    keepRunning = outcome.keepRunning
-                }
+            val line = reader.readLine()?.trim() ?: break
+            if (line.isNotEmpty()) {
+                val outcome =
+                    dispatchWorkerLine(
+                        line = line,
+                        currentSuite = suite,
+                        timingFd = timingFd,
+                        writer = writer,
+                        onInit = onInit,
+                    )
+                suite = outcome.suite
+                keepRunning = outcome.keepRunning
             }
         }
     } finally {
@@ -594,17 +575,17 @@ private fun writeJsonLine(writer: BufferedWriter, payload: String) {
 
 private fun defaultGroup(id: String): String {
     var best = id.length
-    for (sep in listOf("[", "::")) {
+    for (sep in GROUP_SEPARATORS) {
         val idx = id.indexOf(sep)
-        if (idx in 1 until best) best = idx
+        if (idx in 1..<best) best = idx
     }
     return if (best < id.length) id.substring(0, best) else id
 }
 
 private fun parseFilterClauses(pattern: String): Pair<List<List<String>>, List<String>> {
-    val pos = ArrayList<List<String>>()
-    val neg = ArrayList<String>()
-    for (rawPart in pattern.split(',')) {
+    val pos = mutableListOf<List<String>>()
+    val neg = mutableListOf<String>()
+    for (rawPart in pattern.splitToSequence(',')) {
         val part = rawPart.trim()
         if (part.isEmpty()) continue
         if (part.startsWith('!')) {
@@ -612,7 +593,9 @@ private fun parseFilterClauses(pattern: String): Pair<List<List<String>>, List<S
             if (term.isNotEmpty()) neg.add(term)
         } else {
             val subs =
-                part.split('+').map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }
+                part.split('+').mapNotNull { raw ->
+                    raw.trim().takeIf { it.isNotEmpty() }?.lowercase(Locale.US)
+                }
             if (subs.isNotEmpty()) pos.add(subs)
         }
     }
@@ -623,13 +606,9 @@ private fun runSyncSuspend(block: suspend () -> Unit) {
     val latch = CountDownLatch(1)
     val outcome = AtomicReference<Result<Unit>>()
     block.startCoroutine(
-        object : Continuation<Unit> {
-            override val context: CoroutineContext = EmptyCoroutineContext
-
-            override fun resumeWith(result: Result<Unit>) {
-                outcome.set(result)
-                latch.countDown()
-            }
+        Continuation<Unit>(EmptyCoroutineContext) { result ->
+            outcome.set(result)
+            latch.countDown()
         }
     )
     if (outcome.get() == null) {
@@ -677,7 +656,7 @@ internal class MelTimingFd(private val fd: Int?) : AutoCloseable {
     private fun writeSignal(targetFd: Int, payload: String): Boolean =
         try {
             val out = stream ?: FileOutputStream("/dev/fd/$targetFd", true).also { stream = it }
-            out.write(payload.toByteArray(StandardCharsets.US_ASCII))
+            out.write(payload.toByteArray(Charsets.US_ASCII))
             out.flush()
             true
         } catch (_: IOException) {
@@ -810,8 +789,8 @@ internal object MelJson {
     fun extractBoolean(line: String, key: String): Boolean? {
         val start = findFieldValueStart(line, key) ?: return null
         return when {
-            matchesLiteral(line, start, "true", TRUE_LITERAL_LEN) -> true
-            matchesLiteral(line, start, "false", FALSE_LITERAL_LEN) -> false
+            matchesLiteral(line, start, "true") -> true
+            matchesLiteral(line, start, "false") -> false
             else -> null
         }
     }
@@ -826,8 +805,8 @@ internal object MelJson {
         return if (digitCount == 0 || hasLeadingZero || !isValueBoundary(s, i)) null else i
     }
 
-    private fun matchesLiteral(s: String, start: Int, lit: String, len: Int): Boolean =
-        s.startsWith(lit, startIndex = start) && isValueBoundary(s, start + len)
+    private fun matchesLiteral(s: String, start: Int, lit: String): Boolean =
+        s.startsWith(lit, startIndex = start) && isValueBoundary(s, start + lit.length)
 
     private fun isValueBoundary(s: String, idx: Int): Boolean =
         idx >= s.length || isDelimiterChar(s[idx]) || isJsonWs(s[idx])
@@ -853,15 +832,14 @@ internal object MelJson {
         while (i < s.length && found == null && !failed) {
             val ch = s[i]
             i += 1
-            if (ch == '"') {
-                found = sb.toString() to i
-            } else if (ch == '\\') {
-                val next = decodeEscape(s, i, sb)
-                if (next == null) failed = true else i = next
-            } else if (ch.code < CONTROL_CHAR_LIMIT) {
-                failed = true
-            } else {
-                sb.append(ch)
+            when {
+                ch == '"' -> found = sb.toString() to i
+                ch == '\\' -> {
+                    val next = decodeEscape(s, i, sb)
+                    if (next == null) failed = true else i = next
+                }
+                ch.code < CONTROL_CHAR_LIMIT -> failed = true
+                else -> sb.append(ch)
             }
         }
         return found
@@ -880,7 +858,7 @@ internal object MelJson {
         val end = hexStart + UNICODE_ESCAPE_LEN
         if (end > s.length) return null
         var validHex = true
-        for (idx in hexStart until end) {
+        for (idx in hexStart..<end) {
             if (!isAsciiHexDigit(s[idx])) validHex = false
         }
         return if (validHex) Char(s.substring(hexStart, end).toInt(HEX_RADIX)) else null
@@ -891,7 +869,7 @@ internal object MelJson {
         val end = hexStart + UNICODE_ESCAPE_LEN
         return if (unit.isHighSurrogate()) {
             val lowUnit =
-                if (end + 1 < s.length && s[end] == '\\' && s[end + 1] == 'u') {
+                if (s.startsWith("\\u", startIndex = end)) {
                     parseHexCodeUnit(s, end + 2)
                 } else {
                     null
@@ -926,8 +904,8 @@ internal object MelJson {
             else -> null
         }
 
-    private fun matchLiteralEnd(s: String, start: Int, lit: String, len: Int): Int? =
-        if (matchesLiteral(s, start, lit, len)) start + len else null
+    private fun matchLiteralEnd(s: String, start: Int, lit: String): Int? =
+        if (matchesLiteral(s, start, lit)) start + lit.length else null
 
     private fun skipValue(s: String, start: Int, depth: Int): Int? {
         if (depth > MAX_JSON_DEPTH) return null
@@ -937,9 +915,9 @@ internal object MelJson {
             '"' -> parseStringAt(s, i)?.second
             '{' -> skipObject(s, i, depth)
             '[' -> skipArray(s, i, depth)
-            't' -> matchLiteralEnd(s, i, "true", TRUE_LITERAL_LEN)
-            'f' -> matchLiteralEnd(s, i, "false", FALSE_LITERAL_LEN)
-            'n' -> matchLiteralEnd(s, i, "null", NULL_LITERAL_LEN)
+            't' -> matchLiteralEnd(s, i, "true")
+            'f' -> matchLiteralEnd(s, i, "false")
+            'n' -> matchLiteralEnd(s, i, "null")
             else -> skipNumber(s, i)
         }
     }
@@ -963,12 +941,10 @@ internal object MelJson {
             val header = parseObjectFieldHeader(s, i)
             val afterVal = header?.let { skipValue(s, it.second, depth + 1) }
             val step = afterVal?.let { advanceContainer(s, it, '}') }
-            if (step == null) {
-                failed = true
-            } else if (step < 0) {
-                endIdx = -step
-            } else {
-                i = step
+            when {
+                step == null -> failed = true
+                step < 0 -> endIdx = -step
+                else -> i = step
             }
         }
         return endIdx
@@ -982,12 +958,10 @@ internal object MelJson {
         while (endIdx == null && !failed) {
             val afterVal = skipValue(s, i, depth + 1)
             val step = afterVal?.let { advanceContainer(s, it, ']') }
-            if (step == null) {
-                failed = true
-            } else if (step < 0) {
-                endIdx = -step
-            } else {
-                i = step
+            when {
+                step == null -> failed = true
+                step < 0 -> endIdx = -step
+                else -> i = step
             }
         }
         return endIdx
@@ -1010,13 +984,10 @@ internal object MelJson {
         var i = start
         if (i < s.length && s[i] == '-') i += 1
         if (i >= s.length) return null
-        val ch = s[i]
-        return if (ch == '0') {
-            i + 1
-        } else if (ch in '1'..'9') {
-            scanDigitsRequired(s, i)
-        } else {
-            null
+        return when (s[i]) {
+            '0' -> i + 1
+            in '1'..'9' -> scanDigitsRequired(s, i)
+            else -> null
         }
     }
 
@@ -1051,12 +1022,10 @@ internal object MelJson {
         var found: Int? = null
         while (found == null && i in line.indices && line[i] != '}') {
             val header = parseObjectFieldHeader(line, i)
-            if (header == null) {
-                i = line.length
-            } else if (header.first == targetKey) {
-                found = header.second
-            } else {
-                i = advancePastFieldValue(line, header.second) ?: line.length
+            when {
+                header == null -> i = line.length
+                header.first == targetKey -> found = header.second
+                else -> i = advancePastFieldValue(line, header.second) ?: line.length
             }
         }
         return found

@@ -1,19 +1,15 @@
 package com.grayvines.melpomene
 
-import java.io.BufferedReader
-import java.io.BufferedWriter
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
 import java.io.Reader
 import java.io.StringReader
 import java.io.StringWriter
 import java.io.Writer
-import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import kotlin.coroutines.Continuation
-import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.startCoroutine
@@ -38,13 +34,9 @@ class MelSuiteTest {
         val latch = CountDownLatch(1)
         val resultRef = AtomicReference<Result<T>>()
         block.startCoroutine(
-            object : Continuation<T> {
-                override val context: CoroutineContext = EmptyCoroutineContext
-
-                override fun resumeWith(result: Result<T>) {
-                    resultRef.set(result)
-                    latch.countDown()
-                }
+            Continuation<T>(EmptyCoroutineContext) { result ->
+                resultRef.set(result)
+                latch.countDown()
             }
         )
         latch.await()
@@ -52,9 +44,7 @@ class MelSuiteTest {
     }
 
     private suspend fun <T> suspendOnWorkerThread(compute: () -> T): T = suspendCoroutine { cont ->
-        val worker = Thread { cont.resume(compute()) }
-        worker.isDaemon = true
-        worker.start()
+        thread(isDaemon = true) { cont.resume(compute()) }
     }
 
     private fun jsonLines(raw: String): List<String> =
@@ -726,8 +716,8 @@ class MelSuiteTest {
         var listInit: MelSuite.InitCtx? = null
         val listOut = StringWriter()
         MelSuite.runWith(
-            input = BufferedReader(StringReader("""{"cmd":"init","mode":"list","filter":"   "}""")),
-            output = BufferedWriter(listOut),
+            input = StringReader("""{"cmd":"init","mode":"list","filter":"   "}""").buffered(),
+            output = listOut.buffered(),
         ) { init, suite ->
             listInit = init
             suite.caseMeta("lazy_case")
@@ -1209,8 +1199,8 @@ class MelSuiteTest {
             // Normal return with noisy println and real async suspension
             val outBuf = ByteArrayOutputStream()
             val errBuf = ByteArrayOutputStream()
-            val fakeOut = PrintStream(outBuf, true, StandardCharsets.UTF_8)
-            val fakeErr = PrintStream(errBuf, true, StandardCharsets.UTF_8)
+            val fakeOut = PrintStream(outBuf, true, Charsets.UTF_8)
+            val fakeErr = PrintStream(errBuf, true, Charsets.UTF_8)
             val script =
                 """{"cmd":"init","mode":"bench"}""" +
                     "\n" +
@@ -1219,7 +1209,7 @@ class MelSuiteTest {
                     """{"cmd":"quit"}""" +
                     "\n"
 
-            System.setIn(ByteArrayInputStream(script.toByteArray(StandardCharsets.UTF_8)))
+            System.setIn(script.byteInputStream(Charsets.UTF_8))
             System.setOut(fakeOut)
             System.setErr(fakeErr)
 
@@ -1234,8 +1224,8 @@ class MelSuiteTest {
                 .runMain()
 
             assertSame(fakeOut, System.out, "System.out must be restored after normal runMain()")
-            val stdoutText = outBuf.toString(StandardCharsets.UTF_8)
-            val stderrText = errBuf.toString(StandardCharsets.UTF_8)
+            val stdoutText = outBuf.toString(Charsets.UTF_8)
+            val stderrText = errBuf.toString(Charsets.UTF_8)
             assertFalse(stdoutText.contains("stdout-noise-from-case"))
             assertTrue(stderrText.contains("stdout-noise-from-case"))
             val replies = jsonLines(stdoutText)
@@ -1246,12 +1236,12 @@ class MelSuiteTest {
             // Protocol error via runMainWith still restores System.out
             val errOutBuf = ByteArrayOutputStream()
             val errErrBuf = ByteArrayOutputStream()
-            val fakeOut2 = PrintStream(errOutBuf, true, StandardCharsets.UTF_8)
-            val fakeErr2 = PrintStream(errErrBuf, true, StandardCharsets.UTF_8)
+            val fakeOut2 = PrintStream(errOutBuf, true, Charsets.UTF_8)
+            val fakeErr2 = PrintStream(errErrBuf, true, Charsets.UTF_8)
             val failingScript =
                 """{"cmd":"init"}""" + "\n" + """{"cmd":"unknown_cmd"}""" + "\n"
 
-            System.setIn(ByteArrayInputStream(failingScript.toByteArray(StandardCharsets.UTF_8)))
+            System.setIn(failingScript.byteInputStream(Charsets.UTF_8))
             System.setOut(fakeOut2)
             System.setErr(fakeErr2)
 
@@ -1263,8 +1253,8 @@ class MelSuiteTest {
             }
 
             assertSame(fakeOut2, System.out, "System.out must be restored after protocol error")
-            val errStdoutText = errOutBuf.toString(StandardCharsets.UTF_8)
-            val errStderrText = errErrBuf.toString(StandardCharsets.UTF_8)
+            val errStdoutText = errOutBuf.toString(Charsets.UTF_8)
+            val errStderrText = errErrBuf.toString(Charsets.UTF_8)
             assertFalse(errStdoutText.contains("noise-during-init"))
             assertTrue(errStderrText.contains("noise-during-init"))
             val errReplies = jsonLines(errStdoutText)
