@@ -1,4 +1,6 @@
-import Init.Data.Rat.Basic
+module
+
+public import Init.Data.Rat.Basic
 
 namespace Melpomene.Stats
 
@@ -10,6 +12,8 @@ exact `Rat` Kim–DeMets α-spending, guarded Marriott–Pope AR(1) variance inf
 conservative Zwiers–von Storch `dfEffOpt` (never clamped upward), exact bisected Student-t
 critical values, and a conservative monotone skewness guard.
 -/
+
+@[expose] public section
 
 structure PosNat where
   val : Nat
@@ -184,9 +188,11 @@ def pairedResiduals (base cand : List Nat) : List Rat :=
   if sb == 0 then c.map fun (ci : Nat) => (ci : Rat)
   else (b.zip c).map fun (bi, ci) => (((sb : Int) * (ci : Int) - (sc : Int) * (bi : Int)) : Rat)
 
+end
+
 /-- Convert an arbitrary-precision `Rat` to `Float` without intermediate `DBL_MAX` overflow on
     large numerators/denominators (shifts into ~57-bit mantissas and rescales via `scaleB`). -/
-def ratToFloat (r : Rat) : Float :=
+public def ratToFloat (r : Rat) : Float :=
   if r.num == 0 then 0.0
   else
     let a := r.num.natAbs
@@ -197,37 +203,37 @@ def ratToFloat (r : Rat) : Float :=
     let mag := if sa == sd then q else Float.scaleB q ((sa : Int) - (sd : Int))
     if r.num < 0 then -mag else mag
 
-private def piFloat : Float := 3.14159265358979323846
-private def twoPiFloat : Float := 2.0 * piFloat
-private def lanczosCoeffs : Array Float := #[
+def piFloat : Float := 3.14159265358979323846
+def twoPiFloat : Float := 2.0 * piFloat
+def lanczosCoeffs : Array Float := #[
   0.99999999999980993, 676.5203681218851, -1259.1392167224028,
   771.32342877765313, -176.61502916214059, 12.507343278686905,
   -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7
 ]
-private def betacfTiny : Float := 1.0e-30
-private def betacfEps : Float := 3.0e-13
-private def tCritMinAlpha : Float := 1.0e-12
-private def tCritSafetyMul : Float := 1.0 + 1.0e-9
-private def tCritSqCap : Float := 1.0e12
-private def tCritSqScale : Float := 1000000.0
+def betacfTiny : Float := 1.0e-30
+def betacfEps : Float := 3.0e-13
+def tCritMinAlpha : Float := 1.0e-12
+def tCritSafetyMul : Float := 1.0 + 1.0e-9
+def tCritSqCap : Float := 1.0e12
+def tCritSqScale : Float := 1000000.0
 
-private partial def logGamma (x : Float) : Float := Id.run do
+partial def logGamma (x : Float) : Float := Id.run do
   if x < 0.5 then
     return Float.log piFloat - Float.log (Float.sin (piFloat * x)) - logGamma (1.0 - x)
   let z := x - 1.0
   let mut acc := lanczosCoeffs[0]!
-  for i in [1:lanczosCoeffs.size] do acc := acc + lanczosCoeffs[i]! / (z + Float.ofNat i)
+  for i in 1...<lanczosCoeffs.size do acc := acc + lanczosCoeffs[i]! / (z + Float.ofNat i)
   let t := z + 7.5
   return 0.5 * Float.log twoPiFloat + (z + 0.5) * Float.log t - t + Float.log acc
 
-private def betacf (a b x : Float) : Float := Id.run do
+def betacf (a b x : Float) : Float := Id.run do
   let qab := a + b; let qap := a + 1.0; let qam := a - 1.0
   let mut c := 1.0
   let mut d := 1.0 - qab * x / qap
   if Float.abs d < betacfTiny then d := betacfTiny
   d := 1.0 / d
   let mut h := d
-  for m in [1:251] do
+  for m in 1...<251 do
     let mf := Float.ofNat m; let m2 := 2.0 * mf
     let aa1 := mf * (b - mf) * x / ((qam + m2) * (a + m2))
     d := 1.0 + aa1 * d; if Float.abs d < betacfTiny then d := betacfTiny
@@ -241,7 +247,7 @@ private def betacf (a b x : Float) : Float := Id.run do
     if Float.abs (del - 1.0) < betacfEps then break
   return h
 
-def regIncBeta (a b x : Float) : Float :=
+public def regIncBeta (a b x : Float) : Float :=
   if x <= 0.0 then 0.0
   else if x >= 1.0 then 1.0
   else
@@ -250,32 +256,34 @@ def regIncBeta (a b x : Float) : Float :=
     if x < (a + 1.0) / (a + b + 2.0) then bt * betacf a b x / a
     else 1.0 - bt * betacf b a (1.0 - x) / b
 
-def studentTUpperPVal (tObs : Float) (df : Nat) : Float :=
+public def studentTUpperPVal (tObs : Float) (df : Nat) : Float :=
   let v := Float.ofNat (max 1 df)
   let x := v / (v + tObs * tObs)
   let halfTwoTail := 0.5 * regIncBeta (v / 2.0) 0.5 x
   if tObs >= 0.0 then halfTwoTail else 1.0 - halfTwoTail
 
 /-- Exact conservative upper-tail Student-t quantile `t_{1 - alpha, df}` via bisection. -/
-def tCritFloat (alpha : Float) (df : Nat) : Float := Id.run do
+public def tCritFloat (alpha : Float) (df : Nat) : Float := Id.run do
   let dfUse := max 1 df
   if alpha >= 0.5 then return 0.0
   let a := if alpha <= tCritMinAlpha then tCritMinAlpha else alpha
   let mut lo := 0.0
   let mut hi := 1.0
-  for _ in [0:60] do
+  for _ in 0...<60 do
     if studentTUpperPVal hi dfUse <= a then break
     lo := hi; hi := hi * 2.0
-  for _ in [0:64] do
+  for _ in 0...<64 do
     let mid := 0.5 * (lo + hi)
     if mid == lo || mid == hi then break
     if studentTUpperPVal mid dfUse > a then lo := mid else hi := mid
   return hi * tCritSafetyMul
 
-def tCritSqRat (alpha : Rat) (df : Nat) : Rat :=
+public def tCritSqRat (alpha : Rat) (df : Nat) : Rat :=
   let tc := tCritFloat (ratToFloat alpha) df
   let sq := min tCritSqCap (tc * tc)
   mkRat (sq * tCritSqScale + 1.0).toUInt64.toNat 1000000
+
+@[expose] public section
 
 /-- Conservative monotone skewness-adjusted mean for lower-tail test (`H₁: E[X] < 0`) computed
     from precomputed moments `(n, mu, g0, mu3)`. Combines Johnson (1978) with Hall's (1992)
@@ -359,10 +367,14 @@ def relDeltaCeilBps (base cand : Nat) : Int :=
   if base == 0 then 0
   else ((mkRat cand base - 1) * 10000).ceil
 
+end
+
 /-- Speedup ratio `base / cand` (`> 1.0` = faster, `< 1.0` = slower), returning `0.0` when either
     measurement is zero so formatters display `"n/a"` rather than fabricating `1.00x`. -/
-def speedupRatio (base cand : Nat) : Float :=
+public def speedupRatio (base cand : Nat) : Float :=
   if base > 0 && cand > 0 then Float.ofNat base / Float.ofNat cand else 0.0
+
+@[expose] public section
 
 structure CompareDecision where
   verdict        : Verdict
@@ -408,6 +420,8 @@ def buildLookPlan (uMax minWin : Nat) (alpha : Rat := mkRat 1 20)
     let aWin? := if u >= minWin then (winMap.find? (fun p => p.1 == u)).map Prod.snd else none
     { u, alphaReg := aReg, alphaWin? := aWin? }
 
+end
+
 /-- Nominal fixed-sample AR(1)-adjusted two-sided 95% Student-t confidence interval
     `(lowBps, highBps)` for relative time delta `sum(cand) / sum(base) - 1` (negative = faster,
     positive = slower) using paired linear residuals at `r̂` (not sequentially, Bonferroni, or
@@ -415,7 +429,7 @@ def buildLookPlan (uMax minWin : Nat) (alpha : Rat := mkRat 1 20)
     from the nominal 95% endpoints).
     Endpoints are rounded strictly outward (`lo ≤ exact - half`, `hi ≥ exact + half`).
     Returns `none` when `base` sums to 0, drift is detected, or `dfEffOpt` is unavailable. -/
-def deltaCi95Bps (base cand : List Nat) : Option (Int × Int) :=
+public def deltaCi95Bps (base cand : List Nat) : Option (Int × Int) :=
   let n := min base.length cand.length
   if n < 4 then none
   else
@@ -454,6 +468,8 @@ def deltaCi95Bps (base cand : List Nat) : Option (Int × Int) :=
               let hi : Int := deltaFloor + ((Float.ceil (frac + half)).toUInt64.toNat : Int)
               some (lo, hi)
 
+@[expose] public section
+
 structure LookEval where
   blocksUsed   : Nat
   deltaBps     : Int
@@ -466,7 +482,9 @@ structure LookEval where
   equivCert    : Bool
   deriving Repr, Inhabited
 
-def evalLook (base cand : List Nat) (plan : LookPlan) (ropeBps regBps : Nat) : LookEval :=
+end
+
+public def evalLook (base cand : List Nat) (plan : LookPlan) (ropeBps regBps : Nat) : LookEval :=
   let n := min base.length cand.length
   let b := base.take n; let c := cand.take n
   let sb : Nat := b.foldl (· + ·) 0
@@ -491,6 +509,8 @@ def evalLook (base cand : List Nat) (plan : LookPlan) (ropeBps regBps : Nat) : L
   { blocksUsed := n, deltaBps, deltaCeilBps, rhoCorr := rho,
     dfEff, driftBlocked, speedCert := speedOk, regCert := regOk, equivCert := eqOk }
 
+@[expose] public section
+
 def earlyStopVerdict (ev : LookEval) (minWin layoutFloorBps : Nat) : Option Verdict :=
   if ev.regCert then some .regression
   else if ev.blocksUsed >= minWin && ev.speedCert && ev.deltaCeilBps <= -(layoutFloorBps : Int) then
@@ -512,8 +532,10 @@ def finalizeDecision (ev : LookEval) (looksEvaluated minWin : Nat)
     deltaBps := ev.deltaBps, rhoCorr := ev.rhoCorr,
     dfEff := ev.dfEff, driftBlocked := ev.driftBlocked }
 
+end
+
 /-- Evaluate paired `(base, cand)` timings using exact-`Rat` sequential linear differences. -/
-def compareSamples
+public def compareSamples
     (base cand : List Nat)
     (ropeBps : Nat := 100)
     (regBps : Nat := 200)
@@ -536,6 +558,8 @@ def compareSamples
                deltaBps := ev.deltaBps, rhoCorr := ev.rhoCorr,
                dfEff := ev.dfEff, driftBlocked := ev.driftBlocked }
   return finalizeDecision lastEv evaluated minWinBlocks layoutFloorBps
+
+@[expose] public section
 
 def maxMemRegression? (vs : List Verdict) (acc : Option Int := none) : Option Int :=
   vs.foldl (fun a v =>
@@ -660,7 +684,7 @@ def CompareMetric.parseNormalized? : String → Option CompareMetric
   | _                                            => none
 
 def CompareMetric.parse? (s : String) : Option CompareMetric :=
-  CompareMetric.parseNormalized? s.trimAscii.toString.toLower
+  CompareMetric.parseNormalized? s.trimAscii.copy.toLower
 
 /-- True for duration metrics formatted in ns/us/ms/s (`wall`, `user`), false for counts. -/
 def CompareMetric.isDuration : CompareMetric → Bool
@@ -769,26 +793,30 @@ def holmStepDown (n : Nat) (alpha : Rat) (rejectAt : Nat → Rat → Bool) : Lis
       if next == rej then rej else go f next
   go n (List.replicate n false)
 
+end
+
 /-- Compute fixed positive integer case weights from baseline warmup timings so every active
     case contributes approximately equally (`~wMax * 1024`) to the suite aggregate while keeping
     all per-block sums as plain `Nat`s (exact linearity, zero Jensen bias, and `O(1)` `Rat`
     denominators independent of suite size). -/
-def suiteCaseWeights (warmupBaseNs : Array Nat) : Array Nat := Id.run do
+public def suiteCaseWeights (warmupBaseNs : Array Nat) : Array Nat := Id.run do
   let wMax := warmupBaseNs.foldl (fun acc w => max acc w) 1
   let scale := wMax * 1024
   return warmupBaseNs.map fun w => max 1 (scale / max 1 w)
 
 /-- Linearly combine per-case timings `(baseCaseNs, candCaseNs)` into a single exact `Nat` pair
     using fixed positive weights derived from warmup (`suiteCaseWeights`). -/
-def normalizeSuiteBlock (baseCaseNs candCaseNs weights : Array Nat) : Nat × Nat := Id.run do
+public def normalizeSuiteBlock (baseCaseNs candCaseNs weights : Array Nat) : Nat × Nat := Id.run do
   let m := min baseCaseNs.size (min candCaseNs.size weights.size)
   let mut bSum : Nat := 0
   let mut cSum : Nat := 0
-  for i in [0:m] do
+  for i in 0...<m do
     let w := weights[i]!
     bSum := bSum + w * baseCaseNs[i]!
     cSum := cSum + w * candCaseNs[i]!
   return (bSum, cSum)
+
+@[expose] public section
 
 def assignFinalWinAlpha (finalAlpha? : Option Rat) : List LookPlan → List LookPlan
   | []      => []
@@ -821,7 +849,9 @@ structure SuiteCaseEval where
   regWarn        : Bool := false
   deriving Repr, Inhabited
 
-private structure CaseTailCache where
+end
+
+structure CaseTailCache where
   len          : Nat
   mu           : Rat
   g0           : Rat
@@ -829,9 +859,8 @@ private structure CaseTailCache where
   seSq         : Rat
   dfEff        : Option Nat
   driftBlocked : Bool
-  deriving Inhabited
 
-private def mkCaseTailCacheWithRho (xs : List Rat) (rho : Rat) (dfEff : Option Nat)
+def mkCaseTailCacheWithRho (xs : List Rat) (rho : Rat) (dfEff : Option Nat)
     (driftBlocked : Bool) : CaseTailCache :=
   { len := xs.length
     mu := meanRat xs
@@ -841,7 +870,7 @@ private def mkCaseTailCacheWithRho (xs : List Rat) (rho : Rat) (dfEff : Option N
     dfEff
     driftBlocked }
 
-private def rejectLowerCached (c : CaseTailCache) (alpha : Rat) : Bool :=
+def rejectLowerCached (c : CaseTailCache) (alpha : Rat) : Bool :=
   if alpha <= 0 || c.driftBlocked || c.len < 2 || c.mu >= 0 then false
   else match c.dfEff with
     | none => false
@@ -857,7 +886,7 @@ private def rejectLowerCached (c : CaseTailCache) (alpha : Rat) : Bool :=
     `mu² ≥ 4 · rawSeSq`, or `rawSeSq == 0`). Using uninflated `rawSeSq = s² / n` prevents
     step/cliff/ramp regressions (which inflate `rho` to the `3/4` clamp) from masking themselves
     behind a 7× inflated `seEffSq`, while keeping white-noise false positives negligible. -/
-def isSlowUntestable (zRegNeg : List Rat) (untestable : Bool) : Bool :=
+@[expose] public def isSlowUntestable (zRegNeg : List Rat) (untestable : Bool) : Bool :=
   if !untestable then false
   else
     let n := zRegNeg.length
@@ -880,7 +909,7 @@ def isSlowUntestable (zRegNeg : List Rat) (untestable : Bool) : Bool :=
       across all suite sizes `m`, sample sizes `n`, noise levels, skewed nulls, and harmless
       in-ROPE shifts while catching genuine single-case regressions below the full Holm `REGRESSION`
       (exit 3) threshold. -/
-def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan)
+public def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan)
     (ropeBps regBps : Nat) : Array SuiteCaseEval := Id.run do
   let m := min baseCases.size candCases.size
   let regRatio := 1 + mkRat regBps 10000
@@ -888,16 +917,16 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
   let warnRatio := 1 + mkRat (min ropeBps regBps) 10000
   let slowThr : Int := (regBps : Int)
   let warnAlpha := mkRat 1 20 / (max 1 m : Rat)
-  let mut regCaches : Array CaseTailCache := Array.mkEmpty m
-  let mut winCaches : Array CaseTailCache := Array.mkEmpty m
-  let mut warnFlags : Array Bool := Array.mkEmpty m
-  let mut slowUntestFlags : Array Bool := Array.mkEmpty m
-  let mut deltas : Array Int := Array.mkEmpty m
-  let mut deltaCeils : Array Int := Array.mkEmpty m
-  let mut rhos : Array Rat := Array.mkEmpty m
-  let mut dfs : Array (Option Nat) := Array.mkEmpty m
-  let mut drifts : Array Bool := Array.mkEmpty m
-  for i in [0:m] do
+  let mut regCaches : Array CaseTailCache := Array.emptyWithCapacity m
+  let mut winCaches : Array CaseTailCache := Array.emptyWithCapacity m
+  let mut warnFlags : Array Bool := Array.emptyWithCapacity m
+  let mut slowUntestFlags : Array Bool := Array.emptyWithCapacity m
+  let mut deltas : Array Int := Array.emptyWithCapacity m
+  let mut deltaCeils : Array Int := Array.emptyWithCapacity m
+  let mut rhos : Array Rat := Array.emptyWithCapacity m
+  let mut dfs : Array (Option Nat) := Array.emptyWithCapacity m
+  let mut drifts : Array Bool := Array.emptyWithCapacity m
+  for i in 0...<m do
     let b := baseCases[i]!; let c := candCases[i]!
     let n := min b.length c.length
     let bt := b.take n; let ct := c.take n
@@ -925,14 +954,16 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
     let wc := mkCaseTailCacheWithRho zWarnNeg rho dfUse drift
     let warnHit := dCeil > slowThr && rejectLowerCached wc warnAlpha
     warnFlags := warnFlags.push warnHit
-  let regRej := holmStepDown m plan.alphaReg fun i a => rejectLowerCached regCaches[i]! a
+  let regRej := holmStepDown m plan.alphaReg fun i a =>
+    match regCaches[i]? with | some c => rejectLowerCached c a | none => false
   let winRej := match plan.alphaWin? with
-    | some aWin => holmStepDown m aWin fun i a => rejectLowerCached winCaches[i]! a
+    | some aWin => holmStepDown m aWin fun i a =>
+        match winCaches[i]? with | some c => rejectLowerCached c a | none => false
     | none      => List.replicate m false
   let regArr := regRej.toArray
   let winArr := winRej.toArray
-  let mut out : Array SuiteCaseEval := Array.mkEmpty m
-  for i in [0:m] do
+  let mut out : Array SuiteCaseEval := Array.emptyWithCapacity m
+  for i in 0...<m do
     let regC := regArr.getD i false
     out := out.push {
       deltaBps := deltas[i]!
@@ -946,6 +977,8 @@ def evalSuiteCasesHolm (baseCases candCases : Array (List Nat)) (plan : LookPlan
       regWarn := !regC && warnFlags.getD i false
     }
   return out
+
+@[expose] public section
 
 /-- Maximum isolated non-slowing untestable (drifted or low-`dfEff`) cases tolerated in a suite
     of size `m` (`0` for `m < 3`, otherwise `⌊(m + 4) / 7⌋`, i.e. `1` for `m = 3..9`, `2` for
@@ -1032,6 +1065,10 @@ def finalizeSuiteDecision (agg : LookEval) (caseEvals : Array SuiteCaseEval)
     deltaBps := agg.deltaBps, rhoCorr := agg.rhoCorr,
     dfEff := agg.dfEff, driftBlocked := untest? == some "differential_drift" }
 
+end
+
+public section
+
 structure SuiteGroupSummary where
   group         : String
   count         : Nat
@@ -1079,7 +1116,7 @@ def computeGroupRollups (items : Array (String × Nat × Nat)) : Array SuiteGrou
         groups := groups.modify idx fun (g, ps) => (g, ps.push (b, c))
       | none =>
         groups := groups.push (grp, #[(b, c)])
-  let mut out : Array SuiteGroupSummary := Array.mkEmpty groups.size
+  let mut out : Array SuiteGroupSummary := Array.emptyWithCapacity groups.size
   for (grp, ps) in groups do
     if let some gm := geoMeanFactor ps.toList then
       let mut lo := Float.ofNat ps[0]!.1 / Float.ofNat ps[0]!.2
@@ -1090,5 +1127,7 @@ def computeGroupRollups (items : Array (String × Nat × Nat)) : Array SuiteGrou
         if f > hi then hi := f
       out := out.push { group := grp, count := ps.size, geoMeanFactor := gm, minFactor := lo, maxFactor := hi }
   return out.qsort (·.group < ·.group)
+
+end
 
 end Melpomene.Stats

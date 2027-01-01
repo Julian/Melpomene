@@ -1,4 +1,6 @@
-import Init.Data.Rat.Basic
+module
+
+public import Init.Data.Rat.Basic
 
 namespace Melpomene.Scaling
 
@@ -8,6 +10,8 @@ namespace Melpomene.Scaling
 Uses exact-`Rat` `1/N`-weighted mean-centered least squares over sorted `(Nᵢ, Tᵢ)` observations,
 eliminating any constant startup/import overhead `c₀` identically.
 -/
+
+@[expose] public section
 
 inductive ScalingClass where
   | insufficientData
@@ -20,11 +24,13 @@ inductive ScalingClass where
   | exponential
   deriving Repr, BEq, DecidableEq
 
-private def pad2 (n : Nat) : String :=
+end
+
+def pad2 (n : Nat) : String :=
   if n < 10 then s!"0{n}" else toString n
 
 /-- Clean machine-readable classification token for `--json`. -/
-def ScalingClass.jsonName : ScalingClass → String
+public def ScalingClass.jsonName : ScalingClass → String
   | .insufficientData => "insufficient_data"
   | .flatOrNoise      => "flat_or_noise"
   | .sublinear        => "sublinear"
@@ -35,7 +41,7 @@ def ScalingClass.jsonName : ScalingClass → String
   | .exponential      => "exponential"
 
 /-- Human-readable scaling diagnosis label for text output. -/
-def ScalingClass.toString : ScalingClass → String
+public def ScalingClass.toString : ScalingClass → String
   | .insufficientData   => "insufficient data"
   | .flatOrNoise        => "O(1) / noise-dominated"
   | .sublinear          => "sublinear (O(log N) / O(sqrt N))"
@@ -44,6 +50,8 @@ def ScalingClass.toString : ScalingClass → String
   | .mixedQuadratic bps => s!"mixed linear + quadratic ({bps / 100}.{pad2 (bps % 100)}% quadratic at N_max)"
   | .superlinear bps    => s!"superlinear / O(N^2+) ({bps / 100}.{pad2 (bps % 100)}% quadratic at N_max)"
   | .exponential        => "exponential"
+
+@[expose] public section
 
 def insertByN (x : Nat × Rat) : List (Nat × Rat) → List (Nat × Rat)
   | []      => [x]
@@ -66,6 +74,10 @@ def wCenterRat (xs ws : List Rat) : List Rat :=
   else
     let mu := (ws.zip xs).foldl (fun acc (w, x) => acc + w * x) 0 / sw
     xs.map (· - mu)
+
+end
+
+public section
 
 def wDotRat (xs ys ws : List Rat) : Rat :=
   ((xs.zip ys).zip ws).foldl (fun acc ((x, y), w) => acc + w * x * y) 0
@@ -108,9 +120,11 @@ def secantSlopesIncreasing (ns cy : List Rat) : Bool :=
     | _ => prevSlope?.isSome
   go none (ns.zip cy)
 
-private def ln2Float : Float := 0.69314718055994530942
+end
 
-private def ratToFloatSafe (r : Rat) : Float :=
+def ln2Float : Float := 0.69314718055994530942
+
+def ratToFloatSafe (r : Rat) : Float :=
   if r.num == 0 then 0.0
   else
     let a := r.num.natAbs; let d := r.den
@@ -121,7 +135,7 @@ private def ratToFloatSafe (r : Rat) : Float :=
     if r.num < 0 then -mag else mag
 
 /-- Natural log of a strictly positive `Rat` without Float64 overflow even for `r > 2^1024`. -/
-private def ratLogPos (r : Rat) : Option Float :=
+def ratLogPos (r : Rat) : Option Float :=
   if r.num <= 0 then none
   else
     let a := r.num.natAbs; let d := r.den
@@ -131,9 +145,9 @@ private def ratLogPos (r : Rat) : Option Float :=
     let res := Float.log q + Float.ofNat sa * ln2Float - Float.ofNat sd * ln2Float
     if res.isNaN || res.isInf then none else some res
 
-private def collapseDuplicateN (ns cy : List Rat) : Array (Rat × Rat) := Id.run do
+def collapseDuplicateN (ns cy : List Rat) : Array (Rat × Rat) := Id.run do
   let raw := (ns.zip cy).toArray
-  let mut out : Array (Rat × Rat) := Array.mkEmpty raw.size
+  let mut out : Array (Rat × Rat) := Array.emptyWithCapacity raw.size
   let mut i : Nat := 0
   while i < raw.size do
     let n0 := raw[i]!.1
@@ -148,27 +162,27 @@ private def collapseDuplicateN (ns cy : List Rat) : Array (Rat × Rat) := Id.run
     i := j
   return out
 
-private def fit1DFloat (xs ys : Array Float) : Float × Float × Float := Id.run do
+def fit1DFloat (xs ys : Array Float) : Float × Float × Float := Id.run do
   let n := min xs.size ys.size
   if n < 2 then return (0.0, 0.0, 0.0)
   let mut mx := 0.0; let mut my := 0.0
-  for i in [0:n] do mx := mx + xs[i]!; my := my + ys[i]!
+  for i in 0...<n do mx := mx + xs[i]!; my := my + ys[i]!
   mx := mx / Float.ofNat n; my := my / Float.ofNat n
   let mut sxx := 0.0; let mut sxy := 0.0; let mut sst := 0.0
-  for i in [0:n] do
+  for i in 0...<n do
     let dx := xs[i]! - mx; let dy := ys[i]! - my
     sxx := sxx + dx * dx; sxy := sxy + dx * dy; sst := sst + dy * dy
   if sxx <= 0.0 then return (0.0, sst, sst)
   let b := sxy / sxx
   let mut rss := 0.0
-  for i in [0:n] do
+  for i in 0...<n do
     let r := (ys[i]! - my) - b * (xs[i]! - mx)
     rss := rss + r * r
   return (b, rss, sst)
 
 /-- Overflow-safe `log(sinh(x) / x)` for `x ≥ 0`, used to remove interval-width distortion from
     secant slopes on non-uniform / shrinking `N` grids (`2^N` on `[10, 15, 20, 22]`). -/
-private def logSinhc (x : Float) : Float :=
+def logSinhc (x : Float) : Float :=
   let ax := Float.abs x
   if ax <= 1.0e-6 then (ax * ax) / 6.0
   else if ax < 1.0 then
@@ -187,14 +201,14 @@ private def logSinhc (x : Float) : Float :=
     non-uniform grids and slower bases like `1.1ᴺ` / `φᴺ`), and compares against spacing-corrected
     power-law fits (`rssExp * 3 < rssPow`, `R² ≥ 0.985`, `k · ΔN ≥ 0.45`). Depends only on
     `(ns, cy)`, preserving exact additive-offset invariance. -/
-def isExponentialSecants (ns cy : List Rat) : Bool := Id.run do
+public def isExponentialSecants (ns cy : List Rat) : Bool := Id.run do
   let pts := collapseDuplicateN ns cy
   if pts.size < 4 then return false
   let net := pts[pts.size - 1]!.2 - pts[0]!.2
   if net <= 0 then return false
   let nSeg := pts.size - 1
-  let mut segs : Array (Rat × Rat × Rat × Rat × Rat) := Array.mkEmpty nSeg
-  for i in [0:nSeg] do
+  let mut segs : Array (Rat × Rat × Rat × Rat × Rat) := Array.emptyWithCapacity nSeg
+  for i in 0...<nSeg do
     let (n1, y1) := pts[i]!; let (n2, y2) := pts[i + 1]!
     let dn := n2 - n1; let dy := y2 - y1
     let s : Rat := if dn > 0 then dy / dn else -1
@@ -214,7 +228,7 @@ def isExponentialSecants (ns cy : List Rat) : Bool := Id.run do
   -- and noisy quadratics while accepting slower exponentials (`1.1^N`, `φ^N`, shrinking grids).
   let mut dFirst? : Option Rat := none
   let mut dPrev? : Option Rat := none
-  for i in [0:tail.size - 1] do
+  for i in 0...<(tail.size - 1) do
     let span := tail[i + 1]!.2.1 - tail[i]!.1
     if span <= 0 then return false
     let d := 2 * (tail[i + 1]!.2.2.2.2 - tail[i]!.2.2.2.2) / span
@@ -227,10 +241,10 @@ def isExponentialSecants (ns cy : List Rat) : Bool := Id.run do
   match dFirst?, dPrev? with
   | some d0, some dLast => if dLast * 5 < d0 * 9 then return false
   | _, _ => return false
-  let mut mids : Array Float := Array.mkEmpty tail.size
-  let mut dns : Array Float := Array.mkEmpty tail.size
-  let mut logMids : Array Float := Array.mkEmpty tail.size
-  let mut rawLogSlopes : Array Float := Array.mkEmpty tail.size
+  let mut mids : Array Float := Array.emptyWithCapacity tail.size
+  let mut dns : Array Float := Array.emptyWithCapacity tail.size
+  let mut logMids : Array Float := Array.emptyWithCapacity tail.size
+  let mut rawLogSlopes : Array Float := Array.emptyWithCapacity tail.size
   for seg in tail do
     let midR := (seg.1 + seg.2.1) / 2
     let midF := ratToFloatSafe midR
@@ -248,9 +262,9 @@ def isExponentialSecants (ns cy : List Rat) : Bool := Id.run do
   let mut k := k0
   let mut rssExp := rssExp0
   let mut sstL := sstL0
-  for _ in [0:6] do
-    let mut adj : Array Float := Array.mkEmpty tail.size
-    for i in [0:tail.size] do
+  for _ in 0...<6 do
+    let mut adj : Array Float := Array.emptyWithCapacity tail.size
+    for i in 0...<tail.size do
       let corr := logSinhc (0.5 * k * dns[i]!)
       if corr.isNaN || corr.isInf then return false
       adj := adj.push (rawLogSlopes[i]! - corr)
@@ -263,10 +277,10 @@ def isExponentialSecants (ns cy : List Rat) : Bool := Id.run do
   let mut p := pSlope + 1.0
   -- 6-step overflow-free fixed-point spacing correction for `T(N) = c · N^p` (including `N = 0`).
   if p > 1.01 && p < 30.0 then
-    for _ in [0:6] do
-      let mut powAdj : Array Float := Array.mkEmpty tail.size
+    for _ in 0...<6 do
+      let mut powAdj : Array Float := Array.emptyWithCapacity tail.size
       let mut powOk := true
-      for i in [0:tail.size] do
+      for i in 0...<tail.size do
         let n1F := ratToFloatSafe tail[i]!.1
         let n2F := ratToFloatSafe tail[i]!.2.1
         let mF := mids[i]!
@@ -292,55 +306,38 @@ def isExponentialSecants (ns cy : List Rat) : Bool := Id.run do
     return rssExp * 12.0 < rssPow && rssExp <= sstL * 0.0020
   return rssExp * 3.0 < rssPow && rssExp <= sstL * 0.015
 
-def sqrtNRat (n : Nat) : Rat :=
+public def sqrtNRat (n : Nat) : Rat :=
   if n == 0 then 0
   else
     let f := Float.sqrt (Float.ofNat n)
     mkRat (f * 1000.0 + 0.5).toUInt64.toNat 1000
 
-def log2NRat (n : Nat) : Rat :=
+public def log2NRat (n : Nat) : Rat :=
   if n <= 1 then 0
   else
     let f := Float.log (Float.ofNat n) / Float.log 2.0
     mkRat (f * 1000.0 + 0.5).toUInt64.toNat 1000
 
-def nLog2NRat (n : Nat) : Rat :=
+public def nLog2NRat (n : Nat) : Rat :=
   if n <= 1 then 0
   else
     let f := Float.ofNat n * (Float.log (Float.ofNat n) / Float.log 2.0)
     mkRat (f * 1000.0 + 0.5).toUInt64.toNat 1000
+
+@[expose] public section
 
 structure ScalingDiagnosis where
   cls          : ScalingClass
   quadShareBps : Nat
   deriving Repr, BEq
 
-private def quadClass (quadShareBps : Nat) : ScalingClass :=
-  if quadShareBps >= 8000 then .superlinear quadShareBps else .mixedQuadratic quadShareBps
+end
 
-private def classifyThreePoints (ns cy : List Rat) (b2 rssSub rssLin sst : Rat) (quadShareBps : Nat) :
-    ScalingDiagnosis :=
-  match ns, cy with
-  | [n1, n2, n3], [y1, y2, y3] =>
-    let dy1 := y2 - y1; let dy2 := y3 - y2
-    let dn1 := n2 - n1; let dn2 := n3 - n2
-    if dn1 <= 0 || dn2 <= 0 || dy1 <= 0 || dy2 <= 0 then
-      { cls := .flatOrNoise, quadShareBps := 0 }
-    else
-      let accel := (dy2 / dn2) / (dy1 / dn1)
-      if b2 > 0 && accel >= mkRat 8 5 && quadShareBps >= 3500 then
-        { cls := quadClass quadShareBps, quadShareBps }
-      else if b2 < 0 && accel <= mkRat 7 10 && rssSub * 10 <= sst && rssSub * 4 < rssLin then
-        { cls := .sublinear, quadShareBps := 0 }
-      else if rssLin * 10 <= sst then
-        { cls := .linear, quadShareBps }
-      else
-        { cls := .flatOrNoise, quadShareBps := 0 }
-  | _, _ => { cls := .insufficientData, quadShareBps := 0 }
-
-def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
+@[expose] public def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
   if points.length < 3 then { cls := .insufficientData, quadShareBps := 0 }
   else
+    let quadClass (quadShareBps : Nat) : ScalingClass :=
+      if quadShareBps >= 8000 then .superlinear quadShareBps else .mixedQuadratic quadShareBps
     let sortedPts := sortByN points
     let nPts  := sortedPts.length
     let ns    := sortedPts.map fun (n, _) => (n : Rat)
@@ -380,7 +377,24 @@ def classifyScaling (points : List (Nat × Rat)) : ScalingDiagnosis :=
         let quadShareBps : Nat :=
           if b2 <= 0 then 0
           else min 10000 (max 0 (((b2 * (nMax * nMax - nMin * nMin)) * 10000) / netGrowth).floor).toNat
-        if nPts == 3 then classifyThreePoints ns cy b2 rssSub rssLin sst quadShareBps
+        if nPts == 3 then
+          match ns, cy with
+          | [n1, n2, n3], [y1, y2, y3] =>
+            let dy1 := y2 - y1; let dy2 := y3 - y2
+            let dn1 := n2 - n1; let dn2 := n3 - n2
+            if dn1 <= 0 || dn2 <= 0 || dy1 <= 0 || dy2 <= 0 then
+              { cls := .flatOrNoise, quadShareBps := 0 }
+            else
+              let accel := (dy2 / dn2) / (dy1 / dn1)
+              if b2 > 0 && accel >= mkRat 8 5 && quadShareBps >= 3500 then
+                { cls := quadClass quadShareBps, quadShareBps }
+              else if b2 < 0 && accel <= mkRat 7 10 && rssSub * 10 <= sst && rssSub * 4 < rssLin then
+                { cls := .sublinear, quadShareBps := 0 }
+              else if rssLin * 10 <= sst then
+                { cls := .linear, quadShareBps }
+              else
+                { cls := .flatOrNoise, quadShareBps := 0 }
+          | _, _ => { cls := .insufficientData, quadShareBps := 0 }
         else
           let bestSimpleRss := min rssSub (min rssLin rssLog)
           -- Adjusted-R² noise gates accounting for residual degrees of freedom (n - 2 and n - 3):

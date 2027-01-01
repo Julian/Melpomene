@@ -1,9 +1,13 @@
+module
+
 import Lake.Toml
-import Melpomene.Stats
+public import Melpomene.Stats
 
 namespace Melpomene.Config
 
-open Lean Lake.Toml Melpomene.Stats
+open Melpomene.Stats
+
+public section
 
 /-- Declarative `uv`-provisioned Python runtime specification (from `[runtimes.<name>]` in
     `melpomene.toml` or inline `uv:<python>`). -/
@@ -50,9 +54,9 @@ def UvRuntimeSpec.summary (s : UvRuntimeSpec) : String :=
     Extras are configured orthogonally via `[uv]`, `[runtimes.<name>]`, `[benchmarks.matrix]`,
     or CLI `--extra` / `--all-extras` / `--no-extras` flags (never bracketed onto the Python spec). -/
 def parseInlineUvRuntimeSpec (raw : String) : Except String (Option UvRuntimeSpec) := do
-  let t := raw.trimAscii.toString
+  let t := raw.trimAscii
   if !t.startsWith "uv:" then return none
-  let body := (t.drop 3).toString.trimAscii.toString
+  let body := (t.drop 3).trimAscii.copy
   if body.isEmpty then
     throw s!"invalid uv runtime spec '{raw}': missing Python version after 'uv:'"
   if body.contains '\x00' then
@@ -82,7 +86,7 @@ def UvRuntimeSpec.applyDefaults (s : UvRuntimeSpec) (d : UvDefaults) :
     Except String UvRuntimeSpec := do
   return {
     s with
-    pythonPreference := s.pythonPreference.orElse fun _ => d.pythonPreference
+    pythonPreference := s.pythonPreference <|> d.pythonPreference
     extras := if s.allExtras || !s.extras.isEmpty then s.extras else d.extras
     allExtras := s.allExtras || (s.extras.isEmpty && d.allExtras)
     groups := if s.groups.isEmpty then d.groups else s.groups
@@ -193,7 +197,7 @@ structure VerifySpec where
     `java`, `luajit`, `julia`, `rpylean`), requiring a higher minimum block count (`≥ 32`)
     to stabilize across-invocation JIT variance. -/
 def runtimeLooksLikeJit (rt : String) : Bool :=
-  let trimmed := rt.trimAscii.toString
+  let trimmed := rt.trimAscii.copy
   let base := ((System.FilePath.mk trimmed).fileName.getD trimmed).toLower
   let hasVerOrExact (pfx : String) : Bool :=
     base == pfx ||
@@ -238,12 +242,12 @@ def Config.effectiveBuildCmd (cfg : Config) (bench? : Option BenchmarkSpec := no
   | none    => cfg.buildCmd
 
 def Config.effectiveBuildTimeoutMs (cfg : Config) (bench? : Option BenchmarkSpec := none) : Nat :=
-  let secs? := (bench?.bind (·.buildTimeoutSeconds)).orElse fun _ => cfg.buildTimeoutSeconds
+  let secs? := bench?.bind (·.buildTimeoutSeconds) <|> cfg.buildTimeoutSeconds
   (secs?.getD 300) * 1000
 
 def Config.effectiveLayoutFloorBps (cfg : Config) (bench? : Option BenchmarkSpec := none)
     (cliFloorBps? : Option Nat := none) : Nat :=
-  (cliFloorBps?.orElse (fun _ => bench?.bind (·.layoutFloorBps?))).getD cfg.layoutFloorBps
+  (cliFloorBps? <|> bench?.bind (·.layoutFloorBps?)).getD cfg.layoutFloorBps
 
 def Config.effectiveOwnedPrefixes (cfg : Config) (bench? : Option BenchmarkSpec := none) : List String :=
   (bench?.bind (·.ownedPrefixes?)).getD cfg.ownedPrefixes
@@ -259,12 +263,12 @@ def Config.effectiveSharePaths (cfg : Config) (extraLists : List (List String) :
 
 def Config.effectiveMinStackBytes (cfg : Config) (bench? : Option BenchmarkSpec := none)
     (cliMb? : Option Nat := none) : Nat :=
-  let mb? := cliMb?.orElse (fun _ => bench?.bind (·.minStackMb)) |>.orElse fun _ => cfg.minStackMb
+  let mb? := cliMb? <|> bench?.bind (·.minStackMb) <|> cfg.minStackMb
   (mb?.map (· * 1024 * 1024)).getD 0
 
 def Config.effectiveVerifyMinStackBytes (cfg : Config) (v : VerifySpec)
     (cliMb? : Option Nat := none) : Nat :=
-  let mb? := cliMb?.orElse (fun _ => v.minStackMb) |>.orElse fun _ => cfg.minStackMb
+  let mb? := cliMb? <|> v.minStackMb <|> cfg.minStackMb
   (mb?.map (· * 1024 * 1024)).getD 0
 
 /-- Resolve the effective `(blocks, isExplicit)` for a benchmark cell (`CLI --blocks > [[benchmarks]].blocks > [objectives].blocks`).
@@ -272,12 +276,9 @@ def Config.effectiveVerifyMinStackBytes (cfg : Config) (v : VerifySpec)
     preserving the safe JIT default floor when only global `[objectives].blocks` applies. -/
 def Config.effectiveBlocks (cfg : Config) (bench? : Option BenchmarkSpec := none)
     (cliBlocks? : Option Nat := none) : Nat × Bool :=
-  match cliBlocks? with
+  match cliBlocks? <|> bench?.bind (·.blocks) with
   | some n => (n, true)
-  | none   =>
-    match bench?.bind (·.blocks) with
-    | some n => (n, true)
-    | none   => (cfg.blocks, false)
+  | none   => (cfg.blocks, false)
 
 /-- Resolve the effective primary comparison metric (`CLI > benchmark > [objectives].metric`).
     Suite targets default to `.wall` rather than inheriting `[objectives].metric` (which is
@@ -286,19 +287,16 @@ def Config.effectiveBlocks (cfg : Config) (bench? : Option BenchmarkSpec := none
 def Config.effectiveMetric (cfg : Config) (bench? : Option BenchmarkSpec := none)
     (cliMetric? : Option CompareMetric := none) (isSuite : Bool := false) : CompareMetric :=
   let suiteTarget := isSuite || (bench?.map (·.suite) |>.getD false)
-  match cliMetric? with
-  | some m => m
-  | none =>
-    match bench?.bind (·.metric) with
-    | some m => m
-    | none   => if suiteTarget then .wall else cfg.metric
+  (cliMetric? <|> bench?.bind (·.metric)).getD (if suiteTarget then .wall else cfg.metric)
 
 def Config.lookupUvRuntime (cfg : Config) (name : String) : Option UvRuntimeSpec :=
   cfg.uvRuntimes.find? (·.1 == name) |>.map Prod.snd
 
+end
+
 /-- If `chars[i]` starts a non-empty `{name}` placeholder not immediately preceded by `$`
     (leaving POSIX shell `${name}` syntax untouched), return `some (name, closeIdx)`. -/
-private def matchPlaceholderAt (chars : Array Char) (i : Nat) : Option (String × Nat) :=
+def matchPlaceholderAt (chars : Array Char) (i : Nat) : Option (String × Nat) :=
   if i >= chars.size || chars[i]! != '{' || (i > 0 && chars[i - 1]! == '$') then none
   else Id.run do
     let n := chars.size
@@ -311,7 +309,7 @@ private def matchPlaceholderAt (chars : Array Char) (i : Nat) : Option (String �
 
 /-- True when `s` contains `{name}` not immediately preceded by `$` (leaving POSIX shell `${name}`
     references untouched). -/
-def containsPlaceholder (s name : String) : Bool := Id.run do
+public def containsPlaceholder (s name : String) : Bool := Id.run do
   if name.isEmpty || !s.contains '{' then return false
   let chars := s.toList.toArray
   let n := chars.size
@@ -330,7 +328,7 @@ def containsPlaceholder (s name : String) : Bool := Id.run do
     uses `{runtime}`; other top-level axes and `exclude` rules are not merged), or inherits
     top-level `cfg.matrix?` in full when `b` defines neither `matrix` nor `runtimes` and satisfies
     the matrix's placeholders. -/
-def Config.effectiveMatrixFor (cfg : Config) (b : BenchmarkSpec) : Option MatrixSpec :=
+public def Config.effectiveMatrixFor (cfg : Config) (b : BenchmarkSpec) : Option MatrixSpec :=
   match b.matrix? with
   | some m =>
     if m.runtimes.isEmpty && b.runtimes.isEmpty && containsPlaceholder b.command "runtime" then
@@ -353,7 +351,7 @@ def Config.effectiveMatrixFor (cfg : Config) (b : BenchmarkSpec) : Option Matrix
     Never re-scans substituted values (preventing placeholder injection between `repo_root`,
     `[vars]`, `{runtime}`, `{input}`, and matrix `{var}` axes), skips `${name}` (shell syntax),
     and leaves unknown or malformed `{...}` substrings literal. -/
-def expandBracedPlaceholders (s : String) (bindings : List (String × String)) : String := Id.run do
+public def expandBracedPlaceholders (s : String) (bindings : List (String × String)) : String := Id.run do
   if bindings.isEmpty || !s.contains '{' then return s
   let rev := bindings.reverse
   let lookup (k : String) : Option String :=
@@ -377,12 +375,12 @@ def expandBracedPlaceholders (s : String) (bindings : List (String × String)) :
       i := i + 1
   return out
 
-private def rtHasDefaultExtras (cfg : Config) (rt : String) : Bool :=
+def rtHasDefaultExtras (cfg : Config) (rt : String) : Bool :=
   match cfg.lookupUvRuntime rt with
   | some spec => spec.allExtras || !spec.extras.isEmpty
   | none      => rt.startsWith "uv:" && (cfg.uvDefaults.allExtras || !cfg.uvDefaults.extras.isEmpty)
 
-def matrixRuleMatches (rule : MatrixExcludeRule) (rt? : Option String)
+public def matrixRuleMatches (rule : MatrixExcludeRule) (rt? : Option String)
     (ex? : Option MatrixExtrasOpt) (args? : Option String)
     (envKvs varsKvs : List (String × String)) : Bool :=
   let rtOk := match rule.runtime? with | none => true | some r => rt? == some r
@@ -394,7 +392,7 @@ def matrixRuleMatches (rule : MatrixExcludeRule) (rt? : Option String)
   let varOk := rule.vars.all fun (k, v) => varsKvs.any fun (vk, vv) => vk == k && vv == v
   rtOk && exOk && argsOk && envOk && varOk
 
-private def matrixRuleExcluded (rules : List MatrixExcludeRule)
+def matrixRuleExcluded (rules : List MatrixExcludeRule)
     (explicitRt explicitEx explicitInp : Bool)
     (rt? : Option String) (ex? : Option MatrixExtrasOpt) (arg? : Option String)
     (envRow vars : List (String × String)) : Bool :=
@@ -407,7 +405,7 @@ private def matrixRuleExcluded (rules : List MatrixExcludeRule)
     if ruleForcedByCli then false
     else matrixRuleMatches rule rt? ex? arg? envRow vars
 
-private def boundedProdAxes (axes : List (String × List String)) (cap : Nat) :
+def boundedProdAxes (axes : List (String × List String)) (cap : Nat) :
     Except String (List (List (String × String))) := do
   let mut rows : List (List (String × String)) := [[]]
   for (k, vs) in axes.reverse do
@@ -416,7 +414,7 @@ private def boundedProdAxes (axes : List (String × List String)) (cap : Nat) :
     rows := vs.flatMap fun v => rows.map fun row => (k, v) :: row
   return rows
 
-private def expandMatrixCore (b : BenchmarkSpec) (mat : MatrixSpec)
+def expandMatrixCore (b : BenchmarkSpec) (mat : MatrixSpec)
     (rtAxis : List (Option String)) (exAxis : List (Option MatrixExtrasOpt))
     (inputFlag? : Option String) (ignoreInputAxis allowEmpty : Bool)
     (isExcluded : Option String → Option MatrixExtrasOpt → Option String →
@@ -458,8 +456,8 @@ private def expandMatrixCore (b : BenchmarkSpec) (mat : MatrixSpec)
             for (k, v) in vars do tags := tags.push s!"{k}={v}"
             for (k, v) in envRow do tags := tags.push s!"{k}={v}"
             if let some a := arg? then
-              let trimmed := a.trimAscii.toString
-              if !trimmed.isEmpty then tags := tags.push s!"args={trimmed}"
+              let trimmed := a.trimAscii
+              if !trimmed.isEmpty then tags := tags.push s!"args={trimmed.copy}"
             let displayId :=
               if tags.isEmpty then b.id
               else s!"{b.id}[{String.intercalate "," tags.toList}]"
@@ -487,7 +485,7 @@ private def expandMatrixCore (b : BenchmarkSpec) (mat : MatrixSpec)
     `ExpandedBenchPoint`s. Explicit `--runtime` and `--extra` flags constrain their respective
     orthogonal axes; an `exclude` rule is bypassed only when every axis it constrains was
     explicitly forced on the CLI, while compound exclusions involving remaining axes still apply. -/
-def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
+public def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
     (inputFlag? runtimeFlag? : Option String)
     (extrasFlag? : Option MatrixExtrasOpt := none)
     (ignoreExtrasAxis : Bool := false)
@@ -524,7 +522,7 @@ def expandBenchmarkMatrix (cfg : Config) (b : BenchmarkSpec)
     symmetrically when `ignoreExtrasAxis = false` (e.g. two `uv` runtimes with no CLI extras
     overrides), and fails closed on empty results unless `allowEmpty = true` (used by `--all`
     to skip fully-excluded benchmarks symmetrically). -/
-def expandBenchmarkMatrixPair (cfg : Config) (b : BenchmarkSpec)
+public def expandBenchmarkMatrixPair (cfg : Config) (b : BenchmarkSpec)
     (baseRt candRt : String) (inputFlag? : Option String)
     (baseExtrasFlag? candExtrasFlag? : Option MatrixExtrasOpt := none)
     (ignoreExtrasAxis : Bool := false) (allowEmpty : Bool := false) :
@@ -555,22 +553,24 @@ def expandBenchmarkMatrixPair (cfg : Config) (b : BenchmarkSpec)
     expandMatrixCore b mat [none] exAxis inputFlag? (ignoreInputAxis := false) allowEmpty
       pairExcluded (fun _ => hasDefEx)
 
-private def tblGet (t : Table) (k : String) : Option Value :=
+open Lean Lake.Toml
+
+def tblGet (t : Table) (k : String) : Option Value :=
   t.find? (Name.mkSimple k)
 
-private def asStr? : Value → Option String
+def asStr? : Value → Option String
   | .string _ s => some s | _ => none
 
-private def asNat? : Value → Option Nat
+def asNat? : Value → Option Nat
   | .integer _ n => if n >= 0 then some n.toNat else none | _ => none
 
-private def asBps? : Value → Option Nat
+def asBps? : Value → Option Nat
   | .float _ f   =>
     if !f.isNaN && !f.isInf && f >= 0.0 && f <= 1.0e14 then some (f * 100.0 + 0.5).toUInt64.toNat else none
   | .integer _ n => if n >= 0 then some (n.toNat * 100) else none
   | _            => none
 
-private def checkAllowedKeys (fileName ctx : String) (tbl : Table) (allowed : List String) :
+def checkAllowedKeys (fileName ctx : String) (tbl : Table) (allowed : List String) :
     Except String Unit := do
   for (rawKey, _) in tbl.items do
     let k := match rawKey with
@@ -579,14 +579,14 @@ private def checkAllowedKeys (fileName ctx : String) (tbl : Table) (allowed : Li
     if !allowed.contains k then
       throw s!"{fileName}: unknown key '{k}' in {ctx} (allowed: {String.intercalate ", " allowed})"
 
-private def parseStrListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
+def parseStrListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
   let .array _ xs := v
     | throw s!"{fileName}: '{fieldName}' must be an array of strings"
-  let mut out : Array String := Array.mkEmpty xs.size
+  let mut out : Array String := Array.emptyWithCapacity xs.size
   for x in xs do
     let some s := asStr? x
       | throw s!"{fileName}: '{fieldName}' elements must be strings"
-    let trimmed := s.trimAscii.toString
+    let trimmed := s.trimAscii.copy
     if trimmed.isEmpty then
       throw s!"{fileName}: '{fieldName}' cannot contain empty strings"
     if trimmed.contains '\x00' then
@@ -594,14 +594,14 @@ private def parseStrListStrict (fileName fieldName : String) (v : Value) : Excep
     out := out.push trimmed
   return out.toList
 
-private def parseScaleListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
+def parseScaleListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
   let .array _ xs := v
     | throw s!"{fileName}: '{fieldName}' must be an array of strings or non-negative integers"
-  let mut out : Array String := Array.mkEmpty xs.size
+  let mut out : Array String := Array.emptyWithCapacity xs.size
   for x in xs do
     match x with
     | .string _ s  =>
-      let trimmed := s.trimAscii.toString
+      let trimmed := s.trimAscii.copy
       if trimmed.isEmpty then
         throw s!"{fileName}: '{fieldName}' cannot contain empty strings"
       out := out.push trimmed
@@ -611,7 +611,7 @@ private def parseScaleListStrict (fileName fieldName : String) (v : Value) : Exc
     | _ => throw s!"{fileName}: '{fieldName}' elements must be strings or non-negative integers"
   return out.toList
 
-private def parseBpsField (fileName fieldName : String) (tbl : Table) (key : String) (default : Nat) :
+def parseBpsField (fileName fieldName : String) (tbl : Table) (key : String) (default : Nat) :
     Except String Nat := do
   match tblGet tbl key with
   | none   => return default
@@ -620,20 +620,20 @@ private def parseBpsField (fileName fieldName : String) (tbl : Table) (key : Str
     | some bps => return bps
     | none     => throw s!"{fileName}: '{fieldName}.{key}' must be a non-negative number"
 
-private def asTable? : Value → Option Table
+def asTable? : Value → Option Table
   | .table _ t => some t | _ => none
 
-private def parseStringTable (fileName sectionName : String) (v : Value)
+def parseStringTable (fileName sectionName : String) (v : Value)
     (allowEmptyVal : Bool := true) (isEnv : Bool := false) :
     Except String (List (String × String)) := do
   let some tbl := asTable? v
     | throw s!"{fileName}: '{sectionName}' must be a table of strings"
-  let mut out : Array (String × String) := Array.mkEmpty tbl.items.size
+  let mut out : Array (String × String) := Array.emptyWithCapacity tbl.items.size
   for (rawKey, val) in tbl.items do
     let keyStr ← match rawKey with
       | .str .anonymous s => pure s
       | _                 => throw s!"{fileName}: '{sectionName}' keys must be simple strings (quote keys containing dots)"
-    let k := keyStr.trimAscii.toString
+    let k := keyStr.trimAscii.copy
     if k.isEmpty then
       throw s!"{fileName}: '{sectionName}' keys must be non-empty"
     if k.contains '\x00' then
@@ -648,22 +648,22 @@ private def parseStringTable (fileName sectionName : String) (v : Value)
       | _             => throw s!"{fileName}: '{sectionName}.{k}' must be a string"
     if s.contains '\x00' then
       throw s!"{fileName}: '{sectionName}.{k}' cannot contain NUL"
-    let storedVal := if allowEmptyVal then s else s.trimAscii.toString
+    let storedVal := if allowEmptyVal then s else s.trimAscii.copy
     if !allowEmptyVal && storedVal.isEmpty then
       throw s!"{fileName}: '{sectionName}.{k}' must be a non-empty string"
     out := out.push (k, storedVal)
   return out.toList
 
-private def isEnvVarName (s : String) : Bool :=
+def isEnvVarName (s : String) : Bool :=
   match s.toList with
   | [] => false
   | c :: rest =>
     (c.isAlpha || c == '_') && rest.all (fun x => x.isAlphanum || x == '_')
 
-private def reservedVarNames : List String :=
+def reservedVarNames : List String :=
   ["runtime", "runtimes", "input", "repo_root", "harness_root", "extras", "args", "env", "exclude"]
 
-private def parseVarsTable (fileName : String) (v : Value) : Except String (List (String × String)) := do
+def parseVarsTable (fileName : String) (v : Value) : Except String (List (String × String)) := do
   let kvs ← parseStringTable fileName "vars" v (allowEmptyVal := true) (isEnv := false)
   for (k, _) in kvs do
     if !isEnvVarName k then
@@ -672,66 +672,66 @@ private def parseVarsTable (fileName : String) (v : Value) : Except String (List
       throw s!"{fileName}: 'vars' cannot define reserved placeholder name '{k}'"
   return kvs
 
-private def parseUvArgListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
+def parseUvArgListStrict (fileName fieldName : String) (v : Value) : Except String (List String) := do
   let xs ← parseStrListStrict fileName fieldName v
-  let mut out : Array String := Array.mkEmpty xs.length
+  let mut out : Array String := Array.emptyWithCapacity xs.length
   for s in xs do
     if s.startsWith "-" then
       throw s!"{fileName}: '{fieldName}' entry '{s}' cannot start with '-'"
     if !out.contains s then out := out.push s
   return out.toList
 
-private def validPythonPreferences : List String := [
+def validPythonPreferences : List String := [
   "only-managed", "managed", "system", "only-system"
 ]
 
-private def hasWhitespace (s : String) : Bool :=
+def hasWhitespace (s : String) : Bool :=
   s.any fun c => c == ' ' || c == '\t' || c == '\n' || c == '\r'
 
-private def validateUvPythonSpec (fileName ctx py : String) : Except String String := do
-  let t := py.trimAscii.toString
+def validateUvPythonSpec (fileName ctx py : String) : Except String String := do
+  let t := py.trimAscii.copy
   if t.isEmpty || t.contains '\x00' || t.startsWith "-" || hasWhitespace t then
     throw s!"{fileName}: {ctx} 'python' must be a non-empty Python version/spec (no whitespace/NUL, not starting with '-')"
   return t
 
-private def validateUvPackageEntry (fileName ctx pkg : String) : Except String String := do
-  let t := pkg.trimAscii.toString
+def validateUvPackageEntry (fileName ctx pkg : String) : Except String String := do
+  let t := pkg.trimAscii.copy
   if t.isEmpty || t.contains '\x00' || t.startsWith "-" then
     throw s!"{fileName}: {ctx} package entry '{t}' must be non-empty (no NUL, not starting with '-')"
   return t
 
-private def validateUvArgEntry (fileName ctx field entry : String) : Except String String := do
-  let t := entry.trimAscii.toString
+def validateUvArgEntry (fileName ctx field entry : String) : Except String String := do
+  let t := entry.trimAscii.copy
   if t.isEmpty || t.contains '\x00' || t.startsWith "-" || hasWhitespace t then
     throw s!"{fileName}: {ctx} '{field}' entry '{t}' must be non-empty (no whitespace/NUL, not starting with '-')"
   return t
 
-private def validateUvPythonPreference (fileName ctx rawPref : String) : Except String String := do
-  let pref := rawPref.trimAscii.toString
+def validateUvPythonPreference (fileName ctx rawPref : String) : Except String String := do
+  let pref := rawPref.trimAscii.copy
   if !validPythonPreferences.contains pref then
     throw s!"{fileName}: '{ctx}.python_preference' must be one of {String.intercalate ", " validPythonPreferences} (got '{pref}')"
   return pref
 
-private def parseOptBoolField (fileName ctx : String) (tbl : Table) (key : String) (default : Bool) :
+def parseOptBoolField (fileName ctx : String) (tbl : Table) (key : String) (default : Bool) :
     Except String Bool :=
   match tblGet tbl key with
   | none                => .ok default
   | some (.boolean _ b) => .ok b
   | some _              => .error s!"{fileName}: '{ctx}.{key}' must be a boolean"
 
-private def uvCommonAllowedKeys : List String := [
+def uvCommonAllowedKeys : List String := [
   "python_preference", "extras", "all_extras", "groups", "packages",
   "no_dev", "no_default_groups", "no_project", "no_install_project", "offline"
 ]
 
-private def parseUvCommonFields (fileName ctx fieldPrefix : String) (tbl : Table)
+def parseUvCommonFields (fileName ctx fieldPrefix : String) (tbl : Table)
     (d : UvDefaults := {}) : Except String UvDefaults := do
   let pythonPreference ← match tblGet tbl "python_preference" with
     | none => pure d.pythonPreference
     | some pv =>
       let some rawPref := asStr? pv
         | throw s!"{fileName}: '{ctx}.python_preference' must be a string"
-      let pref := rawPref.trimAscii.toString
+      let pref := rawPref.trimAscii.copy
       if pref.contains "${" || pref.contains "{" then pure (some pref)
       else pure (some (← validateUvPythonPreference fileName ctx pref))
   let hasEx := (tblGet tbl "extras").isSome
@@ -764,13 +764,13 @@ private def parseUvCommonFields (fileName ctx fieldPrefix : String) (tbl : Table
   return { pythonPreference, extras, allExtras, groups, packages,
            noDev, noDefaultGroups, noProject, noInstallProject, offline }
 
-private def parseUvDefaultsTable (fileName : String) (v : Value) : Except String UvDefaults := do
+def parseUvDefaultsTable (fileName : String) (v : Value) : Except String UvDefaults := do
   let some tbl := asTable? v
     | throw s!"{fileName}: 'uv' must be a table"
   checkAllowedKeys fileName "[uv]" tbl uvCommonAllowedKeys
   parseUvCommonFields fileName "[uv]" "uv" tbl {}
 
-private def parseUvRuntimeTable (fileName name : String) (tbl : Table) (d : UvDefaults := {}) :
+def parseUvRuntimeTable (fileName name : String) (tbl : Table) (d : UvDefaults := {}) :
     Except String UvRuntimeSpec := do
   let ctx := s!"[runtimes.{name}]"
   checkAllowedKeys fileName ctx tbl ("python" :: uvCommonAllowedKeys ++ ["jit"])
@@ -794,7 +794,7 @@ private def parseUvRuntimeTable (fileName name : String) (tbl : Table) (d : UvDe
 /-- Parse `[runtimes]` supporting both string executable aliases (`cpython = "/path/to/python"`,
     or `"uv:3.15"`) and structured `[runtimes.<name>]` `uv` provisioning tables,
     inheriting shared defaults from `[uv]`. -/
-private def parseRuntimesSection (fileName : String) (v : Value) (uvDefaults : UvDefaults := {}) :
+def parseRuntimesSection (fileName : String) (v : Value) (uvDefaults : UvDefaults := {}) :
     Except String (List (String × String) × List (String × UvRuntimeSpec)) := do
   let some tbl := asTable? v
     | throw s!"{fileName}: 'runtimes' must be a table"
@@ -805,7 +805,7 @@ private def parseRuntimesSection (fileName : String) (v : Value) (uvDefaults : U
     let keyStr ← match rawKey with
       | .str .anonymous s => pure s
       | _                 => throw s!"{fileName}: 'runtimes' keys must be simple strings (quote keys containing dots)"
-    let k := keyStr.trimAscii.toString
+    let k := keyStr.trimAscii.copy
     if k.isEmpty then throw s!"{fileName}: 'runtimes' keys must be non-empty"
     if k.contains '\x00' then throw s!"{fileName}: 'runtimes' key '{k}' cannot contain NUL"
     if k.contains '[' || k.contains ']' then
@@ -815,7 +815,7 @@ private def parseRuntimesSection (fileName : String) (v : Value) (uvDefaults : U
     match val with
     | .string _ str =>
       if str.contains '\x00' then throw s!"{fileName}: 'runtimes.{k}' cannot contain NUL"
-      let trimmed := str.trimAscii.toString
+      let trimmed := str.trimAscii.copy
       if trimmed.isEmpty then throw s!"{fileName}: 'runtimes.{k}' must be a non-empty string"
       if trimmed.startsWith "uv:" && !trimmed.contains "${" && !trimmed.contains "{" then
         if let some rawSpec ← parseInlineUvRuntimeSpec trimmed then
@@ -832,17 +832,17 @@ private def parseRuntimesSection (fileName : String) (v : Value) (uvDefaults : U
       throw s!"{fileName}: 'runtimes.{k}' must be a string or a uv runtime table"
   return (aliases.toList, uvRts.toList)
 
-private def parseMatrixExtrasItem (fileName ctx : String) (v : Value) :
+def parseMatrixExtrasItem (fileName ctx : String) (v : Value) :
     Except String MatrixExtrasOpt := do
   match v with
   | .string _ s =>
-    let t := s.trimAscii.toString
+    let t := s.trimAscii.copy
     if t.contains '\x00' then throw s!"{fileName}: {ctx} extras entry cannot contain NUL"
     if t.isEmpty then return { extras := [], allExtras := false }
     if t == "*" then return { extras := [], allExtras := true }
     let mut exs : Array String := #[]
     for part in t.splitOn "," do
-      let ex := part.trimAscii.toString
+      let ex := part.trimAscii.copy
       if ex.isEmpty || ex.startsWith "-" || ex.any (fun c => c == ' ' || c == '\t' || c == '\n' || c == '*') then
         throw s!"{fileName}: {ctx} invalid extra name '{ex}'"
       if !exs.contains ex then exs := exs.push ex
@@ -854,7 +854,7 @@ private def parseMatrixExtrasItem (fileName ctx : String) (v : Value) :
     for x in xs do
       let some s := asStr? x
         | throw s!"{fileName}: {ctx} extras array elements must be strings"
-      let ex := s.trimAscii.toString
+      let ex := s.trimAscii.copy
       if ex.isEmpty || ex.contains '\x00' || ex.startsWith "-" || hasWhitespace ex then
         throw s!"{fileName}: {ctx} invalid extra name '{ex}'"
       if ex == "*" then sawStar := true
@@ -866,13 +866,13 @@ private def parseMatrixExtrasItem (fileName ctx : String) (v : Value) :
     return if sawStar then { extras := [], allExtras := true } else { extras := exs.toList, allExtras := false }
   | _ => throw s!"{fileName}: {ctx} each 'extras' element must be an array of strings (e.g. [], [\"format\"]) or a string"
 
-private def parseMatrixAxisStrings (fileName fieldName : String) (v : Value)
+def parseMatrixAxisStrings (fileName fieldName : String) (v : Value)
     (allowEmpty : Bool := false) : Except String (List String) := do
   let .array _ xs := v
     | throw s!"{fileName}: '{fieldName}' must be a non-empty array"
   if xs.isEmpty then
     throw s!"{fileName}: '{fieldName}' must be a non-empty array"
-  let mut out : Array String := Array.mkEmpty xs.size
+  let mut out : Array String := Array.emptyWithCapacity xs.size
   for x in xs do
     let s ← match x with
       | .string _ str => pure str
@@ -882,13 +882,13 @@ private def parseMatrixAxisStrings (fileName fieldName : String) (v : Value)
       | _ => throw s!"{fileName}: '{fieldName}' elements must be strings or non-negative integers"
     if s.contains '\x00' then
       throw s!"{fileName}: '{fieldName}' elements cannot contain NUL"
-    let stored := if allowEmpty then s else s.trimAscii.toString
+    let stored := if allowEmpty then s else s.trimAscii.copy
     if !allowEmpty && stored.isEmpty then
       throw s!"{fileName}: '{fieldName}' cannot contain empty strings"
     if !out.contains stored then out := out.push stored
   return out.toList
 
-private def parseMatrixExcludeRule (fileName ctx : String) (v : Value) :
+def parseMatrixExcludeRule (fileName ctx : String) (v : Value) :
     Except String MatrixExcludeRule := do
   let some tbl := asTable? v
     | throw s!"{fileName}: {ctx}.exclude entries must be tables"
@@ -903,11 +903,11 @@ private def parseMatrixExcludeRule (fileName ctx : String) (v : Value) :
     let keyStr ← match rawKey with
       | .str .anonymous s => pure s
       | _ => throw s!"{fileName}: {ctx}.exclude keys must be simple strings"
-    let k := keyStr.trimAscii.toString
+    let k := keyStr.trimAscii.copy
     if k == "runtime" then
       let some s := asStr? val
         | throw s!"{fileName}: {ctx}.exclude 'runtime' must be a string"
-      runtime? := some s.trimAscii.toString
+      runtime? := some s.trimAscii.copy
     else if k == "extras" then
       let ex ← parseMatrixExtrasItem fileName s!"{ctx}.exclude" val
       extras? := some ex.canonical
@@ -922,7 +922,7 @@ private def parseMatrixExcludeRule (fileName ctx : String) (v : Value) :
       if varsKvs.any (·.1 == k) then
         throw s!"{fileName}: {ctx}.exclude has duplicate key '{k}'"
       let sv ← match val with
-        | .string _ s  => pure s.trimAscii.toString
+        | .string _ s  => pure s.trimAscii.copy
         | .integer _ n =>
           if n >= 0 then pure (toString n)
           else throw s!"{fileName}: {ctx}.exclude.{k} integers must be non-negative"
@@ -930,7 +930,7 @@ private def parseMatrixExcludeRule (fileName ctx : String) (v : Value) :
       varsKvs := varsKvs.push (k, sv)
   return { runtime?, extras?, args?, env := envKvs.toList, vars := varsKvs.toList }
 
-private def parseMatrixTable (fileName ctx : String) (v : Value)
+def parseMatrixTable (fileName ctx : String) (v : Value)
     (externalRuntimes : List String := []) : Except String MatrixSpec := do
   let some tbl := asTable? v
     | throw s!"{fileName}: '{ctx}' must be a table"
@@ -946,7 +946,7 @@ private def parseMatrixTable (fileName ctx : String) (v : Value)
     let keyStr ← match rawKey with
       | .str .anonymous s => pure s
       | _ => throw s!"{fileName}: {ctx} keys must be simple strings"
-    let k := keyStr.trimAscii.toString
+    let k := keyStr.trimAscii.copy
     if k.isEmpty || k.contains '\x00' then
       throw s!"{fileName}: {ctx} has invalid axis key '{k}'"
     if k == "runtime" then
@@ -956,7 +956,7 @@ private def parseMatrixTable (fileName ctx : String) (v : Value)
         | throw s!"{fileName}: '{ctx}.extras' must be a non-empty array of extras options (e.g. [[], [\"format\"]])"
       if exs.isEmpty then
         throw s!"{fileName}: '{ctx}.extras' must be a non-empty array"
-      let mut outEx : Array MatrixExtrasOpt := Array.mkEmpty exs.size
+      let mut outEx : Array MatrixExtrasOpt := Array.emptyWithCapacity exs.size
       for exVal in exs do
         let opt ← parseMatrixExtrasItem fileName ctx exVal
         let canon := opt.canonical
@@ -971,7 +971,7 @@ private def parseMatrixTable (fileName ctx : String) (v : Value)
         let ekStr ← match eKey with
           | .str .anonymous s => pure s
           | _ => throw s!"{fileName}: '{ctx}.env' keys must be simple strings"
-        let ek := ekStr.trimAscii.toString
+        let ek := ekStr.trimAscii.copy
         if ek.isEmpty || ek.contains '=' || ek.contains '\x00' then
           throw s!"{fileName}: '{ctx}.env' has invalid variable name '{ek}'"
         if envAxes.any (·.1 == ek) then
@@ -1035,10 +1035,10 @@ private def parseMatrixTable (fileName ctx : String) (v : Value)
           throw s!"{fileName}: {ctx}.exclude.{vk} references '{vv}', which is not in {ctx}.{vk}"
   return { runtimes, extras, args, envAxes := envAxes.toList, varAxes := varAxes.toList, exclude := exclude.toList }
 
-private def normDir (dir : String) : System.FilePath :=
+def normDir (dir : String) : System.FilePath :=
   if dir.isEmpty then ⟨"."⟩ else ⟨dir⟩
 
-def detectLanguage (dir : String := ".") : IO (String × Option String × Nat) := do
+public def detectLanguage (dir : String := ".") : IO (String × Option String × Nat) := do
   let base := normDir dir
   let ex (rel : String) : IO Bool := (base / rel).pathExists
   if (← ex "lakefile.lean") || (← ex "lakefile.toml") then return ("lean4", some "lake build", 300)
@@ -1049,19 +1049,19 @@ def detectLanguage (dir : String := ".") : IO (String × Option String × Nat) :
   else if ← ex "Makefile" then return ("c", some "make", 300)
   else return ("unknown", none, 0)
 
-private def validateSharePaths (fileName : String) (paths : List String) :
+def validateSharePaths (fileName : String) (paths : List String) :
     Except String (List String) := do
-  let mut out : Array String := Array.mkEmpty paths.length
+  let mut out : Array String := Array.emptyWithCapacity paths.length
   for raw in paths do
     if raw.contains '\x00' || raw.contains '\n' || raw.contains '\r' then
       throw s!"{fileName}: 'share_paths' entry cannot contain NUL or newline characters"
-    let norm := (raw.dropEndWhile (· == '/')).toString
+    let norm := (raw.dropEndWhile (· == '/')).copy
     if norm.isEmpty || norm.startsWith "/" || norm.startsWith "\\" then
       throw s!"{fileName}: 'share_paths' entry '{raw}' must be a relative path"
     let segs := norm.splitOn "/"
     if segs.any (fun s => s.isEmpty || s == "." || s == ".." || s == ".git" || s.contains '\\') then
       throw s!"{fileName}: 'share_paths' entry '{raw}' contains invalid path segment"
-    if !out.any (· == norm) then
+    if !out.contains norm then
       out := out.push norm
   return out.toList
 
@@ -1069,7 +1069,7 @@ private def validateSharePaths (fileName : String) (paths : List String) :
     `${A:-${B:-{repo_root}/x}}`) alongside `{repo_root}` and manifest `[vars]` `{var}` placeholders
     on literal/default segments, without ever re-expanding `${...}`, `{repo_root}`, or `{var}`
     inside live environment variable values. -/
-def expandEnvAndVars (s : String) (repoRoot : String) (vars : List (String × String) := [])
+public def expandEnvAndVars (s : String) (repoRoot : String) (vars : List (String × String) := [])
     (fuel : Nat := 16) (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO String := do
   let bindings : List (String × String) := ("repo_root", repoRoot) :: vars
   match fuel with
@@ -1122,7 +1122,7 @@ def expandEnvAndVars (s : String) (repoRoot : String) (vars : List (String × St
         i := i + 1
     return flushLit out lit
 
-private def expandEnvAndVarsChecked (s : String) (repoRoot : String)
+def expandEnvAndVarsChecked (s : String) (repoRoot : String)
     (vars : List (String × String)) (fileName fieldCtx : String)
     (lookupEnv : String → BaseIO (Option String)) : IO (Except String String) := do
   let errRef ← IO.mkRef (none : Option String)
@@ -1131,7 +1131,7 @@ private def expandEnvAndVarsChecked (s : String) (repoRoot : String)
     match v? with
     | some v =>
       if containsPlaceholder v "harness_root" then
-        errRef.modify fun e => e.orElse fun _ =>
+        errRef.modify fun e => e <|>
           some s!"{fileName}: '{fieldCtx}' expanded value cannot inject '\{harness_root}' from environment variable '{varName}'"
       return some v
     | none => return none
@@ -1141,23 +1141,23 @@ private def expandEnvAndVarsChecked (s : String) (repoRoot : String)
     return .error s!"{fileName}: '{fieldCtx}' expanded value cannot contain NUL"
   return .ok ev
 
-private def expandCheckedKvList (pairs : List (String × String)) (ctxPrefix : String)
+def expandCheckedKvList (pairs : List (String × String)) (ctxPrefix : String)
     (expChecked : String → String → IO (Except String String)) :
     IO (Except String (List (String × String))) := do
-  let mut out : Array (String × String) := Array.mkEmpty pairs.length
+  let mut out : Array (String × String) := Array.emptyWithCapacity pairs.length
   for (k, v) in pairs do
     match ← expChecked s!"{ctxPrefix}.{k}" v with
     | .ok ev   => out := out.push (k, ev)
     | .error e => return .error e
   return .ok out.toList
 
-private def expandMatrixPlaceholders (m : MatrixSpec) (ctx : String)
+def expandMatrixPlaceholders (m : MatrixSpec) (ctx : String)
     (expChecked : String → String → IO (Except String String)) : IO (Except String MatrixSpec) := do
   let expandAxes (axes : List (String × List String)) (pfx : String) :
       IO (Except String (List (String × List String))) := do
-    let mut out : Array (String × List String) := Array.mkEmpty axes.length
+    let mut out : Array (String × List String) := Array.emptyWithCapacity axes.length
     for (k, vs) in axes do
-      let mut vsOut : Array String := Array.mkEmpty vs.length
+      let mut vsOut : Array String := Array.emptyWithCapacity vs.length
       for v in vs do
         match ← expChecked s!"{pfx}.{k}" v with
         | .ok ev   => vsOut := vsOut.push ev
@@ -1170,12 +1170,12 @@ private def expandMatrixPlaceholders (m : MatrixSpec) (ctx : String)
   let varOut ← match ← expandAxes m.varAxes ctx with
     | .ok xs   => pure xs
     | .error e => return .error e
-  let mut argsOut : Array String := Array.mkEmpty m.args.length
+  let mut argsOut : Array String := Array.emptyWithCapacity m.args.length
   for a in m.args do
     match ← expChecked s!"{ctx}.args" a with
     | .ok ea   => argsOut := argsOut.push ea
     | .error e => return .error e
-  let mut exclOut : Array MatrixExcludeRule := Array.mkEmpty m.exclude.length
+  let mut exclOut : Array MatrixExcludeRule := Array.emptyWithCapacity m.exclude.length
   for r in m.exclude do
     let eEnv ← match ← expandCheckedKvList r.env s!"{ctx}.exclude.env" expChecked with
       | .ok xs   => pure xs
@@ -1192,7 +1192,7 @@ private def expandMatrixPlaceholders (m : MatrixSpec) (ctx : String)
     exclOut := exclOut.push { r with env := eEnv, vars := eVars, args? := eArgs? }
   return .ok { m with args := argsOut.toList, envAxes := envOut, varAxes := varOut, exclude := exclOut.toList }
 
-private def expandUvOptionFields (fileName ctx : String)
+def expandUvOptionFields (fileName ctx : String)
     (expChecked : String → String → IO (Except String String))
     (pythonPreference : Option String) (extras groups packages : List String) :
     IO (Except String (Option String × List String × List String × List String)) := do
@@ -1205,7 +1205,7 @@ private def expandUvOptionFields (fileName ctx : String)
         match validateUvPythonPreference fileName ctx ep with
         | .ok x    => pure (some x)
         | .error e => return .error e
-  let mut exs : Array String := Array.mkEmpty extras.length
+  let mut exs : Array String := Array.emptyWithCapacity extras.length
   for ex in extras do
     match ← expChecked s!"{ctx}.extras" ex with
     | .error e => return .error e
@@ -1213,7 +1213,7 @@ private def expandUvOptionFields (fileName ctx : String)
       match validateUvArgEntry fileName ctx "extras" eex with
       | .ok x    => if !exs.contains x then exs := exs.push x
       | .error e => return .error e
-  let mut grps : Array String := Array.mkEmpty groups.length
+  let mut grps : Array String := Array.emptyWithCapacity groups.length
   for g in groups do
     match ← expChecked s!"{ctx}.groups" g with
     | .error e => return .error e
@@ -1221,7 +1221,7 @@ private def expandUvOptionFields (fileName ctx : String)
       match validateUvArgEntry fileName ctx "groups" eg with
       | .ok x    => if !grps.contains x then grps := grps.push x
       | .error e => return .error e
-  let mut pkgs : Array String := Array.mkEmpty packages.length
+  let mut pkgs : Array String := Array.emptyWithCapacity packages.length
   for p in packages do
     match ← expChecked s!"{ctx}.packages" p with
     | .error e => return .error e
@@ -1238,10 +1238,10 @@ private def expandUvOptionFields (fileName ctx : String)
     from environment variables, while recording `repoRoot` + expanded `vars` on `Config` so
     `{repo_root}` and `{var}` inside `command`/`build_cmd`/`[[verify]]` expand per-token in a
     single pass after `splitArgv`. -/
-def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
+public def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
     (fileName : String := "melpomene.toml")
     (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO (Except String Config) := do
-  let mut expandedVars : Array (String × String) := Array.mkEmpty cfg.vars.length
+  let mut expandedVars : Array (String × String) := Array.emptyWithCapacity cfg.vars.length
   for (k, v) in cfg.vars do
     match ← expandEnvAndVarsChecked v repoRoot expandedVars.toList fileName s!"vars.{k}" lookupEnv with
     | .ok ev   => expandedVars := expandedVars.push (k, ev)
@@ -1265,7 +1265,7 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
   let mut uvRts : Array (String × UvRuntimeSpec) := #[]
   for (k, v) in cfg.runtimeAliases do
     let expanded ← match ← expChecked s!"runtimes.{k}" v with
-      | .ok ev   => pure ev.trimAscii.toString
+      | .ok ev   => pure ev.trimAscii.copy
       | .error e => return .error e
     if expanded.isEmpty then
       return .error s!"{fileName}: 'runtimes.{k}' expanded to an invalid empty or NUL-containing string"
@@ -1308,7 +1308,7 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
   let gEnv ← match ← expandCheckedKvList cfg.env "env" expChecked with
     | .ok xs   => pure xs
     | .error e => return .error e
-  let mut benches : Array BenchmarkSpec := Array.mkEmpty cfg.benchmarks.length
+  let mut benches : Array BenchmarkSpec := Array.emptyWithCapacity cfg.benchmarks.length
   for b in cfg.benchmarks do
     let bEnv ← match ← expandCheckedKvList b.env s!"benchmarks.{b.id}.env" expChecked with
       | .ok xs   => pure xs
@@ -1320,7 +1320,7 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
         | .ok m'   => pure (some m')
         | .error e => return .error e
     benches := benches.push { b with env := bEnv, matrix? := bMat'? }
-  let mut verifies : Array VerifySpec := Array.mkEmpty cfg.verify.length
+  let mut verifies : Array VerifySpec := Array.emptyWithCapacity cfg.verify.length
   for v in cfg.verify do
     let vEnv ← match ← expandCheckedKvList v.env s!"verify.{v.name.getD v.command}.env" expChecked with
       | .ok xs   => pure xs
@@ -1339,14 +1339,14 @@ def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
     verify := verifies.toList
   }
 
-private def parsePosNatField (fileName fieldName : String) (v : Value) : Except String Nat :=
+def parsePosNatField (fileName fieldName : String) (v : Value) : Except String Nat :=
   match asNat? v with
   | some n =>
     if n > 0 then .ok n
     else .error s!"{fileName}: '{fieldName}' must be a positive integer"
   | none => .error s!"{fileName}: '{fieldName}' must be a positive integer"
 
-private def parseMetricField (fileName fieldName : String) (v : Value) : Except String CompareMetric :=
+def parseMetricField (fileName fieldName : String) (v : Value) : Except String CompareMetric :=
   match asStr? v with
   | some s =>
     match CompareMetric.parse? s with
@@ -1354,7 +1354,7 @@ private def parseMetricField (fileName fieldName : String) (v : Value) : Except 
     | none   => .error s!"{fileName}: '{fieldName}' must be one of wall, instructions, cycles, user, minor-faults (got '{s}')"
   | none => .error s!"{fileName}: '{fieldName}' must be a string (wall, instructions, cycles, user, or minor-faults)"
 
-def parseTomlString (input : String) (fileName : String := "melpomene.toml")
+public def parseTomlString (input : String) (fileName : String := "melpomene.toml")
     (defaultFloorBps : Nat := 0) (defaultLang : String := "unknown")
     (defaultBuild : Option String := none) : IO (Except String Config) := do
   let ictx := Parser.mkInputContext input fileName
@@ -1368,7 +1368,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       return .error e
     let buildCmd ← match tblGet t "build_cmd" with
       | none                   => pure defaultBuild
-      | some (.string _ s)     => pure (if s.trimAscii.toString.isEmpty then none else some s)
+      | some (.string _ s)     => pure (if s.trimAscii.isEmpty then none else some s)
       | some (.boolean _ false) => pure none
       | some _                 => return .error s!"{fileName}: 'build_cmd' must be a string or false"
     let buildTimeoutSeconds ← match tblGet t "build_timeout_seconds" with
@@ -1477,14 +1477,14 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
-        let id := rawId.trimAscii.toString
+        let id := rawId.trimAscii.copy
         if id.isEmpty then
           return .error s!"{fileName}: [[benchmarks]] entry 'id' must be non-empty"
         if benches.any (·.id == id) then
           return .error s!"{fileName}: duplicate [[benchmarks]] id '{id}'"
         let some cmd := tblGet bt "command" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry '{id}' missing string 'command'"
-        if cmd.trimAscii.toString.isEmpty then
+        if cmd.trimAscii.isEmpty then
           return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'command' must be non-empty"
         let scales ← match tblGet bt "scales" with
           | none => pure ([] : List String)
@@ -1495,14 +1495,14 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
         let runtimes ← match tblGet bt "runtimes" with
           | none => pure ([] : List String)
           | some (.array _ rxs) =>
-            let mut rts : Array String := Array.mkEmpty rxs.size
+            let mut rts : Array String := Array.emptyWithCapacity rxs.size
             for rv in rxs do
               let some rs := asStr? rv
                 | return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'runtimes' elements must be strings"
-              let trimmed := rs.trimAscii.toString
+              let trimmed := rs.trimAscii.copy
               if trimmed.isEmpty then
                 return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'runtimes' cannot contain empty strings"
-              if rts.any (· == trimmed) then
+              if rts.contains trimmed then
                 return .error s!"{fileName}: [[benchmarks]] entry '{id}' has duplicate runtime '{trimmed}'"
               rts := rts.push trimmed
             pure rts.toList
@@ -1554,7 +1554,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
             match parseStrListStrict fileName s!"benchmarks.{id}.seed_env" sv with
             | .error e => return .error e
             | .ok xs =>
-              let mut out : Array String := Array.mkEmpty xs.length
+              let mut out : Array String := Array.emptyWithCapacity xs.length
               for k in xs do
                 if !isEnvVarName k then
                   return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'seed_env' contains invalid env var name '{k}'"
@@ -1592,7 +1592,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           return .error s!"{fileName}: [[benchmarks]] entry '{id}' is a suite benchmark and cannot set non-wall metric '{(bMetric.getD .wall).asStr}' (suite benchmarks only support 'wall')"
         let bBuildCmd? ← match tblGet bt "build_cmd" with
           | none                    => pure none
-          | some (.string _ s)      => pure (some (if s.trimAscii.toString.isEmpty then none else some s))
+          | some (.string _ s)      => pure (some (if s.trimAscii.isEmpty then none else some s))
           | some (.boolean _ false) => pure (some none)
           | some _                  => return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'build_cmd' must be a string or false"
         let bBuildTimeoutSeconds ← match tblGet bt "build_timeout_seconds" with
@@ -1645,13 +1645,15 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
           return .error e
         let some vcmd := tblGet vt "command" >>= asStr?
           | return .error s!"{fileName}: [[verify]] entry missing string 'command'"
-        if vcmd.trimAscii.toString.isEmpty then
+        if vcmd.trimAscii.isEmpty then
           return .error s!"{fileName}: [[verify]] entry 'command' must be non-empty"
         if vcmd.contains "{input}" then
           return .error s!"{fileName}: [[verify]] entry 'command' cannot contain '\{input}'"
         let vname ← match tblGet vt "name" with
           | none => pure none
-          | some (.string _ s) => pure (if s.trimAscii.toString.isEmpty then none else some s.trimAscii.toString)
+          | some (.string _ s) =>
+            let trimmed := s.trimAscii
+            pure (if trimmed.isEmpty then none else some trimmed.copy)
           | some _ => return .error s!"{fileName}: [[verify]] entry 'name' must be a string"
         let vBenchmarks ← match tblGet vt "benchmarks" with
           | none => pure ([] : List String)
@@ -1661,7 +1663,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
               | .error e => return .error e
             if xs.isEmpty then
               return .error s!"{fileName}: 'verify.{vname.getD vcmd}.benchmarks' must be a non-empty array of benchmark ids"
-            let mut dedup : Array String := Array.mkEmpty xs.length
+            let mut dedup : Array String := Array.emptyWithCapacity xs.length
             let avail := String.intercalate ", " (benches.toList.map (·.id))
             for bid in xs do
               if !benches.any (·.id == bid) then
@@ -1709,7 +1711,7 @@ def parseTomlString (input : String) (fileName : String := "melpomene.toml")
       ropeBps, regBps, layoutFloorBps := floorBps, maxMemRegBps := maxMemBps, blocks
     }
 
-def loadConfig (pathOpt : Option String := none) (dir : String := ".") : IO (Except String Config) := do
+public def loadConfig (pathOpt : Option String := none) (dir : String := ".") : IO (Except String Config) := do
   let base := normDir dir
   let repoRoot ← try pure (← IO.FS.realPath base).toString catch _ => pure base.toString
   let (lang, buildCmd, floorBps) ← detectLanguage base.toString
