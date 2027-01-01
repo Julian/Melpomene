@@ -1,6 +1,8 @@
-import Init.Data.Rat.Basic
-import Std.Data.HashMap
-import Melpomene.Exec
+module
+
+public import Init.Data.Rat.Basic
+public import Std.Data.HashMap
+public import Melpomene.Exec
 
 namespace Melpomene.Profile
 
@@ -17,6 +19,8 @@ McKenney diffs (`diffOwnedProfiles`), scaling emergent-hotspot classification
 (`computeEmergentHotspots`), and incremental CCT construction/merging (`CctBuilder`,
 `mergeProfileIRs`, `scaleProfileIR`).
 -/
+
+public section
 
 /-- Profiling event/sampling channel captured by live or offline profilers. -/
 inductive ProfileEvent where
@@ -76,6 +80,10 @@ def WallTimeBreakdown.fromExec (r : ExecResult) : WallTimeBreakdown :=
   { wallNs := r.wallNs, userNs := r.usage.userNs, sysNs := r.usage.sysNs,
     offCpuWaitNs := if r.wallNs > cpu then r.wallNs - cpu else 0 }
 
+end
+
+@[expose] public section
+
 structure Symbol where
   name     : String
   file     : Option String := none
@@ -126,24 +134,23 @@ def symMatchesPrefix (pfx sym : String) : Bool :=
     | none      => false
   else false
 
-private def scanRustTopLevelAs (depth : Nat) : List Char → Option String
-  | [] => none
-  | '-' :: '>' :: rest => scanRustTopLevelAs depth rest
-  | '<' :: rest => scanRustTopLevelAs (depth + 1) rest
-  | '>' :: rest =>
-    if depth <= 1 then none
-    else scanRustTopLevelAs (depth - 1) rest
-  | ' ' :: 'a' :: 's' :: ' ' :: rest =>
-    if depth == 1 then some (String.ofList rest)
-    else scanRustTopLevelAs depth rest
-  | _ :: rest => scanRustTopLevelAs depth rest
-
 /-- Extract the trait path after top-level `" as "` inside a Rust demangled
     `<Type as Trait>::method` symbol (angle-bracket depth 1 only). Never matches `" as "`
     nested inside generic type arguments (`depth >= 2`) or outside the outermost `<...>`. -/
 def rustTopLevelTraitAfterAs? (sym : String) : Option String :=
+  let rec scan (depth : Nat) : List Char → Option String
+    | [] => none
+    | '-' :: '>' :: rest => scan depth rest
+    | '<' :: rest => scan (depth + 1) rest
+    | '>' :: rest =>
+      if depth <= 1 then none
+      else scan (depth - 1) rest
+    | ' ' :: 'a' :: 's' :: ' ' :: rest =>
+      if depth == 1 then some (String.ofList rest)
+      else scan depth rest
+    | _ :: rest => scan depth rest
   match sym.toList with
-  | '<' :: rest => scanRustTopLevelAs 1 rest
+  | '<' :: rest => scan 1 rest
   | _           => none
 
 /-- Match user-configured owned prefix `pfx` against `sym`, handling direct prefixes, Rust
@@ -157,8 +164,10 @@ def symMatchesOwnedPrefix (pfx sym : String) : Bool :=
     | none           => false
   else false
 
+end
+
 /-- Default ownership heuristic: flags common libc/kernel/allocator/runtime/stdlib/venv frames as external. -/
-def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool :=
+public def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool :=
   let externalPrefixes := [
     "libc::", "libsystem", "libSystem", "libpthread", "libdyld", "dyld", "_libxpc_", "_xpc_",
     "_kernelrpc_", "mach_o::", "lsl::", "vm_protect", "malloc", "free", "realloc",
@@ -198,10 +207,12 @@ def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool :=
         f.contains "/lib/python2." || f.contains "/lib/pypy3.")
     | none => true
 
-private def normMacAliasPath (s : String) : String :=
-  if s.startsWith "/private/var/" then "/var/" ++ (s.drop 13).toString
-  else if s.startsWith "/private/tmp/" then "/tmp/" ++ (s.drop 13).toString
+def normMacAliasPath (s : String) : String :=
+  if s.startsWith "/private/var/" then "/var/" ++ (s.drop 13).copy
+  else if s.startsWith "/private/tmp/" then "/tmp/" ++ (s.drop 13).copy
   else s
+
+@[expose] public section
 
 /-- Split a character list on `'*'` into literal segments (always non-empty). -/
 def splitGlobSegments : List Char → List (List Char)
@@ -263,7 +274,9 @@ def globMatch (pat str : String) : Bool :=
   if pat == "*" then true
   else globMatchChars pat.toList str.toList
 
-private structure CompiledOwnershipPat where
+end
+
+structure CompiledOwnershipPat where
   isGlob        : Bool
   isRustNs      : Bool
   raw           : String
@@ -291,18 +304,18 @@ private structure CompiledOwnershipPat where
     `"!./*"`) are rejected so exclusions cannot silently discard all symbols (while `"*"` is
     permitted as an explicit positive include). Relative file patterns match files inside any
     `projectRoots` even when profiles emit absolute or `/private/var`-aliased source paths. -/
-def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String := []) :
+public def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String := []) :
     String → Option String → Bool :=
   let isDegeneratePrefix (p : String) : Bool :=
     p.isEmpty || p == "/" || p == "." || p == "./"
   let isAllWildcards (p : String) : Bool :=
     !p.isEmpty && p.all (· == '*')
   let stripDotSlash (s : String) : String :=
-    if s.startsWith "./" then (s.drop 2).toString else s
-  let cleaned := ownedPrefixes.map (·.trimAscii.toString) |>.filter (!·.isEmpty)
+    if s.startsWith "./" then (s.drop 2).copy else s
+  let cleaned := ownedPrefixes.map (·.trimAscii.copy) |>.filter (!·.isEmpty)
   let excludes := cleaned.filterMap fun p =>
     if p.startsWith "!" then
-      let rest := (p.drop 1).trimAscii.toString
+      let rest := (p.drop 1).trimAscii.copy
       if isDegeneratePrefix rest || isAllWildcards rest || isAllWildcards (stripDotSlash rest) then none
       else some rest
     else none
@@ -310,7 +323,7 @@ def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String :=
   if includes.isEmpty && excludes.isEmpty then defaultSymbolIsOwned
   else
     let rootPrefixes : List String := projectRoots.filterMap fun r =>
-      let clean := ((normMacAliasPath r).dropEndWhile (· == '/')).toString
+      let clean := ((normMacAliasPath r).dropEndWhile (· == '/')).copy
       if clean.isEmpty then none else some (clean ++ "/")
     let compilePat (p : String) : CompiledOwnershipPat :=
       let pNorm := normMacAliasPath p
@@ -338,7 +351,7 @@ def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String :=
       let normRelFile? := normFile?.map stripDotSlash
       let relFiles : List String := match normFile? with
         | some f => rootPrefixes.filterMap fun rp =>
-            if f.startsWith rp then some (f.drop rp.length).toString else none
+            if f.startsWith rp then some (f.drop rp.length).copy else none
         | none => []
       let matchesPat (cp : CompiledOwnershipPat) : Bool :=
         if cp.isGlob then
@@ -360,6 +373,8 @@ def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String :=
         if compiledIncludes.isEmpty then defaultSymbolIsOwned sym fileOpt
         else compiledIncludes.any matchesPat
       incOk && !compiledExcludes.any matchesPat
+
+@[expose] public section
 
 /-- Walk up the CCT from `nodeIdx` to find the deepest owned ancestor symbol ID. -/
 def deepestOwnedAncestor (ir : ProfileIR) (nodeIdx : Nat) : Option Nat :=
@@ -413,7 +428,7 @@ def computeOwnedAttribution (ir : ProfileIR) : OwnedAttribution :=
   let (buckets, ext) := aggregateCctArr ir
   let nonZero := Id.run do
     let mut out : Array (Nat × Nat) := #[]
-    for i in [0:buckets.size] do
+    for i in 0...<buckets.size do
       let c := buckets[i]!
       if c > 0 then out := out.push (i, c)
     return out.qsort (fun a b => a.2 > b.2)
@@ -470,19 +485,23 @@ termination_by ir.cctNodes.size - i
 def collectHotCallPaths (ir : ProfileIR) : Array HotCallPath :=
   collectHotCallPathsLoop ir 0 #[]
 
-private def natArrayLt (a b : Array Nat) : Bool := Id.run do
+end
+
+def natArrayLt (a b : Array Nat) : Bool := Id.run do
   let n := min a.size b.size
-  for i in [0:n] do
+  for i in 0...<n do
     if a[i]! != b[i]! then return a[i]! < b[i]!
   return a.size < b.size
 
 /-- All non-zero-weight call paths sorted descending by `costNs`, with a deterministic
     tie-breaker on `(ownerSid, frames)`. -/
-def computeHotCallPaths (ir : ProfileIR) : Array HotCallPath :=
+public def computeHotCallPaths (ir : ProfileIR) : Array HotCallPath :=
   (collectHotCallPaths ir).qsort fun a b =>
     if a.costNs != b.costNs then a.costNs > b.costNs
     else if a.ownerSid != b.ownerSid then a.ownerSid.getD 0 < b.ownerSid.getD 0
     else natArrayLt a.frames b.frames
+
+@[expose] public section
 
 inductive AmdahlCeiling where
   | bound (r : Rat)
@@ -508,6 +527,13 @@ def wallTimeAmdahlCeiling (wallNs cpuTotalNs sampleTotal regionOnCpu : Nat) : Am
     let sub := regionOnCpu * activeCpu
     if sub >= num then .unbounded else .bound (mkRat num (num - sub))
 
+def mckenneyDelta (costA costB : Nat) : Int :=
+  (costB : Int) - (costA : Int)
+
+end
+
+public section
+
 structure McKenneyEntry where
   symbol : String
   file   : Option String := none
@@ -516,18 +542,15 @@ structure McKenneyEntry where
   delta  : Int
   deriving Repr, BEq
 
-def mckenneyDelta (costA costB : Nat) : Int :=
-  (costB : Int) - (costA : Int)
-
 def normDiffFileRoots (roots : List String) (file? : Option String) : Option String :=
   file?.bind fun f =>
     let nf := normMacAliasPath f
     let res := match roots.findSome? fun r =>
-      let clean := (r.dropEndWhile (· == '/')).toString
+      let clean := (r.dropEndWhile (· == '/')).copy
       if clean.isEmpty then none
       else
         let pfx := normMacAliasPath (clean ++ "/")
-        if nf.startsWith pfx then some (nf.drop pfx.length).toString else none
+        if nf.startsWith pfx then some (nf.drop pfx.length).copy else none
     with
     | some rel => rel
     | none     => nf
@@ -558,7 +581,7 @@ def diffOwnedProfiles (irA irB : ProfileIR)
   let aB := computeOwnedAttribution irB
   let mapA := toCostMap irA aA (rootA?.toList ++ extraRootsA)
   let mapB := toCostMap irB aB (rootB?.toList ++ extraRootsB)
-  let mut out : Array McKenneyEntry := Array.mkEmpty (mapA.size + mapB.size)
+  let mut out : Array McKenneyEntry := Array.emptyWithCapacity (mapA.size + mapB.size)
   for (key, ca) in mapA do
     let cb := mapB.getD key 0
     out := out.push { symbol := key.2.1, file := key.2.2, costA := ca, costB := cb, delta := mckenneyDelta ca cb }
@@ -595,7 +618,9 @@ structure EmergentHotspot where
   hotPathMax?   : Option (Array String) := none
   deriving Repr, BEq, Inhabited
 
-private def buildOwnedEmergentMap (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String) :
+end
+
+def buildOwnedEmergentMap (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String) :
     Std.HashMap (String × Option String) (Nat × Option Nat) := Id.run do
   let mut m : Std.HashMap (String × Option String) (Nat × Option Nat) := {}
   let roots := root?.toList
@@ -608,15 +633,15 @@ private def buildOwnedEmergentMap (ir : ProfileIR) (a : OwnedAttribution) (root?
     let l? := sym?.bind Symbol.line
     let key := (nm, f?)
     match m.get? key with
-    | some (prevC, prevL?) => m := m.insert key (prevC + c, prevL?.orElse fun _ => l?)
+    | some (prevC, prevL?) => m := m.insert key (prevC + c, prevL? <|> l?)
     | none                 => m := m.insert key (c, l?)
   return m
 
-private def buildExtEmergentMap (ir : ProfileIR) (root? : Option String) :
+def buildExtEmergentMap (ir : ProfileIR) (root? : Option String) :
     Std.HashMap (String × Option String) (Nat × Option Nat) := Id.run do
   let mut raw : Std.HashMap (String × Option String) (Nat × Nat × Option Nat) := {}
   let roots := root?.toList
-  for i in [0:ir.cctNodes.size] do
+  for i in 0...<ir.cctNodes.size do
     let nd := ir.cctNodes[i]!
     if nd.selfNs == 0 then continue
     if (deepestOwnedAncestor ir i).isSome then continue
@@ -638,7 +663,7 @@ private def buildExtEmergentMap (ir : ProfileIR) (root? : Option String) :
     out := out.insert key (totC, bestL?)
   return out
 
-private def indexTopHotPaths (irMax : ProfileIR) (hotPaths : Array HotCallPath)
+def indexTopHotPaths (irMax : ProfileIR) (hotPaths : Array HotCallPath)
     (rootsMax : List String) (selectSid : HotCallPath → Option Nat) :
     Std.HashMap (String × Option String) (Array String) := Id.run do
   let mut topPathByKey : Std.HashMap (String × Option String) (Array String) := {}
@@ -653,7 +678,7 @@ private def indexTopHotPaths (irMax : ProfileIR) (hotPaths : Array HotCallPath)
         topPathByKey := topPathByKey.insert key frames
   return topPathByKey
 
-private def classifyEmergentHotspots (totMin totMax : Nat)
+def classifyEmergentHotspots (totMin totMax : Nat)
     (mapMin mapMax : Std.HashMap (String × Option String) (Nat × Option Nat))
     (topPathByKey : Std.HashMap (String × Option String) (Array String))
     (minShareBps minDeltaBps : Nat) : Array EmergentHotspot := Id.run do
@@ -688,12 +713,14 @@ private def classifyEmergentHotspots (totMin totMax : Nat)
     else if x.symbol != y.symbol then x.symbol < y.symbol
     else x.file.getD "" < y.file.getD ""
 
+public section
+
 /-- Summarize the top `limit` owned `(symbol, normalizedFile, cost, shareBps)` buckets in `ir`
     using precomputed attribution `a`, merging duplicate normalized-file buckets. -/
 def topOwnedSummary (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String := none)
     (limit : Nat := 5) : Array (String × Option String × Nat × Nat) := Id.run do
   let m := buildOwnedEmergentMap ir a root?
-  let mut rows : Array (String × Option String × Nat × Nat) := Array.mkEmpty m.size
+  let mut rows : Array (String × Option String × Nat × Nat) := Array.emptyWithCapacity m.size
   for ((sym, f?), (cost, _)) in m do
     rows := rows.push (sym, f?, cost, divRoundBps cost a.totalCost)
   let sorted := rows.qsort fun x y =>
@@ -830,7 +857,7 @@ def emptyProfileIR : ProfileIR :=
 def mergeProfileIRs (irs : Array ProfileIR) : ProfileIR := Id.run do
   let mut b : CctBuilder := {}
   for ir in irs do
-    for i in [0:ir.cctNodes.size] do
+    for i in 0...<ir.cctNodes.size do
       let nd := ir.cctNodes[i]!
       if nd.selfNs == 0 then continue
       let path := cctNodePath ir i
@@ -843,8 +870,10 @@ def mergeProfileIRs (irs : Array ProfileIR) : ProfileIR := Id.run do
       b := b.addPath frames nd.selfNs
   return b.toIR
 
+end
+
 /-- Normalize a `div`-run merged profile back to average per-run nanoseconds (`no-op` for `div ≤ 1`). -/
-def scaleProfileIR (ir : ProfileIR) (div : Nat) : ProfileIR :=
+@[expose] public def scaleProfileIR (ir : ProfileIR) (div : Nat) : ProfileIR :=
   if div <= 1 then ir
   else { ir with cctNodes := ir.cctNodes.map fun nd => { nd with selfNs := nd.selfNs / div } }
 

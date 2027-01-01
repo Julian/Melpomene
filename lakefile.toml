@@ -8,7 +8,7 @@ warningAsError = true
 [[require]]
 name = "process"
 git = "https://github.com/Julian/lean-process"
-rev = "v2026.12.5"
+rev = "v2027.1.1"
 
 [[require]]
 name = "zip"

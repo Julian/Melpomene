@@ -1,4 +1,6 @@
-import Process
+module
+
+public import Process
 
 namespace Melpomene.Exec
 
@@ -15,13 +17,13 @@ Preserves Melpomene-specific policies:
 -/
 
 /-- Inspect file type via `lstat` (never following symlinks, so dangling symlinks are detected). -/
-def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
+public def lstatType? (p : System.FilePath) : IO (Option IO.FS.FileType) := do
   try return some (← p.symlinkMetadata).type catch _ => return none
 
 /-- Ensure `d` exists as a real directory (refusing symlinks and regular files), handling
     concurrent `mkdir` `EEXIST` races safely. When `createIfMissing = false`, succeeds when `d`
     does not exist yet while still rejecting non-directory entries. -/
-def ensureDirRaceSafe (d : System.FilePath) (createIfMissing : Bool := true)
+public def ensureDirRaceSafe (d : System.FilePath) (createIfMissing : Bool := true)
     (nonDirErr : String := s!"refusing to use '{d}': not a real directory") :
     IO (Except String Unit) := do
   match ← lstatType? d with
@@ -38,24 +40,24 @@ def ensureDirRaceSafe (d : System.FilePath) (createIfMissing : Bool := true)
   | some .dir => return .ok ()
   | some _    => return .error nonDirErr
 
-def isExecutable (path : String) : IO Bool :=
+public def isExecutable (path : String) : IO Bool :=
   Process.FS.isExecutable ⟨path⟩
 
 /-- Unlink a symlink at relative path `relPath` under `wtRoot` using `O_DIRECTORY | O_NOFOLLOW`
     at every intermediate directory component so a swapped parent symlink can never escape. -/
-def unlinkSymlinkSafeInDir (wtRoot : String) (relPath : String) : IO Bool :=
+public def unlinkSymlinkSafeInDir (wtRoot : String) (relPath : String) : IO Bool :=
   Process.FS.unlinkSymlinkSafe ⟨wtRoot⟩ relPath (unlockParents := true)
 
 /-- Recursively restore owner `rwx`/`rw` permissions inside `root` without following or
     modifying any symlinks. -/
-def chmodTreeNoFollow (root : String) : IO Bool :=
+public def chmodTreeNoFollow (root : String) : IO Bool :=
   Process.FS.chmodTreeNoFollow ⟨root⟩
 
 /-- O(1) check that `srcDir` and `dstParent` share a filesystem supporting Copy-on-Write clones. -/
-def supportsCowClone (srcDir : String) (dstParent : String) : IO Bool :=
+public def supportsCowClone (srcDir : String) (dstParent : String) : IO Bool :=
   Process.FS.supportsCowClone ⟨srcDir⟩ ⟨dstParent⟩
 
-private def dirSizeBytesNoFollowRec : Nat → System.FilePath → IO Nat
+def dirSizeBytesNoFollowRec : Nat → System.FilePath → IO Nat
   | 0, _ => return 0
   | fuel + 1, p => do
     match ← p.symlinkMetadata.toBaseIO with
@@ -73,42 +75,42 @@ private def dirSizeBytesNoFollowRec : Nat → System.FilePath → IO Nat
 
 /-- Compute total regular-file bytes under `p` without following symlinks (single `lstat` per entry,
     depth-bounded to 128 levels). -/
-def dirSizeBytesNoFollow (p : System.FilePath) : IO Nat :=
+public def dirSizeBytesNoFollow (p : System.FilePath) : IO Nat :=
   dirSizeBytesNoFollowRec 128 p
 
-abbrev PidRusage         := Process.ResourceUsage
-abbrev AtomicWriteResult := Process.FS.AtomicWriteResult
-abbrev FileLockGuard     := Process.Lock.Guard
-abbrev WorkerReadLine    := Process.Worker.ReadLine
-abbrev WorkerHandle      := Process.Worker.Handle
-abbrev ExecResult        := Process.ExecResult
+public abbrev PidRusage         := Process.ResourceUsage
+public abbrev AtomicWriteResult := Process.FS.AtomicWriteResult
+public abbrev FileLockGuard     := Process.Lock.Guard
+public abbrev WorkerReadLine    := Process.Worker.ReadLine
+public abbrev WorkerHandle      := Process.Worker.Handle
+public abbrev ExecResult        := Process.ExecResult
 
-def pidRusage (pid : UInt32) : IO PidRusage :=
+public def pidRusage (pid : UInt32) : IO PidRusage :=
   Process.pidUsage pid
 
 /-- Atomically write `content` to `dir/fileName`, refusing symlinked directories and non-regular
     targets and enforcing kernel-level `EEXIST` via `hardLink` (or `renameIfNew` fallback) when
     `overwrite = false`. -/
-def writeFileAtomicLocked (dir fileName : String) (content : ByteArray)
+public def writeFileAtomicLocked (dir fileName : String) (content : ByteArray)
     (overwrite : Bool := false) : IO AtomicWriteResult :=
   Process.FS.writeFileAtomicInDir ⟨dir⟩ fileName content overwrite
 
 /-- Run `k` while holding an exclusive `flock(LOCK_EX)` on `lockPath`, always releasing in `finally`. -/
-def withFileLock (lockPath : String) (k : IO α) : IO (Except String α) :=
+public def withFileLock (lockPath : String) (k : IO α) : IO (Except String α) :=
   Process.Lock.withExclusive ⟨lockPath⟩ k
 
 /-- Try to acquire an exclusive non-blocking `flock(LOCK_EX | LOCK_NB)` on `lockPath`.
     Returns `.ok none` immediately if another process holds a conflicting lock, or
     `.ok (some result)` after running `k` and releasing the lock in `finally`. -/
-def tryWithFileLock (lockPath : String) (k : IO α) : IO (Except String (Option α)) :=
+public def tryWithFileLock (lockPath : String) (k : IO α) : IO (Except String (Option α)) :=
   Process.Lock.tryWithExclusive ⟨lockPath⟩ k
 
 /-- Acquire a shared `flock(LOCK_SH)` on `lockPath` and return an idempotent lock guard
     (caller must keep the guard alive for the lock duration and call `g.release` when finished). -/
-def acquireSharedFileLock (lockPath : String) : IO (Except String FileLockGuard) :=
+public def acquireSharedFileLock (lockPath : String) : IO (Except String FileLockGuard) :=
   Process.Lock.acquireShared ⟨lockPath⟩
 
-private def envHasNativeUv (validEnv : Array (String × String)) : Bool :=
+def envHasNativeUv (validEnv : Array (String × String)) : Bool :=
   let lastNat := validEnv.foldl (fun acc (k, v) => if k == "MEL_UV_NATIVE" then some v else acc) none
   lastNat == some "1"
 
@@ -116,13 +118,13 @@ private def envHasNativeUv (validEnv : Array (String × String)) : Bool :=
     unset inherited `PYTHONPATH` when `MEL_UV_NATIVE=1` without explicit `PYTHONPATH`, unset
     `MEL_UV_NATIVE` unless explicitly set to `"1"`, and strip `MEL_TIMING_FD` whenever
     `timingPipe = false`. -/
-def buildMelEnvPolicy (env : Array (String × String)) (unsetEnv : Array String)
+public def buildMelEnvPolicy (env : Array (String × String)) (unsetEnv : Array String)
     (timingPipe : Bool) : Process.EnvPolicy := Id.run do
   let validEnv := env.filter fun (k, v) => Process.Env.isValidKey k && Process.Env.isValidValue v
   let validUnset := unsetEnv.filter Process.Env.isValidKey
   let isNativeUv := envHasNativeUv validEnv
   let hasPyPath := validEnv.any fun (k, _) => k == "PYTHONPATH"
-  let mut ovs : Array (String × Option String) := Array.mkEmpty (validUnset.size + validEnv.size + 3)
+  let mut ovs : Array (String × Option String) := Array.emptyWithCapacity (validUnset.size + validEnv.size + 3)
   for k in validUnset do
     ovs := ovs.push (k, none)
   if isNativeUv && !hasPyPath then
@@ -136,7 +138,7 @@ def buildMelEnvPolicy (env : Array (String × String)) (unsetEnv : Array String)
     ovs := ovs.push ("MEL_TIMING_FD", none)
   return .inherit ovs
 
-def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000)
+public def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120000)
     (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
     (timingPipe : Bool := false) (minStackBytes : Nat := 0)
     (stdinFile? : Option String := none) : IO ExecResult :=
@@ -152,7 +154,7 @@ def execTimed (argv : Array String) (cwd : String := "") (timeoutMs : Nat := 120
 
 /-- Execute `argv` streaming stdout directly to `outPath` (bypassing the 4 MiB pipe capture cap).
     Relative `outPath` resolves against the caller's working directory (not `cwd`). -/
-def execTimedToFile (argv : Array String) (outPath : String)
+public def execTimedToFile (argv : Array String) (outPath : String)
     (cwd : String := "") (timeoutMs : Nat := 120000)
     (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
     (minStackBytes : Nat := 0) : IO ExecResult := do
@@ -172,7 +174,7 @@ def execTimedToFile (argv : Array String) (outPath : String)
     minStackBytes := if minStackBytes == 0 then none else some minStackBytes
   }
 
-def workerSpawn (argv : Array String) (cwd : String := "")
+public def workerSpawn (argv : Array String) (cwd : String := "")
     (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])
     (minStackBytes : Nat := 0) :
     IO (Except String WorkerHandle) :=
@@ -183,33 +185,33 @@ def workerSpawn (argv : Array String) (cwd : String := "")
     minStackBytes := if minStackBytes == 0 then none else some minStackBytes
   }
 
-def workerPid (w : WorkerHandle) : IO UInt32 :=
+public def workerPid (w : WorkerHandle) : IO UInt32 :=
   w.pid
 
-def workerWriteLine (w : WorkerHandle) (line : String) (timeoutMs : Nat := 30000) : IO Bool :=
+public def workerWriteLine (w : WorkerHandle) (line : String) (timeoutMs : Nat := 30000) : IO Bool :=
   w.writeLine line (if timeoutMs == 0 then none else some timeoutMs)
 
-def workerReadLine (w : WorkerHandle) (timeoutMs : Nat := 300000) : IO WorkerReadLine :=
+public def workerReadLine (w : WorkerHandle) (timeoutMs : Nat := 300000) : IO WorkerReadLine :=
   w.readLine (if timeoutMs == 0 then none else some timeoutMs)
 
-def workerClose (w : WorkerHandle) (graceMs : Nat := 2000) : IO (Int × String) := do
+public def workerClose (w : WorkerHandle) (graceMs : Nat := 2000) : IO (Int × String) := do
   let cr ← w.close graceMs
   return (cr.exitCode, cr.stderr)
 
 /-- Split a command string into argv tokens, respecting single/double quotes and backslash escapes. -/
-def splitArgv (template : String) : Array String :=
+public def splitArgv (template : String) : Array String :=
   Process.Argv.split template
 
-def findInPath (cmd : String) : IO (Option String) :=
+public def findInPath (cmd : String) : IO (Option String) :=
   return (← Process.Env.findInPath cmd).map System.FilePath.toString
 
 /-- Query `uname -s` / `uname -m` once for host OS and architecture metadata. -/
-def captureHostMeta : IO (String × String) := do
+public def captureHostMeta : IO (String × String) := do
   let osR ← execTimed #["uname", "-s"] "" 5000
   let archR ← execTimed #["uname", "-m"] "" 5000
   let firstTrim (s : String) : String :=
     match s.splitOn "\n" with
-    | l :: _ => l.trimAscii.toString
+    | l :: _ => l.trimAscii.copy
     | []     => ""
   let os := if osR.succeeded then firstTrim osR.stdout else ""
   let arch := if archR.succeeded then firstTrim archR.stdout else ""

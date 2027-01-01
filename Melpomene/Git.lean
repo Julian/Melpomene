@@ -1,3 +1,5 @@
+module
+
 import Melpomene.Exec
 
 namespace Melpomene.Git
@@ -12,9 +14,9 @@ and unconditionally removes them via `git worktree remove --force --force` in a 
 so the caller's working tree is never modified and `.git/worktrees` never accumulates stale entries.
 -/
 
-def worktreeRef : String := "WORKTREE"
+public def worktreeRef : String := "WORKTREE"
 
-structure GitRefPair where
+public structure GitRefPair where
   baseRef  : String
   candRef  : String
   baseSha? : Option String
@@ -26,26 +28,26 @@ structure GitRefPair where
   liveRoot : String := ""
   deriving Repr, BEq
 
-private def formatRefLabel (ref : String) (sha? : Option String) : String :=
+def formatRefLabel (ref : String) (sha? : Option String) : String :=
   match sha? with
   | some sha => if sha.startsWith ref then ref else s!"{ref} ({sha.take 7})"
   | none     => ref
 
-def GitRefPair.baseLabel (p : GitRefPair) : String := formatRefLabel p.baseRef p.baseSha?
-def GitRefPair.candLabel (p : GitRefPair) : String := formatRefLabel p.candRef p.candSha?
+public def GitRefPair.baseLabel (p : GitRefPair) : String := formatRefLabel p.baseRef p.baseSha?
+public def GitRefPair.candLabel (p : GitRefPair) : String := formatRefLabel p.candRef p.candSha?
 
-private def stripTrailingNewlines (s : String) : String :=
-  (s.dropEndWhile fun c => c == '\n' || c == '\r').toString
+def stripTrailingNewlines (s : String) : String :=
+  (s.dropEndWhile fun c => c == '\n' || c == '\r').copy
 
-private def joinSubdir (root relPrefix : String) : String :=
-  let cleanRel := (relPrefix.dropEndWhile (· == '/')).toString
+def joinSubdir (root relPrefix : String) : String :=
+  let cleanRel := relPrefix.dropEndWhile (· == '/')
   if cleanRel.isEmpty then root
-  else (System.FilePath.mk root / cleanRel).toString
+  else (System.FilePath.mk root / cleanRel.copy).toString
 
 /-- Repo-local Git environment variables (`git rev-parse --local-env-vars`) cleared on every
     internal git invocation so running inside `git rebase -x`, `git bisect`, hooks, or submodule
     shells cannot hijack repository discovery, index paths, or object lookup. -/
-def gitLocalEnvVars : Array String := #[
+public def gitLocalEnvVars : Array String := #[
   "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
   "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
   "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE",
@@ -54,7 +56,7 @@ def gitLocalEnvVars : Array String := #[
   "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE"
 ]
 
-def gitHardenedEnv : Array (String × String) := #[
+public def gitHardenedEnv : Array (String × String) := #[
   ("GIT_OPTIONAL_LOCKS", "0"),
   ("GIT_NO_LAZY_FETCH", "1"),
   ("GIT_TERMINAL_PROMPT", "0"),
@@ -64,7 +66,7 @@ def gitHardenedEnv : Array (String × String) := #[
 /-- Run `git` hermetically: repo-local `GIT_*` env vars cleared, lazy network fetches / protocols /
     fsmonitor / hooks / split-index / sparse-checkout disabled. Caller `env` applies last so
     explicit overrides (e.g. `GIT_INDEX_FILE`) still take effect. -/
-private def runGit (args : Array String) (cwd : String) (timeoutMs : Nat := 15000)
+def runGit (args : Array String) (cwd : String) (timeoutMs : Nat := 15000)
     (env : Array (String × String) := #[]) : IO ExecResult :=
   execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
                "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false",
@@ -72,7 +74,7 @@ private def runGit (args : Array String) (cwd : String) (timeoutMs : Nat := 1500
     cwd timeoutMs (gitHardenedEnv ++ env) gitLocalEnvVars
 
 /-- Resolve `(repoRoot, relPrefix)` for `dir` using `git rev-parse`. -/
-def resolveRepo (dir : String := ".") : IO (Except String (String × String)) := do
+public def resolveRepo (dir : String := ".") : IO (Except String (String × String)) := do
   let d := if dir.isEmpty then "." else dir
   if !(← (System.FilePath.mk d).isDir) then
     return .error s!"directory not found: '{d}'"
@@ -89,7 +91,7 @@ def resolveRepo (dir : String := ".") : IO (Except String (String × String)) :=
   return .ok (repoRoot, relPrefix)
 
 /-- Validate that `ref` resolves to a commit in `repoRoot` and return its full commit SHA. -/
-def resolveCommitSha (repoRoot ref : String) : IO (Except String String) := do
+public def resolveCommitSha (repoRoot ref : String) : IO (Except String String) := do
   if ref.isEmpty || ref.startsWith "-" then
     return .error s!"invalid git ref '{ref}'"
   let res ← runGit #["rev-parse", "--verify", "--quiet", s!"{ref}^\{commit}"] repoRoot 10000
@@ -100,7 +102,7 @@ def resolveCommitSha (repoRoot ref : String) : IO (Except String String) := do
     return .error s!"git ref '{ref}' resolved to empty SHA"
   return .ok sha
 
-private def optFilesEqual (a b : System.FilePath) : IO Bool := do
+def optFilesEqual (a b : System.FilePath) : IO Bool := do
   let ea ← a.pathExists
   let eb ← b.pathExists
   if !ea && !eb then return true
@@ -108,28 +110,28 @@ private def optFilesEqual (a b : System.FilePath) : IO Bool := do
   try return (← IO.FS.readBinFile a) == (← IO.FS.readBinFile b)
   catch _ => return false
 
-private def isPathContained (rootReal candReal : System.FilePath) : Bool :=
+def isPathContained (rootReal candReal : System.FilePath) : Bool :=
   let r := rootReal.toString
   let c := candReal.toString
   c == r || (if r == "/" then c.startsWith "/" else c.startsWith (r ++ "/"))
 
-private def splitRelComponents (rel : String) : Option (List String) :=
+def splitRelComponents (rel : String) : Option (List String) :=
   if rel.startsWith "/" then none
   else
-    let clean := (rel.dropEndWhile (· == '/')).toString
+    let clean := rel.dropEndWhile (· == '/')
     if clean.isEmpty then some []
     else
-      let parts := clean.splitOn "/"
+      let parts := clean.copy.splitOn "/"
       if parts.any (fun p => p.isEmpty || p == "." || p == "..") then none
       else some parts
 
-private def joinRel (relPrefix leaf : String) : String :=
-  let clean := (relPrefix.dropEndWhile (· == '/')).toString
-  if clean.isEmpty then leaf else s!"{clean}/{leaf}"
+def joinRel (relPrefix leaf : String) : String :=
+  let clean := relPrefix.dropEndWhile (· == '/')
+  if clean.isEmpty then leaf else s!"{clean.copy}/{leaf}"
 
 /-- Verify that `relPath` under `wtRoot` traverses strictly non-symlink directories and resolves
     inside `IO.FS.realPath wtRoot` (prevents git-tracked symlink escapes from nested subdirs). -/
-private def verifyContainedDir (wtRoot relPath : String) : IO Bool := do
+def verifyContainedDir (wtRoot relPath : String) : IO Bool := do
   if (← lstatType? ⟨wtRoot⟩) != some .dir then return false
   let some parts := splitRelComponents relPath | return false
   let mut cur : System.FilePath := ⟨wtRoot⟩
@@ -143,7 +145,7 @@ private def verifyContainedDir (wtRoot relPath : String) : IO Bool := do
 /-- Attempt a Copy-on-Write directory clone (`cp -cRpPN` on macOS APFS, `cp -a --reflink=always`
     on Linux btrfs/XFS) after an O(1) same-volume CoW capability preflight. Cleans up any partial
     destination and returns `false` if unsupported or failed. -/
-private def tryCowCloneDir (src dst : System.FilePath) : IO Bool := do
+def tryCowCloneDir (src dst : System.FilePath) : IO Bool := do
   let some dstParent := dst.parent | return false
   if !(← supportsCowClone src.toString dstParent.toString) then
     return false
@@ -165,7 +167,7 @@ private def tryCowCloneDir (src dst : System.FilePath) : IO Bool := do
 
 /-- Validate that `wtProject` resolves inside `wtRoot` and that `src` is neither `/` nor an
     ancestor of `wtProject` (preventing symlink/copy cycles), returning `IO.FS.realPath src`. -/
-private def checkShareContainment (wtRoot wtProject : String) (src : System.FilePath) :
+def checkShareContainment (wtRoot wtProject : String) (src : System.FilePath) :
     IO (Option System.FilePath) := do
   let srcReal ← try IO.FS.realPath src catch _ => return none
   let wtRootReal ← try IO.FS.realPath ⟨wtRoot⟩ catch _ => return none
@@ -176,7 +178,7 @@ private def checkShareContainment (wtRoot wtProject : String) (src : System.File
 
 /-- Create a fallback symlink `dst -> srcReal` when CoW cloning was unavailable, guarding against
     leftover directories at `dst` and returning `relLink` for safe `finally` unlinking. -/
-private def createFallbackSymlink (wtRoot : String) (srcReal dst : System.FilePath)
+def createFallbackSymlink (wtRoot : String) (srcReal dst : System.FilePath)
     (relLink : String) : IO (Option String) := do
   if (← lstatType? dst).isSome then return none
   let r ← execTimed #["ln", "-s", "--", srcReal.toString, dst.toString] "" 5000
@@ -190,7 +192,7 @@ private def createFallbackSymlink (wtRoot : String) (srcReal dst : System.FilePa
     for full write isolation; falls back to a symlink only when the filesystem does not support
     CoW cloning. Calls `preRecord?` before creating `dst` so warm slots record shared paths before
     mutation. Returns `some (wtRelPath, isSymlink)` whenever an entry was placed. -/
-private def linkLakePackagesIfCompatible (wtRoot liveProject wtProject relPrefix : String)
+def linkLakePackagesIfCompatible (wtRoot liveProject wtProject relPrefix : String)
     (preRecord? : Option (String → IO (Except String Unit)) := none) :
     IO (Except String (Option (String × Bool))) := do
   let repoPkgs := System.FilePath.mk liveProject / ".lake" / "packages"
@@ -221,14 +223,14 @@ private def linkLakePackagesIfCompatible (wtRoot liveProject wtProject relPrefix
   catch _ =>
     return .ok none
 
-def pythonManifestNames : List String := [
+public def pythonManifestNames : List String := [
   "pyproject.toml", "uv.lock", "uv.toml", "requirements.txt", "setup.py", "setup.cfg",
   "poetry.lock", "pdm.lock", "Pipfile.lock", ".python-version"
 ]
 
 /-- True when all standard Python manifests and lockfiles in `dirA` and `dirB` match identically
     (and at least one manifest exists when `requireAny = true`). -/
-def pythonManifestsMatch (dirA dirB : String) (requireAny : Bool := false) : IO Bool := do
+public def pythonManifestsMatch (dirA dirB : String) (requireAny : Bool := false) : IO Bool := do
   let mut hasAny := false
   for mf in pythonManifestNames do
     let a := System.FilePath.mk dirA / mf
@@ -241,7 +243,7 @@ def pythonManifestsMatch (dirA dirB : String) (requireAny : Bool := false) : IO 
     in regular script wrappers under a cloned/relocated `<wtVenv>/bin/` so console entrypoints
     (e.g. `pytest`, `virtue`) invoke the target venv instead of `liveVenv`.
     Refuses to follow a symlinked `wtVenv` or `bin/` directory outside `wtVenvReal`. -/
-def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) : IO Unit := do
+public def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) : IO Unit := do
   if (← lstatType? wtVenv) != some .dir then return
   let wtVenvReal ← try IO.FS.realPath wtVenv catch _ => return
   let binDir := wtVenv / "bin"
@@ -282,15 +284,15 @@ def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) :
     -- Scan only the leading header (up to 4 KiB) so binary payloads after a shell stub stay intact.
     let scanLim := min raw.size 4096
     let mut nl1 := scanLim
-    for k in [2:scanLim] do
+    for k in 2...<scanLim do
       if raw.get! k == 0x0a then nl1 := k; break
     let firstBytes := raw.extract 0 nl1
     let some firstLine := String.fromUTF8? firstBytes | continue
-    let firstTrim := firstLine.trimAsciiEnd.toString
-    if (firstTrim == "#!/bin/sh" || firstTrim == "#!/usr/bin/env sh") && nl1 + 1 < scanLim then
+    let firstTrim := firstLine.trimAsciiEnd
+    if (firstTrim == "#!/bin/sh".toSlice || firstTrim == "#!/usr/bin/env sh".toSlice) && nl1 + 1 < scanLim then
       -- Multi-line `uv`/`pip`/`distlib` trampoline: rewrite the quoted path on line 2 (`'''exec' ...`).
       let mut nl2 := scanLim
-      for k in [nl1 + 1 : scanLim] do
+      for k in (nl1 + 1)...<scanLim do
         if raw.get! k == 0x0a then nl2 := k; break
       let some secondLine := String.fromUTF8? (raw.extract (nl1 + 1) nl2) | continue
       if secondLine.startsWith "'''exec' " then
@@ -302,7 +304,7 @@ def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) :
       continue
     let replaced := replaceRoot firstLine newRoot
     if replaced != firstLine then
-      let bodyNoCr := (firstLine.drop 2).trimAscii.toString
+      let bodyNoCr := (firstLine.drop 2).trimAscii.copy
       if hasWs newRoot || replaced.toUTF8.size > 125 then
         let tokenBody := replaceRoot bodyNoCr "__MEL_VENV_ROOT__"
         let (tokInterp, tokArgs) := match tokenBody.splitOn " " with
@@ -332,7 +334,7 @@ def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) :
         writeUpdated entry.path (replaced.toUTF8 ++ raw.extract nl1 raw.size)
 
 /-- Copy or CoW-clone a regular file into `dst` so worktree writes cannot mutate the live file. -/
-private def tryCloneOrCopyFile (srcReal dst : System.FilePath) : IO Bool := do
+def tryCloneOrCopyFile (srcReal dst : System.FilePath) : IO Bool := do
   let attempts :=
     if System.Platform.isOSX then
       [#["/bin/cp", "-c", "-p", "--", srcReal.toString, dst.toString],
@@ -349,7 +351,7 @@ private def tryCloneOrCopyFile (srcReal dst : System.FilePath) : IO Bool := do
     identically. Prefers an APFS/reflink Copy-on-Write clone (rewriting `bin/*` shebangs to point
     at the cloned worktree venv); falls back to a symlink when CoW cloning is unsupported.
     Calls `preRecord?` before mutating `dst`. Returns `some (wtRelPath, isSymlink)` when placed. -/
-private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix : String)
+def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix : String)
     (preRecord? : Option (String → IO (Except String Unit)) := none) :
     IO (Except String (Option (String × Bool))) := do
   let repoVenv := System.FilePath.mk liveProject / ".venv"
@@ -374,12 +376,13 @@ private def linkPythonVenvIfCompatible (wtRoot liveProject wtProject relPrefix :
     creating missing parents, calls `preRecord?` before mutating `dst`, prefers Copy-on-Write
     clones for directories and CoW/isolated copies for regular files, and returns
     `some (wtRelPath, isSymlink)` whenever an entry was placed. -/
-private def shareExtraPathIfPresent (wtRoot liveProject wtProject relPrefix relPath : String)
+def shareExtraPathIfPresent (wtRoot liveProject wtProject relPrefix relPath : String)
     (preRecord? : Option (String → IO (Except String Unit)) := none) :
     IO (Except String (Option (String × Bool))) := do
   if relPath.contains '\x00' || relPath.contains '\n' || relPath.contains '\r' then return .ok none
-  let norm := (relPath.dropEndWhile (· == '/')).toString
-  if norm.isEmpty || norm.startsWith "/" || norm.startsWith "\\" then return .ok none
+  let normSlice := relPath.dropEndWhile (· == '/')
+  if normSlice.isEmpty || normSlice.startsWith "/" || normSlice.startsWith "\\" then return .ok none
+  let norm := normSlice.copy
   let segs := norm.splitOn "/"
   if segs.any (fun s => s.isEmpty || s == "." || s == ".." || s == ".git" || s.contains '\\') then return .ok none
   let src := System.FilePath.mk liveProject / norm
@@ -427,7 +430,7 @@ private def shareExtraPathIfPresent (wtRoot liveProject wtProject relPrefix relP
 /-- Build a `PYTHONPATH` override prepending `wtCwd` (and a PEP-517 `src/` directory without
     `__init__.py` when present, plus `wtRoot` when nested) ahead of site-packages so editable
     `.pth` files inside a shared `.venv` resolve imports from the target worktree. -/
-def pythonWorktreeEnv (wtRoot wtCwd : String) (basePyPath? : Option String := none) :
+public def pythonWorktreeEnv (wtRoot wtCwd : String) (basePyPath? : Option String := none) :
     IO (Array (String × String)) := do
   let mut dirs : Array String := #[]
   let addBase (d : String) (acc : Array String) : IO (Array String) := do
@@ -450,11 +453,11 @@ def pythonWorktreeEnv (wtRoot wtCwd : String) (basePyPath? : Option String := no
   let parts := dirs.toList ++ (if existing.isEmpty then [] else [existing])
   return #[("PYTHONPATH", String.intercalate ":" parts)]
 
-private def isValidCommitHex (sha : String) : Bool :=
+def isValidCommitHex (sha : String) : Bool :=
   (sha.length == 40 || sha.length == 64) &&
   sha.all fun c => c.isDigit || ('a' <= c && c <= 'f')
 
-private def resolveGitRevDir (gitDirOrCwd flag : String) (isGitDir : Bool := false) : IO (Option String) := do
+def resolveGitRevDir (gitDirOrCwd flag : String) (isGitDir : Bool := false) : IO (Option String) := do
   let args := if isGitDir then #["--git-dir", gitDirOrCwd, "--work-tree", gitDirOrCwd, "rev-parse", flag]
               else #["rev-parse", flag]
   let res ← runGit args gitDirOrCwd 5000
@@ -465,19 +468,19 @@ private def resolveGitRevDir (gitDirOrCwd flag : String) (isGitDir : Bool := fal
   try return some (← IO.FS.realPath p).toString
   catch _ => return none
 
-private def resolveGitCommonDir (gitDirOrCwd : String) (isGitDir : Bool := false) : IO (Option String) :=
+def resolveGitCommonDir (gitDirOrCwd : String) (isGitDir : Bool := false) : IO (Option String) :=
   resolveGitRevDir gitDirOrCwd "--git-common-dir" isGitDir
 
-private def resolveGitDir (cwd : String) : IO (Option String) :=
+def resolveGitDir (cwd : String) : IO (Option String) :=
   resolveGitRevDir cwd "--git-dir" false
 
 /-- Normalize a relative `.gitmodules` path (handling benign `./suite` and `a//b`), rejecting
     leading `/`, NUL bytes, `..` traversal components, and empty results. -/
-private def normalizeSubPath (raw : String) : Option String :=
+def normalizeSubPath (raw : String) : Option String :=
   if raw.isEmpty || raw.startsWith "/" || raw.contains '\x00' then none
   else
     let parts := raw.splitOn "/"
-    if parts.any (· == "..") then none
+    if parts.contains ".." then none
     else
       let clean := parts.filter fun p => !p.isEmpty && p != "."
       if clean.isEmpty then none else some (String.intercalate "/" clean)
@@ -485,7 +488,7 @@ private def normalizeSubPath (raw : String) : Option String :=
 /-- Parse `(submoduleName, normalizedSubPath)` pairs from `<wtRoot>/.gitmodules` using
     `git config --no-includes --null` (last-writer-wins per submodule name), requiring `.gitmodules`
     to be a regular file (never following symlinks). -/
-private def readGitmodulesEntries (wtRoot : String) : IO (Array (String × String)) := do
+def readGitmodulesEntries (wtRoot : String) : IO (Array (String × String)) := do
   let gmPath := System.FilePath.mk wtRoot / ".gitmodules"
   if (← lstatType? gmPath) != some .file then return #[]
   let res ← runGit #["config", "--no-includes", "--file", gmPath.toString, "--null",
@@ -500,7 +503,7 @@ private def readGitmodulesEntries (wtRoot : String) : IO (Array (String × Strin
       let pfx := "submodule."
       let sfx := ".path"
       if key.startsWith pfx && key.endsWith sfx && key.length > pfx.length + sfx.length then
-        let name := ((key.drop pfx.length).dropEnd sfx.length).toString
+        let name := ((key.drop pfx.length).dropEnd sfx.length).copy
         if !name.isEmpty then
           if let some normVal := normalizeSubPath rawVal then
             -- Last-writer-wins per submodule name, matching git config semantics.
@@ -514,7 +517,7 @@ private def readGitmodulesEntries (wtRoot : String) : IO (Array (String × Strin
 /-- Discover configured `filter.<driver>.{smudge,clean,process}` drivers on `gitDirOrCwd` (including
     global/system gitconfig) and return `-c` / `GIT_CONFIG_COUNT` overrides disabling them without
     failing `required` filters. Fails closed on unexpected config errors or truncated output. -/
-private def disableFilterOverrides (gitDirOrCwd : String) (isGitDir : Bool := false) :
+def disableFilterOverrides (gitDirOrCwd : String) (isGitDir : Bool := false) :
     IO (Except String (Array String × Array (String × String))) := do
   let cfgArgs :=
     if isGitDir then
@@ -533,11 +536,11 @@ private def disableFilterOverrides (gitDirOrCwd : String) (isGitDir : Bool := fa
     let pfx := "filter."
     let drv? : Option String :=
       if key.startsWith pfx && key.endsWith ".smudge" && key.length > pfx.length + 7 then
-        some ((key.drop pfx.length).dropEnd 7).toString
+        some ((key.drop pfx.length).dropEnd 7).copy
       else if key.startsWith pfx && key.endsWith ".clean" && key.length > pfx.length + 6 then
-        some ((key.drop pfx.length).dropEnd 6).toString
+        some ((key.drop pfx.length).dropEnd 6).copy
       else if key.startsWith pfx && key.endsWith ".process" && key.length > pfx.length + 8 then
-        some ((key.drop pfx.length).dropEnd 8).toString
+        some ((key.drop pfx.length).dropEnd 8).copy
       else none
     if let some drv := drv? then
       if !drv.isEmpty && !drv.contains '\n' && !drv.contains '\x00' && !drivers.contains drv then
@@ -563,7 +566,7 @@ private def disableFilterOverrides (gitDirOrCwd : String) (isGitDir : Bool := fa
 
 /-- Query the exact `160000` gitlink commit SHA for `subPath` inside `treeSha` via `--literal-pathspecs`
     and `--full-tree` (O(1) per submodule, avoiding full-tree `ls-tree -r` output caps). -/
-private def lookupGitlinkSha (superGitDir treeSha subPath : String) : IO (Option String) := do
+def lookupGitlinkSha (superGitDir treeSha subPath : String) : IO (Option String) := do
   if !isValidCommitHex treeSha then return none
   let res ← runGit #["--literal-pathspecs", "--git-dir", superGitDir, "--work-tree", superGitDir,
                      "ls-tree", "--full-tree", "-z", treeSha, "--", subPath] superGitDir 5000
@@ -581,7 +584,7 @@ private def lookupGitlinkSha (superGitDir treeSha subPath : String) : IO (Option
     | [] => pure ()
   return none
 
-private def gitHasCommit (gitDir sha : String) : IO Bool := do
+def gitHasCommit (gitDir sha : String) : IO Bool := do
   if !isValidCommitHex sha then return false
   let res ← runGit #["--git-dir", gitDir, "--work-tree", gitDir, "cat-file", "-e", s!"{sha}^\{commit}"] gitDir 5000
   return res.succeeded
@@ -592,7 +595,7 @@ private def gitHasCommit (gitDir sha : String) : IO Bool := do
     2. Local module store at `<superGitCommonDir>/modules/<subName>` (and `<superGitDir>/modules/<subName>`
        for linked worktrees), verified via non-symlink containment.
     Never accesses the network or escapes `liveRoot`/`superGitCommonDir`. -/
-private def findLocalSubmoduleGitDir (superGitCommonDir superGitDir liveRoot subName subPath subSha : String) :
+def findLocalSubmoduleGitDir (superGitCommonDir superGitDir liveRoot subName subPath subSha : String) :
     IO (Option String) := do
   let superReal ← try IO.FS.realPath ⟨superGitCommonDir⟩ catch _ => return none
   if !liveRoot.isEmpty && (← verifyContainedDir liveRoot subPath) then
@@ -630,14 +633,14 @@ private def findLocalSubmoduleGitDir (superGitCommonDir superGitDir liveRoot sub
     if let some found ← checkModulesBase superGitDir then return some found
   return none
 
-private def dirIsEmpty (p : System.FilePath) : IO Bool := do
+def dirIsEmpty (p : System.FilePath) : IO Bool := do
   try return (← p.readDir).isEmpty
   catch _ => return false
 
 /-- Safely clear all entries inside a verified non-symlink subdirectory `relSubDir` under `wtRoot`
     without following symlinks or deleting `wtSubDir` itself (unlocking `0555`/`0000` dirs via
     `chmodTreeNoFollow` after verifying containment). -/
-private def clearDirContentsSafe (wtRoot relSubDir : String) : IO Bool := do
+def clearDirContentsSafe (wtRoot relSubDir : String) : IO Bool := do
   if !(← verifyContainedDir wtRoot relSubDir) then return false
   let subDir := System.FilePath.mk wtRoot / relSubDir
   let _ ← chmodTreeNoFollow subDir.toString
@@ -659,7 +662,7 @@ private def clearDirContentsSafe (wtRoot relSubDir : String) : IO Bool := do
     tracked modifications/deletions, filters disabled, nested gitlinks ignored for recursive
     verification) and remove any stray untracked files without disturbing tracked file mtimes.
     Returns `true` iff the submodule is verified clean at `subSha`. -/
-private def verifyWarmSubmoduleClean (subGitDir wtSubDir subSha tmpIdxPath : String) : IO Bool := do
+def verifyWarmSubmoduleClean (subGitDir wtSubDir subSha tmpIdxPath : String) : IO Bool := do
   let (filterArgs, filterEnv) ← match ← disableFilterOverrides subGitDir (isGitDir := true) with
     | .ok x    => pure x
     | .error _ => return false
@@ -698,7 +701,7 @@ private def verifyWarmSubmoduleClean (subGitDir wtSubDir subSha tmpIdxPath : Str
     When `newStampsRef?` is provided (warm reusable worktrees), unchanged stamped submodules are
     verified clean without touching mtimes (`diff-index --quiet` + `clean -ffd`), while mutated or
     SHA-changed submodules are cleared and repopulated cleanly. -/
-private def populateSubmodulesRec :
+def populateSubmodulesRec :
     Nat → String → String → String → String → String → String →
     String → Array (String × String) → Option (IO.Ref (Array (String × String))) →
     IO (Except String Unit)
@@ -769,7 +772,7 @@ private def populateSubmodulesRec :
           return .error e
     return .ok ()
 
-private def removeWorktreeForce (repoRoot wtPath : String) (allowChmod : Bool := true) : IO Bool := do
+def removeWorktreeForce (repoRoot wtPath : String) (allowChmod : Bool := true) : IO Bool := do
   let r1 ← runGit #["worktree", "remove", "--force", "--force", "--", wtPath] repoRoot 30000
   if r1.succeeded then return true
   if !allowChmod then return false
@@ -780,7 +783,7 @@ private def removeWorktreeForce (repoRoot wtPath : String) (allowChmod : Bool :=
 
 /-- Remove a directory safely only if `lstat` confirms it is a real directory (never following a
     symlink at `p`). -/
-private def removeRealDirSafe (p : System.FilePath) : IO (Except String Unit) := do
+def removeRealDirSafe (p : System.FilePath) : IO (Except String Unit) := do
   if (← lstatType? p) != some .dir then return .ok ()
   let _ ← chmodTreeNoFollow p.toString
   if (← lstatType? p) != some .dir then return .ok ()
@@ -791,7 +794,7 @@ private def removeRealDirSafe (p : System.FilePath) : IO (Except String Unit) :=
     return .error s!"failed to remove directory '{p}': {e}"
 
 /-- Metadata for a persistent warm worktree slot under `<repoRoot>/.melpomene/worktrees/`. -/
-structure CachedWorktree where
+public structure CachedWorktree where
   name      : String
   path      : String
   headSha?  : Option String := none
@@ -799,12 +802,12 @@ structure CachedWorktree where
   sizeBytes : Nat := 0
   deriving Repr, BEq, Inhabited
 
-def worktreesDir (repoRoot : String) : System.FilePath :=
+public def worktreesDir (repoRoot : String) : System.FilePath :=
   System.FilePath.mk repoRoot / ".melpomene" / "worktrees"
 
-private def warmSlotNames : Array String := #["base", "cand"]
+def warmSlotNames : Array String := #["base", "cand"]
 
-private def resolveWarmWorktreesDirSafe (dir : String) :
+def resolveWarmWorktreesDirSafe (dir : String) :
     IO (Except String (Option (String × System.FilePath))) := do
   let rootStr ← match ← resolveRepo dir with
     | .ok (repoRoot, _) => pure repoRoot
@@ -828,7 +831,7 @@ private def resolveWarmWorktreesDirSafe (dir : String) :
 /-- Verify that `slotDir` is a live linked git worktree owned bidirectionally by `repoGitCommonDir`
     (its `git-dir` lives under `<repoGitCommonDir>/worktrees/` and `<slotGitDir>/gitdir` points
     back to `slotDir/.git`). Returns `some (headSha, slotGitDir, isDetached)`. -/
-private def isValidWarmWorktree (repoGitCommonDir : String) (slotDir : System.FilePath) :
+def isValidWarmWorktree (repoGitCommonDir : String) (slotDir : System.FilePath) :
     IO (Option (String × String × Bool)) := do
   if (← lstatType? slotDir) != some .dir then return none
   let slotDotGit := slotDir / ".git"
@@ -868,7 +871,7 @@ private def isValidWarmWorktree (repoGitCommonDir : String) (slotDir : System.Fi
   return some (sha, slotGitReal.toString, isDetached)
 
 /-- List persistent warm worktree slots under `<repoRoot>/.melpomene/worktrees/`. -/
-def listWarmWorktreeCache (dir : String) : IO (Except String (Array CachedWorktree)) := do
+public def listWarmWorktreeCache (dir : String) : IO (Except String (Array CachedWorktree)) := do
   let found? ← match ← resolveWarmWorktreesDirSafe dir with
     | .ok x    => pure x
     | .error e => return .error e
@@ -901,7 +904,7 @@ def listWarmWorktreeCache (dir : String) : IO (Except String (Array CachedWorktr
     (e.g. `cleanUvVenvCache`) before mutating warm worktree slots so neither cache is partially
     cleaned on lock contention, then remove all managed warm worktree slots (`base`, `cand`) and
     their metadata files. Returns `(beforeResult, removedCount, freedBytes)`. -/
-def cleanWarmWorktreeCacheAfter (dir : String) (beforeClean : IO (Except String β)) :
+public def cleanWarmWorktreeCacheAfter (dir : String) (beforeClean : IO (Except String β)) :
     IO (Except String (β × Nat × Nat)) := do
   let found? ← match ← resolveWarmWorktreesDirSafe dir with
     | .ok x    => pure x
@@ -965,18 +968,18 @@ def cleanWarmWorktreeCacheAfter (dir : String) (beforeClean : IO (Except String 
 /-- Remove all persistent warm worktree slots under `<repoRoot>/.melpomene/worktrees/`, acquiring
     non-blocking exclusive locks on `.base.lock` and `.cand.lock` so active `mel` runs are never
     interrupted. Returns `(removedCount, freedBytes)`. -/
-def cleanWarmWorktreeCache (dir : String) : IO (Except String (Nat × Nat)) := do
+public def cleanWarmWorktreeCache (dir : String) : IO (Except String (Nat × Nat)) := do
   match ← cleanWarmWorktreeCacheAfter dir (pure (.ok ())) with
   | .ok (_, removed, freedBytes) => return .ok (removed, freedBytes)
   | .error e                     => return .error e
 
 /-- Read NUL-delimited UTF-8 records from a regular file (lossless for any non-NUL path). -/
-private def readNulRecords (p : System.FilePath) : IO (Array String) := do
+def readNulRecords (p : System.FilePath) : IO (Array String) := do
   if (← lstatType? p) != some .file then return #[]
   let raw ← try IO.FS.readBinFile p catch _ => return #[]
   let mut out : Array String := #[]
   let mut start : Nat := 0
-  for i in [0:raw.size] do
+  for i in 0...<raw.size do
     if raw.get! i == 0 then
       if i > start then
         if let some s := String.fromUTF8? (raw.extract start i) then
@@ -988,7 +991,7 @@ private def readNulRecords (p : System.FilePath) : IO (Array String) := do
   return out
 
 /-- Atomically write NUL-delimited UTF-8 records to `dir/fileName` (or remove it when empty). -/
-private def writeNulRecords (dir : System.FilePath) (fileName : String) (recs : Array String) :
+def writeNulRecords (dir : System.FilePath) (fileName : String) (recs : Array String) :
     IO (Except String Unit) := do
   let p := dir / fileName
   if recs.isEmpty then
@@ -1005,7 +1008,7 @@ private def writeNulRecords (dir : System.FilePath) (fileName : String) (recs : 
   | .alreadyExists => return .error s!"failed to write '{p}': already exists"
   | .ioError msg => return .error s!"failed to write '{p}': {msg}"
 
-private def readSubmoduleStamps (p : System.FilePath) : IO (Array (String × String)) := do
+def readSubmoduleStamps (p : System.FilePath) : IO (Array (String × String)) := do
   let recs ← readNulRecords p
   let mut out : Array (String × String) := #[]
   for recStr in recs do
@@ -1018,11 +1021,11 @@ private def readSubmoduleStamps (p : System.FilePath) : IO (Array (String × Str
     | [] => pure ()
   return out
 
-private def writeSubmoduleStamps (dir : System.FilePath) (fileName : String)
+def writeSubmoduleStamps (dir : System.FilePath) (fileName : String)
     (stamps : Array (String × String)) : IO (Except String Unit) :=
   writeNulRecords dir fileName (stamps.map fun (p, s) => s!"{s} {p}")
 
-private def unlockDirOwnerRwx (d : System.FilePath) : IO Unit := do
+def unlockDirOwnerRwx (d : System.FilePath) : IO Unit := do
   if (← lstatType? d) != some .dir then return
   try
     IO.setAccessRights d {
@@ -1034,7 +1037,7 @@ private def unlockDirOwnerRwx (d : System.FilePath) : IO Unit := do
 
 /-- Best-effort `rmdir` upward along verified non-symlink `parentSegs` inside `slotDir`
     (only removes completely empty directories; leaves non-empty dirs like `.lake` with `.lake/build` intact). -/
-private def pruneEmptyParentsInside (slotDir : System.FilePath) (slotReal : System.FilePath)
+def pruneEmptyParentsInside (slotDir : System.FilePath) (slotReal : System.FilePath)
     (parentSegs : List String) : IO Unit := do
   let mut depth := parentSegs.length
   while depth > 0 do
@@ -1057,7 +1060,7 @@ private def pruneEmptyParentsInside (slotDir : System.FilePath) (slotReal : Syst
 
 /-- `lstat` that distinguishes genuine absence (`ENOENT` -> `.ok none`) from permission or I/O
     errors (`.error err`), so `0000` unsearchable parent dirs are never mistaken for absent files. -/
-private def lstatTypeChecked (p : System.FilePath) : IO (Except IO.Error (Option IO.FS.FileType)) := do
+def lstatTypeChecked (p : System.FilePath) : IO (Except IO.Error (Option IO.FS.FileType)) := do
   match ← p.symlinkMetadata.toBaseIO with
   | .ok md                         => return .ok (some md.type)
   | .error (.noFileOrDirectory ..) => return .ok none
@@ -1069,7 +1072,7 @@ private def lstatTypeChecked (p : System.FilePath) : IO (Except IO.Error (Option
     `EACCES` (never conflating `EACCES` with `ENOENT`), unlocks verified `0000`/`0555` parent dirs
     inside `slotDir`, prunes empty parent dirs, and only removes `metaPath` when every non-tracked
     shared path is confirmed absent (`ENOENT`). -/
-private def cleanRecordedSharedPaths (wtDir : System.FilePath) (metaFile : String)
+def cleanRecordedSharedPaths (wtDir : System.FilePath) (metaFile : String)
     (slotDir : System.FilePath) : IO (Bool × Bool) := do
   let metaPath := wtDir / metaFile
   let paths ← readNulRecords metaPath
@@ -1174,7 +1177,7 @@ private def cleanRecordedSharedPaths (wtDir : System.FilePath) (metaFile : Strin
     let _ ← writeNulRecords wtDir metaFile remaining
   return (allOk, unsafeSymlink)
 
-private def ensureWarmWorktreesDir (repoRoot : String) : IO (Except String System.FilePath) := do
+def ensureWarmWorktreesDir (repoRoot : String) : IO (Except String System.FilePath) := do
   let melDir := System.FilePath.mk repoRoot / ".melpomene"
   if let .error e := ← ensureDirRaceSafe melDir then return .error e
   let giPath := melDir / ".gitignore"
@@ -1188,7 +1191,7 @@ private def ensureWarmWorktreesDir (repoRoot : String) : IO (Except String Syste
 /-- Try acquiring a non-blocking exclusive lock on `lockPath` when `want = true`. If `want = false`
     or another process already holds the slot lock, runs `k false` so the caller transparently falls
     back to an isolated ephemeral worktree. -/
-private def withOptSlotLock (lockPath : String) (want : Bool) (k : Bool → IO α) : IO α := do
+def withOptSlotLock (lockPath : String) (want : Bool) (k : Bool → IO α) : IO α := do
   if !want then return ← k false
   match ← tryWithFileLock lockPath (k true) with
   | .ok (some r) => return r
@@ -1199,7 +1202,7 @@ private def withOptSlotLock (lockPath : String) (want : Bool) (k : Bool → IO �
 
 /-- Clear stale git lockfiles (`index.lock`, `HEAD.lock`) inside a verified worktree admin dir
     when holding the exclusive slot lock. -/
-private def clearStaleWorktreeLocks (slotGitDir : String) : IO Unit := do
+def clearStaleWorktreeLocks (slotGitDir : String) : IO Unit := do
   for nm in ["index.lock", "HEAD.lock"] do
     let lp := System.FilePath.mk slotGitDir / nm
     if (← lstatType? lp) == some .file then
@@ -1212,7 +1215,7 @@ private def clearStaleWorktreeLocks (slotGitDir : String) : IO Unit := do
     per-slot worktrees under `<repoRoot>/.melpomene/worktrees/{base,cand}` are locked with
     non-blocking `flock` and reused across runs so gitignored incremental build artifacts (`target/`,
     `build/`, `.lake/build/`) persist (falling back to ephemeral worktrees if a slot is busy). -/
-def withGitRefPair (baseRef candRef : String) (dir : String := ".")
+public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
     (action : GitRefPair → IO (Except String α)) (shareCaches : Bool := true)
     (sharePaths : List String := []) (warmWorktrees : Bool := false) : IO (Except String α) := do
   let (repoRoot, relPrefix) ← match ← resolveRepo dir with
