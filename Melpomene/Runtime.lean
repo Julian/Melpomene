@@ -1,10 +1,12 @@
-import Lean.Data.Json
+module
+
+public import Lean.Data.Json
+public import Melpomene.Exec
+public import Melpomene.Config
+public import Melpomene.Stats
+public import Melpomene.Git
 import Lake.Toml
-import Melpomene.Exec
-import Melpomene.Config
-import Melpomene.Stats
-import Melpomene.Profile
-import Melpomene.Git
+import Melpomene.ProfileCore
 import Melpomene.Suite
 import Melpomene.Format
 
@@ -12,10 +14,10 @@ namespace Melpomene.Runtime
 
 open Lean Melpomene.Exec Melpomene.Config Melpomene.Stats Melpomene.Profile Melpomene.Git Melpomene.Suite Melpomene.Format
 
-def hasValidExe (argv : Array String) : Bool :=
+public def hasValidExe (argv : Array String) : Bool :=
   !argv.isEmpty && !argv[0]!.isEmpty
 
-def findBenchmark (cfg : Config) (cfgLabel bid : String) : Except String BenchmarkSpec :=
+public def findBenchmark (cfg : Config) (cfgLabel bid : String) : Except String BenchmarkSpec :=
   match cfg.benchmarks.find? (·.id == bid) with
   | some b => .ok b
   | none =>
@@ -24,7 +26,7 @@ def findBenchmark (cfg : Config) (cfgLabel bid : String) : Except String Benchma
 
 /-- Resolve a PEP 405 virtualenv entrypoint path (`<venv>/bin/python`) under `anchorDir` to an
     absolute path while preserving the symlink leaf so Python still discovers `pyvenv.cfg`. -/
-def resolveLocalVenvPath? (relExe anchorDir : String) : IO (Option String) := do
+public def resolveLocalVenvPath? (relExe anchorDir : String) : IO (Option String) := do
   let base := if anchorDir.isEmpty then System.FilePath.mk "." else System.FilePath.mk anchorDir
   let cand := base / relExe
   if !(← isExecutable cand.toString) then return none
@@ -35,16 +37,16 @@ def resolveLocalVenvPath? (relExe anchorDir : String) : IO (Option String) := do
   if !(← (venvRoot / "pyvenv.cfg").pathExists) then return none
   return some (binReal / leaf).toString
 
-private def fnv1a64Update (h : UInt64) (bs : ByteArray) : UInt64 := Id.run do
+def fnv1a64Update (h : UInt64) (bs : ByteArray) : UInt64 := Id.run do
   let mut acc := h
   for b in bs.data do
     acc := (acc ^^^ UInt64.ofNat b.toNat) * 0x100000001b3
   return acc
 
-private def hexDigits : Array Char :=
+def hexDigits : Array Char :=
   #['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
 
-private def u64ToHex16 (v : UInt64) : String := Id.run do
+def u64ToHex16 (v : UInt64) : String := Id.run do
   let mut out : List Char := []
   let mut cur := v
   for _ in 0...<16 do
@@ -52,21 +54,21 @@ private def u64ToHex16 (v : UInt64) : String := Id.run do
     cur := cur >>> 4
   return String.ofList out
 
-private def sanitizeVenvTag (s : String) : String :=
+def sanitizeVenvTag (s : String) : String :=
   let cleaned := String.ofList <| s.toList.map fun c =>
     if c.toNat < 128 && (c.isAlphanum || c == '_' || c == '-' || c == '.') then c else '_'
   let trimmed := (cleaned.dropWhile (· == '.')).take 32
   if trimmed.isEmpty then "rt" else trimmed.copy
 
-private def uvManifestFiles : List String := [
+def uvManifestFiles : List String := [
   "pyproject.toml", "uv.lock", "uv.toml", "requirements.txt", "setup.py", "setup.cfg", ".python-version"
 ]
 
-private def uvProjectManifestFiles : List String := [
+def uvProjectManifestFiles : List String := [
   "pyproject.toml", "uv.lock", "requirements.txt", "setup.py", "setup.cfg"
 ]
 
-private def uvScrubEnvBase : Array String := #[
+def uvScrubEnvBase : Array String := #[
   "UV_PROJECT_ENVIRONMENT", "UV_PYTHON", "UV_NO_SYNC",
   "UV_SYSTEM_PYTHON", "UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON",
   "UV_PYTHON_DOWNLOADS", "UV_OFFLINE", "UV_PROJECT", "UV_CONFIG_FILE", "UV_NO_CONFIG",
@@ -77,27 +79,27 @@ private def uvScrubEnvBase : Array String := #[
   "PIP_REQUIRE_VIRTUALENV", "CONDA_PREFIX", "PYTHONPATH", "PYTHONHOME"
 ]
 
-private def uvScrubEnvAll : Array String := uvScrubEnvBase.push "VIRTUAL_ENV"
+def uvScrubEnvAll : Array String := uvScrubEnvBase.push "VIRTUAL_ENV"
 
-private def uvPrefArgs (spec : UvRuntimeSpec) : Array String :=
+def uvPrefArgs (spec : UvRuntimeSpec) : Array String :=
   let a1 := match spec.pythonPreference with
     | some pref => #["--python-preference", pref]
     | none      => #[]
   if spec.offline then a1.push "--offline" else a1
 
-private def dirHasUvProjectManifest (dir : String) : IO Bool := do
+def dirHasUvProjectManifest (dir : String) : IO Bool := do
   let p : System.FilePath := if dir.isEmpty then ⟨"."⟩ else ⟨dir⟩
   for mf in uvProjectManifestFiles do
     if ← (p / mf).pathExists then return true
   return false
 
-private def queryUvVersion (uvBin : String) : IO String := do
+def queryUvVersion (uvBin : String) : IO String := do
   let res ← execTimed #[uvBin, "--version"] "" 10000 #[] uvScrubEnvAll
   if res.succeeded then
     return res.stdout.trimAscii.copy
   return ""
 
-private def queryUvResolvedPython (uvBin : String) (spec : UvRuntimeSpec) (projCwd : String) :
+def queryUvResolvedPython (uvBin : String) (spec : UvRuntimeSpec) (projCwd : String) :
     IO (Option String) := do
   let args := #[uvBin, "python", "find", "--no-python-downloads", "--resolve-links"] ++
               uvPrefArgs spec ++ #[spec.python]
@@ -107,29 +109,29 @@ private def queryUvResolvedPython (uvBin : String) (spec : UvRuntimeSpec) (projC
   if p.isEmpty then return none
   return some p.copy
 
-private def hashStrField (h : UInt64) (s : String) : UInt64 :=
+def hashStrField (h : UInt64) (s : String) : UInt64 :=
   fnv1a64Update (fnv1a64Update h s.toUTF8) "\x00".toUTF8
 
-private def hashListField (h : UInt64) (xs : List String) : UInt64 := Id.run do
+def hashListField (h : UInt64) (xs : List String) : UInt64 := Id.run do
   let sorted := xs.toArray.qsort (· < ·)
   let mut acc := hashStrField h (toString sorted.size)
   for x in sorted do
     acc := hashStrField acc x
   return acc
 
-private def isIgnoredFingerprintSeg (nm : String) : Bool :=
+def isIgnoredFingerprintSeg (nm : String) : Bool :=
   nm == ".git" || nm == ".melpomene" || nm == ".venv" || nm == "venv" || nm == "__pycache__" ||
   nm == "build" || nm == "target" || nm == "dist" || nm == ".mypy_cache" || nm == ".pytest_cache" ||
   nm == "node_modules" || nm == ".cache" || nm == ".nox" || nm == ".tox" ||
   nm == ".ruff_cache" || nm == ".hypothesis" || nm == ".lake" || nm == ".direnv" ||
   nm == ".eggs" || nm == ".zig-cache" || nm == "zig-out" || nm.endsWith ".egg-info"
 
-private def isIgnoredFingerprintPath (rel : String) : Bool :=
+def isIgnoredFingerprintPath (rel : String) : Bool :=
   (rel.splitOn "/").any isIgnoredFingerprintSeg
 
 /-- Hash a single file's bytes (or size+mtime metadata for files > 8 MiB so giant fixtures/caches
     never get slurped into RAM). -/
-private def hashFileBounded (h : UInt64) (fp : System.FilePath) : IO UInt64 := do
+def hashFileBounded (h : UInt64) (fp : System.FilePath) : IO UInt64 := do
   let szMeta? ← try pure (some (← fp.symlinkMetadata)) catch _ => pure none
   match szMeta? with
   | some m =>
@@ -144,13 +146,13 @@ private def hashFileBounded (h : UInt64) (fp : System.FilePath) : IO UInt64 := d
   | none =>
     return hashStrField h "ERR"
 
-private def runGitFPAt (cwd : String) (args : Array String) (timeoutMs : Nat := 10000) : IO ExecResult :=
+def runGitFPAt (cwd : String) (args : Array String) (timeoutMs : Nat := 10000) : IO ExecResult :=
   execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
                "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false",
                "-c", "core.sparseCheckout=false"] ++ args)
     cwd timeoutMs gitHardenedEnv gitLocalEnvVars
 
-private def fingerprintWalkDir : Nat → System.FilePath → System.FilePath → UInt64 → IO UInt64
+def fingerprintWalkDir : Nat → System.FilePath → System.FilePath → UInt64 → IO UInt64
   | 0, _, _, acc0 => pure acc0
   | d + 1, root, relDir, acc0 => do
     let cur := if relDir.toString.isEmpty then root else root / relDir
@@ -170,7 +172,7 @@ private def fingerprintWalkDir : Nat → System.FilePath → System.FilePath →
       | _ => pure ()
     return acc
 
-private def nativeSourceFingerprintBody (projDir : String) (requireGitRoot : Bool)
+def nativeSourceFingerprintBody (projDir : String) (requireGitRoot : Bool)
     (hashSubdir : System.FilePath → UInt64 → IO UInt64) : IO String := do
   let dir := if projDir.isEmpty then "." else projDir
   let mut h : UInt64 := 0xcbf29ce484222325
@@ -235,7 +237,7 @@ private def nativeSourceFingerprintBody (projDir : String) (requireGitRoot : Boo
   h ← fingerprintWalkDir 12 ⟨dir⟩ ⟨""⟩ h
   return u64ToHex16 h
 
-private def nativeSourceFingerprintRec : Nat → String → Bool → IO String
+def nativeSourceFingerprintRec : Nat → String → Bool → IO String
   | 0, projDir, requireGitRoot =>
     nativeSourceFingerprintBody projDir requireGitRoot fun fp h => do
       if ← (fp / ".git").pathExists then
@@ -256,13 +258,13 @@ private def nativeSourceFingerprintRec : Nat → String → Bool → IO String
     stale wheels across `v1` vs `WORKTREE` or local rebuilds. Uses hermetic git flags/scrubbing
     (safe under `git bisect`/`rebase -x`), hashes changed/untracked file bytes directly (handling
     binary edits and >4 MiB diffs), and always excludes `.melpomene/`, `.venv/`, and caches. -/
-def nativeSourceFingerprint (projDir : String) (depth : Nat := 4)
+public def nativeSourceFingerprint (projDir : String) (depth : Nat := 4)
     (requireGitRoot : Bool := false) : IO String :=
   nativeSourceFingerprintRec depth projDir requireGitRoot
 
 /-- True when `exe` points to a `uv`-managed virtualenv whose root project installed compiled
     native extensions (`.mel_uv_has_native`), so `PYTHONPATH` must not shadow `site-packages/`. -/
-def uvVenvHasNative (exe : String) : IO Bool := do
+public def uvVenvHasNative (exe : String) : IO Bool := do
   let p : System.FilePath := ⟨exe⟩
   match p.parent.bind (·.parent) with
   | some venvRoot => (venvRoot / ".mel_uv_has_native").pathExists
@@ -270,12 +272,12 @@ def uvVenvHasNative (exe : String) : IO Bool := do
 
 /-- True when any argument token in `argv` invokes a `uv`-managed native-extension virtualenv
     (covers wrapped commands like `env FOO=1 {runtime} ...` as well as direct `{runtime}`). -/
-def argvHasNativeUv (argv : Array String) : IO Bool :=
+public def argvHasNativeUv (argv : Array String) : IO Bool :=
   argv.anyM uvVenvHasNative
 
 /-- True when `exe` points to a `uv`-managed virtualenv that requires source-fingerprinted caching
     (either native extensions or unstripped nested workspace/path dependencies under `projCwd`). -/
-def uvVenvNeedsSourceKey (exe : String) : IO Bool := do
+public def uvVenvNeedsSourceKey (exe : String) : IO Bool := do
   let p : System.FilePath := ⟨exe⟩
   match p.parent.bind (·.parent) with
   | some venvRoot =>
@@ -287,7 +289,7 @@ def uvVenvNeedsSourceKey (exe : String) : IO Bool := do
     and all manifest files including `uv.toml` from canonical `projectDir`). Uses a canonical
     tag derived from `spec.python` so equivalent specs (different aliases or reordered extras)
     deduplicate to a single cached virtualenv on disk. -/
-def computeUvVenvKey (spec : UvRuntimeSpec) (projectDir : String)
+public def computeUvVenvKey (spec : UvRuntimeSpec) (projectDir : String)
     (uvVersion : String := "") (sourceFingerprint : String := "") : IO String := do
   let mut h : UInt64 := 0xcbf29ce484222325
   h := hashStrField h "mel-uv-v3"
@@ -321,7 +323,7 @@ def computeUvVenvKey (spec : UvRuntimeSpec) (projectDir : String)
   let pyTag := sanitizeVenvTag ((System.FilePath.mk spec.python).fileName.getD spec.python)
   return s!"{pyTag}_{u64ToHex16 h}"
 
-private def pyprojectHasSection (pyprojectPath : System.FilePath) (sec : String) : IO Bool := do
+def pyprojectHasSection (pyprojectPath : System.FilePath) (sec : String) : IO Bool := do
   if !(← pyprojectPath.pathExists) then return false
   let text ← try IO.FS.readFile pyprojectPath catch _ => return false
   let hdr := s!"[{sec}]"
@@ -332,13 +334,13 @@ private def pyprojectHasSection (pyprojectPath : System.FilePath) (sec : String)
     let t := line.trimAscii
     t == hdrSlice || t.startsWith hdrSp || t.startsWith hdrHash
 
-private def pyprojectHasBuildSystem (pyprojectPath : System.FilePath) : IO Bool :=
+def pyprojectHasBuildSystem (pyprojectPath : System.FilePath) : IO Bool :=
   pyprojectHasSection pyprojectPath "build-system"
 
-private def pyprojectHasProjectSection (pyprojectPath : System.FilePath) : IO Bool :=
+def pyprojectHasProjectSection (pyprojectPath : System.FilePath) : IO Bool :=
   pyprojectHasSection pyprojectPath "project"
 
-private def isValidPep508PkgName (s : String) : Bool :=
+def isValidPep508PkgName (s : String) : Bool :=
   let cs := s.toList
   match cs with
   | [] => false
@@ -348,7 +350,7 @@ private def isValidPep508PkgName (s : String) : Bool :=
     cs.getLast?.any Char.isAlphanum
 
 /-- PEP 503 canonical distribution name (lowercase, runs of `[-_.]` collapsed to `-`). -/
-private def normalizePep503Name (s : String) : String := Id.run do
+def normalizePep503Name (s : String) : String := Id.run do
   let mut out : List Char := []
   let mut prevDash := false
   for c in s.toLower.toList do
@@ -365,7 +367,7 @@ private def normalizePep503Name (s : String) : String := Id.run do
     `projCwd/pyproject.toml` so cold `uv` builds pass `--reinstall-package <name>` for local
     packages (bypassing stale `~/.cache/uv` wheels while keeping third-party wheels cached, and
     making first-time native extension discovery safe to relocate atomically in a single compile). -/
-def discoverLocalReinstallPackages (projCwd : String) : IO (List String) := do
+public def discoverLocalReinstallPackages (projCwd : String) : IO (List String) := do
   let pp := System.FilePath.mk projCwd / "pyproject.toml"
   if !(← pp.pathExists) then return []
   let raw ← try IO.FS.readFile pp catch _ => return []
@@ -409,7 +411,7 @@ def discoverLocalReinstallPackages (projCwd : String) : IO (List String) := do
 
 /-- Update `VIRTUAL_ENV` paths inside `bin/activate*` scripts after atomically relocating a venv
     from `oldDir` to `newDir` (complementing `rewriteClonedVenvShebangs`). -/
-private def rewriteRelocatedVenvActivateScripts (oldDir oldDirReal newDir : System.FilePath) : IO Unit := do
+def rewriteRelocatedVenvActivateScripts (oldDir oldDirReal newDir : System.FilePath) : IO Unit := do
   let newReal ← try IO.FS.realPath newDir catch _ => pure newDir
   let oldRealStr := oldDirReal.toString
   let oldRawStr := oldDir.toString
@@ -435,7 +437,7 @@ private def rewriteRelocatedVenvActivateScripts (oldDir oldDirReal newDir : Syst
     `*.dist-info/` so `importlib.metadata.version(...)` keeps working), and records
     `.mel_uv_has_native` whenever any local project/workspace package contains compiled native
     extensions (`.so`/`.pyd`/`.dylib`/`.dll`). -/
-private def stripInstalledProjectCodeScript : String :=
+def stripInstalledProjectCodeScript : String :=
   "import csv, json, os, sys, sysconfig\n" ++
   "from pathlib import Path\n" ++
   "from urllib.parse import unquote, urlparse\n" ++
@@ -569,7 +571,7 @@ private def stripInstalledProjectCodeScript : String :=
   "    except OSError:\n" ++
   "        pass\n"
 
-private def warnIfFreeThreadedUnexpected (rtLabel : String) (spec : UvRuntimeSpec)
+def warnIfFreeThreadedUnexpected (rtLabel : String) (spec : UvRuntimeSpec)
     (venvPy projCwd : String) (quiet : Bool) : IO Unit := do
   if quiet then return
   let pyLow := spec.python.toLower
@@ -587,9 +589,9 @@ private def warnIfFreeThreadedUnexpected (rtLabel : String) (spec : UvRuntimeSpe
     held from first `uv` venv provisioning until `runCli` exits so `mel store cache --clean` (which takes
     non-blocking `LOCK_EX | LOCK_NB` on both `.venvs.lock` and `.venvs.use.lock`) never blocks or
     deletes a cached venv out from under a running benchmark. -/
-private initialize activeUvUseLocksRef : IO.Ref (Array (String × FileLockGuard)) ← IO.mkRef #[]
+initialize activeUvUseLocksRef : IO.Ref (Array (String × FileLockGuard)) ← IO.mkRef #[]
 
-private def ensureUvUseLockHeld (useLockPath : String) : IO (Except String Unit) := do
+def ensureUvUseLockHeld (useLockPath : String) : IO (Except String Unit) := do
   let cur ← activeUvUseLocksRef.get
   if cur.any (·.1 == useLockPath) then return .ok ()
   match ← acquireSharedFileLock useLockPath with
@@ -598,15 +600,15 @@ private def ensureUvUseLockHeld (useLockPath : String) : IO (Except String Unit)
     activeUvUseLocksRef.modify (·.push (useLockPath, g))
     return .ok ()
 
-def releaseUvUseLocks : IO Unit := do
+public def releaseUvUseLocks : IO Unit := do
   let cur ← activeUvUseLocksRef.modifyGet fun arr => (arr, #[])
   for (_, g) in cur do
     g.release
 
-private def touchUvUsedStamp (vDir : System.FilePath) : IO Unit := do
+def touchUvUsedStamp (vDir : System.FilePath) : IO Unit := do
   let _ ← writeFileAtomicLocked vDir.toString ".mel_uv_used" "1\n".toUTF8 (overwrite := true)
 
-private def venvLastUsedKey (vDir : System.FilePath) : IO (Int × UInt32) := do
+def venvLastUsedKey (vDir : System.FilePath) : IO (Int × UInt32) := do
   for nm in [".mel_uv_used", ".mel_uv_ready"] do
     let p := vDir / nm
     if let some m ← (try pure (some (← p.symlinkMetadata)) catch _ => pure none) then
@@ -615,9 +617,9 @@ private def venvLastUsedKey (vDir : System.FilePath) : IO (Int × UInt32) := do
 
 /-- Maximum number of source-fingerprinted (native/nested-dep) venvs retained under
     `.melpomene/venvs/` before LRU eviction runs when no other `mel` process holds `.venvs.use.lock`. -/
-def maxSourceKeyedUvVenvs : Nat := 8
+public def maxSourceKeyedUvVenvs : Nat := 8
 
-private def evictOldSourceKeyedVenvs (venvsDir : System.FilePath) (keepKey : String)
+def evictOldSourceKeyedVenvs (venvsDir : System.FilePath) (keepKey : String)
     (cap : Nat := maxSourceKeyedUvVenvs) : IO Unit := do
   let entries ← try venvsDir.readDir catch _ => return ()
   let mut srcVenvs : Array (Int × UInt32 × String × System.FilePath) := #[]
@@ -646,7 +648,7 @@ private def evictOldSourceKeyedVenvs (venvsDir : System.FilePath) (keepKey : Str
     - Uses non-editable `uv pip install` when no `uv.lock` exists.
     - Strips any editable `.pth` shims and copied pure-Python project code (preserving `*.dist-info`)
       so cached venvs never contain dangling temp-worktree paths or shadow `PYTHONPATH` isolation. -/
-private def resolveUvProjectDir (noProject : Bool) (dir fallbackRoot : String) : IO String := do
+def resolveUvProjectDir (noProject : Bool) (dir fallbackRoot : String) : IO String := do
   let raw := if dir.isEmpty then "." else dir
   if noProject then return raw
   if ← dirHasUvProjectManifest raw then return raw
@@ -654,7 +656,7 @@ private def resolveUvProjectDir (noProject : Bool) (dir fallbackRoot : String) :
     return fallbackRoot
   return raw
 
-def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anchorDir : String)
+public def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anchorDir : String)
     (quiet : Bool := false) (repoRootDir : String := "") : IO (Except String String) := do
   let some uvBin ← findInPath "uv"
     | return .error s!"runtime '{rtLabel}' ({spec.summary}) requires 'uv' for auto-provisioning, but 'uv' was not found in PATH"
@@ -911,26 +913,26 @@ def provisionUvRuntime (rtLabel : String) (spec : UvRuntimeSpec) (projectDir anc
 /-- Sentinel prefix for deferred `uv` runtime executables that will be provisioned per target
     git worktree inside `withGitRefPair` (avoiding eagerly provisioning an unused `WORKTREE` venv
     when comparing `--base v1 --cand v2`). -/
-def uvDeferredPrefix : String := "__MEL_UV_DEFERRED__:"
+public def uvDeferredPrefix : String := "__MEL_UV_DEFERRED__:"
 
-def isDeferredUvExe (exe : String) : Bool :=
+public def isDeferredUvExe (exe : String) : Bool :=
   exe.startsWith uvDeferredPrefix
 
 /-- Canonical effective extras for a resolved `uv` runtime (normalizing `extras? = none` with
     empty defaults and explicit `extras? = some []` to the same key, while keeping differing
     defaults distinct and returning `none` for non-uv runtimes). -/
-def uvEffectiveExtras? (uvSpec? : Option UvRuntimeSpec) : Option MatrixExtrasOpt :=
+public def uvEffectiveExtras? (uvSpec? : Option UvRuntimeSpec) : Option MatrixExtrasOpt :=
   uvSpec?.map fun sp =>
     ({ extras := sp.extras, allExtras := sp.allExtras } : MatrixExtrasOpt).canonical
 
-private def uvDeferredExe (rt : String) (effExtras? : Option MatrixExtrasOpt) : String :=
+def uvDeferredExe (rt : String) (effExtras? : Option MatrixExtrasOpt) : String :=
   match effExtras? with
   | none    => s!"{uvDeferredPrefix}{rt}"
   | some ex => s!"{uvDeferredPrefix}{rt}::extras={ex.tag}"
 
 /-- Resolve the `{input}` value substituted by `resolveTemplateArgvWithUvIO` (explicit override,
     falling back to `scales.getLast?` when `allowLastScale = true` and `cmdTemplate` uses `{input}`). -/
-def resolvedBenchInput? (cmdTemplate : String) (scales : List String)
+public def resolvedBenchInput? (cmdTemplate : String) (scales : List String)
     (inputOverride? : Option String) (allowLastScale : Bool := true) : Option String :=
   if containsPlaceholder cmdTemplate "input" then
     inputOverride? <|> (if allowLastScale then scales.getLast? else none)
@@ -942,7 +944,7 @@ def resolvedBenchInput? (cmdTemplate : String) (scales : List String)
     from `[benchmarks.matrix]` or CLI `--extra`/`--all-extras`/`--no-extras`) to
     `(executable, uvSpec?)`. When `deferUvProvision = true`, validates the `uv` spec and confirms
     `uv` is in `PATH` without creating a virtualenv yet. -/
-def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := [])
+public def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := [])
     (uvRuntimes : List (String × UvRuntimeSpec) := [])
     (projectDir : String := ".") (anchorDir : String := ".") (quiet : Bool := false)
     (deferUvProvision : Bool := false) (repoRootDir : String := "")
@@ -1007,7 +1009,7 @@ def resolveRuntimeExeWithUv (rt : String) (aliases : List (String × String) := 
 /-- Return the canonical PEP 405 virtualenv root directory for `exePath` when
     `<venv>/bin/<exe>` has a sibling `<venv>/pyvenv.cfg`, without dereferencing the final
     executable symlink (so distinct virtualenvs sharing a base interpreter return distinct roots). -/
-def venvRootOfExe? (exePath : System.FilePath) : IO (Option System.FilePath) := do
+public def venvRootOfExe? (exePath : System.FilePath) : IO (Option System.FilePath) := do
   let some binDir := exePath.parent | return none
   let binReal ← try IO.FS.realPath binDir catch _ => return none
   let some venvDir := binReal.parent | return none
@@ -1016,7 +1018,7 @@ def venvRootOfExe? (exePath : System.FilePath) : IO (Option System.FilePath) := 
     catch _ => return some venvDir
   return none
 
-private def readUpTo (h : IO.FS.Handle) (n : Nat) : IO ByteArray := do
+def readUpTo (h : IO.FS.Handle) (n : Nat) : IO ByteArray := do
   let first ← h.read n.toUSize
   if first.size == 0 || first.size >= n then return first
   let mut buf := first
@@ -1026,7 +1028,7 @@ private def readUpTo (h : IO.FS.Handle) (n : Nat) : IO ByteArray := do
     buf := buf ++ chunk
   return buf
 
-private def filesHaveIdenticalBytes (pathA pathB : System.FilePath) : IO Bool := do
+def filesHaveIdenticalBytes (pathA pathB : System.FilePath) : IO Bool := do
   try
     IO.FS.withFile pathA .read fun hA =>
       IO.FS.withFile pathB .read fun hB => do
@@ -1048,7 +1050,7 @@ private def filesHaveIdenticalBytes (pathA pathB : System.FilePath) : IO Bool :=
     same file or have byte-for-byte identical contents (via O(1)-memory streaming comparison).
     Distinct PEP 405 virtualenvs sharing a base interpreter are not treated as identical.
     Returns an explanatory warning message, or `none` if they differ or cannot be compared. -/
-def warnIdenticalExecutables (exeA exeB : String) (cwd : String := ".") : IO (Option String) := do
+public def warnIdenticalExecutables (exeA exeB : String) (cwd : String := ".") : IO (Option String) := do
   let resolveOne (exe : String) : IO (Option System.FilePath) := do
     if exe.isEmpty then return none
     if exe.contains '/' then
@@ -1079,7 +1081,7 @@ def warnIdenticalExecutables (exeA exeB : String) (cwd : String := ".") : IO (Op
 /-- Inspect a PEP 405 `pyvenv.cfg` file for JIT vs non-JIT implementation.
     `implementation` is authoritative (e.g. `CPython` -> `some false`, `PyPy` -> `some true`),
     preventing false positives from unrelated user/directory names in `home`. -/
-private def pyvenvCfgJit? (cfgPath : System.FilePath) : IO (Option Bool) := do
+def pyvenvCfgJit? (cfgPath : System.FilePath) : IO (Option Bool) := do
   if !(← cfgPath.pathExists) then return none
   let text ← try IO.FS.readFile cfgPath catch _ => return none
   let mut impl? : Option String := none
@@ -1111,7 +1113,7 @@ private def pyvenvCfgJit? (cfgPath : System.FilePath) : IO (Option Bool) := do
       return some true
   return none
 
-private def exePyvenvJit? (exePath : System.FilePath) : IO (Option Bool) := do
+def exePyvenvJit? (exePath : System.FilePath) : IO (Option Bool) := do
   match ← venvRootOfExe? exePath with
   | some venvRoot => pyvenvCfgJit? (venvRoot / "pyvenv.cfg")
   | none          => return none
@@ -1119,7 +1121,7 @@ private def exePyvenvJit? (exePath : System.FilePath) : IO (Option Bool) := do
 /-- Classify whether a runtime target is a JIT runtime, honoring explicit `jit = true/false`,
     then inspecting the resolved executable (resolving bare names via `PATH`, canonical parent
     `pyvenv.cfg`, and symlink target `realPath`), falling back to `rtLabel?` for opaque wrappers. -/
-def detectRuntimeIsJit (explicitJit? : Option Bool) (rtLabel? rtExe? : Option String)
+public def detectRuntimeIsJit (explicitJit? : Option Bool) (rtLabel? rtExe? : Option String)
     (anchorDir : String := ".") : IO Bool := do
   if let some j := explicitJit? then return j
   if let some exe := rtExe? then
@@ -1144,7 +1146,7 @@ def detectRuntimeIsJit (explicitJit? : Option Bool) (rtLabel? rtExe? : Option St
 /-- Classify whether a runtime (including optional `uv` spec and deferred placeholder exe) is a JIT,
     returning `(explicitJit?, detectedIsJit)` with precedence: explicit `jit` override > `uv` python
     name > resolved executable/pyvenv inspection > runtime label. -/
-def detectUvRuntimeIsJit (benchJit? : Option Bool) (uvSpec? : Option UvRuntimeSpec)
+public def detectUvRuntimeIsJit (benchJit? : Option Bool) (uvSpec? : Option UvRuntimeSpec)
     (rtLabel? resolvedExe? : Option String) (argv : Array String)
     (anchorDir : String := ".") : IO (Option Bool × Bool) := do
   let explicitJit? := benchJit? <|> uvSpec?.bind (·.jit)
@@ -1160,7 +1162,7 @@ def detectUvRuntimeIsJit (benchJit? : Option Bool) (uvSpec? : Option UvRuntimeSp
 /-- Expand `{repo_root}` and `[vars]` placeholders across already-tokenized argv in a single
     simultaneous pass (never re-scanning substituted values and leaving shell `${...}` and
     unknown `{...}` untouched). -/
-def expandCommandTokens (toks : Array String) (repoRoot : String)
+public def expandCommandTokens (toks : Array String) (repoRoot : String)
     (vars : List (String × String) := []) : Array String :=
   let bindings := (if repoRoot.isEmpty then [] else [("repo_root", repoRoot)]) ++ vars
   if bindings.isEmpty then toks else toks.map (expandBracedPlaceholders · bindings)
@@ -1168,7 +1170,7 @@ def expandCommandTokens (toks : Array String) (repoRoot : String)
 /-- Resolve `{runtime}` (including uv-managed runtimes and extras validation) for a command
     template's unexpanded tokens. Shared between `resolveTemplateArgvWithUvIO` and
     `diagnose --scale` so runtime/extras diagnostics stay consistent. -/
-def resolveTemplateRuntimeWithUvIO (rawTokens : Array String)
+public def resolveTemplateRuntimeWithUvIO (rawTokens : Array String)
     (runtimeName? : Option String) (explicitRuntime : Bool)
     (aliases : List (String × String) := []) (uvRuntimes : List (String × UvRuntimeSpec) := [])
     (repoRoot : String := "") (projectDir : String := ".") (anchorDir : String := ".")
@@ -1194,7 +1196,7 @@ def resolveTemplateRuntimeWithUvIO (rawTokens : Array String)
       return .error s!"an extras flag (--extra/--all-extras/--no-extras) was specified but {cmdLabel} does not contain '\{runtime}'"
     return .ok (none, none, none)
 
-def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
+public def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
     (inputFlag? : Option String) (allowLastScale : Bool)
     (runtimeName? : Option String) (explicitRuntime : Bool)
     (aliases : List (String × String) := []) (uvRuntimes : List (String × UvRuntimeSpec) := [])
@@ -1246,7 +1248,7 @@ def resolveTemplateArgvWithUvIO (cmdTemplate : String) (scales : List String)
     return .error "benchmark command must be non-empty"
   return .ok (argv, resolvedRt?, resolvedExe?, uvSpec?)
 
-private def dirHasProjectMarkers (dir : String) : IO Bool := do
+def dirHasProjectMarkers (dir : String) : IO Bool := do
   let (lang, _, _) ← detectLanguage dir
   if lang != "unknown" then return true
   let p : System.FilePath := ⟨dir⟩
@@ -1261,7 +1263,7 @@ private def dirHasProjectMarkers (dir : String) : IO Bool := do
       (`diagnose`, `store`, local runtime-pair A/B), also accept project markers or non-git CWD.
     - Without `--config`: prefer `./melpomene.toml`; if absent inside a git repo and
       `<repoRoot>/melpomene.toml` exists, anchor to `repoRoot`; otherwise return `(".", none, some repoRoot)`. -/
-def resolveConfigAnchorAndPath (cfgOpt? : Option String) (requireGitAnchor : Bool := false) :
+public def resolveConfigAnchorAndPath (cfgOpt? : Option String) (requireGitAnchor : Bool := false) :
     IO (String × Option String × Option String) := do
   match cfgOpt? with
   | some cp =>
@@ -1291,7 +1293,7 @@ def resolveConfigAnchorAndPath (cfgOpt? : Option String) (requireGitAnchor : Boo
     - Without `--config`: prefer `./melpomene.toml`; if absent inside a git repo, fall back to
       `<repoRoot>/melpomene.toml` anchored to `repoRoot`, or detect language/build at `repoRoot`
       while keeping command execution in CWD (`buildAtRepoRoot = true`). -/
-def loadCompareConfig (cfgOpt : Option String) : IO (Except String (Config × String × String × Bool)) := do
+public def loadCompareConfig (cfgOpt : Option String) : IO (Except String (Config × String × String × Bool)) := do
   let wrap (anchor label : String) (atRoot : Bool) (res : Except String Config) :=
     res.map fun cfg => (cfg, anchor, label, atRoot)
   let (anchor, cfgPath?, fallbackRepoRoot?) ← resolveConfigAnchorAndPath cfgOpt (requireGitAnchor := true)
@@ -1307,7 +1309,7 @@ def loadCompareConfig (cfgOpt : Option String) : IO (Except String (Config × St
         else return wrap "." "melpomene.toml" true (← loadConfig none repoRoot)
       | none => return .ok (localCfg, anchor, "melpomene.toml", false)
 
-def checkStdoutParity (resB resC : ExecResult) : Except String Unit :=
+public def checkStdoutParity (resB resC : ExecResult) : Except String Unit :=
   if !resB.stdoutTruncated && !resC.stdoutTruncated && resB.stdoutBytes == resC.stdoutBytes then
     .ok ()
   else if resB.stdoutTruncated || resC.stdoutTruncated then
@@ -1315,7 +1317,7 @@ def checkStdoutParity (resB resC : ExecResult) : Except String Unit :=
   else
     .error "stdout differs between baseline and candidate"
 
-def checkTimingModeParity (expected? : Option Bool) (resB resC : ExecResult) :
+public def checkTimingModeParity (expected? : Option Bool) (resB resC : ExecResult) :
     Except String Bool :=
   let bSteady := resB.phaseTiming.isSome
   let cSteady := resC.phaseTiming.isSome
@@ -1329,7 +1331,7 @@ def checkTimingModeParity (expected? : Option Bool) (resB resC : ExecResult) :
     | none => .ok bSteady
 
 /-- Run baseline and candidate in randomized order, short-circuiting on failure. -/
-def runRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
+public def runRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Array String) (cwdC : String)
     (baseTag candTag : String) (phase : String := "")
     (envB : Array (String × String) := #[]) (envC : Array (String × String) := #[])
     (timeoutMs : Nat := 120000) (minStackBytes : Nat := 0) :
@@ -1348,7 +1350,7 @@ def runRandomizedPair (argvB : Array String) (cwdB : String) (argvC : Array Stri
     if !c.succeeded then return .error s!"{candTag} command failed{phase} {c.errSummary}"
     return .ok (b, c)
 
-private def isKnownPythonTool (argv : Array String) : Bool :=
+def isKnownPythonTool (argv : Array String) : Bool :=
   match argv[0]? with
   | none => false
   | some exe =>
@@ -1357,7 +1359,7 @@ private def isKnownPythonTool (argv : Array String) : Bool :=
     base == "tox" || base == "nox" || base == "ruff" || base == "flake8" ||
     base == "coverage" || base == "trial" || base == "hypothesis"
 
-private def isVenvEntrypointIn (argv : Array String) (cwdDir : String) : IO Bool := do
+def isVenvEntrypointIn (argv : Array String) (cwdDir : String) : IO Bool := do
   match argv[0]? with
   | none => return false
   | some exe =>
@@ -1371,7 +1373,7 @@ private def isVenvEntrypointIn (argv : Array String) (cwdDir : String) : IO Bool
         if ← (venvRoot / "pyvenv.cfg").pathExists then return true
     return false
 
-private def dirHasPythonManifest (dir : String) : IO Bool := do
+def dirHasPythonManifest (dir : String) : IO Bool := do
   let p : System.FilePath := ⟨dir⟩
   for mf in pythonManifestNames do
     if ← (p / mf).pathExists then return true
@@ -1379,7 +1381,7 @@ private def dirHasPythonManifest (dir : String) : IO Bool := do
 
 /-- True when `argv` or the repo worktree needs `PYTHONPATH` worktree isolation to prevent
     editable installs in a shared `.venv` from importing the live working tree instead of `rootDir`. -/
-private def needsPythonWorktreeEnv (cfg : Config) (argv : Array String)
+def needsPythonWorktreeEnv (cfg : Config) (argv : Array String)
     (rootDir cwdDir : String) : IO Bool := do
   if cfg.language == "python" || isPythonCommand argv || isKnownPythonTool argv then return true
   if ← isVenvEntrypointIn argv cwdDir then return true
@@ -1387,19 +1389,19 @@ private def needsPythonWorktreeEnv (cfg : Config) (argv : Array String)
   if cwdDir != rootDir then return ← dirHasPythonManifest cwdDir
   return false
 
-private def lastEnvVal? (env : Array (String × String)) (key : String) : Option String :=
+def lastEnvVal? (env : Array (String × String)) (key : String) : Option String :=
   env.foldl (fun acc (k, v) => if k == key then some v else acc) none
 
-private def mergeWorktreePyEnv (userEnv : Array (String × String)) (wtRoot wtCwd : String) :
+def mergeWorktreePyEnv (userEnv : Array (String × String)) (wtRoot wtCwd : String) :
     IO (Array (String × String)) := do
   let pyEnv ← pythonWorktreeEnv wtRoot wtCwd (lastEnvVal? userEnv "PYTHONPATH")
   return userEnv ++ pyEnv
 
-private def addNativeUvEnv (env : Array (String × String)) : Array (String × String) :=
+def addNativeUvEnv (env : Array (String × String)) : Array (String × String) :=
   let e1 := env.push ("MEL_UV_NATIVE", "1")
   if (lastEnvVal? env "PYTHONSAFEPATH").isNone then e1.push ("PYTHONSAFEPATH", "1") else e1
 
-private def applyPythonIsolationEnv (userEnv : Array (String × String))
+def applyPythonIsolationEnv (userEnv : Array (String × String))
     (isNativeUv needPyPath : Bool) (rootDir cwdDir : String) :
     IO (Array (String × String)) := do
   if isNativeUv then return addNativeUvEnv userEnv
@@ -1410,7 +1412,7 @@ private def applyPythonIsolationEnv (userEnv : Array (String × String))
     `uv` project runtime (`no_project = false`, no compiled native extensions in site-packages)
     is active, ensuring non-editable stripped venvs always resolve the target project directory
     without shadowing compiled `.so`/`.pyd` extensions installed inside `site-packages/`. -/
-def ensureUvProjectPythonPath (uvSpec? : Option UvRuntimeSpec) (rootDir cwdDir : String)
+public def ensureUvProjectPythonPath (uvSpec? : Option UvRuntimeSpec) (rootDir cwdDir : String)
     (env : Array (String × String)) (argv : Array String := #[]) : IO (Array (String × String)) := do
   match uvSpec? with
   | some spec =>
@@ -1421,7 +1423,7 @@ def ensureUvProjectPythonPath (uvSpec? : Option UvRuntimeSpec) (rootDir cwdDir :
     applyPythonIsolationEnv env isNat true effRoot effCwd
   | none => return env
 
-def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
+public def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
     (gitMeta? : Option (GitRefPair × Option String))
     (extraEnvB : Array (String × String) := #[])
     (extraEnvC? : Option (Array (String × String)) := none) :
@@ -1445,7 +1447,7 @@ def resolvePairEnvs (cfg : Config) (argvB argvC : Array String)
     older commit with upgraded dependencies even when invoked from a repo subdirectory), and the
     worktree does not already contain the executable. Leaves `.venv/...` alone when a Python manifest
     exists so `linkPythonVenvIfCompatible` remains authoritative. -/
-def resolveWorktreeVenvArgv (argv : Array String) (wtCwd anchorDir : String)
+public def resolveWorktreeVenvArgv (argv : Array String) (wtCwd anchorDir : String)
     (shareCaches : Bool) (wtRoot : String := "") (liveRoot : String := "") : IO (Array String) := do
   if !shareCaches || !hasValidExe argv then return argv
   let exe := argv[0]!
@@ -1468,20 +1470,20 @@ def resolveWorktreeVenvArgv (argv : Array String) (wtCwd anchorDir : String)
 
 /-- True when `argv` or `env` contains the late-bound `{harness_root}` placeholder (leaving
     POSIX shell `${harness_root}` untouched). -/
-def usesHarnessRoot (argv : Array String) (env : Array (String × String) := #[]) : Bool :=
+public def usesHarnessRoot (argv : Array String) (env : Array (String × String) := #[]) : Bool :=
   argv.any (containsPlaceholder · "harness_root") ||
   env.any fun (_, v) => containsPlaceholder v "harness_root"
 
 /-- Expand the late-bound `{harness_root}` placeholder across `argv` and `env` without disturbing
     POSIX shell `${harness_root}` references. -/
-def expandHarnessRootArgvEnv (argv : Array String) (env : Array (String × String))
+public def expandHarnessRootArgvEnv (argv : Array String) (env : Array (String × String))
     (harnessRoot : String) : Array String × Array (String × String) :=
   let root := if harnessRoot.isEmpty then "." else harnessRoot
   let bindings := [("harness_root", root)]
   (argv.map (expandBracedPlaceholders · bindings),
    env.map fun (k, v) => (k, expandBracedPlaceholders v bindings))
 
-def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool)
+public def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (buildAtRoot : Bool)
     (env : Array (String × String) := #[]) (minStackBytes : Nat := 0) (timeoutMs : Nat := 300000) :
     IO (Except String Unit) := do
   if let some bArgv := buildArgv? then
@@ -1499,7 +1501,7 @@ def buildGitPair (buildArgv? : Option (Array String)) (pair : GitRefPair) (build
         return .error s!"candidate ({pair.candLabel}) build failed {cRes.errSummary}"
   return .ok ()
 
-def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Array String)) := do
+public def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Array String)) := do
   if noBuild then return none
   match cfg.buildCmd with
   | none => return none
@@ -1509,7 +1511,7 @@ def resolveBuildArgv (cfg : Config) (noBuild : Bool) : Except String (Option (Ar
     return some bArgv
 
 /-- A resolved, deduplicated build invocation for git-ref pairs or `diagnose --build`. -/
-structure BuildTask where
+public structure BuildTask where
   argv          : Array String
   env           : Array (String × String) := #[]
   timeoutMs     : Nat := 300000
@@ -1517,7 +1519,7 @@ structure BuildTask where
   buildAtRoot   : Bool := false
   deriving Repr, BEq, Inhabited
 
-structure CompareCell where
+public structure CompareCell where
   benchId?        : Option String
   benchGroup?     : Option String := none
   runtime?        : Option String
@@ -1543,12 +1545,12 @@ structure CompareCell where
   layoutFloorBps? : Option Nat := none
   env             : Array (String × String) := #[]
 
-def CompareCell.isSuite (c : CompareCell) : Bool :=
+public def CompareCell.isSuite (c : CompareCell) : Bool :=
   c.suite
 
 /-- Canonicalize an environment array by keeping the last value per key and sorting by key,
     so build-task deduplication is invariant to key ordering and redundant overrides. -/
-private def canonicalizeEnv (env : Array (String × String)) : Array (String × String) := Id.run do
+def canonicalizeEnv (env : Array (String × String)) : Array (String × String) := Id.run do
   let mut dedup : Array (String × String) := Array.emptyWithCapacity env.size
   for (k, v) in env do
     match dedup.findIdx? (·.1 == k) with
@@ -1559,7 +1561,7 @@ private def canonicalizeEnv (env : Array (String × String)) : Array (String × 
 /-- Resolve a single local or per-benchmark `BuildTask` (used by `diagnose --build`).
     Per-benchmark `env` is merged only when the benchmark declares its own `build_cmd`;
     inherited top-level `build_cmd` receives only top-level `[env]`. -/
-def resolveBuildTaskFor (cfg : Config) (bench? : Option BenchmarkSpec)
+public def resolveBuildTaskFor (cfg : Config) (bench? : Option BenchmarkSpec)
     (noBuild buildAtRoot : Bool) (cliStackMb? : Option Nat := none) :
     Except String (Option BuildTask) := do
   if noBuild then return none
@@ -1581,7 +1583,7 @@ def resolveBuildTaskFor (cfg : Config) (bench? : Option BenchmarkSpec)
 
 /-- Resolve and deduplicate build tasks across `cells` so identical `(argv, canonicalEnv, buildAtRoot)`
     builds run only once per worktree even across multi-cell matrices or `--all`. -/
-def resolveBuildTasks (cfg : Config) (cells : Array CompareCell)
+public def resolveBuildTasks (cfg : Config) (cells : Array CompareCell)
     (noBuild buildAtRoot : Bool) (cliStackMb? : Option Nat := none) :
     Except String (Array BuildTask) := do
   if noBuild then return #[]
@@ -1612,7 +1614,7 @@ def resolveBuildTasks (cfg : Config) (cells : Array CompareCell)
   return tasks
 
 /-- Execute deduplicated build tasks sequentially across baseline and candidate worktrees. -/
-def buildGitPairTasks (tasks : Array BuildTask) (pair : GitRefPair) : IO (Except String Unit) := do
+public def buildGitPairTasks (tasks : Array BuildTask) (pair : GitRefPair) : IO (Except String Unit) := do
   for t in tasks do
     if let .error e := ← buildGitPair (some t.argv) pair t.buildAtRoot t.env t.minStackBytes t.timeoutMs then
       return .error e
@@ -1620,7 +1622,7 @@ def buildGitPairTasks (tasks : Array BuildTask) (pair : GitRefPair) : IO (Except
 
 /-- Execute a single local build task in `cwd` (used by `diagnose --build`), expanding
     `{harness_root}` to `harnessRoot` (defaulting to canonical `cwd` when empty). -/
-def runLocalBuildTask (task : BuildTask) (cwd : String) (harnessRoot : String := "") :
+public def runLocalBuildTask (task : BuildTask) (cwd : String) (harnessRoot : String := "") :
     IO (Except String Unit) := do
   let cleanEnv := stripBuildAndVerifySuiteEnv task.env
   let rawHarness := if !harnessRoot.isEmpty then harnessRoot else if cwd.isEmpty then "." else cwd
@@ -1634,7 +1636,7 @@ def runLocalBuildTask (task : BuildTask) (cwd : String) (harnessRoot : String :=
 /-- Provision (if deferred) or re-provision a `uv`-managed runtime for a git worktree whenever
     that worktree's Python manifests differ from `anchorDir` (checking `wtRoot`/`liveRoot` when
     invoked from a subdirectory without its own `pyproject.toml`), replacing `anchorExe?` in `argv`. -/
-def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option String)
+public def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option String)
     (uvSpec? : Option UvRuntimeSpec) (wtCwd anchorDir : String) (quiet : Bool := false)
     (wtRoot : String := "") (liveRoot : String := "") :
     IO (Except String (Array String × Option String)) := do
@@ -1659,7 +1661,7 @@ def resolveWorktreeUvArgv (argv : Array String) (rtLabel? anchorExe? : Option St
     | .ok newExe => return .ok (argv.map (·.replace oldExe newExe), some newExe)
   | _, _ => return .ok (argv, anchorExe?)
 
-structure ResolvedVerifyGate where
+public structure ResolvedVerifyGate where
   name          : String
   benchmarks    : List String := []
   runtime?      : Option String
@@ -1672,7 +1674,7 @@ structure ResolvedVerifyGate where
   minStackBytes : Nat := 0
   env           : Array (String × String) := #[]
 
-structure VerifyOutcome where
+public structure VerifyOutcome where
   name     : String
   runtime? : Option String
   extras?  : Option MatrixExtrasOpt := none
@@ -1681,7 +1683,7 @@ structure VerifyOutcome where
   wallNs   : Nat
   error?   : Option String
 
-def verifyOutcomeToJson (v : VerifyOutcome) : Json :=
+public def verifyOutcomeToJson (v : VerifyOutcome) : Json :=
   let base : List (String × Json) := [
     ("name", Json.str v.name), ("command", Json.str v.command),
     ("passed", Json.bool v.passed), ("wall_ns", toJson v.wallNs)
@@ -1693,7 +1695,7 @@ def verifyOutcomeToJson (v : VerifyOutcome) : Json :=
 
 /-- Preflight-validate that `argv[0]` is resolvable (`PATH` lookup for bare names, executable
     file check for absolute paths, and optional `anchorDir`-relative check for local runs). -/
-def checkExePreflight (label : String) (argv : Array String)
+public def checkExePreflight (label : String) (argv : Array String)
     (anchorDir : String := ".") (checkLocalRelative : Bool := false) : IO (Except String Unit) := do
   if !hasValidExe argv then
     return .error s!"{label}: command must be non-empty"
@@ -1716,7 +1718,7 @@ def checkExePreflight (label : String) (argv : Array String)
     non-empty `benchmarks` only apply when at least one active cell belongs to one of those
     benchmark IDs. Gates containing `{runtime}` (in `command` or `env`) expand once per distinct
     active `(runtime, extras)` pair across matching cells. -/
-def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
+public def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
     (anchorDir : String := ".") (checkLocalRelative : Bool := false)
     (cliMinStackMb? : Option Nat := none) :
     IO (Except String (Array ResolvedVerifyGate)) := do
@@ -1787,7 +1789,7 @@ def expandVerifyGates (cfg : Config) (cells : Array CompareCell)
       }
   return .ok gates
 
-private def runVerifyGatesCore (cfg : Config) (gates : Array ResolvedVerifyGate)
+def runVerifyGatesCore (cfg : Config) (gates : Array ResolvedVerifyGate)
     (execCwd pyRoot pyCwd : String)
     (resolveArgv : Array String → IO (Array String))
     (needsPyFor : ResolvedVerifyGate → Array String → IO Bool) :
@@ -1827,7 +1829,7 @@ private def runVerifyGatesCore (cfg : Config) (gates : Array ResolvedVerifyGate)
 /-- Execute pre-expanded `[[verify]]` gates against the candidate working directory, preserving
     Python worktree isolation (`PYTHONPATH`) when needed. Returns all gate outcomes and the name
     of the first failing gate (if any). -/
-def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : GitRefPair)
+public def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : GitRefPair)
     (anchorDir : String) (shareCaches : Bool) :
     IO (Array VerifyOutcome × Option String) :=
   runVerifyGatesCore cfg gates pair.candCwd pair.candRoot pair.candCwd
@@ -1837,7 +1839,7 @@ def runVerifyGates (cfg : Config) (gates : Array ResolvedVerifyGate) (pair : Git
 /-- Resolve a relative executable path under `base` to an absolute path while preserving the final
     symlink leaf (so PEP 405 `pyvenv.cfg` lookup still finds the venv root), preventing double
     prefixing when callers spawn children with `cwd := anchorDir`. -/
-def resolveRelativeExeAbs? (relExe base : String) : IO (Option String) := do
+public def resolveRelativeExeAbs? (relExe base : String) : IO (Option String) := do
   let cand := System.FilePath.mk base / relExe
   if !(← isExecutable cand.toString) then return none
   let some parent := cand.parent | return none
@@ -1845,7 +1847,7 @@ def resolveRelativeExeAbs? (relExe base : String) : IO (Option String) := do
   let parentReal ← try IO.FS.realPath parent catch _ => return none
   return some (parentReal / leaf).toString
 
-def resolveAnchorVenvArgv (argv : Array String) (anchorDir : String) (useAnchor : Bool) :
+public def resolveAnchorVenvArgv (argv : Array String) (anchorDir : String) (useAnchor : Bool) :
     IO (Array String) := do
   if !hasValidExe argv || !argv[0]!.contains '/' || argv[0]!.startsWith "/" then return argv
   let candidates := if useAnchor && anchorDir != "." then [anchorDir, "."] else ["."]
@@ -1859,7 +1861,7 @@ def resolveAnchorVenvArgv (argv : Array String) (anchorDir : String) (useAnchor 
 /-- Run resolved `[[verify]]` gates locally in `cwd` (used for non-git `--base-runtime`/`--cand-runtime`
     comparisons without worktree creation), prepending project `PYTHONPATH` ONLY for gates whose
     resolved `(runtime, extras)` is in `uvPyPathRuntimes` (`uv` project runtimes with `no_project = false`). -/
-def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
+public def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
     (cwd anchorDir : String)
     (uvPyPathRuntimes : Array (String × Option MatrixExtrasOpt) := #[]) :
     IO (Array VerifyOutcome × Option String) :=
@@ -1873,7 +1875,7 @@ def runVerifyGatesLocal (cfg : Config) (gates : Array ResolvedVerifyGate)
         | some rt => uvPyPathRuntimes.any fun (r, e?) => r == rt && e?.map MatrixExtrasOpt.canonical == gateEffEx?
         | none    => false)
 
-def printVerifyOutcomes (outcomes : Array VerifyOutcome) : IO Unit := do
+public def printVerifyOutcomes (outcomes : Array VerifyOutcome) : IO Unit := do
   for v in outcomes do
     if v.passed then
       IO.println s!"  Verify [{v.name}]: PASS ({fmtDurationNs v.wallNs})"
@@ -1881,7 +1883,7 @@ def printVerifyOutcomes (outcomes : Array VerifyOutcome) : IO Unit := do
       let eStr := v.error?.getD "failed"
       IO.println s!"  Verify [{v.name}]: FAIL ({fmtDurationNs v.wallNs}) {eStr}"
 
-def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
+public def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
     (inputFlag? runtimeFlag? : Option String) (anchorDir : String := ".") (quiet : Bool := false)
     (deferUvProvision : Bool := false) (extrasFlag? : Option MatrixExtrasOpt := none)
     (cliMinStackMb? : Option Nat := none) (cliMetric? : Option CompareMetric := none)
@@ -1921,14 +1923,14 @@ def expandBenchmarkCells (cfg : Config) (b : BenchmarkSpec)
       return .error s!"benchmark '{label}': {e}"
   return .ok cells
 
-structure CachedUvVenv where
+public structure CachedUvVenv where
   name      : String
   path      : String
   ready     : Bool
   sizeBytes : Nat := 0
   deriving Repr, BEq
 
-private def resolveUvVenvsDirSafe (anchorDir : String) : IO (Except String (Option System.FilePath)) := do
+def resolveUvVenvsDirSafe (anchorDir : String) : IO (Except String (Option System.FilePath)) := do
   let anchorBase : System.FilePath := if anchorDir.isEmpty then ⟨"."⟩ else ⟨anchorDir⟩
   let anchorReal ← try IO.FS.realPath anchorBase catch _ => pure anchorBase
   let melDir := anchorReal / ".melpomene"
@@ -1943,7 +1945,7 @@ private def resolveUvVenvsDirSafe (anchorDir : String) : IO (Except String (Opti
   | some _    => return .error s!"refusing to inspect '{venvsDir}': not a real directory"
 
 /-- List cached `uv` virtualenvs under `<anchorDir>/.melpomene/venvs/`. -/
-def listUvVenvCache (anchorDir : String) : IO (Except String (Array CachedUvVenv)) := do
+public def listUvVenvCache (anchorDir : String) : IO (Except String (Array CachedUvVenv)) := do
   let venvsDir? ← match ← resolveUvVenvsDirSafe anchorDir with
     | .ok d    => pure d
     | .error e => return .error e
@@ -1962,7 +1964,7 @@ def listUvVenvCache (anchorDir : String) : IO (Except String (Array CachedUvVenv
     `<anchorDir>/.melpomene/venvs/`, taking non-blocking `LOCK_EX | LOCK_NB` on both
     `.venvs.lock` and `.venvs.use.lock` so concurrent provisioning or running benchmarks are never
     blocked or deleted mid-run. Returns `(removedVenvCount, freedBytes)`. -/
-def cleanUvVenvCache (anchorDir : String) : IO (Except String (Nat × Nat)) := do
+public def cleanUvVenvCache (anchorDir : String) : IO (Except String (Nat × Nat)) := do
   let venvsDir? ← match ← resolveUvVenvsDirSafe anchorDir with
     | .ok d    => pure d
     | .error e => return .error e

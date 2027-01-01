@@ -3157,8 +3157,8 @@ theorem globMatch_self (s : String) (h : '*' ∉ s.toList) :
   · rfl
   · exact globMatchChars_self s.toList h
 
-private theorem string_drop_toString_toList (s : String) (n : Nat) :
-    (s.drop n).toString.toList = s.toList.drop n :=
+private theorem string_drop_copy_toList (s : String) (n : Nat) :
+    (s.drop n).copy.toList = s.toList.drop n :=
   String.toList_copy_drop
 
 private theorem string_startsWith_drop_prefix (a b : String) :
@@ -3232,9 +3232,9 @@ theorem symMatchesPrefix_rust_impl (pfx rest : String)
   · have hStartsLt : ("<" ++ pfx ++ rest).startsWith "<" = true := by
       rw [String.startsWith_string_iff]
       simp [String.toList_append]
-    have hDrop1 : (("<" ++ pfx ++ rest).drop 1).toString = pfx ++ rest := by
+    have hDrop1 : (("<" ++ pfx ++ rest).drop 1).copy = pfx ++ rest := by
       apply String.toList_inj.mp
-      rw [string_drop_toString_toList]
+      rw [string_drop_copy_toList]
       simp [String.toList_append]
     have hHeadPR : (pfx ++ rest).toList.head? = some c := by
       simp [String.toList_append, hPfxCons]
@@ -3265,16 +3265,16 @@ theorem symMatchesPrefix_rust_ref_impl (pfx rest : String)
   · have hStartsLt : ("<&" ++ pfx ++ rest).startsWith "<" = true := by
       rw [String.startsWith_string_iff]
       simp [String.toList_append]
-    have hDrop1 : (("<&" ++ pfx ++ rest).drop 1).toString = "&" ++ pfx ++ rest := by
+    have hDrop1 : (("<&" ++ pfx ++ rest).drop 1).copy = "&" ++ pfx ++ rest := by
       apply String.toList_inj.mp
-      rw [string_drop_toString_toList]
+      rw [string_drop_copy_toList]
       simp [String.toList_append]
     have hStartsAmp : ("&" ++ pfx ++ rest).startsWith "&" = true := by
       rw [String.startsWith_string_iff]
       simp [String.toList_append]
-    have hDropAmp : (("&" ++ pfx ++ rest).drop 1).toString = pfx ++ rest := by
+    have hDropAmp : (("&" ++ pfx ++ rest).drop 1).copy = pfx ++ rest := by
       apply String.toList_inj.mp
-      rw [string_drop_toString_toList]
+      rw [string_drop_copy_toList]
       simp [String.toList_append]
     have hNoMut : ("&" ++ pfx ++ rest).startsWith "&mut " = false := by
       rw [String.startsWith_string_eq_false_iff]
@@ -3321,16 +3321,16 @@ theorem symMatchesPrefix_rust_mut_ref_impl (pfx rest : String)
   · have hStartsLt : ("<&mut " ++ pfx ++ rest).startsWith "<" = true := by
       rw [String.startsWith_string_iff]
       simp [String.toList_append]
-    have hDrop1 : (("<&mut " ++ pfx ++ rest).drop 1).toString = "&mut " ++ pfx ++ rest := by
+    have hDrop1 : (("<&mut " ++ pfx ++ rest).drop 1).copy = "&mut " ++ pfx ++ rest := by
       apply String.toList_inj.mp
-      rw [string_drop_toString_toList]
+      rw [string_drop_copy_toList]
       simp [String.toList_append]
     have hStartsMut : ("&mut " ++ pfx ++ rest).startsWith "&mut " = true := by
       rw [String.startsWith_string_iff]
       simp [String.toList_append]
-    have hDrop5 : (("&mut " ++ pfx ++ rest).drop 5).toString = pfx ++ rest := by
+    have hDrop5 : (("&mut " ++ pfx ++ rest).drop 5).copy = pfx ++ rest := by
       apply String.toList_inj.mp
-      rw [string_drop_toString_toList]
+      rw [string_drop_copy_toList]
       simp [String.toList_append]
     simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
                hDrop1, hStartsMut, hDrop5]
@@ -3349,16 +3349,16 @@ theorem symMatchesPrefix_rust_ptr_impl (pfx rest : String)
     · simp [hDir]
     · have hStartsLt : ("<*const " ++ pfx ++ rest).startsWith "<" = true := by
         rw [String.startsWith_string_iff]; simp [String.toList_append]
-      have hDrop1 : (("<*const " ++ pfx ++ rest).drop 1).toString = "*const " ++ pfx ++ rest := by
-        apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+      have hDrop1 : (("<*const " ++ pfx ++ rest).drop 1).copy = "*const " ++ pfx ++ rest := by
+        apply String.toList_inj.mp; rw [string_drop_copy_toList]; simp [String.toList_append]
       have hNoMut : ("*const " ++ pfx ++ rest).startsWith "&mut " = false :=
         string_startsWith_false_of_head_ne (c1 := '&') (c2 := '*') rfl (by simp [String.toList_append]) (by decide)
       have hNoAmp : ("*const " ++ pfx ++ rest).startsWith "&" = false :=
         string_startsWith_false_of_head_ne (c1 := '&') (c2 := '*') rfl (by simp [String.toList_append]) (by decide)
       have hStartsConst : ("*const " ++ pfx ++ rest).startsWith "*const " = true := by
         rw [String.startsWith_string_iff]; simp [String.toList_append]
-      have hDrop7 : (("*const " ++ pfx ++ rest).drop 7).toString = pfx ++ rest := by
-        apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+      have hDrop7 : (("*const " ++ pfx ++ rest).drop 7).copy = pfx ++ rest := by
+        apply String.toList_inj.mp; rw [string_drop_copy_toList]; simp [String.toList_append]
       simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
                  hDrop1, hNoMut, hNoAmp, hStartsConst, hDrop7, Bool.false_eq_true]
       exact string_startsWith_drop_prefix pfx rest
@@ -3367,8 +3367,8 @@ theorem symMatchesPrefix_rust_ptr_impl (pfx rest : String)
     · simp [hDir]
     · have hStartsLt : ("<*mut " ++ pfx ++ rest).startsWith "<" = true := by
         rw [String.startsWith_string_iff]; simp [String.toList_append]
-      have hDrop1 : (("<*mut " ++ pfx ++ rest).drop 1).toString = "*mut " ++ pfx ++ rest := by
-        apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+      have hDrop1 : (("<*mut " ++ pfx ++ rest).drop 1).copy = "*mut " ++ pfx ++ rest := by
+        apply String.toList_inj.mp; rw [string_drop_copy_toList]; simp [String.toList_append]
       have hNoMut : ("*mut " ++ pfx ++ rest).startsWith "&mut " = false :=
         string_startsWith_false_of_head_ne (c1 := '&') (c2 := '*') rfl (by simp [String.toList_append]) (by decide)
       have hNoAmp : ("*mut " ++ pfx ++ rest).startsWith "&" = false :=
@@ -3379,8 +3379,8 @@ theorem symMatchesPrefix_rust_ptr_impl (pfx rest : String)
         simp [String.toList_append] at hr
       have hStartsPtrMut : ("*mut " ++ pfx ++ rest).startsWith "*mut " = true := by
         rw [String.startsWith_string_iff]; simp [String.toList_append]
-      have hDrop5 : (("*mut " ++ pfx ++ rest).drop 5).toString = pfx ++ rest := by
-        apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+      have hDrop5 : (("*mut " ++ pfx ++ rest).drop 5).copy = pfx ++ rest := by
+        apply String.toList_inj.mp; rw [string_drop_copy_toList]; simp [String.toList_append]
       simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
                  hDrop1, hNoMut, hNoAmp, hNoConst, hStartsPtrMut, hDrop5, Bool.false_eq_true]
       exact string_startsWith_drop_prefix pfx rest
@@ -3396,8 +3396,8 @@ theorem symMatchesPrefix_rust_slice_impl (pfx rest : String)
   · simp [hDir]
   · have hStartsLt : ("<[" ++ pfx ++ rest).startsWith "<" = true := by
       rw [String.startsWith_string_iff]; simp [String.toList_append]
-    have hDrop1 : (("<[" ++ pfx ++ rest).drop 1).toString = "[" ++ pfx ++ rest := by
-      apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+    have hDrop1 : (("<[" ++ pfx ++ rest).drop 1).copy = "[" ++ pfx ++ rest := by
+      apply String.toList_inj.mp; rw [string_drop_copy_toList]; simp [String.toList_append]
     have hNoMut : ("[" ++ pfx ++ rest).startsWith "&mut " = false :=
       string_startsWith_false_of_head_ne (c1 := '&') (c2 := '[') rfl (by simp [String.toList_append]) (by decide)
     have hNoAmp : ("[" ++ pfx ++ rest).startsWith "&" = false :=
@@ -3408,8 +3408,8 @@ theorem symMatchesPrefix_rust_slice_impl (pfx rest : String)
       string_startsWith_false_of_head_ne (c1 := '*') (c2 := '[') rfl (by simp [String.toList_append]) (by decide)
     have hStartsBrk : ("[" ++ pfx ++ rest).startsWith "[" = true := by
       rw [String.startsWith_string_iff]; simp [String.toList_append]
-    have hDropBrk : (("[" ++ pfx ++ rest).drop 1).toString = pfx ++ rest := by
-      apply String.toList_inj.mp; rw [string_drop_toString_toList]; simp [String.toList_append]
+    have hDropBrk : (("[" ++ pfx ++ rest).drop 1).copy = pfx ++ rest := by
+      apply String.toList_inj.mp; rw [string_drop_copy_toList]; simp [String.toList_append]
     simp only [hDir, ↓reduceIte, hCol, hLt, Bool.not_false, hStartsLt, Bool.not_true, Bool.and_self,
                hDrop1, hNoMut, hNoAmp, hNoConst, hNoPtrMut, hStartsBrk, hDropBrk, Bool.false_eq_true]
     exact string_startsWith_drop_prefix pfx rest
@@ -3438,9 +3438,9 @@ theorem symMatchesPrefix_rust_external_angle_false (pfx body : String)
       (by simp [hPfxCons]) (by simp [String.toList_append]) hNotLt
   have hStartsLt : ("<" ++ body).startsWith "<" = true := by
     rw [String.startsWith_string_iff]; simp [String.toList_append]
-  have hDrop1 : (("<" ++ body).drop 1).toString = body := by
+  have hDrop1 : (("<" ++ body).drop 1).copy = body := by
     apply String.toList_inj.mp
-    rw [string_drop_toString_toList]
+    rw [string_drop_copy_toList]
     simp [String.toList_append]
   have hNoMut : body.startsWith "&mut " = false := by
     rw [String.startsWith_string_eq_false_iff] at hNoAmp ⊢

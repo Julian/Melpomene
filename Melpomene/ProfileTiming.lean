@@ -1,9 +1,11 @@
-import Lean.Data.Json
+module
+
+public import Lean.Data.Json
+public import Melpomene.Exec
 import Std.Time
 import Std.Internal.UV.Timer
 import Std.Sync.Mutex
 import Process
-import Melpomene.Exec
 
 namespace Melpomene.ProfileTiming
 
@@ -19,13 +21,13 @@ generic closed-interval normalization core (`ClosedInterval α`), and a POSIX FI
 (`samply`, `perf`, `xctrace`, `jfr`, `asprof`).
 -/
 
-private def isAsciiDigit (c : Char) : Bool :=
+def isAsciiDigit (c : Char) : Bool :=
   c >= '0' && c <= '9'
 
-private def isLeapYear (y : Nat) : Bool :=
+def isLeapYear (y : Nat) : Bool :=
   (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 
-private def daysInMonth (y m : Nat) : Nat :=
+def daysInMonth (y m : Nat) : Nat :=
   match m with
   | 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
   | 4 | 6 | 9 | 11              => 30
@@ -33,7 +35,7 @@ private def daysInMonth (y m : Nat) : Nat :=
   | _                           => 0
 
 /-- Howard Hinnant's proleptic Gregorian civil-date-to-days algorithm (relative to 1970-01-01). -/
-private def daysFromCivil (year month day : Nat) : Int :=
+def daysFromCivil (year month day : Nat) : Int :=
   let y : Int := (year : Int) - (if month <= 2 then 1 else 0)
   let era : Int := Int.fdiv y 400
   let yoe : Int := y - era * 400
@@ -42,7 +44,7 @@ private def daysFromCivil (year month day : Nat) : Int :=
   let doe : Int := yoe * 365 + yoe / 4 - yoe / 100 + doy
   era * 146097 + doe - 719468
 
-private def parseFixedDigits? (cs : Array Char) (pos len : Nat) : Option Nat :=
+def parseFixedDigits? (cs : Array Char) (pos len : Nat) : Option Nat :=
   let rec go (i rem acc : Nat) : Option Nat :=
     match rem with
     | 0 => some acc
@@ -54,7 +56,7 @@ private def parseFixedDigits? (cs : Array Char) (pos len : Nat) : Option Nat :=
         else none
   go pos len 0
 
-private def parseFractionalNs? (cs : Array Char) (start : Nat) : Option (Nat × Nat) :=
+def parseFractionalNs? (cs : Array Char) (start : Nat) : Option (Nat × Nat) :=
   let rec go (pos fracNs taken : Nat) : Option (Nat × Nat) :=
     if h : pos < cs.size then
       let c := cs[pos]'h
@@ -73,9 +75,10 @@ private def parseFractionalNs? (cs : Array Char) (start : Nat) : Option (Nat × 
 /-- Parse an RFC 3339 / ISO-8601 timestamp (e.g. `2026-12-30T09:51:58.893291917-05:00`,
     `2026-12-30T14:51:58Z`, `2026-12-30T09:54:35+0530`, `2026-12-30T09:54:35.1z`) into exact
     signed nanoseconds since the Unix epoch (`1970-01-01T00:00:00Z`). -/
-def parseIso8601EpochNs? (s : String) : Option Int := do
-  let trimmed := s.trimAscii.toString
-  let cs := trimmed.toList.toArray
+public def parseIso8601EpochNs? (s : String) : Option Int := do
+  let trimmed := s.trimAscii
+  if trimmed.isEmpty then none
+  let cs := trimmed.copy.toList.toArray
   if hMin : cs.size < 20 then none
   else
     let year ← parseFixedDigits? cs 0 4
@@ -124,13 +127,13 @@ def parseIso8601EpochNs? (s : String) : Option Int := do
     let totalSec : Int := days * 86400 + ((hour * 3600 + minute * 60 + effSec : Nat) : Int) - tzOffsetSec
     some (totalSec * 1_000_000_000 + (effFracNs : Int))
 
-private def cancelPow10 (mul : Nat) : Nat → Nat × Nat
+def cancelPow10 (mul : Nat) : Nat → Nat × Nat
   | 0        => (mul, 0)
   | exp' + 1 =>
     if mul % 10 == 0 then cancelPow10 (mul / 10) exp'
     else (mul, exp' + 1)
 
-private def decDigitsNat (k acc : Nat) : Nat :=
+def decDigitsNat (k acc : Nat) : Nat :=
   if k >= 1_000_000_000 then decDigitsNat (k / 1_000_000_000) (acc + 9)
   else if k >= 10 then decDigitsNat (k / 10) (acc + 1)
   else acc + 1
@@ -139,7 +142,7 @@ termination_by k
 /-- Convert a `Lean.JsonNumber` (`mantissa * 10^(-exponent)`) measured in units of `unitMulNs`
     nanoseconds into exact signed integer nanoseconds (half-away-from-zero rounding for
     sub-nanosecond digits), without IEEE-754 precision loss or exponential allocation. -/
-def jsonNumberToNs? (n : Lean.JsonNumber) (unitMulNs : Nat) : Option Int :=
+public def jsonNumberToNs? (n : Lean.JsonNumber) (unitMulNs : Nat) : Option Int :=
   if unitMulNs == 0 then none
   else if n.mantissa == 0 then some 0
   else
@@ -157,16 +160,16 @@ def jsonNumberToNs? (n : Lean.JsonNumber) (unitMulNs : Nat) : Option Int :=
 
 /-- Exact integer conversion of a JSON millisecond timestamp (e.g. Firefox Profiler
     `meta.startTime` or sample offset) to signed integer nanoseconds. -/
-def jsonMsToEpochNs? (n : Lean.JsonNumber) : Option Int :=
+public def jsonMsToEpochNs? (n : Lean.JsonNumber) : Option Int :=
   jsonNumberToNs? n 1_000_000
 
 /-- Parse a non-negative decimal seconds string (e.g. `"1.781576"`, `"12345.678901"`, `"2"`)
     into exact integer nanoseconds (first 9 fractional digits right-padded to nanoseconds). -/
-def parseDecimalSecondsToNs? (raw : String) : Option Nat :=
-  let t := raw.trimAscii.toString
-  if t.isEmpty then none
+public def parseDecimalSecondsToNs? (raw : String) : Option Nat :=
+  let trimmed := raw.trimAscii
+  if trimmed.isEmpty then none
   else
-    match t.splitOn "." with
+    match trimmed.copy.splitOn "." with
     | [whole] =>
       if !whole.isEmpty && whole.all isAsciiDigit then
         whole.toNat?.map (· * 1_000_000_000)
@@ -176,8 +179,7 @@ def parseDecimalSecondsToNs? (raw : String) : Option Nat :=
       else if !whole.isEmpty && !whole.all isAsciiDigit then none
       else
         let wholeNat? := if whole.isEmpty then some 0 else whole.toNat?
-        let frac9Str := ((frac ++ "000000000").take 9).toString
-        match wholeNat?, frac9Str.toNat? with
+        match wholeNat?, ((frac ++ "000000000").take 9).toNat? with
         | some w, some f => some (w * 1_000_000_000 + f)
         | _, _           => none
     | _ => none
@@ -186,11 +188,12 @@ def parseDecimalSecondsToNs? (raw : String) : Option Nat :=
     for `@Timespan` fields (e.g. `"PT0.001S"`, `"PT0.000017041S"`, `"PT1M2.5S"`,
     `"PT1H2M3.004S"`, `"PT0S"`) into exact integer nanoseconds. Rejects negative durations
     (`"-PT..."`), empty `"PT"`, out-of-order or duplicate designators, and trailing garbage. -/
-def parseIso8601DurationNs? (s : String) : Option Nat := do
-  let trimmed := s.trimAscii.toString
+public def parseIso8601DurationNs? (s : String) : Option Nat := do
+  let trimmed := s.trimAscii
   if !trimmed.startsWith "PT" then none
-  let body := (trimmed.drop 2).toString
-  if body.isEmpty then none
+  let bodySlice := trimmed.drop 2
+  if bodySlice.isEmpty then none
+  let body := bodySlice.copy
   let (hoursNs, afterH) ←
     match body.splitOn "H" with
     | [rem]       => some (0, rem)
@@ -208,13 +211,15 @@ def parseIso8601DurationNs? (s : String) : Option Nat := do
   let secsNs ←
     if afterM.isEmpty then some 0
     else if afterM.endsWith "S" then
-      let sStr := (afterM.dropEnd 1).toString
-      if sStr.isEmpty || sStr.startsWith "." || sStr != sStr.trimAscii.toString then none
-      else parseDecimalSecondsToNs? sStr
+      let sSlice := afterM.dropEnd 1
+      if sSlice.isEmpty || sSlice.startsWith "." || sSlice != sSlice.trimAscii then none
+      else parseDecimalSecondsToNs? sSlice.copy
     else none
   some (hoursNs + minsNs + secsNs)
 
 /-! ### Unified Generic Closed-Interval Algebra -/
+
+@[expose] public section
 
 /-- Generic closed interval `[startVal, endVal]` over an ordered endpoint type `α`. -/
 structure ClosedInterval (α : Type) where
@@ -417,11 +422,11 @@ def capOffsetWindows (maxWindows : Nat) (ws : Array OffsetWindow) : Array Offset
     let keepSplits := min (cap - 1) sortedGaps.size
     let splits : Array Bool := Id.run do
       let mut arr := Array.replicate nGaps false
-      for h : i in [0:keepSplits] do
-        have hi : i < sortedGaps.size := Nat.lt_of_lt_of_le h.upper (Nat.min_le_right _ _)
-        let k := sortedGaps[i].2
-        if hk : k < arr.size then
-          arr := arr.set k true hk
+      for i in 0...<keepSplits do
+        if hi : i < sortedGaps.size then
+          let k := (sortedGaps[i]'hi).2
+          if hk : k < arr.size then
+            arr := arr.set k true hk
       return arr
     match ws.toList with
     | []        => #[]
@@ -455,15 +460,17 @@ def epochWindowsToOffsetWindows (originEpochNs : Int) (ws : Array (Int × Int))
       if lo <= hi then some { startNs := lo, endNs := hi } else none
   normalizeOffsetWindows mapped
 
+end
+
 /-- Extract normalized UTC epoch-nanosecond intervals from captured `TimingWindow`s (`none` if empty). -/
-def TimingWindow.toEpochIntervals? (ws : Array TimingWindow) : Option (Array (Int × Int)) :=
+public def TimingWindow.toEpochIntervals? (ws : Array TimingWindow) : Option (Array (Int × Int)) :=
   if ws.isEmpty then none
   else
     let norm := normalizeEpochWindows (ws.map fun w => (w.startEpochNs, w.endEpochNs))
     if norm.isEmpty then none else some norm
 
 /-- Extract normalized monotonic offset windows from captured `TimingWindow`s (`none` if empty). -/
-def TimingWindow.toMonoOffsetWindows? (ws : Array TimingWindow) : Option (Array OffsetWindow) :=
+public def TimingWindow.toMonoOffsetWindows? (ws : Array TimingWindow) : Option (Array OffsetWindow) :=
   if ws.isEmpty then none
   else
     let norm := normalizeOffsetWindows (ws.map fun w => { startNs := w.startMonoNs, endNs := w.endMonoNs })
@@ -471,13 +478,13 @@ def TimingWindow.toMonoOffsetWindows? (ws : Array TimingWindow) : Option (Array 
 
 /-! ### Apple `xctrace export --toc` XML Metadata Parsing -/
 
-private def isXmlTagWs (c : Char) : Bool :=
+def isXmlTagWs (c : Char) : Bool :=
   c == ' ' || c == '\t' || c == '\n' || c == '\r'
 
 /-- Scan all `<tag>...</tag>` (or `<tag attr="...">...</tag>`) elements in `xml`, returning the
     first non-empty inner text accepted by `parse`. Exact tag-name boundary matching avoids
     matching prefix tags such as `<duration-unit>` when searching for `duration`. -/
-def findXmlTagParsed? (xml tag : String) (parse : String → Option α) : Option α :=
+public def findXmlTagParsed? (xml tag : String) (parse : String → Option α) : Option α :=
   match xml.splitOn s!"<{tag}" with
   | [] | [_] => none
   | _ :: cands =>
@@ -485,39 +492,37 @@ def findXmlTagParsed? (xml tag : String) (parse : String → Option α) : Option
     cands.findSome? fun rest =>
       let afterOpen? : Option String :=
         if rest.startsWith ">" then
-          some (rest.drop 1).toString
-        else
-          match rest.toList.head? with
-          | some c =>
-            if isXmlTagWs c then
-              match rest.splitOn ">" with
-              | attrs :: afterGt :: more =>
-                if attrs.trimAsciiEnd.endsWith "/" then none
-                else some (String.intercalate ">" (afterGt :: more))
-              | _ => none
-            else none
-          | none => none
+          some (rest.drop 1).copy
+        else if rest.toSlice.front?.any isXmlTagWs then
+          match rest.splitOn ">" with
+          | attrs :: afterGt :: more =>
+            if attrs.trimAsciiEnd.endsWith "/" then none
+            else some (String.intercalate ">" (afterGt :: more))
+          | _ => none
+        else none
       afterOpen?.bind fun after =>
         match after.splitOn closeTag with
         | inner :: _ :: _ =>
-          let t := inner.trimAscii.toString
-          if t.isEmpty then none else parse t
+          let t := inner.trimAscii
+          if t.isEmpty then none else parse t.copy
         | _ => none
 
 /-- Extract `<start-date>...</start-date>` from `xctrace export --toc` XML as UTC epoch nanoseconds. -/
-def parseXctraceTocStartEpochNs? (tocXml : String) : Option Int :=
+public def parseXctraceTocStartEpochNs? (tocXml : String) : Option Int :=
   findXmlTagParsed? tocXml "start-date" parseIso8601EpochNs?
 
 /-- Extract `<duration>...</duration>` (decimal seconds) from `xctrace export --toc` XML as exact
     integer nanoseconds. -/
-def parseXctraceTocDurationNs? (tocXml : String) : Option Nat :=
+public def parseXctraceTocDurationNs? (tocXml : String) : Option Nat :=
   findXmlTagParsed? tocXml "duration" parseDecimalSecondsToNs?
 
 /-! ### IO Steady-State Timing FIFO Monitor -/
 
 /-- Current UTC wall-clock timestamp in nanoseconds since the Unix epoch. -/
-def epochNanosNow : IO Int := do
+public def epochNanosNow : IO Int := do
   return (← Std.Time.Timestamp.now).toNanosecondsSinceUnixEpoch.val
+
+@[expose] public section
 
 /-- Bounded-memory raw-byte parser state for newline-delimited `[READY, DONE]` timing signals
     read directly from a POSIX FIFO (zero shell subprocesses). Enforces a 64-byte raw line cap,
@@ -559,9 +564,11 @@ def TimingLineState.feedByte (st : TimingLineState) (b : UInt8) :
   else
     ({ st with buf := st.buf.push b }, none)
 
+end
+
 /-- Feed a chunk of raw bytes into `TimingLineState`, returning the updated state and all
     completed decoded lines (any unterminated trailing bytes remain buffered, never emitted). -/
-def TimingLineState.feedBytes (st : TimingLineState) (bs : ByteArray) :
+public def TimingLineState.feedBytes (st : TimingLineState) (bs : ByteArray) :
     TimingLineState × Array String := Id.run do
   let mut cur := st
   let mut out : Array String := #[]
@@ -576,7 +583,7 @@ def TimingLineState.feedBytes (st : TimingLineState) (bs : ByteArray) :
     NTP clock steps relative to the spawn anchor `(spawnMono, spawnEpoch)`. When wall time
     diverges from elapsed monotonic time by more than 50 ms (`50_000_000` ns), fall back to
     the monotonic projection `spawnEpoch + (obsMono - spawnMono)`. -/
-def driftCorrectEpoch (spawnMono : Nat) (spawnEpoch : Int) (obsMono : Nat) (obsEpoch : Int) : Int :=
+@[expose] public def driftCorrectEpoch (spawnMono : Nat) (spawnEpoch : Int) (obsMono : Nat) (obsEpoch : Int) : Int :=
   let monoDelta : Int := if obsMono >= spawnMono then Int.ofNat (obsMono - spawnMono) else 0
   let wallDelta : Int := obsEpoch - spawnEpoch
   let diff : Nat := (wallDelta - monoDelta).natAbs
@@ -586,7 +593,7 @@ def driftCorrectEpoch (spawnMono : Nat) (spawnEpoch : Int) (obsMono : Nat) (obsE
 /-- Close an active timing window while guarding against backward NTP wall-clock steps: if
     `endEpoch < startEpoch`, synthesize `endEpoch := startEpoch + elapsedMono` so the steady-state
     window never collapses to zero duration. -/
-def closeTimingWindow (startEpoch : Int) (startMono : Nat) (endEpoch : Int) (endMono : Nat) :
+@[expose] public def closeTimingWindow (startEpoch : Int) (startMono : Nat) (endEpoch : Int) (endMono : Nat) :
     TimingWindow :=
   let effEndMono := max startMono endMono
   let elapsedMono := effEndMono - startMono
@@ -596,7 +603,7 @@ def closeTimingWindow (startEpoch : Int) (startMono : Nat) (endEpoch : Int) (end
   { startEpochNs := startEpoch, endEpochNs := effEndEpoch,
     startMonoNs := startMono, endMonoNs := effEndMono }
 
-private def waitTaskUpToMs {α : Type} (t : Task α) (timeoutMs : Nat) : BaseIO Unit := do
+def waitTaskUpToMs {α : Type} (t : Task α) (timeoutMs : Nat) : BaseIO Unit := do
   if ← IO.hasFinished t then return ()
   let timer ← match ← (Std.Internal.UV.Timer.mk timeoutMs.toUInt64 false).toBaseIO with
     | .ok tm   => pure tm
@@ -611,18 +618,17 @@ private def waitTaskUpToMs {α : Type} (t : Task α) (timeoutMs : Nat) : BaseIO 
   finally
     discard <| timer.stop.toBaseIO
 
-private structure TimingFifoState where
+structure TimingFifoState where
   opened     : Bool := false
   cancelled  : Bool := false
   active     : Bool := false
   startEpoch : Int := 0
   startMono  : Nat := 0
   windows    : Array TimingWindow := #[]
-  deriving Inhabited
 
 /-- Read a single byte from `h`, retrying transparently on `EINTR` so signal delivery never
     closes the FIFO reader early or triggers `EPIPE`/`SIGPIPE` in the writer. -/
-private def readOneByteRetryEintr (h : IO.FS.Handle) : IO ByteArray := do
+def readOneByteRetryEintr (h : IO.FS.Handle) : IO ByteArray := do
   while true do
     try
       return (← h.read 1)
@@ -632,7 +638,7 @@ private def readOneByteRetryEintr (h : IO.FS.Handle) : IO ByteArray := do
   return ByteArray.empty
 
 /-- Handle to a live `[READY, DONE]` timing FIFO monitor spawned by `withTimingFifo`. -/
-structure TimingFifoHandle where
+public structure TimingFifoHandle where private mk ::
   fifoPath : String
   private finishFn : Bool → IO (Array TimingWindow)
 
@@ -643,7 +649,7 @@ structure TimingFifoHandle where
     Avoids unconditional `exec --` because POSIX `dash` (Linux `/bin/sh`) does not parse `--`
     on `exec` and tries to execute a binary named `--`; hyphen-prefixed `cmdArgv[0]` still uses
     `exec --` so `bash` (`/bin/sh` on macOS) cannot interpret it as an `exec` option. -/
-def TimingFifoHandle.wrapArgv (h : TimingFifoHandle) (cmdArgv : Array String)
+public def TimingFifoHandle.wrapArgv (h : TimingFifoHandle) (cmdArgv : Array String)
     (redirectStdin? : Option String := none) : Array String :=
   match redirectStdin? with
   | none =>
@@ -658,7 +664,7 @@ def TimingFifoHandle.wrapArgv (h : TimingFifoHandle) (cmdArgv : Array String)
 /-- Idempotently finalize the timing FIFO monitor and return all observed `[READY, DONE]` windows.
     When `childSucceeded` is `true`, waits up to 500 ms (via libuv timer, zero busy-spin) for
     buffered lines to flush on writer EOF before snapshotting under the mutex. -/
-def TimingFifoHandle.finish (h : TimingFifoHandle) (childSucceeded : Bool := true) :
+public def TimingFifoHandle.finish (h : TimingFifoHandle) (childSucceeded : Bool := true) :
     IO (Array TimingWindow) :=
   h.finishFn childSucceeded
 
@@ -667,7 +673,7 @@ def TimingFifoHandle.finish (h : TimingFifoHandle) (childSucceeded : Bool := tru
     timestamps for every newline-terminated `READY`/`DONE` pair written to `MEL_TIMING_FD`.
     Always unblocks any pending FIFO open, snapshots cleanly without hanging on stray fd 3
     holders, and removes the FIFO file in `finally`. -/
-def withTimingFifo (tmpAbs : System.FilePath) (k : TimingFifoHandle → IO α) :
+public def withTimingFifo (tmpAbs : System.FilePath) (k : TimingFifoHandle → IO α) :
     IO (Except String α) := do
   let fifoPath := (tmpAbs / "mel_timing.fifo").toString
   if (← lstatType? ⟨fifoPath⟩).isSome then
@@ -772,7 +778,7 @@ def withTimingFifo (tmpAbs : System.FilePath) (k : TimingFifoHandle → IO α) :
 /-- Execute a command via `execTimed`, optionally wrapped with a `[READY, DONE]` timing FIFO
     monitor (`withTimingFifo`). `buildArgv` receives `some fifo` when `useFifo = true` and `none`
     otherwise. -/
-def execTimedMaybeFifo (tmpAbs : System.FilePath) (useFifo : Bool)
+public def execTimedMaybeFifo (tmpAbs : System.FilePath) (useFifo : Bool)
     (buildArgv : Option TimingFifoHandle → Array String)
     (cwd : String := "") (timeoutMs : Nat := 120000)
     (env : Array (String × String) := #[]) (unsetEnv : Array String := #[])

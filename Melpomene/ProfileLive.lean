@@ -77,21 +77,6 @@ inductive LiveCaptureResult where
   | unavailable (reason : String)
   | failed (err : String)
 
-private def isPyVersionSuffix (s : String) : Bool :=
-  let digits := s.toList.takeWhile Char.isDigit
-  let rest := s.toList.dropWhile Char.isDigit
-  !digits.isEmpty && rest.all (fun c => c == 't' || c == 'd')
-
-/-- True when `cmdArgv[0]` invokes a Python interpreter (`python`, `python3`, `python3.15t`, `pypy3`, ...). -/
-def isPythonCommand (cmdArgv : Array String) : Bool :=
-  match cmdArgv[0]? with
-  | none => false
-  | some exe =>
-    let base := (System.FilePath.mk exe).fileName.getD exe
-    base == "python" || base == "python3" || base == "python3t" || base == "pypy" || base == "pypy3" ||
-    (base.startsWith "python3." && isPyVersionSuffix (base.drop 8).toString) ||
-    (base.startsWith "pypy3." && isPyVersionSuffix (base.drop 6).toString)
-
 private structure PyInvocation where
   pyExe      : String
   pyFlags    : Array String

@@ -82,6 +82,22 @@ def WallTimeBreakdown.fromExec (r : ExecResult) : WallTimeBreakdown :=
 
 end
 
+def isPyVersionSuffix (s : String) : Bool :=
+  let cs := s.toList
+  let digits := cs.takeWhile Char.isDigit
+  let rest := cs.dropWhile Char.isDigit
+  !digits.isEmpty && rest.all (fun c => c == 't' || c == 'd')
+
+/-- True when `cmdArgv[0]` invokes a Python interpreter (`python`, `python3`, `python3.15t`, `pypy3`, ...). -/
+public def isPythonCommand (cmdArgv : Array String) : Bool :=
+  match cmdArgv[0]? with
+  | none => false
+  | some exe =>
+    let base := (System.FilePath.mk exe).fileName.getD exe
+    base == "python" || base == "python3" || base == "python3t" || base == "pypy" || base == "pypy3" ||
+    (base.startsWith "python3." && isPyVersionSuffix (base.drop 8).copy) ||
+    (base.startsWith "pypy3." && isPyVersionSuffix (base.drop 6).copy)
+
 @[expose] public section
 
 structure Symbol where
@@ -110,13 +126,13 @@ def totalSelfNs (nodes : Array CctNode) : Nat :=
 def stripRustReceiverPrefix? (sym : String) : Option String :=
   if !sym.startsWith "<" then none
   else
-    let s1 := (sym.drop 1).toString
+    let s1 := (sym.drop 1).copy
     let s2 :=
-      if s1.startsWith "&mut " then (s1.drop 5).toString
-      else if s1.startsWith "&" then (s1.drop 1).toString
-      else if s1.startsWith "*const " then (s1.drop 7).toString
-      else if s1.startsWith "*mut " then (s1.drop 5).toString
-      else if s1.startsWith "[" then (s1.drop 1).toString
+      if s1.startsWith "&mut " then (s1.drop 5).copy
+      else if s1.startsWith "&" then (s1.drop 1).copy
+      else if s1.startsWith "*const " then (s1.drop 7).copy
+      else if s1.startsWith "*mut " then (s1.drop 5).copy
+      else if s1.startsWith "[" then (s1.drop 1).copy
       else s1
     some s2
 
@@ -200,7 +216,7 @@ public def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool 
       let fileBase := ((f.splitOn "/").getLast?.getD f).toLower
       let hasVersionedSo : Bool :=
         match fileBase.splitOn ".so." with
-        | stem :: rest :: _ => !stem.isEmpty && (rest.toList.head?.map Char.isDigit).getD false
+        | stem :: rest :: _ => !stem.isEmpty && rest.toSlice.front?.any Char.isDigit
         | _                 => false
       let isSharedLibFile :=
         fileBase.endsWith ".dylib" || fileBase.endsWith ".so" ||
@@ -229,8 +245,7 @@ public def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool 
     | none => true
 
 def normMacAliasPath (s : String) : String :=
-  if s.startsWith "/private/var/" then "/var/" ++ (s.drop 13).copy
-  else if s.startsWith "/private/tmp/" then "/tmp/" ++ (s.drop 13).copy
+  if s.startsWith "/private/var/" || s.startsWith "/private/tmp/" then (s.drop 8).copy
   else s
 
 @[expose] public section
@@ -333,19 +348,24 @@ public def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List St
     !p.isEmpty && p.all (· == '*')
   let stripDotSlash (s : String) : String :=
     if s.startsWith "./" then (s.drop 2).copy else s
-  let cleaned := ownedPrefixes.map (·.trimAscii.copy) |>.filter (!·.isEmpty)
+  let cleaned := ownedPrefixes.filterMap fun p =>
+    let t := p.trimAscii
+    if t.isEmpty then none else some t.copy
   let excludes := cleaned.filterMap fun p =>
     if p.startsWith "!" then
-      let rest := (p.drop 1).trimAscii.copy
-      if isDegeneratePrefix rest || isAllWildcards rest || isAllWildcards (stripDotSlash rest) then none
-      else some rest
+      let restSlice := (p.drop 1).trimAscii
+      if restSlice.isEmpty then none
+      else
+        let rest := restSlice.copy
+        if isDegeneratePrefix rest || isAllWildcards rest || isAllWildcards (stripDotSlash rest) then none
+        else some rest
     else none
   let includes := cleaned.filter fun p => !p.startsWith "!" && !isDegeneratePrefix p
   if includes.isEmpty && excludes.isEmpty then defaultSymbolIsOwned
   else
     let rootPrefixes : List String := projectRoots.filterMap fun r =>
-      let clean := ((normMacAliasPath r).dropEndWhile (· == '/')).copy
-      if clean.isEmpty then none else some (clean ++ "/")
+      let clean := (normMacAliasPath r).dropEndWhile (· == '/')
+      if clean.isEmpty then none else some (clean.copy ++ "/")
     let compilePat (p : String) : CompiledOwnershipPat :=
       let pNorm := normMacAliasPath p
       let pRel := stripDotSlash p
@@ -567,10 +587,10 @@ def normDiffFileRoots (roots : List String) (file? : Option String) : Option Str
   file?.bind fun f =>
     let nf := normMacAliasPath f
     let res := match roots.findSome? fun r =>
-      let clean := (r.dropEndWhile (· == '/')).copy
+      let clean := r.dropEndWhile (· == '/')
       if clean.isEmpty then none
       else
-        let pfx := normMacAliasPath (clean ++ "/")
+        let pfx := normMacAliasPath (clean.copy ++ "/")
         if nf.startsWith pfx then some (nf.drop pfx.length).copy else none
     with
     | some rel => rel
