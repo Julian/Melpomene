@@ -9,7 +9,7 @@ description = "Zero-dependency Melpomene Worker Protocol v1 benchmark suite adap
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 authors = [{ name = "Julian Berman" }]
 keywords = ["benchmark", "performance", "melpomene", "profiling"]
 classifiers = [

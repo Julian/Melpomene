@@ -1,17 +1,19 @@
 """Tests for the zero-dependency Python Melpomene Worker Protocol v1 adapter."""
 
+import functools
 import hashlib
 import io
 import json
 import os
-import pathlib
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
-ADAPTER_DIR = pathlib.Path(__file__).resolve().parent.parent
+ADAPTER_DIR = Path(__file__).resolve().parent.parent
 ADAPTER_FILE = ADAPTER_DIR / "mel_suite.py"
 
 if str(ADAPTER_DIR) not in sys.path:
@@ -69,18 +71,11 @@ class PythonAdapterUnitTests(unittest.TestCase):
             s.case(None, lambda: 1)
 
     def test_parse_timing_fd_rejects_stdio_and_non_ascii_digits(self):
-        prev = os.environ.get("MEL_TIMING_FD")
-        try:
-            for bad in ("", "0", "1", "2", "-1", "³", "abc"):
-                os.environ["MEL_TIMING_FD"] = bad
+        for bad in ("", "0", "1", "2", "-1", "³", "abc"):
+            with patch.dict(os.environ, {"MEL_TIMING_FD": bad}):
                 self.assertEqual(mel_suite._parse_timing_fd(), -1, f"expected -1 for {bad!r}")
-            os.environ["MEL_TIMING_FD"] = "3"
+        with patch.dict(os.environ, {"MEL_TIMING_FD": "3"}):
             self.assertEqual(mel_suite._parse_timing_fd(), 3)
-        finally:
-            if prev is None:
-                os.environ.pop("MEL_TIMING_FD", None)
-            else:
-                os.environ["MEL_TIMING_FD"] = prev
 
     def test_full_id_handles_empty_matching_and_prefixed_names(self):
         s = mel_suite.Suite(group="bench_iter_errors")
@@ -94,12 +89,128 @@ class PythonAdapterUnitTests(unittest.TestCase):
         self.assertEqual(s._cases[0][0]["id"], "bench_iter_errors")
         self.assertEqual(s._cases[0][0]["group"], "bench_iter_errors")
 
-    def test_loop_closure_snapshotting(self):
+    def test_loop_closure_snapshotting_and_partial_args(self):
         s = mel_suite.Suite()
         for i in range(4):
             s.case(f"loop[{i}]", lambda: i)
+
+        # Mutually recursive loop-local closures exercise two-phase CellType snapshotting.
+        for n in range(3):
+            def ping(k):
+                return (n, "ping") if k == 0 else pong(k - 1)
+
+            def pong(k):
+                return (n, "pong") if k == 0 else ping(k - 1)
+
+            s.case(f"mutrec[{n}]", lambda: ping(3))
+
+        # functools.partial wrapping a loop closure snapshots the inner closure too.
+        for n in range(2):
+            s.case(f"partial_closure[{n}]", functools.partial(lambda mult: (n + 1) * mult, 10))
+
+        def combine(a, b, *, scale=1, func="tag"):
+            return (func, (a + b) * scale)
+
+        s.case("partial_args", combine, 2, 3, scale=4, func="custom")
         values = [run_fn() for (_, run_fn, _, _) in s._cases]
-        self.assertEqual(values, [0, 1, 2, 3])
+        self.assertEqual(
+            values,
+            [
+                0,
+                1,
+                2,
+                3,
+                (0, "pong"),
+                (1, "pong"),
+                (2, "pong"),
+                10,
+                20,
+                ("custom", 20),
+            ],
+        )
+
+        # case_timed accepts keyword arguments for name and fn.
+        s.case_timed(name="kw_timed", fn=lambda _ctx: mel_suite.TimedOut(1))
+        self.assertEqual(s._cases[-1][0]["id"], "kw_timed")
+
+    def test_str_enums_and_slotted_dataclasses(self):
+        self.assertEqual(f"{mel_suite.Phase.MEASURE}", "measure")
+        self.assertEqual(mel_suite.Phase.from_wire("warm"), mel_suite.Phase.WARM)
+        self.assertEqual(mel_suite.Phase.from_wire("calibrate"), mel_suite.Phase.CALIBRATE)
+        self.assertEqual(mel_suite.Phase.from_wire("smoke"), mel_suite.Phase.SMOKE)
+        self.assertEqual(mel_suite.Phase.from_wire("unknown"), mel_suite.Phase.MEASURE)
+        self.assertEqual(mel_suite.Phase.from_wire(None), mel_suite.Phase.MEASURE)
+
+        self.assertEqual(f"{mel_suite.InitMode.LIST}", "list")
+        self.assertEqual(mel_suite.InitMode.from_wire("list"), mel_suite.InitMode.LIST)
+        self.assertEqual(mel_suite.InitMode.from_wire("smoke"), mel_suite.InitMode.SMOKE)
+        self.assertEqual(mel_suite.InitMode.from_wire("other"), mel_suite.InitMode.BENCH)
+        self.assertEqual(mel_suite.InitMode.from_wire(None), mel_suite.InitMode.BENCH)
+
+        for obj in (
+            mel_suite.InitCtx(),
+            mel_suite.RuntimeOpts(),
+            mel_suite.RunOut(),
+            mel_suite.TimedOut(0),
+        ):
+            self.assertFalse(hasattr(obj, "__dict__"), f"expected slots on {type(obj).__name__}")
+
+    def test_harness_fallback_finder_package_and_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "mypkg" / "benches"
+            pkg.mkdir(parents=True)
+            (root / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            (pkg / "util.py").write_text("X = 1\n", encoding="utf-8")
+
+            finder = mel_suite._HarnessFallbackFinder(pkg)
+            pkg_spec = finder.find_spec("mypkg.benches.util", None)
+            self.assertIsNotNone(pkg_spec)
+            self.assertEqual(Path(pkg_spec.origin).resolve(), (pkg / "util.py").resolve())
+            sib_spec = finder.find_spec("util", None)
+            self.assertIsNotNone(sib_spec)
+            self.assertEqual(Path(sib_spec.origin).resolve(), (pkg / "util.py").resolve())
+            self.assertIsNone(finder.find_spec("nonexistent_mod", None))
+
+            # Non-package directory (no __init__.py) exercises parent/alt candidates and namespace packages.
+            ns_dir = root / "outer" / "benches_dir"
+            (ns_dir / "ns_sub").mkdir(parents=True)
+            (ns_dir / "helper.py").write_text("Y = 2\n", encoding="utf-8")
+            (ns_dir / "ns_sub" / "leaf.py").write_text("Z = 3\n", encoding="utf-8")
+
+            ns_finder = mel_suite._HarnessFallbackFinder(ns_dir)
+            outer_spec = ns_finder.find_spec("outer.benches_dir.helper", None)
+            self.assertIsNotNone(outer_spec)
+            self.assertEqual(Path(outer_spec.origin).resolve(), (ns_dir / "helper.py").resolve())
+            alt_spec = ns_finder.find_spec("benches_dir.helper", None)
+            self.assertIsNotNone(alt_spec)
+            self.assertEqual(Path(alt_spec.origin).resolve(), (ns_dir / "helper.py").resolve())
+            ns_pkg_spec = ns_finder.find_spec("benches_dir.ns_sub", None)
+            self.assertIsNotNone(ns_pkg_spec)
+            self.assertIsNone(ns_pkg_spec.origin)
+            self.assertEqual(
+                [Path(p).resolve() for p in (ns_pkg_spec.submodule_search_locations or [])],
+                [(ns_dir / "ns_sub").resolve()],
+            )
+            flat_spec = ns_finder.find_spec("helper", None)
+            self.assertIsNotNone(flat_spec)
+            self.assertEqual(Path(flat_spec.origin).resolve(), (ns_dir / "helper.py").resolve())
+
+    def test_fd_redirect_restores_fd1_and_preserves_error_when_flush_raises(self):
+        orig_fd1 = os.dup(1)
+        try:
+            redir = mel_suite._FdRedirect(capture=True)
+            with patch.object(sys.stdout, "flush", side_effect=[None, BrokenPipeError("flush-boom")]):
+                with self.assertRaisesRegex(RuntimeError, "body-boom"):
+                    with redir:
+                        self.assertFalse(os.path.sameopenfile(1, orig_fd1))
+                        raise RuntimeError("body-boom")
+            self.assertTrue(os.path.sameopenfile(1, orig_fd1))
+            self.assertIsNone(redir._saved_fd)
+            self.assertIsNone(redir._target)
+        finally:
+            os.close(orig_fd1)
 
     def test_matches_filter_and_selected(self):
         self.assertTrue(mel_suite.matches_filter(None, "anything"))
@@ -108,18 +219,11 @@ class PythonAdapterUnitTests(unittest.TestCase):
         self.assertFalse(mel_suite.matches_filter("parse+json, !slow", "parse[json_slow]"))
         self.assertTrue(mel_suite.matches_filter("xml, parse+json", "xml[fast]"))
 
-        prev = os.environ.get("MEL_SUITE_FILTER")
-        os.environ["MEL_SUITE_FILTER"] = "parse+json, !slow"
-        try:
+        with patch.dict(os.environ, {"MEL_SUITE_FILTER": "parse+json, !slow"}):
             s = mel_suite.Suite(group="parse")
             self.assertTrue(s.selected("json_fast"))
             self.assertFalse(s.selected("json_slow"))
             self.assertFalse(s.selected("xml_fast"))
-        finally:
-            if prev is None:
-                os.environ.pop("MEL_SUITE_FILTER", None)
-            else:
-                os.environ["MEL_SUITE_FILTER"] = prev
 
     def test_split_cli_args(self):
         self.assertEqual(
@@ -190,15 +294,16 @@ class PythonAdapterUnitTests(unittest.TestCase):
         self.assertEqual(timed_each.out.parity, 9)
         self.assertLess(timed_each.total_ns, 20_000_000)
 
-        # Teardown runs on body error; primary body error wins even if teardown also raises.
+        # Teardown runs on body error; primary body error wins and records suppressed teardown note.
         td_called = []
-        with self.assertRaisesRegex(RuntimeError, "primary-boom"):
+        with self.assertRaisesRegex(RuntimeError, "primary-boom") as err_cm:
             ctx.measure_each(
                 lambda i: f"state-{i}",
                 lambda st: (_ for _ in ()).throw(RuntimeError("primary-boom")),
                 teardown=lambda st: (td_called.append(st), (_ for _ in ()).throw(ValueError("td-boom"))),
             )
         self.assertEqual(td_called, ["state-0"])
+        self.assertTrue(any("td-boom" in note for note in err_cm.exception.__notes__))
 
         # Setup error must not invoke teardown.
         td_skip = []
@@ -275,9 +380,7 @@ class PythonAdapterInProcessStreamTests(unittest.TestCase):
         self.assertEqual(bench_replies[2]["diagnostics"], {"iters": 4})
 
     def test_run_with_io_ignores_ambient_mel_suite_filter_when_init_filter_is_null(self):
-        prev = os.environ.get("MEL_SUITE_FILTER")
-        os.environ["MEL_SUITE_FILTER"] = "only_this_would_match"
-        try:
+        with patch.dict(os.environ, {"MEL_SUITE_FILTER": "only_this_would_match"}):
             seen = []
 
             def setup(init: mel_suite.InitCtx, s: mel_suite.Suite) -> None:
@@ -294,11 +397,6 @@ class PythonAdapterInProcessStreamTests(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(seen, [(True, True)])
             self.assertEqual([c["id"] for c in replies[0]["cases"]], ["other_case"])
-        finally:
-            if prev is None:
-                os.environ.pop("MEL_SUITE_FILTER", None)
-            else:
-                os.environ["MEL_SUITE_FILTER"] = prev
 
     def test_suite_run_io_and_structured_error_replies(self):
         # Running case_meta, duplicate init, run/gc before init, malformed JSON, and bad diagnostics emit {"ok":false,"error":...}.
@@ -333,7 +431,7 @@ class PythonAdapterInProcessStreamTests(unittest.TestCase):
 class PythonAdapterProtocolTests(unittest.TestCase):
     def test_cli_discovery_protocol_stdout_capture_empty_name_init_arg_and_timing_fd(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = pathlib.Path(tmp)
+            tmp_path = Path(tmp)
             (tmp_path / "_ignored.py").write_text(
                 "def bench_ignored(b): b.case('bad', lambda: 0)\n", encoding="utf-8"
             )
@@ -435,7 +533,7 @@ class PythonAdapterProtocolTests(unittest.TestCase):
 
     def test_fail_closed_on_bad_requests_and_expect_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bench = pathlib.Path(tmp) / "bench_err.py"
+            bench = Path(tmp) / "bench_err.py"
             bench.write_text(
                 "def register(b):\n"
                 "    b.case('bad_expect', lambda: 1, expect=2)\n"

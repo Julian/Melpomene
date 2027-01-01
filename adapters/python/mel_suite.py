@@ -34,24 +34,26 @@ Or as a thin CLI runner discovering `bench_*(b)` / `register(b)` functions:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 import functools
 import gc
 import hashlib
-import importlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
 import inspect
 import json
 import os
+from pathlib import Path
 import resource
 import sys
 import tempfile
 import time
 import types
-from typing import Any, Callable, Optional, TextIO
+from typing import IO, Any, Literal, NamedTuple, Self, TextIO, TypeGuard
 
 PROTOCOL_VERSION = 1
 MAX_DIAGNOSTICS_BYTES = 16_384
@@ -62,8 +64,15 @@ _UNSET = object()
 _JIT_EPOCH = 0
 _JIT_HOOK_INSTALLED = False
 
+_ParsedFilter = tuple[list[list[str]], list[str]]
+_POSITIONAL_KINDS = (
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+)
+_ACCEPT_POS_KINDS = (*_POSITIONAL_KINDS, inspect.Parameter.VAR_POSITIONAL)
 
-class Phase(str, Enum):
+
+class Phase(StrEnum):
     """Execution phase requested by Melpomene in a `run` command."""
 
     WARM = "warm"
@@ -72,17 +81,19 @@ class Phase(str, Enum):
     SMOKE = "smoke"
 
     @classmethod
-    def from_wire(cls, raw: Optional[str]) -> Phase:
-        if raw == "warm":
-            return cls.WARM
-        if raw == "calibrate":
-            return cls.CALIBRATE
-        if raw == "smoke":
-            return cls.SMOKE
-        return cls.MEASURE
+    def from_wire(cls, raw: str | None) -> Self:
+        match raw:
+            case "warm":
+                return cls.WARM
+            case "calibrate":
+                return cls.CALIBRATE
+            case "smoke":
+                return cls.SMOKE
+            case _:
+                return cls.MEASURE
 
 
-class InitMode(str, Enum):
+class InitMode(StrEnum):
     """Session mode requested by Melpomene in the `init` command."""
 
     BENCH = "bench"
@@ -90,20 +101,22 @@ class InitMode(str, Enum):
     SMOKE = "smoke"
 
     @classmethod
-    def from_wire(cls, raw: Optional[str]) -> InitMode:
-        if raw == "list":
-            return cls.LIST
-        if raw == "smoke":
-            return cls.SMOKE
-        return cls.BENCH
+    def from_wire(cls, raw: str | None) -> Self:
+        match raw:
+            case "list":
+                return cls.LIST
+            case "smoke":
+                return cls.SMOKE
+            case _:
+                return cls.BENCH
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class InitCtx:
     """Context parsed from Melpomene's `init` command before case registration."""
 
     mode: InitMode = InitMode.BENCH
-    filter: Optional[str] = None
+    filter: str | None = None
     jit: bool = False
     seed: int = 1
 
@@ -122,32 +135,55 @@ class InitCtx:
         return matches_filter(self.filter, case_id)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RuntimeOpts:
     """Optional runtime hints advertised by the worker in its `init` reply."""
 
-    jit: Optional[bool] = None
-    jit_min_iters: Optional[int] = None
-    jit_loop_iters: Optional[int] = None
-    min_warm_iters: Optional[int] = None
-    min_warm_ms: Optional[int] = None
+    jit: bool | None = None
+    jit_min_iters: int | None = None
+    jit_loop_iters: int | None = None
+    min_warm_iters: int | None = None
+    min_warm_ms: int | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class RunOut:
     """Per-run parity and telemetry payload returned from `case_timed` callbacks."""
 
     parity: Any = None
     extra_info: Any = None
-    diagnostics: Optional[dict[str, Any]] = None
+    diagnostics: dict[str, Any] | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class TimedOut:
     """Explicitly timed result returned from `Suite.case_timed` callbacks."""
 
     total_ns: int
     out: RunOut = field(default_factory=RunOut)
+
+
+class _CaseSpec(NamedTuple):
+    expect: Any = _UNSET
+    parity: Any = None
+    extra_info: Any = None
+    diagnostics: Any = None
+    is_timed: bool = False
+
+
+class _CaseEntry(NamedTuple):
+    meta: dict[str, Any]
+    run_fn: Callable[..., Any] | None
+    spec: _CaseSpec | None
+    active: bool
+
+
+def _is_nonneg_int(val: Any) -> TypeGuard[int]:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _identity_run_out(out: RunOut) -> RunOut:
+    return out
 
 
 class RunCtx:
@@ -160,9 +196,9 @@ class RunCtx:
         id: str,
         iters: int,
         phase: Phase,
-        round: Optional[int] = None,
+        round: int | None = None,
     ) -> None:
-        if not isinstance(iters, int) or isinstance(iters, bool) or iters < 0:
+        if not _is_nonneg_int(iters):
             raise ValueError(f"iters must be a non-negative integer, got {iters!r}")
         self.id = id
         self.iters = iters
@@ -171,7 +207,7 @@ class RunCtx:
 
     def measure(self, work: Callable[[int], RunOut]) -> TimedOut:
         """Time `self.iters` contiguous calls to `work(iter_idx)` returning `RunOut`."""
-        return self.measure_then(work, lambda r: r)
+        return self.measure_then(work, _identity_run_out)
 
     def measure_then(
         self,
@@ -189,17 +225,17 @@ class RunCtx:
         out = finish(last)
         if not isinstance(out, RunOut):
             raise TypeError(f"finish callback must return RunOut, got {type(out).__name__}")
-        return TimedOut(int(total_ns), out)
+        return TimedOut(total_ns, out)
 
     def measure_each(
         self,
         setup: Callable[[int], Any],
         work: Callable[[Any], RunOut],
         *,
-        teardown: Optional[Callable[[Any], None]] = None,
+        teardown: Callable[[Any], None] | None = None,
     ) -> TimedOut:
         """Run untimed `setup(iter_idx)` and optional `teardown(state)` around each timed `work(state)`."""
-        return self.measure_each_then(setup, work, lambda r: r, teardown=teardown)
+        return self.measure_each_then(setup, work, _identity_run_out, teardown=teardown)
 
     def measure_each_then(
         self,
@@ -207,7 +243,7 @@ class RunCtx:
         work: Callable[[Any], Any],
         finish: Callable[[Any], RunOut],
         *,
-        teardown: Optional[Callable[[Any], None]] = None,
+        teardown: Callable[[Any], None] | None = None,
     ) -> TimedOut:
         """Run untimed `setup(iter_idx)` / `teardown(state)` per iteration and `finish(last)` after."""
         if self.iters == 0:
@@ -216,7 +252,7 @@ class RunCtx:
         last: Any = None
         for i in range(self.iters):
             state = setup(i)
-            body_err: Optional[BaseException] = None
+            body_err: BaseException | None = None
             try:
                 t0 = time.perf_counter_ns()
                 val = work(state)
@@ -233,23 +269,22 @@ class RunCtx:
                         try:
                             teardown(state)
                         except BaseException as td_err:
-                            if hasattr(body_err, "add_note"):
-                                body_err.add_note(f"suppressed teardown error: {td_err!r}")
+                            body_err.add_note(f"suppressed teardown error: {td_err!r}")
                 del state
         out = finish(last)
         if not isinstance(out, RunOut):
             raise TypeError(f"finish callback must return RunOut, got {type(out).__name__}")
-        return TimedOut(int(total_ns), out)
+        return TimedOut(total_ns, out)
 
 
-def _install_pypy_compile_hook():
+def _install_pypy_compile_hook() -> None:
     global _JIT_HOOK_INSTALLED
     if _JIT_HOOK_INSTALLED:
         return
-    try:
-        import pypyjit
+    with suppress(Exception):
+        import pypyjit  # type: ignore[import-not-found]
 
-        def _on_compile(_info):
+        def _on_compile(_info: Any) -> None:
             global _JIT_EPOCH
             _JIT_EPOCH += 1
 
@@ -258,64 +293,57 @@ def _install_pypy_compile_hook():
         except TypeError:
             pypyjit.set_compile_hook(_on_compile)
         _JIT_HOOK_INSTALLED = True
-    except Exception:
-        pass
 
 
-def _is_py_jit():
+def _is_py_jit() -> bool:
     if _JIT_HOOK_INSTALLED:
         return True
-    impl = getattr(sys, "implementation", None)
-    name = (getattr(impl, "name", "") or "").lower()
+    name = (getattr(sys.implementation, "name", "") or "").lower()
     if name in ("pypy", "graalpy"):
         return True
     sys_jit = getattr(sys, "_jit", None)
     if sys_jit is not None:
-        try:
+        with suppress(Exception):
             if bool(sys_jit.is_enabled()):
                 return True
-        except Exception:
-            pass
-    try:
-        import _jit
+    with suppress(Exception):
+        import _jit  # type: ignore[import-not-found]
 
         return bool(_jit.is_enabled())
-    except Exception:
-        return False
+    return False
 
 
-def _pypy_jit_thresholds():
-    try:
-        import pypyjit
+def _pypy_jit_thresholds() -> tuple[int, int] | tuple[None, None]:
+    with suppress(Exception):
+        import pypyjit  # type: ignore[import-not-found]
 
         defs = getattr(pypyjit, "defaults", None) or {}
         fn_t = int(defs.get("function_threshold", 1619))
         lp_t = int(defs.get("threshold", 1039))
         return max(1, fn_t + 31), max(1, lp_t + 16)
-    except Exception:
-        return None, None
+    return None, None
 
 
-def _max_rss_bytes():
+def _max_rss_bytes() -> int:
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return int(rss if sys.platform == "darwin" else rss * 1024)
 
 
-def _cpu_times_ns():
+def _cpu_times_ns() -> tuple[int, int]:
     ru = resource.getrusage(resource.RUSAGE_SELF)
     return int(ru.ru_utime * 1_000_000_000), int(ru.ru_stime * 1_000_000_000)
 
 
-def _default_group(fid):
+def _default_group(fid: str) -> str:
     best = len(fid)
     for sep in ("[", "::"):
         idx = fid.find(sep)
         if 0 < idx < best:
             best = idx
-    return fid[:best] if best < len(fid) else fid
+    return fid[:best]
 
 
-def _parse_timing_fd():
+def _parse_timing_fd() -> int:
     raw = os.environ.get("MEL_TIMING_FD", "").strip()
     if raw.isascii() and raw.isdigit():
         fd = int(raw)
@@ -324,24 +352,22 @@ def _parse_timing_fd():
     return -1
 
 
-def _parse_filter(pattern):
-    inc, exc = [], []
+def _parse_filter(pattern: str | None) -> _ParsedFilter:
+    inc: list[list[str]] = []
+    exc: list[str] = []
     for raw in (pattern or "").split(","):
         term = raw.strip().lower()
         if not term:
             continue
         if term.startswith("!"):
-            sub = term[1:].strip()
-            if sub:
+            if sub := term[1:].strip():
                 exc.append(sub)
-        else:
-            parts = [p.strip() for p in term.split("+") if p.strip()]
-            if parts:
-                inc.append(parts)
+        elif parts := [p.strip() for p in term.split("+") if p.strip()]:
+            inc.append(parts)
     return inc, exc
 
 
-def _matches_filter(parsed, target):
+def _matches_filter(parsed: _ParsedFilter, target: str) -> bool:
     inc, exc = parsed
     lo = target.lower()
     if any(t in lo for t in exc):
@@ -349,17 +375,15 @@ def _matches_filter(parsed, target):
     return (not inc) or any(all(p in lo for p in clause) for clause in inc)
 
 
-def matches_filter(pattern: Optional[str], target: str) -> bool:
+def matches_filter(pattern: str | None, target: str) -> bool:
     """Match `target` against Melpomene's case-insensitive filter syntax (`,` OR, `+` AND, `!` NOT)."""
     if not pattern:
         return True
     return _matches_filter(_parse_filter(pattern), target)
 
 
-def _to_json_parity(val):
-    if val is None:
-        return None
-    if isinstance(val, (bool, int, float, str)):
+def _to_json_parity(val: Any) -> bool | int | float | str | None:
+    if val is None or isinstance(val, (bool, int, float, str)):
         return val
     return repr(val)
 
@@ -375,27 +399,24 @@ def _validate_diagnostics(diag: Any, ctx: str = "diagnostics") -> dict[str, Any]
     return diag
 
 
-def _validate_opt_nonneg_int(name: str, val: Any) -> Optional[int]:
+def _validate_opt_nonneg_int(name: str, val: Any) -> int | None:
     if val is None:
         return None
-    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+    if not _is_nonneg_int(val):
         raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
     return int(val)
 
 
-def _emit_timing_signal(fd, msg):
+def _emit_timing_signal(fd: int, msg: bytes) -> None:
     if fd >= _MIN_TIMING_FD:
-        try:
+        with suppress(OSError):
             os.write(fd, msg)
-        except OSError:
-            pass
 
 
-def _make_cell(val):
-    return (lambda x=val: (lambda: x).__closure__[0])()
-
-
-def _snapshot_callable(fn, _memo=None):
+def _snapshot_callable(
+    fn: Callable[..., Any],
+    _memo: dict[int, Any] | None = None,
+) -> Callable[..., Any]:
     """Snapshot closure cells at registration time so loop-defined lambdas/defs keep their values."""
     if _memo is None:
         _memo = {}
@@ -418,13 +439,15 @@ def _snapshot_callable(fn, _memo=None):
     if not isinstance(fn, types.FunctionType) or not fn.__closure__:
         return fn
     # Two-phase snapshot preserves mutual recursion between loop-local closures.
-    cells = []
+    cells: list[types.CellType] = []
     for c in fn.__closure__:
         try:
-            cells.append(_make_cell(c.cell_contents))
+            cells.append(types.CellType(c.cell_contents))
         except ValueError:
             cells.append(c)
-    cloned = types.FunctionType(fn.__code__, fn.__globals__, fn.__name__, fn.__defaults__, tuple(cells))
+    cloned = types.FunctionType(
+        fn.__code__, fn.__globals__, fn.__name__, fn.__defaults__, tuple(cells)
+    )
     cloned.__kwdefaults__ = fn.__kwdefaults__
     cloned.__annotations__ = fn.__annotations__
     _memo[fid] = cloned
@@ -441,62 +464,91 @@ def _snapshot_callable(fn, _memo=None):
 class _FdRedirect:
     """Redirect OS fd-1 stdout (to a temp capture file or os.devnull) while preserving protocol I/O."""
 
-    def __init__(self, capture=True):
-        self._capture = capture
-        self._saved_fd = None
-        self._target = None
+    __slots__ = ("_capture", "_saved_fd", "_target")
 
-    def __enter__(self):
+    def __init__(self, capture: bool = True) -> None:
+        self._capture = capture
+        self._saved_fd: int | None = None
+        self._target: IO[bytes] | None = None
+
+    def __enter__(self) -> Self:
         sys.stdout.flush()
-        self._saved_fd = os.dup(1)
-        if self._capture:
-            self._target = tempfile.TemporaryFile()
-        else:
-            self._target = open(os.devnull, "wb")
-        os.dup2(self._target.fileno(), 1)
+        saved_fd = os.dup(1)
+        try:
+            target = tempfile.TemporaryFile() if self._capture else open(os.devnull, "wb")
+            try:
+                os.dup2(target.fileno(), 1)
+            except BaseException:
+                target.close()
+                raise
+        except BaseException:
+            os.close(saved_fd)
+            raise
+        self._saved_fd = saved_fd
+        self._target = target
         return self
 
-    def __exit__(self, exc_type, *_exc):
+    def __exit__(self, exc_type: type[BaseException] | None, *_exc: object) -> Literal[False]:
         if self._saved_fd is None:
             return False
-        sys.stdout.flush()
-        os.dup2(self._saved_fd, 1)
-        os.close(self._saved_fd)
-        self._saved_fd = None
-        if (not self._capture or exc_type is not None) and self._target is not None:
-            try:
-                self._target.close()
-            except Exception:
-                pass
-            self._target = None
+        saved_fd = self._saved_fd
+        with suppress(Exception):
+            sys.stdout.flush()
+        try:
+            os.dup2(saved_fd, 1)
+        finally:
+            self._saved_fd = None
+            with suppress(OSError):
+                os.close(saved_fd)
+            if (not self._capture or exc_type is not None) and self._target is not None:
+                target = self._target
+                self._target = None
+                with suppress(Exception):
+                    target.close()
         return False
 
-    def digest(self):
+    def digest(self) -> tuple[str | None, int]:
         if not self._capture or self._target is None:
             return None, 0
-        self._target.seek(0)
-        data = self._target.read()
-        self._target.close()
+        target = self._target
         self._target = None
+        try:
+            target.seek(0)
+            data = target.read()
+        finally:
+            with suppress(Exception):
+                target.close()
         if not data:
             return None, 0
         return hashlib.sha256(data).hexdigest(), len(data)
 
 
-def _eval_diagnostics(diag, last_res):
+@contextmanager
+def _open_protocol_out(protocol_out: TextIO | None) -> Iterator[TextIO]:
+    """Yield a dedicated line-buffered stream on the original fd-1 unless a custom stream is provided."""
+    if protocol_out is not None:
+        yield protocol_out
+        return
+    proto_fd = os.dup(1)
+    try:
+        stream = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    except BaseException:
+        with suppress(OSError):
+            os.close(proto_fd)
+        raise
+    try:
+        yield stream
+    finally:
+        with suppress(Exception):
+            stream.close()
+
+
+def _eval_diagnostics(diag: Any, last_res: Any) -> Any:
     if not callable(diag):
         return diag
     try:
         sig = inspect.signature(diag)
-        accepts_arg = any(
-            p.kind
-            in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                inspect.Parameter.VAR_POSITIONAL,
-            )
-            for p in sig.parameters.values()
-        )
+        accepts_arg = any(p.kind in _ACCEPT_POS_KINDS for p in sig.parameters.values())
     except (TypeError, ValueError):
         accepts_arg = False
     return diag(last_res) if accepts_arg else diag()
@@ -507,56 +559,39 @@ def _parse_init_ctx(req: dict[str, Any]) -> InitCtx:
     mode = InitMode.from_wire(raw_mode if isinstance(raw_mode, str) else None)
     raw_filter = req.get("filter")
     filt = raw_filter.strip() if isinstance(raw_filter, str) and raw_filter.strip() else None
-    jit = bool(req.get("jit")) if isinstance(req.get("jit"), bool) else False
+    raw_jit = req.get("jit")
+    jit = raw_jit if isinstance(raw_jit, bool) else False
     raw_seed = req.get("seed")
-    if isinstance(raw_seed, int) and not isinstance(raw_seed, bool) and 0 <= raw_seed <= _MAX_UINT32:
-        seed = raw_seed
-    else:
-        seed = 1
+    seed = raw_seed if _is_nonneg_int(raw_seed) and raw_seed <= _MAX_UINT32 else 1
     return InitCtx(mode=mode, filter=filt, jit=jit, seed=seed)
 
 
-def _build_runtime_dict(runtime: Optional[RuntimeOpts], req_jit: bool, auto_jit: bool) -> dict[str, Any]:
+def _build_runtime_dict(runtime: RuntimeOpts | None, req_jit: bool, auto_jit: bool) -> dict[str, Any]:
+    opts = runtime if runtime is not None else RuntimeOpts()
     rt: dict[str, Any] = {}
-    if runtime is None:
-        eff_jit = auto_jit or req_jit
-        if auto_jit:
-            rt["jit"] = True
-        if eff_jit:
-            fn_iters, lp_iters = _pypy_jit_thresholds()
-            if fn_iters is not None:
-                rt["jit_min_iters"] = fn_iters
-                rt["jit_loop_iters"] = lp_iters
-        else:
-            rt["min_warm_iters"] = 8
-        return rt
 
-    eff_jit_field = runtime.jit if runtime.jit is not None else (True if auto_jit else None)
+    eff_jit_field = opts.jit if opts.jit is not None else (True if auto_jit else None)
     if eff_jit_field is not None:
         rt["jit"] = bool(eff_jit_field)
     eff_jit = bool(eff_jit_field) if eff_jit_field is not None else bool(req_jit)
 
     fn_iters, lp_iters = _pypy_jit_thresholds() if eff_jit else (None, None)
-    jit_min = _validate_opt_nonneg_int("jit_min_iters", runtime.jit_min_iters)
-    if jit_min is not None:
+    if (jit_min := _validate_opt_nonneg_int("jit_min_iters", opts.jit_min_iters)) is not None:
         rt["jit_min_iters"] = jit_min
     elif fn_iters is not None:
         rt["jit_min_iters"] = fn_iters
 
-    jit_loop = _validate_opt_nonneg_int("jit_loop_iters", runtime.jit_loop_iters)
-    if jit_loop is not None:
+    if (jit_loop := _validate_opt_nonneg_int("jit_loop_iters", opts.jit_loop_iters)) is not None:
         rt["jit_loop_iters"] = jit_loop
     elif lp_iters is not None:
         rt["jit_loop_iters"] = lp_iters
 
-    min_warm = _validate_opt_nonneg_int("min_warm_iters", runtime.min_warm_iters)
-    if min_warm is not None:
+    if (min_warm := _validate_opt_nonneg_int("min_warm_iters", opts.min_warm_iters)) is not None:
         rt["min_warm_iters"] = min_warm
     elif not eff_jit:
         rt["min_warm_iters"] = 8
 
-    min_warm_ms = _validate_opt_nonneg_int("min_warm_ms", runtime.min_warm_ms)
-    if min_warm_ms is not None:
+    if (min_warm_ms := _validate_opt_nonneg_int("min_warm_ms", opts.min_warm_ms)) is not None:
         rt["min_warm_ms"] = min_warm_ms
     return rt
 
@@ -568,10 +603,8 @@ def _write_json_line(out_stream: TextIO, payload: dict[str, Any]) -> None:
 
 def _write_error_reply(out_stream: TextIO, exc: BaseException) -> None:
     msg = str(exc).strip() or type(exc).__name__
-    try:
+    with suppress(OSError, ValueError):
         _write_json_line(out_stream, {"ok": False, "error": msg})
-    except (OSError, ValueError):
-        pass
 
 
 class Suite:
@@ -580,11 +613,11 @@ class Suite:
     def __init__(
         self,
         group: str = "",
-        args: Optional[list[str]] = None,
-        init_stdout_digest: Optional[tuple[Optional[str], int]] = None,
+        args: list[str] | None = None,
+        init_stdout_digest: tuple[str | None, int] | None = None,
         *,
-        runtime: Optional[RuntimeOpts] = None,
-        init: Optional[InitCtx] = None,
+        runtime: RuntimeOpts | None = None,
+        init: InitCtx | None = None,
     ) -> None:
         self._group = group
         self.args = list(args) if args is not None else list(sys.argv[1:])
@@ -592,13 +625,18 @@ class Suite:
         filt = (init.filter or "") if init is not None else os.environ.get("MEL_SUITE_FILTER", "")
         self._filter = _parse_filter(filt)
         self._runtime = runtime
-        self._cases: list[tuple[dict[str, Any], Optional[Callable[..., Any]], Optional[tuple[Any, ...]], bool]] = []
+        self._cases: list[_CaseEntry] = []
         self._seen: set[str] = set()
         self._init_stdout_digest = init_stdout_digest
 
-    def set_runtime(self, runtime: RuntimeOpts) -> Suite:
+    def set_runtime(self, runtime: RuntimeOpts) -> Self:
         """Configure optional runtime hints reported in the `init` reply."""
         self._runtime = runtime
+        return self
+
+    def _bind_init(self, init_ctx: InitCtx) -> Self:
+        self.init = init_ctx
+        self._filter = _parse_filter(init_ctx.filter or "")
         return self
 
     def _compute_full_id(self, name: Any) -> str:
@@ -629,16 +667,16 @@ class Suite:
         self,
         name: Any,
         *,
-        group: Optional[str] = None,
-        skipped: Optional[str] = None,
-        iters: Optional[int] = None,
-        min_iters: Optional[int] = None,
-        max_iters: Optional[int] = None,
-        warmup: Optional[int] = None,
-        warmup_iters: Optional[int] = None,
-        max_warmup_ms: Optional[int] = None,
-        rounds: Optional[int] = None,
-        target_ms: Optional[int] = None,
+        group: str | None = None,
+        skipped: str | None = None,
+        iters: int | None = None,
+        min_iters: int | None = None,
+        max_iters: int | None = None,
+        warmup: int | None = None,
+        warmup_iters: int | None = None,
+        max_warmup_ms: int | None = None,
+        rounds: int | None = None,
+        target_ms: int | None = None,
         cold: bool = False,
         extra_info: Any = None,
         diagnostics: Any = None,
@@ -655,20 +693,17 @@ class Suite:
             meta["skipped"] = skipped
         if cold:
             meta["cold"] = True
-        if iters is not None:
-            meta["iters"] = int(iters)
-        if min_iters is not None:
-            meta["min_iters"] = int(min_iters)
-        if max_iters is not None:
-            meta["max_iters"] = int(max_iters)
-        if eff_warmup is not None:
-            meta["warmup_iters"] = int(eff_warmup)
-        if max_warmup_ms is not None:
-            meta["max_warmup_ms"] = int(max_warmup_ms)
-        if rounds is not None:
-            meta["rounds"] = int(rounds)
-        if target_ms is not None:
-            meta["target_ms"] = int(target_ms)
+        for key, val in (
+            ("iters", iters),
+            ("min_iters", min_iters),
+            ("max_iters", max_iters),
+            ("warmup_iters", eff_warmup),
+            ("max_warmup_ms", max_warmup_ms),
+            ("rounds", rounds),
+            ("target_ms", target_ms),
+        ):
+            if val is not None:
+                meta[key] = int(val)
         if extra_info is not None:
             meta["extra_info"] = extra_info
         if diagnostics is not None and not callable(diagnostics):
@@ -680,7 +715,7 @@ class Suite:
         self,
         name: Any,
         reason: str = "skipped",
-        group: Optional[str] = None,
+        group: str | None = None,
         extra_info: Any = None,
         diagnostics: Any = None,
     ) -> None:
@@ -692,21 +727,21 @@ class Suite:
             extra_info=extra_info,
             diagnostics=diagnostics,
         )
-        self._cases.append((meta, None, None, False))
+        self._cases.append(_CaseEntry(meta, None, None, False))
 
     def case_meta(
         self,
         name: Any,
         *,
-        group: Optional[str] = None,
-        iters: Optional[int] = None,
-        min_iters: Optional[int] = None,
-        max_iters: Optional[int] = None,
-        warmup: Optional[int] = None,
-        warmup_iters: Optional[int] = None,
-        max_warmup_ms: Optional[int] = None,
-        rounds: Optional[int] = None,
-        target_ms: Optional[int] = None,
+        group: str | None = None,
+        iters: int | None = None,
+        min_iters: int | None = None,
+        max_iters: int | None = None,
+        warmup: int | None = None,
+        warmup_iters: int | None = None,
+        max_warmup_ms: int | None = None,
+        rounds: int | None = None,
+        target_ms: int | None = None,
         cold: bool = False,
         extra_info: Any = None,
         diagnostics: Any = None,
@@ -727,7 +762,7 @@ class Suite:
             extra_info=extra_info,
             diagnostics=diagnostics,
         )
-        self._cases.append((meta, None, None, False))
+        self._cases.append(_CaseEntry(meta, None, None, False))
 
     def case(
         self,
@@ -735,16 +770,16 @@ class Suite:
         fn: Callable[..., Any],
         /,
         *args: Any,
-        group: Optional[str] = None,
+        group: str | None = None,
         expect: Any = _UNSET,
-        iters: Optional[int] = None,
-        min_iters: Optional[int] = None,
-        max_iters: Optional[int] = None,
-        warmup: Optional[int] = None,
-        warmup_iters: Optional[int] = None,
-        max_warmup_ms: Optional[int] = None,
-        rounds: Optional[int] = None,
-        target_ms: Optional[int] = None,
+        iters: int | None = None,
+        min_iters: int | None = None,
+        max_iters: int | None = None,
+        warmup: int | None = None,
+        warmup_iters: int | None = None,
+        max_warmup_ms: int | None = None,
+        rounds: int | None = None,
+        target_ms: int | None = None,
         cold: bool = False,
         parity: Any = None,
         extra_info: Any = None,
@@ -767,30 +802,29 @@ class Suite:
             diagnostics=diagnostics,
         )
         snap_fn = _snapshot_callable(fn)
-        has_expect = expect is not _UNSET
-        if args or kwargs:
-            run_fn = lambda _fn=snap_fn, _a=args, _kw=kwargs: _fn(*_a, **_kw)
-        else:
-            run_fn = snap_fn
-        self._cases.append(
-            (meta, run_fn, (expect, has_expect, parity, extra_info, diagnostics, False), True)
+        run_fn = functools.partial(snap_fn, *args, **kwargs) if (args or kwargs) else snap_fn
+        spec = _CaseSpec(
+            expect=expect,
+            parity=parity,
+            extra_info=extra_info,
+            diagnostics=diagnostics,
         )
+        self._cases.append(_CaseEntry(meta, run_fn, spec, True))
 
     def case_timed(
         self,
         name: Any,
         fn: Callable[[RunCtx], TimedOut],
-        /,
         *,
-        group: Optional[str] = None,
-        iters: Optional[int] = None,
-        min_iters: Optional[int] = None,
-        max_iters: Optional[int] = None,
-        warmup: Optional[int] = None,
-        warmup_iters: Optional[int] = None,
-        max_warmup_ms: Optional[int] = None,
-        rounds: Optional[int] = None,
-        target_ms: Optional[int] = None,
+        group: str | None = None,
+        iters: int | None = None,
+        min_iters: int | None = None,
+        max_iters: int | None = None,
+        warmup: int | None = None,
+        warmup_iters: int | None = None,
+        max_warmup_ms: int | None = None,
+        rounds: int | None = None,
+        target_ms: int | None = None,
         cold: bool = False,
         extra_info: Any = None,
         diagnostics: Any = None,
@@ -812,85 +846,56 @@ class Suite:
             diagnostics=diagnostics,
         )
         snap_fn = _snapshot_callable(fn)
-        self._cases.append((meta, snap_fn, (_UNSET, False, None, extra_info, diagnostics, True), True))
+        spec = _CaseSpec(extra_info=extra_info, diagnostics=diagnostics, is_timed=True)
+        self._cases.append(_CaseEntry(meta, snap_fn, spec, True))
 
     def run_io(self, in_stream: TextIO, out_stream: TextIO) -> None:
         """Run the Worker Protocol v1 loop against custom text streams (no fd-1 redirect or timing fd)."""
-
-        def _on_init(init_ctx: InitCtx) -> Suite:
-            self.init = init_ctx
-            self._filter = _parse_filter(init_ctx.filter or "")
-            return self
-
         _drive_worker_io(
             in_stream,
             out_stream,
-            on_init=_on_init,
+            on_init=self._bind_init,
             use_fd_redirect=False,
             timing_fd=-1,
         )
 
-    def run_main(self, protocol_out: Optional[TextIO] = None) -> None:
+    def run_main(self, protocol_out: TextIO | None = None) -> None:
         """Run the Worker Protocol v1 loop on stdio with OS fd-1 isolation and `MEL_TIMING_FD`."""
-        owns_proto = protocol_out is None
-        if protocol_out is None:
-            proto_fd = os.dup(1)
-            protocol_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
-        try:
-            def _on_init(init_ctx: InitCtx) -> Suite:
-                self.init = init_ctx
-                self._filter = _parse_filter(init_ctx.filter or "")
-                return self
-
+        with _open_protocol_out(protocol_out) as proto_out:
             _drive_worker_io(
                 sys.stdin,
-                protocol_out,
-                on_init=_on_init,
+                proto_out,
+                on_init=self._bind_init,
                 use_fd_redirect=True,
                 timing_fd=_parse_timing_fd(),
             )
-        finally:
-            if owns_proto:
-                try:
-                    protocol_out.close()
-                except Exception:
-                    pass
 
 
 def run_with(
     setup: Callable[[InitCtx, Suite], None],
     *,
-    args: Optional[list[str]] = None,
-    runtime: Optional[RuntimeOpts] = None,
-    protocol_out: Optional[TextIO] = None,
+    args: list[str] | None = None,
+    runtime: RuntimeOpts | None = None,
+    protocol_out: TextIO | None = None,
 ) -> None:
     """Run a Worker Protocol v1 session with lazy registration after reading Melpomene's `init`."""
-    owns_proto = protocol_out is None
-    if protocol_out is None:
-        proto_fd = os.dup(1)
-        protocol_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
-    try:
-        def _on_init(init_ctx: InitCtx) -> Suite:
-            suite = Suite(args=args, runtime=runtime, init=init_ctx)
-            cap = _FdRedirect(capture=True)
-            with cap:
-                setup(init_ctx, suite)
-            suite._init_stdout_digest = cap.digest()
-            return suite
 
+    def _on_init(init_ctx: InitCtx) -> Suite:
+        suite = Suite(args=args, runtime=runtime, init=init_ctx)
+        cap = _FdRedirect(capture=True)
+        with cap:
+            setup(init_ctx, suite)
+        suite._init_stdout_digest = cap.digest()
+        return suite
+
+    with _open_protocol_out(protocol_out) as proto_out:
         _drive_worker_io(
             sys.stdin,
-            protocol_out,
+            proto_out,
             on_init=_on_init,
             use_fd_redirect=True,
             timing_fd=_parse_timing_fd(),
         )
-    finally:
-        if owns_proto:
-            try:
-                protocol_out.close()
-            except Exception:
-                pass
 
 
 def run_with_io(
@@ -898,8 +903,8 @@ def run_with_io(
     out_stream: TextIO,
     setup: Callable[[InitCtx, Suite], None],
     *,
-    args: Optional[list[str]] = None,
-    runtime: Optional[RuntimeOpts] = None,
+    args: list[str] | None = None,
+    runtime: RuntimeOpts | None = None,
 ) -> None:
     """Run a lazy Worker Protocol v1 session against custom text streams for deterministic testing."""
 
@@ -917,6 +922,117 @@ def run_with_io(
     )
 
 
+def _build_init_reply(suite: Suite, init_ctx: InitCtx, is_jit: bool) -> dict[str, Any]:
+    for entry in suite._cases:
+        if "diagnostics" in entry.meta:
+            _validate_diagnostics(entry.meta["diagnostics"], f"case {entry.meta['id']!r} diagnostics")
+    reply: dict[str, Any] = {
+        "protocol": PROTOCOL_VERSION,
+        "cases": [entry.meta for entry in suite._cases],
+        "capabilities": ["gc", "timing_fd"],
+        "runtime": _build_runtime_dict(suite._runtime, init_ctx.jit, is_jit),
+    }
+    if _JIT_HOOK_INSTALLED:
+        reply["jit_epoch"] = _JIT_EPOCH
+    if suite._init_stdout_digest is not None:
+        sha, slen = suite._init_stdout_digest
+        if sha is not None and slen > 0:
+            reply["stdout_sha256"] = sha
+            reply["stdout_len"] = slen
+    return reply
+
+
+def _run_case(
+    case_id: str,
+    run_fn: Callable[..., Any],
+    spec: _CaseSpec,
+    *,
+    iters: int,
+    phase: Phase,
+    round_val: int | None,
+    use_fd_redirect: bool,
+) -> dict[str, Any]:
+    capture_out = phase in (Phase.MEASURE, Phase.SMOKE)
+    redir = _FdRedirect(capture=capture_out) if use_fd_redirect else None
+    cm = redir if redir is not None else nullcontext()
+    u0, s0 = _cpu_times_ns()
+
+    if spec.is_timed:
+        ctx = RunCtx(id=case_id, iters=iters, phase=phase, round=round_val)
+        with cm:
+            timed = run_fn(ctx)
+        sha, slen = redir.digest() if redir is not None else (None, 0)
+        u1, s1 = _cpu_times_ns()
+        if not isinstance(timed, TimedOut):
+            raise TypeError(
+                f"case {case_id!r} timed callback must return TimedOut, got {type(timed).__name__}"
+            )
+        if not _is_nonneg_int(timed.total_ns):
+            raise ValueError(f"case {case_id!r} returned invalid total_ns: {timed.total_ns!r}")
+        if not isinstance(timed.out, RunOut):
+            raise TypeError(
+                f"case {case_id!r} TimedOut.out must be RunOut, got {type(timed.out).__name__}"
+            )
+        total_ns = timed.total_ns
+        par_val = _to_json_parity(timed.out.parity)
+        eff_extra_info = timed.out.extra_info if timed.out.extra_info is not None else spec.extra_info
+        if timed.out.diagnostics is not None:
+            eff_diag = _validate_diagnostics(timed.out.diagnostics, f"case {case_id!r} diagnostics")
+        elif spec.diagnostics is not None:
+            eff_diag = _validate_diagnostics(
+                _eval_diagnostics(spec.diagnostics, timed.out),
+                f"case {case_id!r} diagnostics",
+            )
+        else:
+            eff_diag = None
+    else:
+        last_res: Any = None
+        with cm:
+            t0 = time.perf_counter_ns()
+            for _ in range(iters):
+                last_res = run_fn()
+            total_ns = time.perf_counter_ns() - t0
+        sha, slen = redir.digest() if redir is not None else (None, 0)
+        u1, s1 = _cpu_times_ns()
+        if spec.expect is not _UNSET:
+            ok = spec.expect(last_res) if callable(spec.expect) else (last_res == spec.expect)
+            if not ok:
+                raise AssertionError(f"case {case_id!r} failed expect check: got {last_res!r}")
+        par_val = (
+            spec.parity(last_res)
+            if callable(spec.parity)
+            else (spec.parity if spec.parity is not None else _to_json_parity(last_res))
+        )
+        eff_extra_info = spec.extra_info
+        if spec.diagnostics is not None:
+            eff_diag = _validate_diagnostics(
+                _eval_diagnostics(spec.diagnostics, last_res),
+                f"case {case_id!r} diagnostics",
+            )
+        else:
+            eff_diag = None
+
+    rep: dict[str, Any] = {
+        "iters": iters,
+        "total_ns": int(total_ns),
+        "user_ns": max(0, u1 - u0),
+        "sys_ns": max(0, s1 - s0),
+        "peak_mem_bytes": _max_rss_bytes(),
+    }
+    if sha is not None and slen > 0:
+        rep["stdout_sha256"] = sha
+        rep["stdout_len"] = slen
+    if _JIT_HOOK_INSTALLED:
+        rep["jit_epoch"] = _JIT_EPOCH
+    if par_val is not None:
+        rep["parity"] = par_val
+    if eff_extra_info is not None:
+        rep["extra_info"] = eff_extra_info
+    if eff_diag is not None:
+        rep["diagnostics"] = eff_diag
+    return rep
+
+
 def _drive_worker_io(
     in_stream: TextIO,
     out_stream: TextIO,
@@ -928,7 +1044,7 @@ def _drive_worker_io(
     _install_pypy_compile_hook()
     is_jit = _is_py_jit()
     timing_ready = False
-    suite: Optional[Suite] = None
+    suite: Suite | None = None
 
     try:
         for raw in in_stream:
@@ -943,167 +1059,54 @@ def _drive_worker_io(
                 if not isinstance(req, dict):
                     raise RuntimeError("malformed JSON request: expected JSON object")
 
-                cmd = req.get("cmd")
-                if cmd == "init":
-                    if suite is not None:
-                        raise RuntimeError("duplicate init command")
-                    init_ctx = _parse_init_ctx(req)
-                    suite = on_init(init_ctx)
-                    for meta, _, _, _ in suite._cases:
-                        if "diagnostics" in meta:
-                            _validate_diagnostics(meta["diagnostics"], f"case {meta['id']!r} diagnostics")
-                    rt = _build_runtime_dict(suite._runtime, init_ctx.jit, is_jit)
-                    reply: dict[str, Any] = {
-                        "protocol": PROTOCOL_VERSION,
-                        "cases": [m for (m, _, _, _) in suite._cases],
-                        "capabilities": ["gc", "timing_fd"],
-                        "runtime": rt,
-                    }
-                    if _JIT_HOOK_INSTALLED:
-                        reply["jit_epoch"] = _JIT_EPOCH
-                    if suite._init_stdout_digest is not None:
-                        sha, slen = suite._init_stdout_digest
-                        if sha is not None and slen > 0:
-                            reply["stdout_sha256"] = sha
-                            reply["stdout_len"] = slen
-                    _write_json_line(out_stream, reply)
-                elif cmd == "gc":
-                    if suite is None:
-                        raise RuntimeError("received 'gc' before 'init'")
-                    gc.collect()
-                    out_stream.write('{"ok":true}\n')
-                    out_stream.flush()
-                elif cmd == "run":
-                    if suite is None:
-                        raise RuntimeError("received 'run' before 'init'")
-                    idx = req.get("idx")
-                    iters = req.get("iters")
-                    if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= len(suite._cases):
-                        raise RuntimeError(f"case idx out of range: {idx!r}")
-                    if not isinstance(iters, int) or isinstance(iters, bool) or iters < 1:
-                        raise RuntimeError(f"invalid iters: {iters!r}")
-                    raw_phase = req.get("phase")
-                    phase = Phase.from_wire(raw_phase if isinstance(raw_phase, str) else None)
-                    raw_round = req.get("round")
-                    round_val = (
-                        raw_round
-                        if isinstance(raw_round, int) and not isinstance(raw_round, bool) and raw_round >= 0
-                        else None
-                    )
-                    meta, run_fn, spec, active = suite._cases[idx]
-                    if not active or run_fn is None or spec is None:
-                        raise RuntimeError(f"cannot run skipped or metadata-only case {meta['id']!r}")
-                    if phase is Phase.MEASURE and not timing_ready:
-                        _emit_timing_signal(timing_fd, b"READY\n")
-                        timing_ready = True
-
-                    expect, has_expect, explicit_parity, static_extra_info, static_diag, is_timed = spec
-                    capture_out = phase in (Phase.MEASURE, Phase.SMOKE)
-                    redir = _FdRedirect(capture=capture_out) if use_fd_redirect else None
-                    u0, s0 = _cpu_times_ns()
-
-                    if is_timed:
-                        ctx = RunCtx(id=meta["id"], iters=iters, phase=phase, round=round_val)
-                        if redir is not None:
-                            with redir:
-                                timed = run_fn(ctx)
-                        else:
-                            timed = run_fn(ctx)
-                        sha, slen = redir.digest() if redir is not None else (None, 0)
-                        u1, s1 = _cpu_times_ns()
-                        if not isinstance(timed, TimedOut):
-                            raise TypeError(
-                                f"case {meta['id']!r} timed callback must return TimedOut, got {type(timed).__name__}"
+                match req.get("cmd"):
+                    case "init":
+                        if suite is not None:
+                            raise RuntimeError("duplicate init command")
+                        init_ctx = _parse_init_ctx(req)
+                        suite = on_init(init_ctx)
+                        _write_json_line(out_stream, _build_init_reply(suite, init_ctx, is_jit))
+                    case "gc":
+                        if suite is None:
+                            raise RuntimeError("received 'gc' before 'init'")
+                        gc.collect()
+                        out_stream.write('{"ok":true}\n')
+                        out_stream.flush()
+                    case "run":
+                        if suite is None:
+                            raise RuntimeError("received 'run' before 'init'")
+                        idx = req.get("idx")
+                        iters = req.get("iters")
+                        if not _is_nonneg_int(idx) or idx >= len(suite._cases):
+                            raise RuntimeError(f"case idx out of range: {idx!r}")
+                        if not _is_nonneg_int(iters) or iters < 1:
+                            raise RuntimeError(f"invalid iters: {iters!r}")
+                        raw_phase = req.get("phase")
+                        phase = Phase.from_wire(raw_phase if isinstance(raw_phase, str) else None)
+                        raw_round = req.get("round")
+                        round_val = raw_round if _is_nonneg_int(raw_round) else None
+                        entry = suite._cases[idx]
+                        if not entry.active or entry.run_fn is None or entry.spec is None:
+                            raise RuntimeError(
+                                f"cannot run skipped or metadata-only case {entry.meta['id']!r}"
                             )
-                        if (
-                            not isinstance(timed.total_ns, int)
-                            or isinstance(timed.total_ns, bool)
-                            or timed.total_ns < 0
-                        ):
-                            raise ValueError(
-                                f"case {meta['id']!r} returned invalid total_ns: {timed.total_ns!r}"
-                            )
-                        if not isinstance(timed.out, RunOut):
-                            raise TypeError(
-                                f"case {meta['id']!r} TimedOut.out must be RunOut, got {type(timed.out).__name__}"
-                            )
-                        total_ns = timed.total_ns
-                        par_val = _to_json_parity(timed.out.parity)
-                        eff_extra_info = (
-                            timed.out.extra_info if timed.out.extra_info is not None else static_extra_info
+                        if phase is Phase.MEASURE and not timing_ready:
+                            _emit_timing_signal(timing_fd, b"READY\n")
+                            timing_ready = True
+                        rep = _run_case(
+                            entry.meta["id"],
+                            entry.run_fn,
+                            entry.spec,
+                            iters=iters,
+                            phase=phase,
+                            round_val=round_val,
+                            use_fd_redirect=use_fd_redirect,
                         )
-                        if timed.out.diagnostics is not None:
-                            eff_diag = _validate_diagnostics(
-                                timed.out.diagnostics, f"case {meta['id']!r} diagnostics"
-                            )
-                        elif static_diag is not None:
-                            eff_diag = _validate_diagnostics(
-                                _eval_diagnostics(static_diag, timed.out),
-                                f"case {meta['id']!r} diagnostics",
-                            )
-                        else:
-                            eff_diag = None
-                    else:
-                        last_res = None
-                        if redir is not None:
-                            with redir:
-                                t0 = time.perf_counter_ns()
-                                for _ in range(iters):
-                                    last_res = run_fn()
-                                total_ns = time.perf_counter_ns() - t0
-                        else:
-                            t0 = time.perf_counter_ns()
-                            for _ in range(iters):
-                                last_res = run_fn()
-                            total_ns = time.perf_counter_ns() - t0
-                        sha, slen = redir.digest() if redir is not None else (None, 0)
-                        u1, s1 = _cpu_times_ns()
-                        if has_expect:
-                            ok = expect(last_res) if callable(expect) else (last_res == expect)
-                            if not ok:
-                                raise AssertionError(
-                                    f"case {meta['id']!r} failed expect check: got {last_res!r}"
-                                )
-                        par_val = (
-                            explicit_parity(last_res)
-                            if callable(explicit_parity)
-                            else (explicit_parity if explicit_parity is not None else _to_json_parity(last_res))
-                        )
-                        eff_extra_info = static_extra_info
-                        if static_diag is not None:
-                            eff_diag = _validate_diagnostics(
-                                _eval_diagnostics(static_diag, last_res),
-                                f"case {meta['id']!r} diagnostics",
-                            )
-                        else:
-                            eff_diag = None
-
-                    rep: dict[str, Any] = {
-                        "iters": iters,
-                        "total_ns": int(total_ns),
-                        "user_ns": max(0, u1 - u0),
-                        "sys_ns": max(0, s1 - s0),
-                        "peak_mem_bytes": _max_rss_bytes(),
-                    }
-                    if sha is not None and slen > 0:
-                        rep["stdout_sha256"] = sha
-                        rep["stdout_len"] = slen
-                    if _JIT_HOOK_INSTALLED:
-                        rep["jit_epoch"] = _JIT_EPOCH
-                    if par_val is not None:
-                        rep["parity"] = par_val
-                    if eff_extra_info is not None:
-                        rep["extra_info"] = eff_extra_info
-                    if eff_diag is not None:
-                        rep["diagnostics"] = eff_diag
-                    _write_json_line(out_stream, rep)
-                elif cmd == "quit":
-                    if timing_ready:
-                        _emit_timing_signal(timing_fd, b"DONE\n")
-                        timing_ready = False
-                    return
-                else:
-                    raise RuntimeError(f"unknown worker command: {cmd!r}")
+                        _write_json_line(out_stream, rep)
+                    case "quit":
+                        return
+                    case cmd:
+                        raise RuntimeError(f"unknown worker command: {cmd!r}")
             except Exception as exc:
                 _write_error_reply(out_stream, exc)
                 raise
@@ -1116,136 +1119,144 @@ def _drive_worker_io(
 class _HarnessFallbackFinder(importlib.abc.MetaPathFinder):
     """Allow harness-only helper modules under external `{harness_root}` targets without shadowing CWD packages."""
 
-    def __init__(self, target_dir):
-        self._target_dir = os.path.realpath(target_dir)
+    def __init__(self, target_dir: Path | str) -> None:
+        self._target_dir = Path(target_dir).resolve()
         cur = self._target_dir
-        parts = []
-        while os.path.isfile(os.path.join(cur, "__init__.py")):
-            parts.append(os.path.basename(cur))
-            cur = os.path.dirname(cur)
+        parts: list[str] = []
+        while (cur / "__init__.py").is_file():
+            if cur == cur.parent:
+                break
+            parts.append(cur.name)
+            cur = cur.parent
         if parts:
-            self._root = cur
-            self._pkg_prefix = ".".join(reversed(parts))
-        else:
-            parent = os.path.dirname(self._target_dir)
-            self._root = os.path.dirname(parent)
-            self._pkg_prefix = os.path.basename(parent)
-            self._alt_root = parent
-            self._alt_prefix = os.path.basename(self._target_dir)
-
-    def _spec_at(self, root, fullname):
-        rel = os.path.join(*fullname.split("."))
-        pkg_init = os.path.join(root, rel, "__init__.py")
-        mod_py = os.path.join(root, rel + ".py")
-        pkg_dir = os.path.join(root, rel)
-        if os.path.isfile(pkg_init):
-            return importlib.util.spec_from_file_location(
-                fullname, pkg_init, submodule_search_locations=[pkg_dir]
+            self._candidates: tuple[tuple[Path, str], ...] = (
+                (cur, ".".join(reversed(parts))),
             )
-        if os.path.isfile(mod_py):
+        else:
+            parent = self._target_dir.parent
+            self._candidates = (
+                (parent.parent, parent.name),
+                (parent, self._target_dir.name),
+            )
+
+    @staticmethod
+    def _spec_at(root: Path, fullname: str) -> importlib.machinery.ModuleSpec | None:
+        pkg_dir = root.joinpath(*fullname.split("."))
+        pkg_init = pkg_dir / "__init__.py"
+        if pkg_init.is_file():
+            return importlib.util.spec_from_file_location(
+                fullname, pkg_init, submodule_search_locations=[str(pkg_dir)]
+            )
+        mod_py = pkg_dir.parent / f"{pkg_dir.name}.py"
+        if mod_py.is_file():
             return importlib.util.spec_from_file_location(fullname, mod_py)
-        if os.path.isdir(pkg_dir):
+        if pkg_dir.is_dir():
             spec = importlib.machinery.ModuleSpec(fullname, None, is_package=True)
-            spec.submodule_search_locations = [pkg_dir]
+            spec.submodule_search_locations = [str(pkg_dir)]
             return spec
         return None
 
-    def find_spec(self, fullname, path, target=None):
-        candidates = [(self._root, self._pkg_prefix)]
-        if hasattr(self, "_alt_root"):
-            candidates.append((self._alt_root, self._alt_prefix))
-        for root, prefix in candidates:
-            if prefix and (fullname == prefix or fullname.startswith(prefix + ".")):
-                spec = self._spec_at(root, fullname)
-                if spec is not None:
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: types.ModuleType | None = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        for root, prefix in self._candidates:
+            if prefix and (fullname == prefix or fullname.startswith(f"{prefix}.")):
+                if (spec := self._spec_at(root, fullname)) is not None:
                     return spec
         # Fallback for flat sibling helper modules inside target_dir (after CWD/PathFinder).
         if "." not in fullname:
-            sib_py = os.path.join(self._target_dir, fullname + ".py")
-            if os.path.isfile(sib_py):
+            sib_py = self._target_dir / f"{fullname}.py"
+            if sib_py.is_file():
                 return importlib.util.spec_from_file_location(fullname, sib_py)
         return None
 
 
-def _discover_files(targets):
-    files = []
-    for t in targets:
-        if os.path.isdir(t):
-            for root, dirs, names in os.walk(t):
+def _discover_files(targets: Sequence[str]) -> list[Path]:
+    files: list[Path] = []
+    for raw in targets:
+        target = Path(raw)
+        if target.is_dir():
+            for root, dirs, names in os.walk(target):
                 dirs[:] = sorted(d for d in dirs if not d.startswith("_"))
-                for n in sorted(names):
-                    if n.endswith(".py") and not n.startswith("_"):
-                        files.append(os.path.join(root, n))
-        elif os.path.isfile(t):
-            files.append(t)
+                root_path = Path(root)
+                files.extend(
+                    root_path / name
+                    for name in sorted(names)
+                    if name.endswith(".py") and not name.startswith("_")
+                )
+        elif target.is_file():
+            files.append(target)
         else:
-            raise SystemExit(f"mel_suite.py: target not found: {t}")
+            raise SystemExit(f"mel_suite.py: target not found: {raw}")
     return files
 
 
-def _split_cli_args(argv):
-    targets, extra = [], []
+def _split_cli_args(argv: Sequence[str]) -> tuple[list[str], list[str]]:
+    targets: list[str] = []
+    extra: list[str] = []
     for i, tok in enumerate(argv):
         if tok == "--":
-            extra = argv[i + 1 :]
+            extra = list(argv[i + 1 :])
             break
         if tok.startswith("-"):
-            extra = argv[i:]
+            extra = list(argv[i:])
             break
         targets.append(tok)
     return targets, extra
 
 
-def _wants_init_arg(fn) -> bool:
+def _wants_init_arg(fn: Callable[..., Any]) -> bool:
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return False
-    positional = [
-        p
-        for p in sig.parameters.values()
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
+    positional = [p for p in sig.parameters.values() if p.kind in _POSITIONAL_KINDS]
     if len(positional) < 2:
         return False
     second = positional[1]
     return second.default is inspect.Parameter.empty or second.name in ("init", "init_ctx")
 
 
-def _main():
+def _call_register_hook(fn: Callable[..., Any], suite: Suite, init_ctx: InitCtx) -> None:
+    if _wants_init_arg(fn):
+        fn(suite, init_ctx)
+    else:
+        fn(suite)
+
+
+def _main() -> None:
     targets, extra = _split_cli_args(sys.argv[1:])
     if not targets:
         raise SystemExit("usage: mel_suite.py <bench_file_or_dir>... [-- <script_args>...]")
-    sys.argv = [sys.argv[0]] + extra
+    sys.argv = [sys.argv[0], *extra]
     if os.environ.get("MEL_UV_NATIVE") != "1":
-        cwd = os.getcwd()
+        cwd = str(Path.cwd())
         if cwd not in sys.path:
             sys.path.insert(0, cwd)
     files = _discover_files(targets)
     # Register fallback finders AFTER default PathFinder so CWD / worktree packages always win.
-    seen_dirs = set()
+    seen_dirs: set[Path] = set()
     for fpath in files:
-        d = os.path.dirname(os.path.abspath(fpath))
-        if d not in seen_dirs:
-            seen_dirs.add(d)
-            sys.meta_path.append(_HarnessFallbackFinder(d))
-    # Dup real fd-1 for JSONL protocol before capturing any stdout printed during discovery/init.
-    proto_fd = os.dup(1)
-    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+        parent_dir = fpath.parent.resolve()
+        if parent_dir not in seen_dirs:
+            seen_dirs.add(parent_dir)
+            sys.meta_path.append(_HarnessFallbackFinder(parent_dir))
 
     def _discover_and_register(init_ctx: InitCtx, suite: Suite) -> None:
         for idx, fpath in enumerate(files):
             mod_name = f"_mel_bench_{idx}"
             spec = importlib.util.spec_from_file_location(mod_name, fpath)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"cannot load benchmark module from {fpath}")
             mod = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = mod
             spec.loader.exec_module(mod)
             reg_fn = getattr(mod, "register", None)
             if callable(reg_fn):
-                if _wants_init_arg(reg_fn):
-                    reg_fn(suite, init_ctx)
-                else:
-                    reg_fn(suite)
+                _call_register_hook(reg_fn, suite, init_ctx)
             for attr in sorted(dir(mod)):
                 if attr.startswith("bench_"):
                     fn = getattr(mod, attr)
@@ -1253,20 +1264,11 @@ def _main():
                         prev = suite._group
                         suite._group = attr
                         try:
-                            if _wants_init_arg(fn):
-                                fn(suite, init_ctx)
-                            else:
-                                fn(suite)
+                            _call_register_hook(fn, suite, init_ctx)
                         finally:
                             suite._group = prev
 
-    try:
-        run_with(_discover_and_register, args=extra, protocol_out=proto_out)
-    finally:
-        try:
-            proto_out.close()
-        except Exception:
-            pass
+    run_with(_discover_and_register, args=extra)
 
 
 if __name__ == "__main__":

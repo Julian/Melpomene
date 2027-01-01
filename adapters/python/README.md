@@ -2,7 +2,7 @@
 
 Zero-dependency Python adapter for the [**Melpomene Worker Protocol v1**](https://github.com/Julian/Melpomene/blob/main/adapters/README.md) (`mel diagnose --suite` / `mel compare --suite`).
 
-- **Zero runtime dependencies**: pure Python standard library (`>= 3.9`, POSIX).
+- **Zero runtime dependencies**: pure Python standard library (`>= 3.11`, POSIX).
 - **Single source of truth**: `mel_suite.py` works identically as a PyPI package (`mel-suite`), via the `mel-suite` CLI runner, or as a drop-in single file.
 - **Full Worker Protocol v1 support**: OS fd-1 stdout capture (`stdout_sha256` / `stdout_len`), `gc`, `MEL_TIMING_FD` (`READY` / `DONE`), PyPy/GraalPy/CPython JIT detection (with `RuntimeOpts` overrides), closure snapshotting in loops, `expect` checks, per-case `diagnostics`, lazy `run_with` initialization (`InitCtx`, `case_meta`), untimed setup/teardown/finalization (`case_timed` + `RunCtx`), and custom-stream in-process testing (`Suite.run_io` / `run_with_io`).
 
