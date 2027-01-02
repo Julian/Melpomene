@@ -7,6 +7,7 @@ import Std.Data.HashMap
 import Std.Time
 import Melpomene.Exec
 import Melpomene.Config
+import Melpomene.Git
 import Melpomene.Suite
 
 namespace Melpomene.Store
@@ -137,14 +138,15 @@ public def currentEpochSeconds : IO Int := do
   return ts.toSecondsSinceUnixEpoch.toInt
 
 /-- Query current git `HEAD` SHA and dirty working-tree flag under `dir` (returns `(none, none)`
-    outside a git repository). -/
+    outside a git repository), using hardened git flags and scrubbed repo-local `GIT_*` env vars
+    so `git bisect` / `git rebase -x` and repository hooks cannot hijack or pollute snapshot metadata. -/
 public def captureGitSnapshotMeta (dir : String) : IO (Option String × Option Bool) := do
   let cwd := if dir.isEmpty then "." else dir
-  let shaR ← execTimed #["git", "rev-parse", "HEAD"] cwd 5000
+  let shaR ← Melpomene.Git.runGitHardened #["rev-parse", "HEAD"] cwd 5000
   if !shaR.succeeded then return (none, none)
   let sha := shaR.stdout.trimAscii
   if sha.isEmpty then return (none, none)
-  let stR ← execTimed #["git", "status", "--porcelain", "--untracked-files=no"] cwd 5000
+  let stR ← Melpomene.Git.runGitHardened #["status", "--porcelain", "--untracked-files=no"] cwd 5000
   let dirty? := if stR.succeeded then some (!stR.stdout.trimAscii.isEmpty) else none
   return (some sha.copy, dirty?)
 

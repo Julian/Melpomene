@@ -888,16 +888,7 @@ private def jfrWallClockWeight? (vals : Json) (nsPerSample : Nat)
         if w > 0 then some w else none
 
 private def isJfrNativeLibraryTypeName (clsRaw : String) : Bool :=
-  if clsRaw.isEmpty then false
-  else
-    let base := ((clsRaw.splitOn "/").getLast?.getD clsRaw).toLower
-    let hasVersionedSo : Bool :=
-      match base.splitOn ".so." with
-      | stem :: rest :: _ => !stem.isEmpty && rest.toSlice.front?.any Char.isDigit
-      | _                 => false
-    base.endsWith ".dylib" || base.endsWith ".so" || base.endsWith ".jnilib" ||
-    base.endsWith ".bundle" || base.endsWith ".dll" || base.endsWith ".tmp" ||
-    hasVersionedSo
+  isSharedLibFileName clsRaw (allowTmp := true)
 
 private def isRelevantJfrEventType (event : ProfileEvent)
     (hasCpuTimeSample hasWallClockSample hasTlabAlloc : Bool) (evType : String) : Bool :=
@@ -914,6 +905,26 @@ private def isRelevantJfrEventType (event : ProfileEvent)
     if hasTlabAlloc then
       evType == "jdk.ObjectAllocationInNewTLAB" || evType == "jdk.ObjectAllocationOutsideTLAB"
     else evType == "jdk.ObjectAllocationSample"
+
+private def jfrEventsHaveValidCpuTimeSample (events : Array Json)
+    (normWs? : Option (Array (Int × Int)) := none) : Bool :=
+  events.any fun ev =>
+    if (jField? ev "type" >>= jStr?) != some "jdk.CPUTimeSample" then false
+    else
+      match jField? ev "values" with
+      | none => false
+      | some vals =>
+        jfrEventInWindow vals normWs? &&
+        jField? vals "failed" != some (.bool true) &&
+        !(jArr (jField? vals "stackTrace" >>= (jField? · "frames"))).isEmpty
+
+/-- True when a parsed `jfr print --json` document contains at least one valid (non-failed,
+    non-empty stack trace) `jdk.CPUTimeSample` event (optionally within `normWs?`). -/
+def jfrJsonHasValidCpuTimeSample (root : Json)
+    (normWs? : Option (Array (Int × Int)) := none) : Bool :=
+  match jField? root "recording" >>= (jField? · "events") with
+  | some (.arr events) => jfrEventsHaveValidCpuTimeSample events normWs?
+  | _                  => false
 
 private inductive JfrEventAction where
   | skip
@@ -932,17 +943,7 @@ def importJfrJsonValueWithMetaAndDsos (root : Json) (nsPerSample : Nat := 100000
   let some (.arr events) := jField? recObj "events"
     | throw "JFR JSON missing 'recording.events' array"
   let normWs? := epochWindows?.map normalizeEpochWindows
-  let hasCpuTimeSample :=
-    event == .cpu &&
-    events.any fun ev =>
-      if (jField? ev "type" >>= jStr?) != some "jdk.CPUTimeSample" then false
-      else
-        match jField? ev "values" with
-        | none => false
-        | some vals =>
-          jfrEventInWindow vals normWs? &&
-          jField? vals "failed" != some (.bool true) &&
-          !(jArr (jField? vals "stackTrace" >>= (jField? · "frames"))).isEmpty
+  let hasCpuTimeSample := event == .cpu && jfrEventsHaveValidCpuTimeSample events normWs?
   let hasWallClockSample :=
     event == .wall &&
     events.any fun ev =>
@@ -1160,16 +1161,32 @@ def isJavaCommand (cmdArgv : Array String) : Bool :=
   | none     => false
   | some exe => (System.FilePath.mk exe).fileName.getD exe == "java"
 
+/-- Insert `(k, v)` into a bounded `Std.HashMap` cache, clearing when capacity `maxEntries`
+    is reached so process-wide `IO.Ref` probe caches never grow unboundedly. -/
+def boundedCacheInsert {α β : Type} [BEq α] [Hashable α] (m : Std.HashMap α β)
+    (k : α) (v : β) (maxEntries : Nat := 64) : Std.HashMap α β :=
+  if maxEntries == 0 then {}
+  else
+    let base := if m.size >= maxEntries && !m.contains k then {} else m
+    base.insert k v
+
+/-- Strip JVM global option overrides (`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`)
+    before invoking auxiliary JDK probe commands (`java -XshowSettings:properties`,
+    `java -version`, JFR/async-profiler probes). -/
+def sanitizeJvmProbeEnv (env : Array (String × String)) (unsetEnv : Array String) :
+    Array (String × String) × Array String :=
+  (env.filter fun (k, _) =>
+      k != "JAVA_TOOL_OPTIONS" && k != "_JAVA_OPTIONS" && k != "JDK_JAVA_OPTIONS",
+   unsetEnv ++ #["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"])
+
 private def isMacOsJdkStub (p : String) : Bool :=
   System.Platform.isOSX && p.startsWith "/usr/bin/"
 
-/-- Locate a JDK sibling binary such as `jfr` by checking: (1) sibling of `realPath javaExe?`
-    (skipping macOS `/usr/bin/*` stubs so `JAVA_HOME` / `/usr/libexec/java_home` win),
-    (2) `JAVA_HOME/bin/<tool>`, (3) `/usr/libexec/java_home`,
-    (4) `<java> -XshowSettings:properties -version` (`java.home = ...`), and (5) `PATH`
-    (rejecting macOS `/usr/bin/*` stubs). Every candidate is validated with `isExecutable`. -/
-def findJdkTool (javaExe? : Option String) (toolName : String) (cwd : String := "")
-    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[]) : IO (Option String) := do
+private initialize jdkToolCacheRef :
+    IO.Ref (Std.HashMap (Option String × String × String × Option String × Option String) String) ← IO.mkRef {}
+
+private def findJdkToolUncached (javaExe? : Option String) (toolName : String) (cwd : String)
+    (env : Array (String × String)) (unsetEnv : Array String) : IO (Option String) := do
   let checkExec (p : System.FilePath) : IO (Option String) := do
     let s := p.toString
     if isMacOsJdkStub s then return none
@@ -1203,14 +1220,16 @@ def findJdkTool (javaExe? : Option String) (toolName : String) (cwd : String := 
   -- 2. JAVA_HOME override or host env (honoring `unsetEnv`)
   if let some jh ← lookupEnvOverride env "JAVA_HOME" unsetEnv then
     if let some hit ← checkHomeDir jh then return some hit
+  let (probeEnv, probeUnset) := sanitizeJvmProbeEnv env unsetEnv
   -- 3. macOS `/usr/libexec/java_home`
   if ← isExecutable "/usr/libexec/java_home" then
-    let r ← execTimed #["/usr/libexec/java_home"] "" 5000 env unsetEnv
+    let r ← execTimed #["/usr/libexec/java_home"] "" 5000 probeEnv probeUnset
     if r.succeeded then
       if let some hit ← checkHomeDir r.stdout then return some hit
-  -- 4. `java -XshowSettings:properties -version` (`java.home = <dir>` on stderr)
+  -- 4. `java -XshowSettings:properties -version` (`java.home = <dir>` on stderr),
+  --    scrubbing JVM global option vars so target agents/flags never poison the probe.
   let probeJava := javaExe?.getD "java"
-  let rProp ← execTimed #[probeJava, "-XshowSettings:properties", "-version"] cwd 5000 env unsetEnv
+  let rProp ← execTimed #[probeJava, "-XshowSettings:properties", "-version"] cwd 5000 probeEnv probeUnset
   if rProp.spawnErrno == 0 then
     for line in rProp.stderr.splitOn "\n" do
       let t := line.trimAscii
@@ -1221,6 +1240,25 @@ def findJdkTool (javaExe? : Option String) (toolName : String) (cwd : String := 
   if let some hit ← findInEnvPath toolName cwd env unsetEnv then
     if !isMacOsJdkStub hit && (← isExecutable hit) then return some hit
   return none
+
+/-- Locate a JDK sibling binary such as `jfr` by checking: (1) sibling of `realPath javaExe?`
+    (skipping macOS `/usr/bin/*` stubs so `JAVA_HOME` / `/usr/libexec/java_home` win),
+    (2) `JAVA_HOME/bin/<tool>`, (3) `/usr/libexec/java_home`,
+    (4) `<java> -XshowSettings:properties -version` (`java.home = ...`, with JVM option env
+    vars scrubbed), and (5) `PATH` (rejecting macOS `/usr/bin/*` stubs). Positive hits are
+    cached in a bounded table and re-validated with `isExecutable`. -/
+def findJdkTool (javaExe? : Option String) (toolName : String) (cwd : String := "")
+    (env : Array (String × String) := #[]) (unsetEnv : Array String := #[]) : IO (Option String) := do
+  let javaHome? ← lookupEnvOverride env "JAVA_HOME" unsetEnv
+  let pathVal? ← lookupEnvOverride env "PATH" unsetEnv
+  let cacheKey := (javaExe?, toolName, cwd, javaHome?, pathVal?)
+  if let some cached := (← jdkToolCacheRef.get).get? cacheKey then
+    if !isMacOsJdkStub cached && (← isExecutable cached) then
+      return some cached
+  let hit? ← findJdkToolUncached javaExe? toolName cwd env unsetEnv
+  if let some hit := hit? then
+    jdkToolCacheRef.modify fun m => boundedCacheInsert m cacheKey hit
+  return hit?
 
 /-- Discover the async-profiler native agent library (`libasyncProfiler.dylib` on macOS,
     `libasyncProfiler.so` on Linux/Unix) via `ASPROF_LIB`, `ASPROF_HOME/{lib,build/lib}`,
@@ -1373,23 +1411,31 @@ private def runDemanglerChunks (demangler : String) (demFlags : Array String)
     (demEnv : Array (String × String)) (unsetEnv : Array String)
     (items : Array String) (demMap : Std.HashMap String String) :
     IO (Std.HashMap String String) := do
-  let chunkSize : Nat := 256
+  let maxChunkItems : Nat := 2048
+  let maxChunkBytes : Nat := 256 * 1024
   let mut acc := demMap
   let mut offset : Nat := 0
   while offset < items.size do
-    let stop := min items.size (offset + chunkSize)
+    let mut stop := offset
+    let mut bytes : Nat := 0
+    while stop < items.size && (stop - offset) < maxChunkItems do
+      let itemBytes := items[stop]!.utf8ByteSize + 1
+      if stop > offset && bytes + itemBytes > maxChunkBytes then
+        break
+      bytes := bytes + itemBytes
+      stop := stop + 1
     acc ← runDemanglerBatch demangler demFlags demEnv unsetEnv (items.extract offset stop) acc
     offset := stop
   return acc
 
 /-- Batch-demangle Rust v0 (`_R...`, `__R...`) and Itanium C++ (`_Z...`, `__Z...`) symbols in
-    `ir` via chunked `c++filt`/`llvm-cxxfilt`/`llvm-cxxfilt-*`/`rustfilt` invocations (≤ 256
-    symbols/batch with automatic halving on capture truncation and an optional secondary
-    `rustfilt` pass for un-demangled `_R` or legacy `$LT$`/`$u` Rust symbols). Recomputes
-    `Symbol.isOwned` using `sym.file` or optional parallel `fileHints?` (e.g. `perf` DSOs),
-    preserving non-owned `xctrace` wrappers and re-interning duplicate `(name, file, isOwned)`
-    buckets via `mergeProfileIRs` when needed. Returns immediately with zero subprocesses when
-    no mangled symbols are present. -/
+    `ir` via chunked `c++filt`/`llvm-cxxfilt`/`llvm-cxxfilt-*`/`rustfilt` invocations (up to
+    2048 symbols / 256 KiB input per batch with automatic halving on capture truncation and an
+    optional secondary `rustfilt` pass for un-demangled `_R` or legacy `$LT$`/`$u` Rust symbols).
+    Recomputes `Symbol.isOwned` using `sym.file` or optional parallel `fileHints?` (e.g. `perf`
+    DSOs), preserving non-owned `xctrace` wrappers and re-interning duplicate `(name, file,
+    isOwned)` buckets via `mergeProfileIRs` when needed. Returns immediately with zero
+    subprocesses when no mangled symbols are present. -/
 def demangleProfileIRWithHints (ir : ProfileIR) (isOwnedFn : String → Option String → Bool)
     (fileHints? : Option (Array (Option String)) := none)
     (unsetEnv : Array String := #[]) (env : Array (String × String) := #[]) : IO ProfileIR := do
@@ -1494,12 +1540,41 @@ def decodeJfrFile (jfrBin jfrPath : String)
     (event : ProfileEvent := .cpu) : IO (Except String ProfileIR) := do
   return (← decodeJfrFileWithMeta jfrBin jfrPath isOwnedFn timeoutMs env unsetEnv epochWindows? event).map Prod.fst
 
-private def looksLikePerfScript (text : String) : Bool :=
-  let lines := (text.splitOn "\n").take 64
-  lines.any (·.startsWith "\t") &&
-  lines.any fun l =>
-    let t := l.trimAscii
-    !l.startsWith "\t" && !t.isEmpty && !t.startsWith "#" && t.endsWith ":"
+private def isAsciiWsByte (b : UInt8) : Bool :=
+  b == 0x20 || b == 0x09 || b == 0x0d || b == 0x0b || b == 0x0c
+
+/-- Scan at most the first 64 non-comment, non-blank lines (bounded at 64 KiB) of raw `data`
+    without splitting the full file to detect `perf script` output (at least one tab-indented
+    frame line and one colon-terminated non-comment header line). Skipping `#` comments and
+    blank lines ensures `perf script --header` files with >64 header comments are still detected. -/
+private def looksLikePerfScriptBytes (data : ByteArray) : Bool := Id.run do
+  let limit := min data.size 65536
+  let mut i : Nat := 0
+  let mut nonCommentLines : Nat := 0
+  let mut sawTab := false
+  let mut sawHeader := false
+  while i < limit && nonCommentLines < 64 && !(sawTab && sawHeader) do
+    let lineStart := i
+    while i < limit && data[i]! != 0x0a do
+      i := i + 1
+    let lineEnd := i
+    if i < limit then i := i + 1
+    if lineStart < lineEnd then
+      if data[lineStart]! == 0x09 then
+        nonCommentLines := nonCommentLines + 1
+        sawTab := true
+      else
+        let mut s := lineStart
+        while s < lineEnd && isAsciiWsByte data[s]! do
+          s := s + 1
+        let mut e := lineEnd
+        while e > s && isAsciiWsByte data[e - 1]! do
+          e := e - 1
+        if s < e && data[s]! != 0x23 then
+          nonCommentLines := nonCommentLines + 1
+          if data[e - 1]! == 0x3a then
+            sawHeader := true
+  return sawTab && sawHeader
 
 /-- Read a file as raw bytes, inflating gzip streams in-process via `Zip.Native.GzipDecode`.
     Returns `(bytes, wasGzip)`. -/
@@ -1644,7 +1719,7 @@ def loadProfileFile (path : String)
     else
       if let some sp := symsPath? then
         pure (.error s!"--syms '{sp}' is only supported for Firefox Profiler JSON profiles")
-      else if looksLikePerfScript text then
+      else if looksLikePerfScriptBytes data then
         if event != .cpu then
           pure (.error s!"perf script profiles only support --profile-event cpu (got '{event.asStr}')")
         else

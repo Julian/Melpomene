@@ -261,11 +261,6 @@ def normalizeClosed {α : Type} [LE α] [DecidableLE α] [Max α]
 def inClosedList {α : Type} [LE α] [DecidableLE α] (t : α) (ws : List (ClosedInterval α)) : Bool :=
   ws.any fun w => decide (w.startVal ≤ t) && decide (t ≤ w.endVal)
 
-/-- Array wrapper around `inClosedList`. -/
-@[inline] def inClosed {α : Type} [LE α] [DecidableLE α] (t : α)
-    (ws : Array (ClosedInterval α)) : Bool :=
-  ws.any fun w => decide (w.startVal ≤ t) && decide (t ≤ w.endVal)
-
 /-- A steady-state `[READY, DONE]` interval captured on both UTC epoch and monotonic clocks. -/
 structure TimingWindow where
   startEpochNs : Int
@@ -620,14 +615,45 @@ def waitTaskUpToMs {α : Type} (t : Task α) (timeoutMs : Nat) : BaseIO Unit := 
 
 structure TimingFifoState where
   opened     : Bool := false
+  exiting    : Bool := false
   cancelled  : Bool := false
+  bytesRead  : Nat  := 0
   active     : Bool := false
-  startEpoch : Int := 0
-  startMono  : Nat := 0
+  startEpoch : Int  := 0
+  startMono  : Nat  := 0
   windows    : Array TimingWindow := #[]
 
+/-- Canonical state transition for a decoded `READY` / `DONE` timing signal at
+    `(obsMono, obsEpoch)`, ignoring duplicate `READY` while active and stray `DONE` while
+    inactive. After `cancelled = true`, rejects new `READY` windows while still allowing an
+    already-buffered `DONE` to close an active window cleanly. -/
+def TimingFifoState.applySignal (st : TimingFifoState) (tok : String)
+    (obsMono : Nat) (obsEpoch : Int) : TimingFifoState :=
+  if tok == "READY" then
+    if !st.cancelled && !st.active then
+      { st with active := true, startEpoch := obsEpoch, startMono := obsMono }
+    else st
+  else if tok == "DONE" && st.active then
+    { st with
+      active  := false
+      windows := st.windows.push (closeTimingWindow st.startEpoch st.startMono obsEpoch obsMono) }
+  else st
+
+/-- Close an active `[READY, ...)` timing window at `(endMono, endEpoch)` (writer EOF or finish). -/
+def TimingFifoState.closeActive (st : TimingFifoState)
+    (endMono : Nat) (endEpoch : Int) : TimingFifoState :=
+  if !st.active then st
+  else
+    { st with
+      active  := false
+      windows := st.windows.push (closeTimingWindow st.startEpoch st.startMono endEpoch endMono) }
+
 /-- Read a single byte from `h`, retrying transparently on `EINTR` so signal delivery never
-    closes the FIFO reader early or triggers `EPIPE`/`SIGPIPE` in the writer. -/
+    closes the FIFO reader early or triggers `EPIPE`/`SIGPIPE` in the writer.
+    Note: Lean's `IO.FS.Handle.read` wraps C stdio `fread(buf, 1, n, fp)` on a fully-buffered
+    `FILE*`. Calling `h.read n` with `n > 1` on a pipe/FIFO blocks until `n` bytes accumulate
+    or EOF (destroying real-time `READY`/`DONE` timestamps), whereas `h.read 1` pulls from C
+    stdio's internal userspace buffer (one kernel `read()` per burst) and returns immediately. -/
 def readOneByteRetryEintr (h : IO.FS.Handle) : IO ByteArray := do
   while true do
     try
@@ -646,6 +672,10 @@ public structure TimingFifoHandle where private mk ::
     `MEL_TIMING_FD=3`, optionally redirects stdin from `redirectStdin?` before opening the FIFO
     (so unreadable stdin fails fast without blocking on FIFO open), and `exec`s `cmdArgv`
     in-place (preserving PID for external profilers and exiting 127 if `cmdArgv` is empty).
+    Required because `lean-process`'s `execArgv` closes all fds >= 3 unless single-shot
+    `phaseTiming` is enabled (which only tracks the first `READY`/`DONE` scalar duration, not
+    repeatable UTC/monotonic window arrays), and Apple `xctrace` launches targets via XPC where
+    parent fds are not inherited.
     Avoids unconditional `exec --` because POSIX `dash` (Linux `/bin/sh`) does not parse `--`
     on `exec` and tries to execute a binary named `--`; hyphen-prefixed `cmdArgv[0]` still uses
     `exec --` so `bash` (`/bin/sh` on macOS) cannot interpret it as an `exec` option. -/
@@ -669,15 +699,19 @@ public def TimingFifoHandle.finish (h : TimingFifoHandle) (childSucceeded : Bool
   h.finishFn childSucceeded
 
 /-- Bracket `k` with a mode-`0600` POSIX FIFO and a direct in-process raw-byte reader task
-    (zero `/bin/sh` reader subprocess) capturing NTP-drift-guarded UTC epoch + monotonic
-    timestamps for every newline-terminated `READY`/`DONE` pair written to `MEL_TIMING_FD`.
-    Always unblocks any pending FIFO open, snapshots cleanly without hanging on stray fd 3
-    holders, and removes the FIFO file in `finally`. -/
+    (zero `/bin/sh` reader or unblock subprocesses) capturing NTP-drift-guarded UTC epoch +
+    monotonic timestamps for every newline-terminated `READY`/`DONE` pair written to
+    `MEL_TIMING_FD`. Uses in-process `O_RDWR` open-only unblock for pending `open(O_RDONLY)`
+    and guarded NUL wake-byte delivery (only when `readerTask` is open, non-exiting, and
+    quiescent on `bytesRead` so a full FIFO can never block `write`) to cleanly reap the
+    `.dedicated` thread even if a stray grandchild keeps fd 3 open, and removes the FIFO file
+    in `finally`. -/
 public def withTimingFifo (tmpAbs : System.FilePath) (k : TimingFifoHandle → IO α) :
     IO (Except String α) := do
   let fifoPath := (tmpAbs / "mel_timing.fifo").toString
   if (← lstatType? ⟨fifoPath⟩).isSome then
     try IO.FS.removeFile ⟨fifoPath⟩ catch _ => pure ()
+  -- Lean stdlib and `lean-process` do not expose `mkfifo(2)`; create mode-0600 FIFO once.
   let mk ← Process.execArgv #["mkfifo", "-m", "0600", "--", fifoPath] {
     timeoutMs    := some 5000
     preferPCores := false
@@ -686,53 +720,48 @@ public def withTimingFifo (tmpAbs : System.FilePath) (k : TimingFifoHandle → I
     return .error s!"mkfifo '{fifoPath}' failed {mk.errSummary}"
   let spawnMono ← IO.monoNanosNow
   let spawnEpoch ← epochNanosNow
+  let nowGuarded : IO (Nat × Int) := do
+    let m ← IO.monoNanosNow
+    let eRaw ← epochNanosNow
+    return (m, driftCorrectEpoch spawnMono spawnEpoch m eRaw)
   let stateMu ← Std.Mutex.new ({} : TimingFifoState)
   let readerTask ← IO.asTask (prio := .dedicated) do
-    if ← stateMu.atomically (return (← get).cancelled) then return ()
-    let h ← try IO.FS.Handle.mk ⟨fifoPath⟩ .read catch _ => return ()
-    let wasCancelled ← stateMu.atomically do
-      let st ← get
-      set { st with opened := true }
-      return st.cancelled
-    if wasCancelled then return ()
-    let mut parser : TimingLineState := {}
-    while true do
-      let b ← readOneByteRetryEintr h
-      if hNonEmpty : 0 < b.size then
-        let (nextParser, tok?) := parser.feedByte (b[0]'hNonEmpty)
-        parser := nextParser
-        if let some tok := tok? then
-          if tok == "READY" then
-            let obsMono ← IO.monoNanosNow
-            let obsEpochRaw ← epochNanosNow
-            let obsEpoch := driftCorrectEpoch spawnMono spawnEpoch obsMono obsEpochRaw
-            stateMu.atomically do
-              let st ← get
-              if !st.cancelled && !st.active then
-                set { st with active := true, startEpoch := obsEpoch, startMono := obsMono }
-          else if tok == "DONE" then
-            let obsMono ← IO.monoNanosNow
-            let obsEpochRaw ← epochNanosNow
-            let obsEpoch := driftCorrectEpoch spawnMono spawnEpoch obsMono obsEpochRaw
-            stateMu.atomically do
-              let st ← get
-              if !st.cancelled && st.active then
-                set { st with
-                  active  := false
-                  windows := st.windows.push (closeTimingWindow st.startEpoch st.startMono obsEpoch obsMono)
-                }
-      else
-        let endMono ← IO.monoNanosNow
-        let endEpochRaw ← epochNanosNow
-        let endEpoch := driftCorrectEpoch spawnMono spawnEpoch endMono endEpochRaw
-        stateMu.atomically do
-          let st ← get
-          if !st.cancelled && st.active then
-            set { st with
-              active  := false
-              windows := st.windows.push (closeTimingWindow st.startEpoch st.startMono endEpoch endMono)
-            }
-        break
+    try
+      if ← stateMu.atomically (return (← get).cancelled) then return ()
+      let h ← try IO.FS.Handle.mk ⟨fifoPath⟩ .read catch _ => return ()
+      let wasCancelled ← stateMu.atomically do
+        let st ← get
+        set { st with opened := true }
+        return st.cancelled
+      if wasCancelled then return ()
+      let mut parser : TimingLineState := {}
+      while true do
+        let b ← readOneByteRetryEintr h
+        if hNonEmpty : 0 < b.size then
+          let byte := b[0]'hNonEmpty
+          let isCancelled ← stateMu.atomically do
+            let st ← get
+            set { st with bytesRead := st.bytesRead + 1 }
+            return st.cancelled
+          -- Break before `feedByte` only on the explicit NUL wake sentinel or overflow spam;
+          -- let `0x0a` feed through so an already-buffered `DONE\n` closes any active window.
+          if isCancelled && (byte == 0x00 || parser.overflow) then
+            break
+          let (nextParser, tok?) := parser.feedByte byte
+          parser := nextParser
+          if let some tok := tok? then
+            if tok == "READY" || tok == "DONE" then
+              let (obsMono, obsEpoch) ← nowGuarded
+              stateMu.atomically (modify fun st => st.applySignal tok obsMono obsEpoch)
+          if byte == 0x0a then
+            if isCancelled || (← stateMu.atomically (return (← get).cancelled)) then
+              break
+        else
+          let (endMono, endEpoch) ← nowGuarded
+          stateMu.atomically (modify fun st => st.closeActive endMono endEpoch)
+          break
+    finally
+      stateMu.atomically (modify fun st => { st with exiting := true })
   let finishedRef ← IO.mkRef (none : Option (Array TimingWindow))
   let finishFn (childSucceeded : Bool) : IO (Array TimingWindow) := do
     if let some cached := ← finishedRef.get then
@@ -740,29 +769,43 @@ public def withTimingFifo (tmpAbs : System.FilePath) (k : TimingFifoHandle → I
     if childSucceeded then
       waitTaskUpToMs readerTask 500
     stateMu.atomically (modify fun st => { st with cancelled := true })
-    for unblockMs in [200, 400, 600] do
+    -- In-process `O_RDWR` wake-up (zero `/bin/sh` spawns):
+    -- (1) If `readerTask` has not finished `open(O_RDONLY)`, opening & closing `.readWrite`
+    --     without writing any byte unblocks `open` safely with zero full-pipe write risk.
+    -- (2) If `readerTask` is open and not exiting, wait 50 ms first and only write a `0x00`
+    --     wake byte if `bytesRead` did not advance (proving `readerTask` is blocked in
+    --     `read(2)` on an empty FIFO held open by a stray grandchild, never a full FIFO).
+    for wakeWaitMs in [50, 100, 150] do
       if ← IO.hasFinished readerTask then break
-      let wasOpened ← stateMu.atomically (return (← get).opened)
-      if wasOpened then break
-      discard <| Process.execArgv #["/bin/sh", "-c", "exec 3>\"$1\" 2>/dev/null", "_", fifoPath] {
-        timeoutMs    := some unblockMs
-        preferPCores := false
-      }
-      waitTaskUpToMs readerTask 250
+      let (wasOpened, isExiting, bytesBefore) ← stateMu.atomically do
+        let st ← get
+        return (st.opened, st.exiting, st.bytesRead)
+      if isExiting then
+        waitTaskUpToMs readerTask wakeWaitMs
+        continue
+      if !wasOpened then
+        try IO.FS.withFile ⟨fifoPath⟩ .readWrite fun _ => pure () catch _ => pure ()
+        waitTaskUpToMs readerTask wakeWaitMs
+        continue
+      waitTaskUpToMs readerTask 50
       if ← IO.hasFinished readerTask then break
+      let (isExitingNow, bytesAfter) ← stateMu.atomically do
+        let st ← get
+        return (st.exiting, st.bytesRead)
+      if !isExitingNow && bytesAfter == bytesBefore then
+        try
+          IO.FS.withFile ⟨fifoPath⟩ .readWrite fun uh => do
+            uh.write (ByteArray.mk #[0x00])
+            uh.flush
+        catch _ => pure ()
+      waitTaskUpToMs readerTask wakeWaitMs
     if ← IO.hasFinished readerTask then
       discard <| IO.wait readerTask
-    let endMono ← IO.monoNanosNow
-    let endEpochRaw ← epochNanosNow
-    let endEpoch := driftCorrectEpoch spawnMono spawnEpoch endMono endEpochRaw
+    let (endMono, endEpoch) ← nowGuarded
     let ws ← stateMu.atomically do
-      let st ← get
-      if st.active then
-        let closed := st.windows.push (closeTimingWindow st.startEpoch st.startMono endEpoch endMono)
-        set { st with active := false, windows := closed }
-        return closed
-      else
-        return st.windows
+      let st := (← get).closeActive endMono endEpoch
+      set st
+      return st.windows
     finishedRef.set (some ws)
     return ws
   let handle : TimingFifoHandle := { fifoPath, finishFn }

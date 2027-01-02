@@ -278,8 +278,7 @@ public def checkSuitePairParity (base cand : SuiteRunResult)
     retains authoritative control (`MEL_SUITE_SEED` is intentionally preserved here so user `[env]`
     seed pins work, and scrubbed separately for `build_cmd` and `[[verify]]`). -/
 public def scrubSuiteEnvKeys : Array String :=
-  #["MEL_SUITE_FILTER", "MEL_SUITE_WORKER", "MEL_SUITE_PROTOCOL", "MEL_SUITE_JIT", "MEL_SUITE_LIST",
-    "MEL_SUITE_OUT", "MEL_SUITE_CALIBRATION", "MEL_SUITE_SMOKE", "MEL_SUITE_ACTIVE_ONLY"]
+  #["MEL_SUITE_FILTER", "MEL_SUITE_WORKER", "MEL_SUITE_PROTOCOL", "MEL_SUITE_JIT", "MEL_SUITE_LIST"]
 
 /-- Suite env keys scrubbed from `build_cmd` and `[[verify]]` (also includes `MEL_SUITE_SEED`). -/
 public def scrubBuildAndVerifySuiteEnvKeys : Array String :=
@@ -478,34 +477,11 @@ public def resolvePairedSuiteSeed (envB envC : Array (String × String)) : IO (E
 public def resolveSingleSuiteSeed (env : Array (String × String)) : IO (Except String Nat) :=
   resolvePairedSuiteSeed env env
 
-/-- Peel a leading POSIX `env` wrapper (`env`, `/usr/bin/env`, flags like `-i`/`-u VAR`/`-C DIR`,
-    `--`, and `KEY=VAL` assignments) to inspect the effective executable and remaining args. -/
-def unwrapEnvWrapper (argv : Array String) : Array String := Id.run do
-  let some exe := argv[0]? | return argv
-  let base0 := ((exe.splitOn "/").getLast?.getD exe).toLower
-  let base := if base0.endsWith ".exe" then (base0.dropEnd 4).copy else base0
-  if base != "env" then return argv
-  let mut i : Nat := 1
-  while i < argv.size do
-    let tok := argv[i]!
-    if tok == "--" then
-      i := i + 1
-      break
-    else if tok == "-u" || tok == "-C" || tok == "--unset" || tok == "--chdir" then
-      i := i + 2
-    else if tok.startsWith "-" && tok != "-" then
-      i := i + 1
-    else if tok.contains '=' && !tok.startsWith "=" then
-      i := i + 1
-    else
-      break
-  return argv.extract i argv.size
-
 /-- True when `argv` invokes a Python interpreter or `mel-suite` CLI (including via `env` or
     `uv run`), so Melpomene automatically mirrors `MEL_SUITE_SEED` into `PYTHONHASHSEED` unless
     the benchmark explicitly overrides `seed_env` (e.g. `seed_env = []`) or pins `PYTHONHASHSEED`. -/
 public def isPythonSuiteArgv (argv : Array String) : Bool :=
-  let eff := unwrapEnvWrapper argv
+  let eff := unwrapEnvLauncher argv
   match eff[0]? with
   | none => false
   | some exe =>

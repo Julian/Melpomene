@@ -189,6 +189,93 @@ public def workerClose (w : WorkerHandle) (graceMs : Nat := 2000) : IO (Int × S
 public def splitArgv (template : String) : Array String :=
   Process.Argv.split template
 
+private def isEnvExecutable (exe : String) : Bool :=
+  let base := ((System.FilePath.mk exe).fileName.getD exe).toLower
+  base == "env" || base == "env.exe"
+
+private inductive ShortEnvFlagAction where
+  | advance1
+  | advance2
+  | splitNext
+  | splitInline (payload : String)
+
+private def classifyShortEnvFlags (tok : String) : ShortEnvFlagAction :=
+  let rec go : List Char → ShortEnvFlagAction
+    | []      => .advance1
+    | c :: cs =>
+      if c == 'S' then
+        if cs.isEmpty then .splitNext else .splitInline (String.ofList cs)
+      else if c == 'u' || c == 'C' || c == 'P' || c == 'a' then
+        if cs.isEmpty then .advance2 else .advance1
+      else
+        go cs
+  go (tok.drop 1).copy.toList
+
+private def unwrapEnvLauncherStep (argv : Array String) : Option (Array String) := Id.run do
+  let some exe := argv[0]? | return none
+  if !isEnvExecutable exe then return none
+  let mut i : Nat := 1
+  -- Phase 1: consume leading `env` options until `--` or first non-option token.
+  while i < argv.size do
+    let tok := argv[i]!
+    if tok == "--" then
+      i := i + 1
+      break
+    else if tok == "-" then
+      i := i + 1
+    else if tok == "--split-string" then
+      match argv[i + 1]? with
+      | some payload =>
+        let rest := argv.extract (min argv.size (i + 2)) argv.size
+        return some (#[exe] ++ splitArgv payload ++ rest)
+      | none =>
+        return some #[]
+    else if tok.startsWith "--split-string=" then
+      let pfx := "--split-string="
+      let payload := (tok.drop pfx.length).copy
+      let rest := argv.extract (i + 1) argv.size
+      return some (#[exe] ++ splitArgv payload ++ rest)
+    else if tok == "--unset" || tok == "--chdir" || tok == "--argv0" then
+      i := min argv.size (i + 2)
+    else if tok.startsWith "--" then
+      i := i + 1
+    else if tok.startsWith "-" then
+      match classifyShortEnvFlags tok with
+      | .advance1 => i := i + 1
+      | .advance2 => i := min argv.size (i + 2)
+      | .splitNext =>
+        match argv[i + 1]? with
+        | some payload =>
+          let rest := argv.extract (min argv.size (i + 2)) argv.size
+          return some (#[exe] ++ splitArgv payload ++ rest)
+        | none =>
+          return some #[]
+      | .splitInline payload =>
+        let rest := argv.extract (i + 1) argv.size
+        return some (#[exe] ++ splitArgv payload ++ rest)
+    else
+      break
+  -- Phase 2: skip `KEY=VAL` environment assignments (non-empty key before first `=`).
+  while i < argv.size do
+    let tok := argv[i]!
+    match tok.splitOn "=" with
+    | k :: _ :: _ =>
+      if !k.isEmpty then i := i + 1 else break
+    | _ => break
+  return some (argv.extract i argv.size)
+
+/-- Peel leading POSIX/BSD/GNU `env` wrappers (`env`, `/usr/bin/env`, `env.exe`, nested `env`,
+    separate-argument flags `-u`/`--unset`/`-C`/`--chdir`/`-P`/`-a`/`--argv0`, `-S`/
+    `--split-string` payload expansion, attached forms, `--`, and `KEY=VAL` assignments) to
+    expose the underlying executable and args. -/
+public def unwrapEnvLauncher (argv : Array String) : Array String := Id.run do
+  let mut cur := argv
+  for _ in 0...<8 do
+    match unwrapEnvLauncherStep cur with
+    | some next => cur := next
+    | none      => break
+  return cur
+
 public def findInPath (cmd : String) : IO (Option String) :=
   return (← Process.Env.findInPath cmd).map System.FilePath.toString
 

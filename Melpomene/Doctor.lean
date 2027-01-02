@@ -89,22 +89,30 @@ def isNativeOwnedPattern (pat : String) : Bool :=
 private def effectiveBenchRuntimes (cfg : Config) (b : BenchmarkSpec) : List String :=
   b.runtimes ++ ((cfg.effectiveMatrixFor b).map (·.runtimes) |>.getD [])
 
+private def doctorBaseBindings (cfg : Config) : List (String × String) :=
+  (if cfg.repoRoot.isEmpty then []
+   else [("repo_root", cfg.repoRoot), ("harness_root", cfg.repoRoot)]) ++ cfg.vars
+
 private def resolveRuntimeAlias (cfg : Config) (rt : String) : String :=
-  match cfg.lookupCmdRuntime rt with
-  | some spec => spec.exe
-  | none      => (cfg.runtimeAliases.find? (·.1 == rt)).map Prod.snd |>.getD rt
+  let raw := match cfg.lookupCmdRuntime rt with
+    | some spec => spec.exe
+    | none      => (cfg.runtimeAliases.find? (·.1 == rt)).map Prod.snd |>.getD rt
+  expandBracedPlaceholders raw (doctorBaseBindings cfg)
 
 private def expandBenchCommandForDoctor (cfg : Config) (b : BenchmarkSpec)
     (rt? : Option String) : Array String := Id.run do
-  let baseBindings : List (String × String) :=
-    (if cfg.repoRoot.isEmpty then [] else [("repo_root", cfg.repoRoot)]) ++ cfg.vars
+  let baseBindings := doctorBaseBindings cfg
   let (rtExe?, rtArgs) := match rt? with
     | some rt =>
       match cfg.lookupCmdRuntime rt with
-      | some spec => (some spec.exe, spec.args.toArray)
-      | none      => (some (resolveRuntimeAlias cfg rt), #[])
+      | some spec =>
+        (some (expandBracedPlaceholders spec.exe baseBindings),
+         spec.args.toArray.map (expandBracedPlaceholders · baseBindings))
+      | none =>
+        (some (resolveRuntimeAlias cfg rt), #[])
     | none => (none, #[])
-  let bindings := baseBindings ++ (match rtExe? with | some e => [("runtime", e)] | none => [])
+  let bindings := baseBindings ++
+    (match rtExe? with | some e => [("runtime", e), ("runtime_exe", e)] | none => [])
   let mut out : Array String := #[]
   for tok in splitArgv b.command do
     if tok == "{runtime}" then
@@ -117,21 +125,8 @@ private def expandBenchCommandForDoctor (cfg : Config) (b : BenchmarkSpec)
       out := out.push (expandBracedPlaceholders tok bindings)
   return out
 
-private def unwrapEnvLauncher (argv : Array String) : Array String := Id.run do
-  let some exe := argv[0]? | return argv
-  let base := (System.FilePath.mk exe).fileName.getD exe
-  if base != "env" then return argv
-  let mut i : Nat := 1
-  while i < argv.size do
-    let tok := argv[i]!
-    if tok == "--" then
-      i := i + 1
-      break
-    else if tok.startsWith "-" || tok.contains '=' then
-      i := i + 1
-    else
-      break
-  return argv.extract i argv.size
+/-- Re-exported canonical POSIX/BSD/GNU `env` launcher unwrapper from `Melpomene.Exec`. -/
+abbrev unwrapEnvLauncher := Melpomene.Exec.unwrapEnvLauncher
 
 /-- Pure check: true when a benchmark command (including `[vars]`, `[runtimes]` aliases, and
     effective matrix runtimes) invokes a `java` launcher. -/
@@ -164,14 +159,14 @@ def projectUsesUv (cfg : Config) : Bool :=
 private def findConfiguredJavaExe? (cfg? : Option Config) : Option String :=
   cfg?.bind fun cfg =>
     cfg.benchmarks.findSome? fun b =>
-      let direct := expandBenchCommandForDoctor cfg b none
+      let direct := unwrapEnvLauncher (expandBenchCommandForDoctor cfg b none)
       if isJavaCommand direct then direct[0]?
       else
         (effectiveBenchRuntimes cfg b).findSome? fun rt =>
           let resolved := resolveRuntimeAlias cfg rt
           if isJavaCommand #[resolved] then some resolved
           else
-            let expanded := expandBenchCommandForDoctor cfg b (some rt)
+            let expanded := unwrapEnvLauncher (expandBenchCommandForDoctor cfg b (some rt))
             if isJavaCommand expanded then expanded[0]? else none
 
 /-- Pure check: return native C/C++/Rust/JNI patterns from a benchmark's effective `owned_prefixes`. -/

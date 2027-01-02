@@ -657,11 +657,60 @@ def asStr? : Value → Option String
 def asNat? : Value → Option Nat
   | .integer _ n => if n >= 0 then some n.toNat else none | _ => none
 
+def maxPercentValue : Nat := 1000000000000
+
+partial def syntaxAtomText : Syntax → String
+  | .atom _ val    => val
+  | .node _ _ args => args.foldl (fun acc a => acc ++ syntaxAtomText a) ""
+  | _              => ""
+
+/-- Parse a non-negative decimal percentage string (e.g. `"0.5"`, `"1.235"`, `"3"`) to basis
+    points (`50`, `124`, `300`) using exact decimal round-half-up (never truncating). Rejects
+    empty strings, signs/negatives, trailing characters, malformed decimals, and values above
+    `1e12` percent (`1e14` bps, strictly below `2^53`). -/
+public def parsePercentToBps (s : String) : Option Nat :=
+  let t := s.trimAscii.copy
+  if t.isEmpty then none
+  else match t.splitOn "." with
+    | [whole] =>
+      if whole.isEmpty || !whole.all Char.isDigit then none
+      else match whole.toNat? with
+        | some w => if w <= maxPercentValue then some (w * 100) else none
+        | none   => none
+    | [whole, frac] =>
+      if whole.isEmpty || !whole.all Char.isDigit || frac.isEmpty || !frac.all Char.isDigit then none
+      else match whole.toNat? with
+        | none => none
+        | some w =>
+          if w > maxPercentValue then none
+          else if w == maxPercentValue && frac.any (· != '0') then none
+          else
+            let (d1, d2, roundUp) := match frac.toList with
+              | [c1]                => (c1.toNat - '0'.toNat, 0, 0)
+              | [c1, c2]            => (c1.toNat - '0'.toNat, c2.toNat - '0'.toNat, 0)
+              | c1 :: c2 :: c3 :: _ =>
+                (c1.toNat - '0'.toNat, c2.toNat - '0'.toNat, if c3 >= '5' then 1 else 0)
+              | []                  => (0, 0, 0)
+            some (w * 100 + d1 * 10 + d2 + roundUp)
+    | _ => none
+
 def asBps? : Value → Option Nat
-  | .float _ f   =>
-    if !f.isNaN && !f.isInf && f >= 0.0 && f <= 1.0e14 then some (f * 100.0 + 0.5).toUInt64.toNat else none
-  | .integer _ n => if n >= 0 then some (n.toNat * 100) else none
-  | _            => none
+  | .float ref f =>
+    let raw := (syntaxAtomText ref).trimAscii.copy.replace "_" ""
+    if raw.startsWith "-" then
+      none
+    else if !raw.isEmpty && !raw.contains 'e' && !raw.contains 'E' then
+      let unsigned := if raw.startsWith "+" then (raw.drop 1).copy else raw
+      parsePercentToBps unsigned
+    else if !f.isNaN && !f.isInf && f >= 0.0 && f <= Float.ofNat maxPercentValue then
+      some (Float.floor (f * 100.0 + 0.5)).toUInt64.toNat
+    else
+      none
+  | .integer ref n =>
+    let raw := (syntaxAtomText ref).trimAscii.copy
+    if raw.startsWith "-" then none
+    else if n >= 0 && n.toNat <= maxPercentValue then some (n.toNat * 100) else none
+  | _ => none
 
 def asMbToBytes? : Value → Option Nat
   | .float _ f   =>
@@ -734,8 +783,41 @@ def parseMbToBytesField (fileName fieldName : String) (tbl : Table) (key : Strin
 def asTable? : Value → Option Table
   | .table _ t => some t | _ => none
 
+/-- User-configurable `MEL_SUITE_*` tuning variables honored by Melpomene's suite runner.
+    All other `MEL_SUITE_*` variables and `MEL_TIMING_FD` are reserved for Melpomene's internal
+    worker and timing-pipe protocols. -/
+public def userConfigurableSuiteEnvVars : List String :=
+  ["MEL_SUITE_SEED", "MEL_SUITE_TARGET_MS", "MEL_SUITE_WARMUP_MS"]
+
+/-- Return `some reason` when `key` is a Melpomene-managed environment variable that users must
+    not set.
+    - `allowSuiteTuning := true` (default; manifest benchmark/runtime/matrix env tables `[env]`,
+      `[benchmarks.env]`, `[runtimes.<name>.env]`, `[matrix.env]`, `[benchmarks.matrix.env]`):
+      permits the documented user-tunable suite keys (`MEL_SUITE_SEED`, `MEL_SUITE_TARGET_MS`,
+      `MEL_SUITE_WARMUP_MS`) and rejects `MEL_TIMING_FD` plus all other `MEL_SUITE_*` keys.
+    - `allowSuiteTuning := false` (`[[verify]].env`, `seed_env`, and asymmetric CLI side overrides
+      `--base-env`/`--cand-env`): rejects `MEL_TIMING_FD` and all `MEL_SUITE_*` keys unconditionally. -/
+public def disallowedUserEnvVar? (key : String) (allowSuiteTuning : Bool := true) : Option String :=
+  if key == "MEL_TIMING_FD" then
+    some s!"cannot set Melpomene-managed key '{key}'"
+  else if key.startsWith "MEL_SUITE_" &&
+      (!allowSuiteTuning || !userConfigurableSuiteEnvVars.contains key) then
+    if allowSuiteTuning then
+      some s!"cannot set Melpomene-managed key '{key}' (user-configurable MEL_SUITE_* keys: {String.intercalate ", " userConfigurableSuiteEnvVars})"
+    else
+      some s!"cannot set Melpomene-managed key '{key}'"
+  else
+    none
+
+/-- Validate that a user-specified environment variable `key` is not reserved by Melpomene. -/
+public def checkUserEnvKey (ctx key : String) (allowSuiteTuning : Bool := true) : Except String Unit :=
+  match disallowedUserEnvVar? key allowSuiteTuning with
+  | some reason => .error s!"{ctx}: {reason}"
+  | none        => .ok ()
+
 def parseStringTable (fileName sectionName : String) (v : Value)
-    (allowEmptyVal : Bool := true) (isEnv : Bool := false) :
+    (allowEmptyVal : Bool := true) (isEnv : Bool := false)
+    (allowSuiteTuning : Bool := true) :
     Except String (List (String × String)) := do
   let some tbl := asTable? v
     | throw s!"{fileName}: '{sectionName}' must be a table of strings"
@@ -749,8 +831,10 @@ def parseStringTable (fileName sectionName : String) (v : Value)
       throw s!"{fileName}: '{sectionName}' keys must be non-empty"
     if k.contains '\x00' then
       throw s!"{fileName}: '{sectionName}' key '{k}' cannot contain NUL"
-    if isEnv && k.contains '=' then
-      throw s!"{fileName}: '{sectionName}' key '{k}' cannot contain '='"
+    if isEnv then
+      if k.contains '=' then
+        throw s!"{fileName}: '{sectionName}' key '{k}' cannot contain '='"
+      checkUserEnvKey s!"{fileName}: '{sectionName}'" k allowSuiteTuning
     if out.any (·.1 == k) then
       throw s!"{fileName}: '{sectionName}' has duplicate key '{k}'"
     let s ← match val with
@@ -935,11 +1019,7 @@ def parseCmdRuntimeTable (fileName name : String) (tbl : Table) :
   let env ← match tblGet tbl "env" with
     | none => pure ([] : List (String × String))
     | some ev =>
-      let kvs ← parseStringTable fileName s!"runtimes.{name}.env" ev (allowEmptyVal := true) (isEnv := true)
-      for (ek, _) in kvs do
-        if ek.startsWith "MEL_SUITE_" || ek == "MEL_TIMING_FD" then
-          throw s!"{fileName}: '{ctx}.env' cannot set Melpomene-managed key '{ek}'"
-      pure kvs
+      parseStringTable fileName s!"runtimes.{name}.env" ev (allowEmptyVal := true) (isEnv := true)
   let jit ← match tblGet tbl "jit" with
     | none                => pure none
     | some (.boolean _ b) => pure (some b)
@@ -1140,6 +1220,7 @@ def parseMatrixTable (fileName ctx : String) (v : Value)
         let ek := ekStr.trimAscii.copy
         if ek.isEmpty || ek.contains '=' || ek.contains '\x00' then
           throw s!"{fileName}: '{ctx}.env' has invalid variable name '{ek}'"
+        checkUserEnvKey s!"{fileName}: '{ctx}.env'" ek
         if envAxes.any (·.1 == ek) then
           throw s!"{fileName}: '{ctx}.env' has duplicate variable name '{ek}'"
         let vals ← parseMatrixAxisStrings fileName s!"{ctx}.env.{ek}" eVal (allowEmpty := true)
@@ -1236,17 +1317,18 @@ def validateSharePaths (fileName : String) (paths : List String) :
     on literal/default segments, without ever re-expanding `${...}`, `{repo_root}`, or `{var}`
     inside live environment variable values. -/
 public def expandEnvAndVars (s : String) (repoRoot : String) (vars : List (String × String) := [])
-    (fuel : Nat := 16) (lookupEnv : String → BaseIO (Option String) := IO.getEnv) : IO String := do
-  let bindings : List (String × String) := ("repo_root", repoRoot) :: vars
+    (fuel : Nat := 16) (lookupEnv : String → BaseIO (Option String) := IO.getEnv)
+    (expandBraced : Bool := true) : IO String := do
+  let bindings : List (String × String) := if expandBraced then ("repo_root", repoRoot) :: vars else []
   match fuel with
-  | 0 => return expandBracedPlaceholders s bindings
+  | 0 => return if expandBraced then expandBracedPlaceholders s bindings else s
   | fuel' + 1 =>
     let chars := s.toList.toArray
     let n := chars.size
     let mut out : String := ""
     let mut lit : String := ""
     let flushLit (o l : String) : String :=
-      if l.isEmpty then o else o ++ expandBracedPlaceholders l bindings
+      if l.isEmpty then o else if expandBraced then o ++ expandBracedPlaceholders l bindings else o ++ l
     let mut i : Nat := 0
     while i < n do
       if i + 1 < n && chars[i]! == '$' && chars[i + 1]! == '{' then
@@ -1270,9 +1352,9 @@ public def expandEnvAndVars (s : String) (repoRoot : String) (vars : List (Strin
               if hasColonDash then
                 match envVal? with
                 | some v =>
-                  if v.isEmpty then expandEnvAndVars (defVal?.getD "") repoRoot vars fuel' lookupEnv
+                  if v.isEmpty then expandEnvAndVars (defVal?.getD "") repoRoot vars fuel' lookupEnv expandBraced
                   else pure v
-                | none => expandEnvAndVars (defVal?.getD "") repoRoot vars fuel' lookupEnv
+                | none => expandEnvAndVars (defVal?.getD "") repoRoot vars fuel' lookupEnv expandBraced
               else
                 pure (envVal?.getD "")
             out := out ++ replacement
@@ -1290,7 +1372,8 @@ public def expandEnvAndVars (s : String) (repoRoot : String) (vars : List (Strin
 
 def expandEnvAndVarsChecked (s : String) (repoRoot : String)
     (vars : List (String × String)) (fileName fieldCtx : String)
-    (lookupEnv : String → BaseIO (Option String)) : IO (Except String String) := do
+    (lookupEnv : String → BaseIO (Option String)) (expandBraced : Bool := true) :
+    IO (Except String String) := do
   let errRef ← IO.mkRef (none : Option String)
   let guardedLookup (varName : String) : BaseIO (Option String) := do
     let v? ← lookupEnv varName
@@ -1299,9 +1382,14 @@ def expandEnvAndVarsChecked (s : String) (repoRoot : String)
       if containsPlaceholder v "harness_root" then
         errRef.modify fun e => e <|>
           some s!"{fileName}: '{fieldCtx}' expanded value cannot inject '\{harness_root}' from environment variable '{varName}'"
+      if !expandBraced then
+        for ph in ["runtime", "runtime_exe", "repo_root"] ++ vars.map Prod.fst do
+          if containsPlaceholder v ph then
+            errRef.modify fun e => e <|>
+              some s!"{fileName}: '{fieldCtx}' expanded value cannot inject '\{{ph}}' from environment variable '{varName}'"
       return some v
     | none => return none
-  let ev ← expandEnvAndVars s repoRoot vars 16 guardedLookup
+  let ev ← expandEnvAndVars s repoRoot vars 16 guardedLookup expandBraced
   if let some e ← errRef.get then return .error e
   if ev.contains '\x00' then
     return .error s!"{fileName}: '{fieldCtx}' expanded value cannot contain NUL"
@@ -1505,9 +1593,11 @@ public def Config.expandPlaceholders (cfg : Config) (repoRoot : String)
         | .ok m'   => pure (some m')
         | .error e => return .error e
     benches := benches.push { b with env := bEnv, matrix? := bMat'? }
+  let expVerifyEnvChecked (fieldCtx v : String) : IO (Except String String) :=
+    expandEnvAndVarsChecked v repoRoot varsList fileName fieldCtx lookupEnv (expandBraced := false)
   let mut verifies : Array VerifySpec := Array.emptyWithCapacity cfg.verify.length
   for v in cfg.verify do
-    let vEnv ← match ← expandCheckedKvList v.env s!"verify.{v.name.getD v.command}.env" expChecked with
+    let vEnv ← match ← expandCheckedKvList v.env s!"verify.{v.name.getD v.command}.env" expVerifyEnvChecked with
       | .ok xs   => pure xs
       | .error e => return .error e
     verifies := verifies.push { v with env := vEnv }
@@ -1701,7 +1791,7 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
             pure rts.toList
           | some _ =>
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'runtimes' must be an array of strings"
-        if !runtimes.isEmpty && !cmd.contains "{runtime}" then
+        if !runtimes.isEmpty && !containsPlaceholder cmd "runtime" then
           return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'runtimes' but 'command' does not contain '\{runtime}'"
         for rt in runtimes do
           if rt.startsWith "uv:" then
@@ -1727,10 +1817,10 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.runtime' but 'command' does not contain '\{runtime}'"
           if !m.extras.isEmpty && m.runtimes.isEmpty && inheritedRuntimes.isEmpty then
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.extras' without 'matrix.runtime', top-level '[matrix].runtime', or 'runtimes'"
-          if !m.extras.isEmpty && !cmd.contains "{runtime}" then
+          if !m.extras.isEmpty && !containsPlaceholder cmd "runtime" then
             return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets 'matrix.extras' but 'command' does not contain '\{runtime}'"
           for (vk, _) in m.varAxes do
-            if !cmd.contains s!"\{{vk}}" then
+            if !containsPlaceholder cmd vk then
               return .error s!"{fileName}: [[benchmarks]] entry '{id}' sets matrix axis '{vk}' but 'command' does not contain '\{{vk}}'"
         let jit ← match tblGet bt "jit" with
           | none                => pure none
@@ -1751,8 +1841,11 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
               for k in xs do
                 if !isEnvVarName k then
                   return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'seed_env' contains invalid env var name '{k}'"
-                if k.startsWith "MEL_SUITE_" || k == "MEL_TIMING_FD" then
-                  return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'seed_env' cannot set Melpomene-managed key '{k}'"
+                -- `seed_env` lists target RNG env vars that mirror `MEL_SUITE_SEED`, so all
+                -- `MEL_SUITE_*` keys (including `MEL_SUITE_SEED`) and `MEL_TIMING_FD` are invalid here.
+                if let .error e := checkUserEnvKey
+                    s!"{fileName}: [[benchmarks]] entry '{id}' 'seed_env'" k (allowSuiteTuning := false) then
+                  return .error e
                 if !out.contains k then out := out.push k
               pure (some out.toList)
         if seedEnv?.isSome && !suite then
@@ -1866,7 +1959,7 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
           | return .error s!"{fileName}: [[verify]] entry missing string 'command'"
         if vcmd.trimAscii.isEmpty then
           return .error s!"{fileName}: [[verify]] entry 'command' must be non-empty"
-        if vcmd.contains "{input}" then
+        if containsPlaceholder vcmd "input" then
           return .error s!"{fileName}: [[verify]] entry 'command' cannot contain '\{input}'"
         let vname ← match tblGet vt "name" with
           | none => pure none
@@ -1904,7 +1997,7 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
         let vEnv ← match tblGet vt "env" with
           | none => pure ([] : List (String × String))
           | some ev =>
-            match parseStringTable fileName s!"verify.{vname.getD vcmd}.env" ev (allowEmptyVal := true) (isEnv := true) with
+            match parseStringTable fileName s!"verify.{vname.getD vcmd}.env" ev (allowEmptyVal := true) (isEnv := true) (allowSuiteTuning := false) with
             | .ok xs   => pure xs
             | .error e => return .error e
         verifies := verifies.push { name := vname, command := vcmd, benchmarks := vBenchmarks, timeoutSeconds, minStackMb := vMinStackMb, env := vEnv }

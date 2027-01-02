@@ -1428,6 +1428,61 @@ public def computeMultiCellRollups (rows : Array MultiCellSummaryRow) : MultiCel
 def shouldShowMultiCellGroups (rollups : MultiCellRollups) : Bool :=
   rollups.groups.size > 1 || (rollups.groups.size == 1 && rollups.overall?.isNone)
 
+public section
+
+inductive ColAlign where
+  | left
+  | right
+  deriving Repr, BEq, Inhabited
+
+structure TableColumn where
+  header    : String
+  values    : Array String
+  align     : ColAlign := .right
+  minWidth  : Nat := 0
+  maxWidth? : Option Nat := none
+  deriving Repr, BEq, Inhabited
+
+end
+
+def formatTableCell (align : ColAlign) (s : String) (w : Nat) (isHeader : Bool) : String :=
+  match align with
+  | .left  => if isHeader then padRight s w else truncRight s w
+  | .right => if s.length <= w then padLeft s w else truncRight s w
+
+/-- Render dynamically aligned table lines (header + `rowCount` body rows) from `cols`.
+    Measures only the first `rowCount` values of each column with floor
+    `max col.minWidth col.header.length` and clamps `maxWidth?` to at least `col.header.length`
+    so headers never overflow their column width. -/
+public def renderAlignedTableLines (indent : String) (cols : Array TableColumn)
+    (rowCount : Nat) : Array String := Id.run do
+  if cols.isEmpty || rowCount == 0 then return #[]
+  let sized : Array (TableColumn × Nat) := cols.map fun col =>
+    let floorW := max col.minWidth col.header.length
+    let rawW := colWidth floorW (col.values.extract 0 rowCount)
+    let w := match col.maxWidth? with
+      | some cap => max col.header.length (min cap rawW)
+      | none     => rawW
+    (col, w)
+  let renderRow (isHeader : Bool) (rowIdx : Nat) : String := Id.run do
+    let mut line := indent
+    let mut first := true
+    for (col, w) in sized do
+      let cell := if isHeader then col.header else col.values[rowIdx]?.getD ""
+      if !first then line := line ++ "  "
+      first := false
+      line := line ++ formatTableCell col.align cell w isHeader
+    return line
+  let mut lines : Array String := Array.emptyWithCapacity (rowCount + 1)
+  lines := lines.push (renderRow true 0)
+  for r in 0...<rowCount do
+    lines := lines.push (renderRow false r)
+  return lines
+
+def printAlignedTable (indent : String) (cols : Array TableColumn) (rowCount : Nat) : IO Unit := do
+  for line in renderAlignedTableLines indent cols rowCount do
+    IO.println line
+
 /-- Dynamically aligned multi-cell summary table with optional per-group and overall geometric-mean
     rollups, shared by multi-cell `compare` (`isProbe = false`) and `probe` (`isProbe = true`). -/
 public def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Bool := false) : IO Unit := do
@@ -1444,8 +1499,6 @@ public def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Boo
   let rssStrs := rows.map fun r =>
     if r.parityMismatch then "-"
     else s!"{fmtBytes r.candPeakMem} ({fmtPeakRssDelta r.basePeakMem r.memDeltaBps})"
-  let cellW := min 48 (colWidth 4 cellStrs)
-  let rssW := colWidth 8 rssStrs
   let hasInstData :=
     rows.any (fun r => !r.parityMismatch && r.baseInst?.getD 0 > 0 && r.candInst?.isSome)
   let hasCycData :=
@@ -1454,128 +1507,57 @@ public def printMultiCellTable (rows : Array MultiCellSummaryRow) (isProbe : Boo
     rows.any (fun r => !r.parityMismatch && r.baseUserNs?.getD 0 > 0 && r.candUserNs?.isSome)
   let hasMinFltData :=
     rows.any (fun r => !r.parityMismatch && r.baseMinFaults?.getD 0 > 0 && r.candMinFaults?.isSome)
-  let instDStrs := rows.map fun r => fmtOptDelta r.baseInst? r.candInst? r.parityMismatch
-  let cycDStrs := rows.map fun r => fmtOptDelta r.baseCyc? r.candCyc? r.parityMismatch
-  let userDStrs := rows.map fun r => fmtOptDelta r.baseUserNs? r.candUserNs? r.parityMismatch
-  let minFltDStrs := rows.map fun r => fmtOptDelta r.baseMinFaults? r.candMinFaults? r.parityMismatch
-  let instDW := colWidth 6 instDStrs
-  let cycDW := colWidth 5 cycDStrs
-  let userDW := colWidth 6 userDStrs
-  let minFltDW := colWidth 8 minFltDStrs
-  IO.println s!"Summary ({rows.size} cells):"
-  if !isProbe then
-    let showMetric := rows.any (·.metric != .wall)
-    let showWallDelta := showMetric
-    let showInstDelta := hasInstData && !rows.all (·.metric == .instructions)
-    let showCycDelta := hasCycData && !rows.all (·.metric == .cycles)
-    let showUserDelta := hasUserData && !rows.all (·.metric == .user)
-    let showMinFltDelta := hasMinFltData && !rows.all (·.metric == .minorFaults)
-    let metStrs := rows.map fun r => r.metric.asStr
-    let verdStrs := rows.map fun r =>
-      if r.parityMismatch then Verdict.parityMismatch.name else r.verdict?.getD "-"
+  let showMetric := rows.any (·.metric != .wall)
+  let showInstDelta := hasInstData && !rows.all (·.metric == .instructions)
+  let showCycDelta := hasCycData && !rows.all (·.metric == .cycles)
+  let showUserDelta := hasUserData && !rows.all (·.metric == .user)
+  let showMinFltDelta := hasMinFltData && !rows.all (·.metric == .minorFaults)
+  let mut cols : Array TableColumn := #[
+    { header := "Cell", values := cellStrs, align := .left, maxWidth? := some 48 }
+  ]
+  if !isProbe || showMetric then
     let deltaStrs := rows.map fun r =>
-      if r.parityMismatch then "-"
+      if r.parityMismatch then
+        if isProbe then Verdict.parityMismatch.name else "-"
       else fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
     let facStrs := rows.map fun r =>
       if r.parityMismatch then "-"
       else fmtFactorForMetric r.metric (effFactor r)
-    let wallDStrs := rows.map fun r =>
-      if r.parityMismatch then "-"
-      else if r.metric == .wall then fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
-      else if r.baseWallNs == 0 then "-"
-      else fmtDeltaBps (relDeltaBps r.baseWallNs r.candWallNs)
-    let metW := colWidth 6 metStrs
-    let verdW := colWidth 7 verdStrs
-    let deltaW := colWidth 5 deltaStrs
-    let facW := colWidth 6 facStrs
-    let wallDW := colWidth 6 wallDStrs
-    let mut hdr := s!"  {padRight "Cell" cellW}"
-    if showMetric then hdr := hdr ++ s!"  {padRight "Metric" metW}"
-    hdr := hdr ++ s!"  {padRight "Verdict" verdW}  {padLeft "Delta" deltaW}  {padLeft "Factor" facW}"
-    if showWallDelta then hdr := hdr ++ s!"  {padLeft "Wall Δ" wallDW}"
-    if showInstDelta then hdr := hdr ++ s!"  {padLeft "Inst Δ" instDW}"
-    if showCycDelta then hdr := hdr ++ s!"  {padLeft "Cyc Δ" cycDW}"
-    if showUserDelta then hdr := hdr ++ s!"  {padLeft "User Δ" userDW}"
-    if showMinFltDelta then hdr := hdr ++ s!"  {padLeft "MinFlt Δ" minFltDW}"
-    hdr := hdr ++ s!"  {padLeft "Peak RSS" rssW}"
-    IO.println hdr
-    for i in 0...<rows.size do
-      let mut line := s!"  {truncRight cellStrs[i]! cellW}"
-      if showMetric then line := line ++ s!"  {padRight metStrs[i]! metW}"
-      line := line ++ s!"  {padRight verdStrs[i]! verdW}  {padLeft deltaStrs[i]! deltaW}  {padLeft facStrs[i]! facW}"
-      if showWallDelta then line := line ++ s!"  {padLeft wallDStrs[i]! wallDW}"
-      if showInstDelta then line := line ++ s!"  {padLeft instDStrs[i]! instDW}"
-      if showCycDelta then line := line ++ s!"  {padLeft cycDStrs[i]! cycDW}"
-      if showUserDelta then line := line ++ s!"  {padLeft userDStrs[i]! userDW}"
-      if showMinFltDelta then line := line ++ s!"  {padLeft minFltDStrs[i]! minFltDW}"
-      line := line ++ s!"  {padLeft rssStrs[i]! rssW}"
-      IO.println line
-  else
-    let showMetric := rows.any (·.metric != .wall)
     if showMetric then
-      let showInstDelta := hasInstData && !rows.all (·.metric == .instructions)
-      let showCycDelta := hasCycData && !rows.all (·.metric == .cycles)
-      let showUserDelta := hasUserData && !rows.all (·.metric == .user)
-      let showMinFltDelta := hasMinFltData && !rows.all (·.metric == .minorFaults)
-      let metStrs := rows.map fun r => r.metric.asStr
-      let deltaStrs := rows.map fun r =>
-        if r.parityMismatch then Verdict.parityMismatch.name
-        else fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
-      let facStrs := rows.map fun r =>
-        if r.parityMismatch then "-"
-        else fmtFactorForMetric r.metric (effFactor r)
+      cols := cols.push { header := "Metric", values := rows.map fun r => r.metric.asStr, align := .left }
+    if !isProbe then
+      let verdStrs := rows.map fun r =>
+        if r.parityMismatch then Verdict.parityMismatch.name else r.verdict?.getD "-"
+      cols := cols.push { header := "Verdict", values := verdStrs, align := .left }
+    cols := cols.push { header := "Delta", values := deltaStrs }
+    cols := cols.push { header := "Factor", values := facStrs }
+    if showMetric then
       let wallDStrs := rows.map fun r =>
         if r.parityMismatch then "-"
         else if r.metric == .wall then fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
         else if r.baseWallNs == 0 then "-"
         else fmtDeltaBps (relDeltaBps r.baseWallNs r.candWallNs)
-      let metW := colWidth 6 metStrs
-      let deltaW := colWidth 5 deltaStrs
-      let facW := colWidth 6 facStrs
-      let wallDW := colWidth 6 wallDStrs
-      let mut hdr := s!"  {padRight "Cell" cellW}  {padRight "Metric" metW}  {padLeft "Delta" deltaW}  {padLeft "Factor" facW}  {padLeft "Wall Δ" wallDW}"
-      if showInstDelta then hdr := hdr ++ s!"  {padLeft "Inst Δ" instDW}"
-      if showCycDelta then hdr := hdr ++ s!"  {padLeft "Cyc Δ" cycDW}"
-      if showUserDelta then hdr := hdr ++ s!"  {padLeft "User Δ" userDW}"
-      if showMinFltDelta then hdr := hdr ++ s!"  {padLeft "MinFlt Δ" minFltDW}"
-      hdr := hdr ++ s!"  {padLeft "Peak RSS" rssW}"
-      IO.println hdr
-      for i in 0...<rows.size do
-        let mut line := s!"  {truncRight cellStrs[i]! cellW}  {padRight metStrs[i]! metW}  {padLeft deltaStrs[i]! deltaW}  {padLeft facStrs[i]! facW}  {padLeft wallDStrs[i]! wallDW}"
-        if showInstDelta then line := line ++ s!"  {padLeft instDStrs[i]! instDW}"
-        if showCycDelta then line := line ++ s!"  {padLeft cycDStrs[i]! cycDW}"
-        if showUserDelta then line := line ++ s!"  {padLeft userDStrs[i]! userDW}"
-        if showMinFltDelta then line := line ++ s!"  {padLeft minFltDStrs[i]! minFltDW}"
-        line := line ++ s!"  {padLeft rssStrs[i]! rssW}"
-        IO.println line
-    else
-      let showInstDelta := hasInstData
-      let showCycDelta := hasCycData
-      let showUserDelta := hasUserData
-      let showMinFltDelta := hasMinFltData
-      let wallStrs := rows.map fun r =>
-        if r.parityMismatch || r.isSuite || (r.baseWallNs == 0 && r.candWallNs == 0) then "-"
-        else s!"{fmtDurationNs r.baseWallNs} -> {fmtDurationNs r.candWallNs}"
-      let wallDStrs := rows.map fun r =>
-        if r.parityMismatch then Verdict.parityMismatch.name
-        else fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
-      let wallW := colWidth 4 wallStrs
-      let wallDW := colWidth 6 wallDStrs
-      let mut hdr := s!"  {padRight "Cell" cellW}  {padLeft "Wall" wallW}  {padLeft "Wall Δ" wallDW}"
-      if showInstDelta then hdr := hdr ++ s!"  {padLeft "Inst Δ" instDW}"
-      if showCycDelta then hdr := hdr ++ s!"  {padLeft "Cyc Δ" cycDW}"
-      if showUserDelta then hdr := hdr ++ s!"  {padLeft "User Δ" userDW}"
-      if showMinFltDelta then hdr := hdr ++ s!"  {padLeft "MinFlt Δ" minFltDW}"
-      hdr := hdr ++ s!"  {padLeft "Peak RSS" rssW}"
-      IO.println hdr
-      for i in 0...<rows.size do
-        let mut line := s!"  {truncRight cellStrs[i]! cellW}  {padLeft wallStrs[i]! wallW}  {padLeft wallDStrs[i]! wallDW}"
-        if showInstDelta then line := line ++ s!"  {padLeft instDStrs[i]! instDW}"
-        if showCycDelta then line := line ++ s!"  {padLeft cycDStrs[i]! cycDW}"
-        if showUserDelta then line := line ++ s!"  {padLeft userDStrs[i]! userDW}"
-        if showMinFltDelta then line := line ++ s!"  {padLeft minFltDStrs[i]! minFltDW}"
-        line := line ++ s!"  {padLeft rssStrs[i]! rssW}"
-        IO.println line
+      cols := cols.push { header := "Wall Δ", values := wallDStrs }
+  else
+    let wallStrs := rows.map fun r =>
+      if r.parityMismatch || r.isSuite || (r.baseWallNs == 0 && r.candWallNs == 0) then "-"
+      else s!"{fmtDurationNs r.baseWallNs} -> {fmtDurationNs r.candWallNs}"
+    let wallDStrs := rows.map fun r =>
+      if r.parityMismatch then Verdict.parityMismatch.name
+      else fmtTimeDeltaBps r.basePrimary r.deltaBps (effFactor r)
+    cols := cols.push { header := "Wall", values := wallStrs }
+    cols := cols.push { header := "Wall Δ", values := wallDStrs }
+  if showInstDelta then
+    cols := cols.push { header := "Inst Δ", values := rows.map fun r => fmtOptDelta r.baseInst? r.candInst? r.parityMismatch }
+  if showCycDelta then
+    cols := cols.push { header := "Cyc Δ", values := rows.map fun r => fmtOptDelta r.baseCyc? r.candCyc? r.parityMismatch }
+  if showUserDelta then
+    cols := cols.push { header := "User Δ", values := rows.map fun r => fmtOptDelta r.baseUserNs? r.candUserNs? r.parityMismatch }
+  if showMinFltDelta then
+    cols := cols.push { header := "MinFlt Δ", values := rows.map fun r => fmtOptDelta r.baseMinFaults? r.candMinFaults? r.parityMismatch }
+  cols := cols.push { header := "Peak RSS", values := rssStrs }
+  IO.println s!"Summary ({rows.size} cells):"
+  printAlignedTable "  " cols rows.size
   let rollups := computeMultiCellRollups rows
   if shouldShowMultiCellGroups rollups then
     let multiGroupMetrics :=
@@ -1606,44 +1588,25 @@ public def printMultiCellDiagnoseTable (rows : Array DiagnoseSummaryRow) : IO Un
   if rows.size <= 1 then return
   let cellStrs := rows.map (·.label)
   let wallStrs := rows.map fun r => if r.wallNs > 0 then fmtDurationNs r.wallNs else "-"
-  let userStrs := rows.map fun r => match r.userNs? with | some u => if u > 0 then fmtDurationNs u else "-" | none => "-"
-  let instStrs := rows.map fun r => match r.inst? with | some v => fmtCountShort v | none => "-"
-  let cycStrs := rows.map fun r => match r.cyc? with | some v => fmtCountShort v | none => "-"
-  let ipcStrs := rows.map fun r => match r.ipcX100? with | some v => fmtFixed2 v | none => "-"
-  let minFltStrs := rows.map fun r => match r.minFaults? with | some v => fmtCountShort v | none => "-"
   let rssStrs := rows.map fun r => if r.peakMem > 0 then fmtBytes r.peakMem else "n/a"
-  let showUser := rows.any (fun r => r.userNs?.getD 0 > 0)
-  let showInst := rows.any (·.inst?.isSome)
-  let showCyc := rows.any (·.cyc?.isSome)
-  let showIpc := rows.any (·.ipcX100?.isSome)
-  let showMinFlt := rows.any (·.minFaults?.isSome)
   let timeHdr := if rows.any (·.steadyState) then "Time" else "Wall"
-  let cellW := min 48 (colWidth 4 cellStrs)
-  let wallW := colWidth timeHdr.length wallStrs
-  let userW := colWidth 4 userStrs
-  let instW := colWidth 4 instStrs
-  let cycW := colWidth 3 cycStrs
-  let ipcW := colWidth 3 ipcStrs
-  let minFltW := colWidth 6 minFltStrs
-  let rssW := colWidth 8 rssStrs
+  let mut cols : Array TableColumn := #[
+    { header := "Cell", values := cellStrs, align := .left, maxWidth? := some 48 },
+    { header := timeHdr, values := wallStrs }
+  ]
+  if rows.any (fun r => r.userNs?.getD 0 > 0) then
+    cols := cols.push { header := "User", values := rows.map fun r => match r.userNs? with | some u => if u > 0 then fmtDurationNs u else "-" | none => "-" }
+  if rows.any (·.inst?.isSome) then
+    cols := cols.push { header := "Inst", values := rows.map fun r => match r.inst? with | some v => fmtCountShort v | none => "-" }
+  if rows.any (·.cyc?.isSome) then
+    cols := cols.push { header := "Cyc", values := rows.map fun r => match r.cyc? with | some v => fmtCountShort v | none => "-" }
+  if rows.any (·.ipcX100?.isSome) then
+    cols := cols.push { header := "IPC", values := rows.map fun r => match r.ipcX100? with | some v => fmtFixed2 v | none => "-" }
+  if rows.any (·.minFaults?.isSome) then
+    cols := cols.push { header := "MinFlt", values := rows.map fun r => match r.minFaults? with | some v => fmtCountShort v | none => "-" }
+  cols := cols.push { header := "Peak RSS", values := rssStrs }
   IO.println s!"Summary ({rows.size} cells):"
-  let mut hdr := s!"  {padRight "Cell" cellW}  {padLeft timeHdr wallW}"
-  if showUser then hdr := hdr ++ s!"  {padLeft "User" userW}"
-  if showInst then hdr := hdr ++ s!"  {padLeft "Inst" instW}"
-  if showCyc then hdr := hdr ++ s!"  {padLeft "Cyc" cycW}"
-  if showIpc then hdr := hdr ++ s!"  {padLeft "IPC" ipcW}"
-  if showMinFlt then hdr := hdr ++ s!"  {padLeft "MinFlt" minFltW}"
-  hdr := hdr ++ s!"  {padLeft "Peak RSS" rssW}"
-  IO.println hdr
-  for i in 0...<rows.size do
-    let mut line := s!"  {truncRight cellStrs[i]! cellW}  {padLeft wallStrs[i]! wallW}"
-    if showUser then line := line ++ s!"  {padLeft userStrs[i]! userW}"
-    if showInst then line := line ++ s!"  {padLeft instStrs[i]! instW}"
-    if showCyc then line := line ++ s!"  {padLeft cycStrs[i]! cycW}"
-    if showIpc then line := line ++ s!"  {padLeft ipcStrs[i]! ipcW}"
-    if showMinFlt then line := line ++ s!"  {padLeft minFltStrs[i]! minFltW}"
-    line := line ++ s!"  {padLeft rssStrs[i]! rssW}"
-    IO.println line
+  printAlignedTable "  " cols rows.size
 
 public def multiCellGroupToJson (g : MultiCellGroupRollup) : Json :=
   Json.mkObj [

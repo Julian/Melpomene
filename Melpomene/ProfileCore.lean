@@ -182,6 +182,22 @@ def symMatchesOwnedPrefix (pfx sym : String) : Bool :=
 
 end
 
+/-- True when `path` (or its basename) denotes a native shared library
+    (`.dylib`, `.so`, `.so.<digit>*`, `.dll`, `.jnilib`, `.bundle`, and optionally `.tmp`
+    for extracted JNI libraries). -/
+public def isSharedLibFileName (path : String) (allowTmp : Bool := false) : Bool :=
+  if path.isEmpty then false
+  else
+    let fileBase := ((path.splitOn "/").getLast?.getD path).toLower
+    let hasVersionedSo : Bool :=
+      match fileBase.splitOn ".so." with
+      | stem :: rest :: _ => !stem.isEmpty && rest.toSlice.front?.any Char.isDigit
+      | _                 => false
+    fileBase.endsWith ".dylib" || fileBase.endsWith ".so" ||
+    fileBase.endsWith ".dll" || fileBase.endsWith ".jnilib" ||
+    fileBase.endsWith ".bundle" || (allowTmp && fileBase.endsWith ".tmp") ||
+    hasVersionedSo
+
 /-- Default ownership heuristic: flags common libc/kernel/allocator/runtime/stdlib/venv frames as external. -/
 public def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool :=
   let externalPrefixes := [
@@ -214,16 +230,8 @@ public def defaultSymbolIsOwned (sym : String) (fileOpt : Option String) : Bool 
   else match fileOpt with
     | some f =>
       let fileBase := ((f.splitOn "/").getLast?.getD f).toLower
-      let hasVersionedSo : Bool :=
-        match fileBase.splitOn ".so." with
-        | stem :: rest :: _ => !stem.isEmpty && rest.toSlice.front?.any Char.isDigit
-        | _                 => false
-      let isSharedLibFile :=
-        fileBase.endsWith ".dylib" || fileBase.endsWith ".so" ||
-        fileBase.endsWith ".dll" || fileBase.endsWith ".jnilib" ||
-        fileBase.endsWith ".bundle" || hasVersionedSo
       let isSystemRuntimeLib :=
-        isSharedLibFile &&
+        isSharedLibFileName f &&
         (fileBase.startsWith "libjvm." || fileBase.startsWith "libjava." ||
          fileBase.startsWith "libjimage." || fileBase.startsWith "libnio." ||
          fileBase.startsWith "libzip." || fileBase.startsWith "libnet." ||

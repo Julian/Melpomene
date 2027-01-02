@@ -25,6 +25,16 @@ name = "versionFile"
 path = "VERSION"
 text = true
 
+[[input_file]]
+name = "melPyProfScript"
+path = "Melpomene/scripts/mel_pyprof.py"
+text = true
+
+[[input_file]]
+name = "melTachyonAttachScript"
+path = "Melpomene/scripts/mel_tachyon_attach.py"
+text = true
+
 [[lean_lib]]
 name = "MelpomeneVersion"
 roots = ["Melpomene.Version"]
@@ -32,6 +42,7 @@ needs = ["versionFile"]
 
 [[lean_lib]]
 name = "Melpomene"
+needs = ["melPyProfScript", "melTachyonAttachScript"]
 roots = [
   "Melpomene.Exec",
   "Melpomene.Config",
@@ -48,6 +59,11 @@ roots = [
   "Melpomene.Store",
   "Melpomene.Runtime",
   "Melpomene.Doctor",
+  "Melpomene.Cli.Common",
+  "Melpomene.Cli.Diagnose",
+  "Melpomene.Cli.Compare",
+  "Melpomene.Cli.Probe",
+  "Melpomene.Cli.Store",
   "Melpomene.Cli",
 ]
 
@@ -62,6 +78,21 @@ srcDir = "adapters/lean"
 [[lean_exe]]
 name = "mel"
 root = "Melpomene.Main"
+
+[[lean_lib]]
+name = "Test"
+roots = [
+  "Test.Common",
+  "Test.Exec",
+  "Test.Config",
+  "Test.Profile",
+  "Test.ProfileTiming",
+  "Test.Suite",
+  "Test.UvLive",
+  "Test.CliCore",
+  "Test.CliMatrix",
+  "Test.Cli",
+]
 
 [[lean_exe]]
 name = "mel-test"

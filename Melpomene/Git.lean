@@ -1,6 +1,7 @@
 module
 
-import Melpomene.Exec
+public import Melpomene.Exec
+import Lean.Data.Json
 
 namespace Melpomene.Git
 
@@ -81,12 +82,42 @@ public def gitHardenedEnv : Array (String × String) := #[
 /-- Run `git` hermetically: repo-local `GIT_*` env vars cleared, lazy network fetches / protocols /
     fsmonitor / hooks / split-index / sparse-checkout disabled. Caller `env` applies last so
     explicit overrides (e.g. `GIT_INDEX_FILE`) still take effect. -/
-def runGit (args : Array String) (cwd : String) (timeoutMs : Nat := 15000)
+public def runGitHardened (args : Array String) (cwd : String) (timeoutMs : Nat := 15000)
     (env : Array (String × String) := #[]) : IO ExecResult :=
   execTimed (#["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
                "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false",
                "-c", "core.sparseCheckout=false", "-c", "protocol.allow=never"] ++ args)
     cwd timeoutMs (gitHardenedEnv ++ env) gitLocalEnvVars
+
+private def runGit (args : Array String) (cwd : String) (timeoutMs : Nat := 15000)
+    (env : Array (String × String) := #[]) : IO ExecResult :=
+  runGitHardened args cwd timeoutMs env
+
+/-- Canonical 64-bit FNV-1a offset basis shared across worktree/venv/build fingerprinting. -/
+public def fnv1a64OffsetBasis : UInt64 := 0xcbf29ce484222325
+
+/-- Update a 64-bit FNV-1a hash with raw bytes. -/
+public def fnv1a64Update (h : UInt64) (bs : ByteArray) : UInt64 := Id.run do
+  let mut acc := h
+  for b in bs.data do
+    acc := (acc ^^^ UInt64.ofNat b.toNat) * 0x100000001b3
+  return acc
+
+/-- Update a 64-bit FNV-1a hash with a NUL-delimited UTF-8 string field. -/
+public def fnv1a64HashStr (h : UInt64) (s : String) : UInt64 :=
+  fnv1a64Update (fnv1a64Update h s.toUTF8) "\x00".toUTF8
+
+private def hexDigits : Array Char :=
+  #['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+
+/-- Format a 64-bit unsigned integer as 16 lowercase hexadecimal digits. -/
+public def u64ToHex16 (v : UInt64) : String := Id.run do
+  let mut out : List Char := []
+  let mut cur := v
+  for _ in 0...<16 do
+    out := hexDigits[(cur &&& 0xf).toNat]! :: out
+    cur := cur >>> 4
+  return String.ofList out
 
 /-- Resolve `(repoRoot, relPrefix)` for `dir` using `git rev-parse`. -/
 public def resolveRepo (dir : String := ".") : IO (Except String (String × String)) := do
@@ -254,9 +285,113 @@ public def pythonManifestsMatch (dirA dirB : String) (requireAny : Bool := false
     if !(← optFilesEqual a b) then return false
   return !requireAny || hasAny
 
+private def isStrictPyVersionSuffix (s : String) : Bool :=
+  if s.isEmpty then true
+  else
+    let cs := s.toList
+    let maj := cs.takeWhile Char.isDigit
+    if maj.isEmpty then false
+    else
+      let afterMaj := cs.dropWhile Char.isDigit
+      let afterVer := match afterMaj with
+        | '.' :: rest =>
+          let minDigits := rest.takeWhile Char.isDigit
+          if minDigits.isEmpty then ['.']
+          else rest.dropWhile Char.isDigit
+        | other => other
+      afterVer.all fun c => c == 't' || c == 'd' || c == 'm' || c == 'u'
+
+/-- True when `interp` (path or bare name) has a strict Python interpreter basename
+    (`python`, `python2`, `python3`, `python3.12`, `python3.13t`, `python3.13d`, `pypy`, `pypy3`,
+    `pypy3.10`, `graalpy`, `graalpy3`, `graalpy3.11`, `jython`, `jython2.7`), rejecting
+    non-interpreters such as `python3-config`, `pypy3-config`, or `python3.`. -/
+public def isPythonInterpreterExe (interp : String) : Bool :=
+  let clean := interp.trimAscii.copy
+  let unq :=
+    if (clean.startsWith "'" && clean.endsWith "'" && clean.length >= 2) ||
+       (clean.startsWith "\"" && clean.endsWith "\"" && clean.length >= 2) then
+      ((clean.drop 1).dropEnd 1).copy
+    else clean
+  if unq.isEmpty || unq.contains '\x00' then false
+  else
+    let base := ((System.FilePath.mk unq).fileName.getD unq).toLower
+    let stems := ["python", "pypy", "graalpy", "jython"]
+    stems.any fun stem =>
+      base.startsWith stem && isStrictPyVersionSuffix (base.drop stem.length).copy
+
+private def isPep263CodingLine (line : String) : Bool :=
+  let trimmed := (line.dropWhile fun c => c == ' ' || c == '\t' || c == '\x0c').copy
+  if !trimmed.startsWith "#" then false
+  else
+    let rec hasCoding : List Char → Bool
+      | 'c' :: 'o' :: 'd' :: 'i' :: 'n' :: 'g' :: sep :: rest =>
+        if sep == ':' || sep == '=' then
+          let afterWs := rest.dropWhile fun c => c == ' ' || c == '\t'
+          match afterWs with
+          | c :: _ => c.isAlphanum || c == '-' || c == '_' || c == '.'
+          | []     => false
+        else hasCoding (sep :: rest)
+      | _ :: rest => hasCoding rest
+      | []        => false
+    hasCoding trimmed.toList
+
+private def startsWithPyStringLiteral (s : String) : Bool :=
+  let cs := s.toList
+  let isQuote (c : Char) : Bool := c == '"' || c == '\''
+  let isPfx (c : Char) : Bool :=
+    let l := c.toLower
+    l == 'r' || l == 'u' || l == 'b' || l == 'f'
+  match cs with
+  | c :: _ =>
+    if isQuote c then true
+    else if isPfx c then
+      match cs.drop 1 with
+      | c2 :: _ =>
+        if isQuote c2 then true
+        else if isPfx c2 then
+          match cs.drop 2 with
+          | c3 :: _ => isQuote c3
+          | []      => false
+        else false
+      | [] => false
+    else false
+  | [] => false
+
+private def hasDocstringBeforeFutureImport (raw : ByteArray) (startIdx : Nat) : Bool := Id.run do
+  let lim := min raw.size (startIdx + 8192)
+  let mut i := startIdx
+  let mut sawFirstStmt := false
+  while i < lim do
+    let mut j := i
+    while j < lim && raw.get! j != 0x0a do
+      j := j + 1
+    let mut lineChars : Array Char := Array.emptyWithCapacity (j - i)
+    for k in i...<j do
+      let b := raw.get! k
+      if b != 0x0d then
+        lineChars := lineChars.push (if b < 128 then Char.ofNat b.toNat else '?')
+    let line := String.ofList lineChars.toList
+    let trimmed := line.trimAscii.copy
+    if !sawFirstStmt then
+      if !trimmed.isEmpty && !trimmed.startsWith "#" then
+        sawFirstStmt := true
+        if !startsWithPyStringLiteral trimmed then return false
+        if line.contains "from __future__ " || line.contains "from __future__\t" then
+          return true
+    else
+      if line.startsWith "from __future__ " || line.startsWith "from __future__\t" then
+        return true
+    i := j + 1
+  return false
+
 /-- Rewrite `#!` shebangs (including multi-line `#!/bin/sh` + `'''exec'` `uv`/`pip` trampolines)
     in regular script wrappers under a cloned/relocated `<wtVenv>/bin/` so console entrypoints
     (e.g. `pytest`, `mypy`) invoke the target venv instead of `liveVenv`.
+    For Python scripts whose rewritten path contains whitespace or exceeds 125 bytes, emits the
+    standard single-file POSIX `#!/bin/sh` + `'''exec'` polyglot header (preserving `$0`, PEP 263
+    coding cookies, and zero hidden dotfiles; skipping scripts with a module docstring before
+    `from __future__ import`). Non-Python scripts exceeding shebang limits are left untouched with
+    a warning rather than synthesizing hidden sibling files.
     Refuses to follow a symlinked `wtVenv` or `bin/` directory outside `wtVenvReal`. -/
 public def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.FilePath) : IO Unit := do
   if (← lstatType? wtVenv) != some .dir then return
@@ -265,14 +400,21 @@ public def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.File
   if (← lstatType? binDir) != some .dir then return
   let binReal ← try IO.FS.realPath binDir catch _ => return
   if !isPathContained wtVenvReal binReal then return
-  let oldReal := liveVenvReal.toString
-  let oldRaw := liveVenv.toString
-  let newRoot := wtVenvReal.toString
-  if oldReal == newRoot then return
+  let stripSlash (s : String) : String := (s.dropEndWhile (· == '/')).copy
+  let oldReal := stripSlash liveVenvReal.toString
+  let oldRaw := stripSlash liveVenv.toString
+  let newRoot := stripSlash wtVenvReal.toString
+  if oldReal.isEmpty || newRoot.isEmpty || oldReal == newRoot then return
   let shQuote (s : String) : String := "'" ++ s.replace "'" "'\"'\"'" ++ "'"
-  let replaceRoot (s : String) (replacement : String) : String :=
-    let s1 := s.replace oldReal replacement
-    if oldRaw != oldReal then s1.replace oldRaw replacement else s1
+  let replaceRoot (s : String) : String :=
+    let s1 := s.replace (oldReal ++ "/") (newRoot ++ "/")
+    if !oldRaw.isEmpty && oldRaw != oldReal then s1.replace (oldRaw ++ "/") (newRoot ++ "/") else s1
+  let rewriteRootPrefix? (tok : String) : Option String :=
+    if tok.startsWith (oldReal ++ "/") then
+      some (newRoot ++ (tok.drop oldReal.length).copy)
+    else if !oldRaw.isEmpty && oldRaw != oldReal && tok.startsWith (oldRaw ++ "/") then
+      some (newRoot ++ (tok.drop oldRaw.length).copy)
+    else none
   let hasWs (s : String) : Bool := s.any fun c => c == ' ' || c == '\t' || c == '\r' || c == '\n'
   let writeUpdated (p : System.FilePath) (data : ByteArray) : IO Unit := do
     try
@@ -286,10 +428,60 @@ public def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.File
         }
         IO.FS.writeBinFile p data
       catch _ => pure ()
-  let isPythonInterp (interp : String) : Bool :=
-    let base := ((System.FilePath.mk interp).fileName.getD interp).toLower
-    base.startsWith "python" || base.startsWith "pypy" ||
-    base.startsWith "graalpy" || base.startsWith "jython"
+  let rewriteExecLine (rawExecLine : String) : Option String :=
+    let hasCr := rawExecLine.endsWith "\r"
+    let line := (rawExecLine.dropEndWhile (· == '\r')).copy
+    if !line.startsWith "'''exec' " || line.contains '\x00' then none
+    else
+      match Process.Argv.splitStrict (line.drop 9).copy with
+      | .error _ => none
+      | .ok toks =>
+        if toks.size < 2 then none
+        else
+          match rewriteRootPrefix? toks[0]! with
+          | none => none
+          | some newInterp =>
+            let tailPair? : Option (Array String × Array String) :=
+              if toks.size >= 3 && toks[toks.size - 2]! == "$0" && toks[toks.size - 1]! == "$@" then
+                some (toks.extract 1 (toks.size - 2), #["\"$0\"", "\"$@\""])
+              else if toks[toks.size - 1]! == "$0" then
+                some (toks.extract 1 (toks.size - 1), #["\"$0\""])
+              else none
+            tailPair?.bind fun (midArgs, tailParts) =>
+              let quotedMid := midArgs.map fun a => shQuote ((rewriteRootPrefix? a).getD a)
+              let allParts := #[shQuote newInterp] ++ quotedMid ++ tailParts
+              let rebuilt := "'''exec' " ++ String.intercalate " " allParts.toList ++ (if hasCr then "\r" else "")
+              if rebuilt == rawExecLine then none else some rebuilt
+  let splitInterpAndArgs (s : String) : Option (String × Array String) :=
+    let stripEnvToPrefix (oldPfx : String) : Option String :=
+      let chars := s.toList
+      let tok0 := String.ofList (chars.takeWhile fun c => c != ' ' && c != '\t')
+      let rest0 := (String.ofList (chars.dropWhile fun c => c != ' ' && c != '\t')).trimAsciiStart.copy
+      let base0 := ((System.FilePath.mk tok0).fileName.getD tok0).toLower
+      if base0 != "env" || rest0.isEmpty then none
+      else if rest0.startsWith (oldPfx ++ "/") then some rest0
+      else if rest0.startsWith "-S " || rest0.startsWith "-S\t" then
+        let rest1 := (rest0.drop 2).trimAsciiStart.copy
+        if rest1.startsWith (oldPfx ++ "/") then some rest1 else none
+      else none
+    let tryPrefix (oldPfx : String) : Option (String × Array String) :=
+      if oldPfx.isEmpty then none
+      else
+        let eff? :=
+          if s.startsWith (oldPfx ++ "/") then some s
+          else stripEnvToPrefix oldPfx
+        eff?.bind fun eff =>
+          let rest := (eff.drop oldPfx.length).copy
+          let chars := rest.toList
+          let interpTail := String.ofList (chars.takeWhile fun c => c != ' ' && c != '\t')
+          let argTail := (String.ofList (chars.dropWhile fun c => c != ' ' && c != '\t')).trimAscii.copy
+          if argTail.isEmpty then
+            some (newRoot ++ interpTail, #[])
+          else
+            match Process.Argv.splitStrict argTail with
+            | .ok toks => some (newRoot ++ interpTail, toks.map fun a => (rewriteRootPrefix? a).getD a)
+            | .error _ => none
+    tryPrefix oldReal <|> (if !oldRaw.isEmpty && oldRaw != oldReal then tryPrefix oldRaw else none)
   let entries ← try binDir.readDir catch _ => return
   for entry in entries do
     if entry.fileName.startsWith "." then continue
@@ -301,52 +493,73 @@ public def rewriteClonedVenvShebangs (liveVenv liveVenvReal wtVenv : System.File
     let mut nl1 := scanLim
     for k in 2...<scanLim do
       if raw.get! k == 0x0a then nl1 := k; break
+    if nl1 == scanLim && raw.size > scanLim then continue
     let firstBytes := raw.extract 0 nl1
     let some firstLine := String.fromUTF8? firstBytes | continue
+    if firstLine.contains '\x00' then continue
     let firstTrim := firstLine.trimAsciiEnd
     if (firstTrim == "#!/bin/sh".toSlice || firstTrim == "#!/usr/bin/env sh".toSlice) && nl1 + 1 < scanLim then
-      -- Multi-line `uv`/`pip`/`distlib` trampoline: rewrite the quoted path on line 2 (`'''exec' ...`).
+      -- Multi-line `uv`/`pip`/`distlib` trampoline: line 2 (or line 3 after a PEP 263 coding comment).
       let mut nl2 := scanLim
       for k in (nl1 + 1)...<scanLim do
         if raw.get! k == 0x0a then nl2 := k; break
       let some secondLine := String.fromUTF8? (raw.extract (nl1 + 1) nl2) | continue
-      if secondLine.startsWith "'''exec' " then
-        let newRootInSingleQuote := newRoot.replace "'" "'\"'\"'"
-        let rep2 := replaceRoot secondLine newRootInSingleQuote
-        if rep2 != secondLine then
-          let updated := firstBytes ++ ByteArray.mk #[0x0a] ++ rep2.toUTF8 ++ raw.extract nl2 raw.size
-          writeUpdated entry.path updated
+      if let some rep2 := rewriteExecLine secondLine then
+        let updated := raw.extract 0 (nl1 + 1) ++ rep2.toUTF8 ++ raw.extract nl2 raw.size
+        writeUpdated entry.path updated
+      else if secondLine.trimAsciiStart.startsWith "#" && nl2 + 1 < scanLim then
+        let mut nl3 := scanLim
+        for k in (nl2 + 1)...<scanLim do
+          if raw.get! k == 0x0a then nl3 := k; break
+        if let some thirdLine := String.fromUTF8? (raw.extract (nl2 + 1) nl3) then
+          if let some rep3 := rewriteExecLine thirdLine then
+            let updated := raw.extract 0 (nl2 + 1) ++ rep3.toUTF8 ++ raw.extract nl3 raw.size
+            writeUpdated entry.path updated
       continue
-    let replaced := replaceRoot firstLine newRoot
-    if replaced != firstLine then
-      let bodyNoCr := (firstLine.drop 2).trimAscii.copy
-      if hasWs newRoot || replaced.toUTF8.size > 125 then
-        let tokenBody := replaceRoot bodyNoCr "__MEL_VENV_ROOT__"
-        let (tokInterp, tokArgs) := match tokenBody.splitOn " " with
-          | []       => (tokenBody, "")
-          | h :: rest =>
-            let argsStr := String.intercalate " " (rest.filter (!·.isEmpty))
-            (h, if argsStr.isEmpty then "" else " " ++ argsStr)
-        let newInterp := tokInterp.replace "__MEL_VENV_ROOT__" newRoot
-        let origArgs := tokArgs.replace "__MEL_VENV_ROOT__" newRoot
-        if isPythonInterp newInterp then
-          -- Python-safe polyglot `#!/bin/sh` + `'''exec'` trampoline (matches `uv`/`pip`).
-          let tramp := s!"#!/bin/sh\n'''exec' {shQuote newInterp}{origArgs} \"$0\" \"$@\"\n' '''"
-          writeUpdated entry.path (tramp.toUTF8 ++ raw.extract nl1 raw.size)
-        else
-          -- Non-Python scripts (Node, Perl, Ruby, shell, etc.): preserve the original script in a
-          -- hidden sibling file and exec it via a universal POSIX `/bin/sh` trampoline so
-          -- Python-only `'''exec'` syntax never breaks non-Python interpreters.
-          let targetPath := binDir / s!".{entry.fileName}.mel_target"
-          if (← lstatType? targetPath).isNone then
-            try
-              IO.FS.writeBinFile targetPath raw
-              let absTarget := (binReal / s!".{entry.fileName}.mel_target").toString
-              let tramp := s!"#!/bin/sh\nexec {shQuote newInterp}{origArgs} {shQuote absTarget} \"$@\"\n"
-              writeUpdated entry.path tramp.toUTF8
-            catch _ => pure ()
+    let firstNoCr := (firstLine.dropEndWhile (· == '\r')).copy
+    let replaced := replaceRoot firstNoCr
+    if replaced != firstNoCr then
+      let tail := if nl1 < raw.size then raw.extract nl1 raw.size else ByteArray.mk #[0x0a]
+      if !hasWs newRoot && replaced.toUTF8.size <= 125 then
+        writeUpdated entry.path (replaced.toUTF8 ++ tail)
       else
-        writeUpdated entry.path (replaced.toUTF8 ++ raw.extract nl1 raw.size)
+        let bodyNoCr := (firstNoCr.drop 2).trimAscii.copy
+        match splitInterpAndArgs bodyNoCr with
+        | some (newInterp, argToks) =>
+          if isPythonInterpreterExe newInterp then
+            -- Preserve a PEP 263 coding cookie on line 2 and skip scripts with a docstring before
+            -- `from __future__ import` so inserting `'''exec'` never breaks Python syntax.
+            let (codingLine?, bodyStart) : Option ByteArray × Nat := Id.run do
+              if nl1 + 1 < raw.size then
+                let lim2 := min raw.size (nl1 + 1 + 512)
+                let mut nl2 := lim2
+                for k in (nl1 + 1)...<lim2 do
+                  if raw.get! k == 0x0a then nl2 := k; break
+                let l2Bytes := raw.extract (nl1 + 1) nl2
+                match String.fromUTF8? l2Bytes with
+                | some l2Str =>
+                  let l2NoCr := (l2Str.dropEndWhile (· == '\r')).copy
+                  let l2Clean := (l2NoCr.dropWhile fun c => c == ' ' || c == '\t' || c == '\x0c').copy
+                  if (nl2 == raw.size || raw.get! nl2 == 0x0a) && !l2NoCr.contains '\x00' && isPep263CodingLine l2NoCr then
+                    let nextStart := if nl2 < raw.size && raw.get! nl2 == 0x0a then nl2 + 1 else nl2
+                    return (some l2Clean.toUTF8, nextStart)
+                  else return (none, nl1 + 1)
+                | none => return (none, nl1 + 1)
+              else return (none, raw.size)
+            if hasDocstringBeforeFutureImport raw bodyStart then
+              IO.eprintln s!"warning: cloned venv script '{entry.path}' has a docstring before 'from __future__ import'; leaving shebang unchanged"
+            else
+              let allParts := #[shQuote newInterp] ++ argToks.map shQuote ++ #["\"$0\"", "\"$@\""]
+              let execLine := "'''exec' " ++ String.intercalate " " allParts.toList
+              let headerBytes : ByteArray := match codingLine? with
+                | some cl => "#!/bin/sh\n".toUTF8 ++ cl ++ ("\n" ++ execLine ++ "\n' '''\n").toUTF8
+                | none    => ("#!/bin/sh\n" ++ execLine ++ "\n' '''\n").toUTF8
+              let restBody := if bodyStart < raw.size then raw.extract bodyStart raw.size else ByteArray.empty
+              writeUpdated entry.path (headerBytes ++ restBody)
+          else
+            IO.eprintln s!"warning: cloned venv script '{entry.path}' uses a non-Python interpreter exceeding shebang limits; leaving unchanged"
+        | none =>
+          IO.eprintln s!"warning: cloned venv script '{entry.path}' exceeds shebang limits; leaving unchanged"
 
 /-- Copy or CoW-clone a regular file into `dst` so worktree writes cannot mutate the live file. -/
 def tryCloneOrCopyFile (srcReal dst : System.FilePath) : IO Bool := do
@@ -965,7 +1178,7 @@ public def cleanWarmWorktreeCacheAfter (dir : String) (beforeClean : IO (Except 
           catch e => return .error s!"failed to remove stray entry '{slotPath}': {e}"
           removed := removed + 1
         | none => pure ()
-        for sfx in [".shared", ".submodules", ".builds"] do
+        for sfx in [".warm_state.json", ".shared", ".submodules", ".builds"] do
           let metaName := s!".{slotName}{sfx}"
           let mp := wtDir / metaName
           match ← lstatType? mp with
@@ -996,101 +1209,135 @@ public def cleanWarmWorktreeCache (dir : String) : IO (Except String (Nat × Nat
   | .ok (_, removed, freedBytes) => return .ok (removed, freedBytes)
   | .error e                     => return .error e
 
-/-- Read NUL-delimited UTF-8 records from a regular file (lossless for any non-NUL path). -/
-def readNulRecords (p : System.FilePath) : IO (Array String) := do
-  if (← lstatType? p) != some .file then return #[]
-  let raw ← try IO.FS.readBinFile p catch _ => return #[]
-  let mut out : Array String := #[]
-  let mut start : Nat := 0
-  for i in 0...<raw.size do
-    if raw.get! i == 0 then
-      if i > start then
-        if let some s := String.fromUTF8? (raw.extract start i) then
-          if !s.isEmpty then out := out.push s
-      start := i + 1
-  if start < raw.size then
-    if let some s := String.fromUTF8? (raw.extract start raw.size) then
-      if !s.isEmpty then out := out.push s
-  return out
+public def warmSlotStateVersion : Nat := 1
 
-/-- Atomically write NUL-delimited UTF-8 records to `dir/fileName` (or remove it when empty). -/
-def writeNulRecords (dir : System.FilePath) (fileName : String) (recs : Array String) :
-    IO (Except String Unit) := do
-  let p := dir / fileName
-  if recs.isEmpty then
-    if (← lstatType? p).isSome then
-      try IO.FS.removeFile p catch e => return .error s!"failed to remove '{p}': {e}"
-    return .ok ()
-  let mut buf := ByteArray.empty
-  for r in recs do
-    buf := buf ++ r.toUTF8
-    buf := buf.push 0
-  match ← writeFileAtomicLocked dir.toString fileName buf (overwrite := true) with
-  | .ok => return .ok ()
-  | .nonRegularTarget => return .error s!"refusing to write '{p}': target is not a regular file"
-  | .alreadyExists => return .error s!"failed to write '{p}': already exists"
-  | .ioError msg => return .error s!"failed to write '{p}': {msg}"
+/-- Single recorded build-task stamp inside a persistent warm worktree slot. -/
+public structure WarmBuildEntry where
+  taskKey      : String
+  expectedExes : Array String := #[]
+  absentExes   : Array String := #[]
+  deriving Repr, BEq, Inhabited
 
-def readSubmoduleStamps (p : System.FilePath) : IO (Array (String × String)) := do
-  let recs ← readNulRecords p
-  let mut out : Array (String × String) := #[]
-  for recStr in recs do
-    -- Format: `<sha> <subRel>` (SHA has fixed hex chars and no spaces).
-    match recStr.splitOn " " with
-    | sha :: rest =>
-      let subRel := String.intercalate " " rest
-      if isValidCommitHex sha && !subRel.isEmpty then
-        out := out.push (subRel, sha)
-    | [] => pure ()
-  return out
+/-- Consolidated versioned JSON state for a single warm worktree slot
+    (`<repoRoot>/.melpomene/worktrees/.<slot>.warm_state.json`). -/
+public structure WarmSlotState where
+  version     : Nat := warmSlotStateVersion
+  sharedPaths : Array String := #[]
+  submodules  : Array (String × String) := #[]
+  epochKey    : String := ""
+  builds      : Array WarmBuildEntry := #[]
+  deriving Repr, BEq, Inhabited
 
-def writeSubmoduleStamps (dir : System.FilePath) (fileName : String)
-    (stamps : Array (String × String)) : IO (Except String Unit) :=
-  writeNulRecords dir fileName (stamps.map fun (p, s) => s!"{s} {p}")
+public def warmSlotStateFile (slotName : String) : String :=
+  s!".{slotName}.warm_state.json"
 
-public def warmBuildStampsFile (slotName : String) : String :=
-  s!".{slotName}.builds"
+private def WarmBuildEntry.toJson (e : WarmBuildEntry) : Lean.Json :=
+  let base : List (String × Lean.Json) := [
+    ("task_key", Lean.Json.str e.taskKey),
+    ("expected_exes", Lean.Json.arr (e.expectedExes.map Lean.Json.str))
+  ]
+  let opt : List (String × Lean.Json) :=
+    if e.absentExes.isEmpty then []
+    else [("absent_exes", Lean.Json.arr (e.absentExes.map Lean.Json.str))]
+  Lean.Json.mkObj (base ++ opt)
 
-/-- Read recorded build-stamp keys for a locked persistent warm worktree slot. -/
-public def readWarmBuildStamps (info : WarmSlotBuildInfo) : IO (Array String) :=
-  readNulRecords (System.FilePath.mk info.wtDir / warmBuildStampsFile info.slotName)
+private def WarmSlotState.toJson (s : WarmSlotState) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("version", Lean.toJson s.version),
+    ("shared_paths", Lean.Json.arr (s.sharedPaths.map Lean.Json.str)),
+    ("submodules", Lean.Json.arr (s.submodules.map fun (p, sha) =>
+      Lean.Json.mkObj [("path", Lean.Json.str p), ("sha", Lean.Json.str sha)])),
+    ("epoch_key", Lean.Json.str s.epochKey),
+    ("builds", Lean.Json.arr (s.builds.map WarmBuildEntry.toJson))
+  ]
 
-/-- Atomically write recorded build-stamp keys for a locked persistent warm worktree slot
-    (refuses symlinks / non-regular targets; removes the file when `stamps` is empty). -/
-public def writeWarmBuildStamps (info : WarmSlotBuildInfo) (stamps : Array String) :
-    IO (Except String Unit) :=
-  writeNulRecords (System.FilePath.mk info.wtDir) (warmBuildStampsFile info.slotName) stamps
+private def parseWarmBuildEntry (j : Lean.Json) : Except String WarmBuildEntry := do
+  let taskKey ← j.getObjValAs? String "task_key"
+  if taskKey.isEmpty || taskKey.contains '\x00' then throw "invalid task_key"
+  let expectedExes ← j.getObjValAs? (Array String) "expected_exes"
+  let absentExes ← match j.getObjVal? "absent_exes" with
+    | .error _ => pure #[]
+    | .ok _    => j.getObjValAs? (Array String) "absent_exes"
+  let validExe (s : String) : Bool := !s.isEmpty && !s.contains '\x00'
+  if !expectedExes.all validExe then throw "invalid expected_exes entry"
+  if !absentExes.all validExe then throw "invalid absent_exes entry"
+  return { taskKey, expectedExes, absentExes }
 
-def clearWarmBuildStampsFile (wtDir : System.FilePath) (slotName : String) : IO Unit := do
-  let fn := warmBuildStampsFile slotName
+private def parseWarmSlotState (raw : String) : Except String WarmSlotState := do
+  let doc ← Lean.Json.parse raw
+  let ver ← doc.getObjValAs? Nat "version"
+  if ver != warmSlotStateVersion then throw "unsupported warm slot state version"
+  let sharedPaths ← doc.getObjValAs? (Array String) "shared_paths"
+  for sp in sharedPaths do
+    if sp.contains '\x00' || sp.contains '\\' then throw "invalid shared_paths entry"
+    match splitRelComponents sp with
+    | none | some [] => throw "invalid shared_paths entry"
+    | some segs =>
+      if segs.contains ".git" then throw "invalid shared_paths entry"
+  let subArr ← match doc.getObjVal? "submodules" with
+    | .ok (.arr a) => pure a
+    | _            => throw "submodules must be an array"
+  let mut submodules : Array (String × String) := Array.emptyWithCapacity subArr.size
+  for item in subArr do
+    let p ← item.getObjValAs? String "path"
+    let sha ← item.getObjValAs? String "sha"
+    if p.isEmpty || p.contains '\x00' || !isValidCommitHex sha then throw "invalid submodule entry"
+    submodules := submodules.push (p, sha)
+  let epochKey ← doc.getObjValAs? String "epoch_key"
+  let bArr ← match doc.getObjVal? "builds" with
+    | .ok (.arr a) => pure a
+    | _            => throw "builds must be an array"
+  let mut builds : Array WarmBuildEntry := Array.emptyWithCapacity bArr.size
+  for item in bArr do
+    builds := builds.push (← parseWarmBuildEntry item)
+  return { version := ver, sharedPaths, submodules, epochKey, builds }
+
+/-- Read the versioned JSON state for `slotName` under `wtDir`. Returns `none` if missing,
+    non-regular, unreadable, corrupt, or an unsupported schema version. -/
+public def readWarmSlotState (wtDir : System.FilePath) (slotName : String) :
+    IO (Option WarmSlotState) := do
+  let p := wtDir / warmSlotStateFile slotName
+  if (← lstatType? p) != some .file then return none
+  let raw ← try IO.FS.readFile p catch _ => return none
+  return (parseWarmSlotState raw).toOption
+
+/-- Atomically write the versioned JSON state for `slotName` under `wtDir` via
+    `writeFileAtomicLocked` (refusing symlinks and non-regular targets). -/
+public def writeWarmSlotState (wtDir : System.FilePath) (slotName : String)
+    (state : WarmSlotState) : IO (Except String Unit) := do
+  let fn := warmSlotStateFile slotName
   let p := wtDir / fn
-  match ← lstatType? p with
-  | some .file    => try IO.FS.removeFile p catch _ => pure ()
-  | some .symlink => let _ ← unlinkSymlinkSafeInDir wtDir.toString fn
-  | some .dir     => let _ ← removeRealDirSafe p
-  | _             => pure ()
+  let payload := (state.toJson.pretty ++ "\n").toUTF8
+  match ← writeFileAtomicLocked wtDir.toString fn payload (overwrite := true) with
+  | .ok               => return .ok ()
+  | .nonRegularTarget => return .error s!"refusing to write '{p}': target is not a regular file"
+  | .alreadyExists    => return .error s!"failed to write '{p}': already exists"
+  | .ioError msg      => return .error s!"failed to write '{p}': {msg}"
 
-private def gitFnv1a64Update (h : UInt64) (bs : ByteArray) : UInt64 := Id.run do
-  let mut acc := h
-  for b in bs.data do
-    acc := (acc ^^^ UInt64.ofNat b.toNat) * 0x100000001b3
-  return acc
+/-- Read `(epochKey, builds)` from the locked persistent warm worktree slot's JSON state. -/
+public def readWarmBuildState (info : WarmSlotBuildInfo) : IO (String × Array WarmBuildEntry) := do
+  match ← readWarmSlotState ⟨info.wtDir⟩ info.slotName with
+  | some s => return (s.epochKey, s.builds)
+  | none   => return ("", #[])
 
-private def gitHashStr (h : UInt64) (s : String) : UInt64 :=
-  gitFnv1a64Update (gitFnv1a64Update h s.toUTF8) "\x00".toUTF8
+/-- Atomically update `(epochKey, builds)` in the locked persistent warm worktree slot's JSON
+    state, preserving recorded `sharedPaths` and `submodules`. Fails closed if the state file is
+    missing or corrupt rather than wiping recorded shared paths or submodule stamps. -/
+public def writeWarmBuildState (info : WarmSlotBuildInfo) (epochKey : String)
+    (builds : Array WarmBuildEntry) : IO (Except String Unit) := do
+  let wtDir : System.FilePath := ⟨info.wtDir⟩
+  let some cur ← readWarmSlotState wtDir info.slotName
+    | return .error s!"refusing to update warm build state for slot '{info.slotName}': state file is missing or corrupt"
+  writeWarmSlotState wtDir info.slotName { cur with version := warmSlotStateVersion, epochKey, builds }
 
-private def gitHexDigits : Array Char :=
-  #['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+private def hashStatMeta (fp : System.FilePath) (h : UInt64) : IO (Option UInt64) := do
+  let md ← try fp.symlinkMetadata catch _ => return none
+  let tTag := match md.type with
+    | .file => "F" | .dir => "D" | .symlink => "L" | .other => "O"
+  return some (fnv1a64HashStr (fnv1a64HashStr (fnv1a64HashStr (fnv1a64HashStr h tTag)
+    (toString md.byteSize)) (toString md.modified.sec)) (toString md.modified.nsec))
 
-private def gitU64ToHex16 (v : UInt64) : String := Id.run do
-  let mut out : List Char := []
-  let mut cur := v
-  for _ in 0...<16 do
-    out := gitHexDigits[(cur &&& 0xf).toNat]! :: out
-    cur := cur >>> 4
-  return String.ofList out
-
-private def hashFileForBuildStamp (fp : System.FilePath) (h : UInt64) (budgetRef : IO.Ref Nat) :
+private def hashFileForShare (fp : System.FilePath) (h : UInt64) (budgetRef : IO.Ref Nat) :
     IO (Option UInt64) := do
   let md ← try fp.symlinkMetadata catch _ => return none
   let sz := md.byteSize.toNat
@@ -1098,71 +1345,48 @@ private def hashFileForBuildStamp (fp : System.FilePath) (h : UInt64) (budgetRef
   if sz <= 4 * 1024 * 1024 && sz <= rem then
     let bs ← try IO.FS.readBinFile fp catch _ => return none
     budgetRef.set (rem - sz)
-    let h1 := gitHashStr h "F"
-    return some (gitFnv1a64Update (gitFnv1a64Update h1 bs) "\x00".toUTF8)
-  else
-    let h1 := gitHashStr h "FM"
-    let h2 := gitHashStr h1 (toString md.byteSize)
-    let h3 := gitHashStr h2 (toString md.modified.sec)
-    return some (gitHashStr h3 (toString md.modified.nsec))
+    return some (fnv1a64Update (fnv1a64Update (fnv1a64HashStr h "F") bs) "\x00".toUTF8)
+  return some (fnv1a64HashStr (fnv1a64HashStr (fnv1a64HashStr (fnv1a64HashStr h "FM")
+    (toString md.byteSize)) (toString md.modified.sec)) (toString md.modified.nsec))
 
-private def hashEntryStatMeta (fp : System.FilePath) (h : UInt64) : IO (Option UInt64) := do
-  let md ← try fp.symlinkMetadata catch _ => return none
-  let tTag := match md.type with
-    | .file    => "F"
-    | .dir     => "D"
-    | .symlink => "L"
-    | .other   => "O"
-  let h1 := gitHashStr h tTag
-  let h2 := gitHashStr h1 (toString md.byteSize)
-  let h3 := gitHashStr h2 (toString md.modified.sec)
-  return some (gitHashStr h3 (toString md.modified.nsec))
-
-private def hashDirEntriesMeta (dir : System.FilePath) (h0 : UInt64) (entriesRef : IO.Ref Nat) :
+private def hashDirShallowMeta (dir : System.FilePath) (h0 : UInt64) (entriesRef : IO.Ref Nat) :
     IO (Option UInt64) := do
-  let targetDir ← match ← lstatType? dir with
-    | none          => return some (gitHashStr h0 "NONE")
-    | some .dir     => pure dir
-    | some .symlink =>
-      let t ← try IO.FS.realPath dir catch _ => return none
-      if (← lstatType? t) != some .dir then
-        return some (gitHashStr (gitHashStr h0 "SL") t.toString)
-      pure t
-    | some _        => return some (gitHashStr h0 "NONDIR")
-  let entries ← try targetDir.readDir catch _ => return none
+  if (← lstatType? dir) != some .dir then
+    return some (fnv1a64HashStr h0 "NONE")
+  let entries ← try dir.readDir catch _ => return none
   let sorted := entries.qsort (·.fileName < ·.fileName)
-  let mut h := gitHashStr (gitHashStr h0 "DM") (toString sorted.size)
+  let mut h := fnv1a64HashStr (fnv1a64HashStr h0 "DM") (toString sorted.size)
   for e in sorted do
     let rem ← entriesRef.get
     if rem == 0 then return none
     entriesRef.set (rem - 1)
-    h := gitHashStr h e.fileName
-    match ← hashEntryStatMeta e.path h with
+    h := fnv1a64HashStr h e.fileName
+    match ← hashStatMeta e.path h with
     | some next => h := next
     | none      => return none
   return some h
 
-private def hashTreeForBuildStamp : Nat → System.FilePath → UInt64 → IO.Ref Nat → IO.Ref Nat → IO (Option UInt64)
+private def hashShareTree : Nat → System.FilePath → UInt64 → IO.Ref Nat → IO.Ref Nat → IO (Option UInt64)
   | 0, _, _, _, _ => return none
   | d + 1, cur, acc0, entriesRef, budgetRef => do
     let remEntries ← entriesRef.get
     if remEntries == 0 then return none
     entriesRef.set (remEntries - 1)
     match ← lstatType? cur with
-    | some .file => hashFileForBuildStamp cur acc0 budgetRef
+    | some .file => hashFileForShare cur acc0 budgetRef
     | some .symlink =>
       let target ← try IO.FS.realPath cur catch _ => return none
-      let acc1 := gitHashStr (gitHashStr acc0 "L") target.toString
+      let acc1 := fnv1a64HashStr (fnv1a64HashStr acc0 "L") target.toString
       match ← lstatType? target with
-      | some .file => hashFileForBuildStamp target acc1 budgetRef
+      | some .file => hashFileForShare target acc1 budgetRef
       | _          => return some acc1
     | some .dir =>
       let entries ← try cur.readDir catch _ => return none
       let sorted := entries.qsort (·.fileName < ·.fileName)
-      let mut acc := gitHashStr (gitHashStr acc0 "D") (toString sorted.size)
+      let mut acc := fnv1a64HashStr (fnv1a64HashStr acc0 "D") (toString sorted.size)
       for e in sorted do
-        acc := gitHashStr acc e.fileName
-        match ← hashTreeForBuildStamp d e.path acc entriesRef budgetRef with
+        acc := fnv1a64HashStr acc e.fileName
+        match ← hashShareTree d e.path acc entriesRef budgetRef with
         | some next => acc := next
         | none      => return none
       return some acc
@@ -1170,103 +1394,58 @@ private def hashTreeForBuildStamp : Nat → System.FilePath → UInt64 → IO.Re
 
 /-- Deterministic fingerprint of `shareCaches` and all paths materialized into a warm worktree
     slot (`share_paths`, `.lake/packages`, `.venv`). Returns `none` (failing closed so `build_cmd`
-    re-runs) if any shared entry hits a stat/read error or exceeds the traversal budget. -/
+    re-runs) on stat/read errors or traversal budget exhaustion. -/
 def fingerprintWarmSlotShares (slotDir : System.FilePath) (shareCaches : Bool)
     (sharedPaths : Array String) : IO (Option String) := do
-  let mut h : UInt64 := 0xcbf29ce484222325
-  h := gitHashStr h "mel-warm-share-v2"
-  h := gitHashStr h (if shareCaches then "1" else "0")
+  let mut h : UInt64 := fnv1a64OffsetBasis
+  h := fnv1a64HashStr h "mel-warm-share-v3"
+  h := fnv1a64HashStr h (if shareCaches then "1" else "0")
   let sorted := sharedPaths.qsort (· < ·)
   let mut dedup : Array String := Array.emptyWithCapacity sorted.size
   for rel in sorted do
     if !dedup.contains rel then dedup := dedup.push rel
-  h := gitHashStr h (toString dedup.size)
-  let entriesRef ← IO.mkRef (4096 : Nat)
+  h := fnv1a64HashStr h (toString dedup.size)
+  let entriesRef ← IO.mkRef (2048 : Nat)
   let budgetRef ← IO.mkRef (16 * 1024 * 1024 : Nat)
+  let resolveSharedRoot (p : System.FilePath) (h0 : UInt64) : IO (Option (System.FilePath × UInt64)) := do
+    match ← lstatType? p with
+    | some .dir     => return some (p, fnv1a64HashStr h0 "D")
+    | some .symlink =>
+      let target ← try IO.FS.realPath p catch _ => return none
+      return some (target, fnv1a64HashStr (fnv1a64HashStr h0 "L") target.toString)
+    | _             => return none
   for rel in dedup do
-    h := gitHashStr h rel
+    h := fnv1a64HashStr h rel
     let p := slotDir / rel
     if rel == ".lake/packages" || rel.endsWith "/.lake/packages" then
-      h := gitHashStr h "LAKE"
-      let pkgDir ← match ← lstatType? p with
-        | some .dir =>
-          h := gitHashStr h "D"
-          pure p
-        | some .symlink =>
-          let target ← try IO.FS.realPath p catch _ => return none
-          h := gitHashStr (gitHashStr h "L") target.toString
-          pure target
-        | _ => return none
-      let projDir := (p.parent.bind (·.parent)).getD slotDir
-      let mf := projDir / "lake-manifest.json"
+      let some (pkgDir, h1) ← resolveSharedRoot p (fnv1a64HashStr h "LAKE") | return none
+      h := h1
+      let mf := (p.parent.bind (·.parent)).getD slotDir / "lake-manifest.json"
       if (← lstatType? mf) == some .file then
-        match ← hashFileForBuildStamp mf h budgetRef with
-        | some next => h := next
-        | none      => return none
-      else
-        h := gitHashStr h "NOMF"
-      -- Include shallow package directory metadata so in-place path-dep edits invalidate stamps.
-      match ← hashDirEntriesMeta pkgDir h entriesRef with
-      | some next => h := next
-      | none      => return none
-      if (← lstatType? pkgDir) == some .dir then
-        let pkgEntries ← try pkgDir.readDir catch _ => return none
-        for pe in pkgEntries.qsort (·.fileName < ·.fileName) do
-          if (← lstatType? pe.path) == some .dir then
-            for marker in ["lakefile.toml", "lakefile.lean", "lean-toolchain", ".lake/build"] do
-              let mp := pe.path / marker
-              if (← lstatType? mp).isSome then
-                h := gitHashStr (gitHashStr h pe.fileName) marker
-                match ← hashEntryStatMeta mp h with
-                | some next => h := next
-                | none      => return none
+        let some next ← hashFileForShare mf h budgetRef | return none
+        h := next
+      let some next ← hashDirShallowMeta pkgDir h entriesRef | return none
+      h := next
     else if rel == ".venv" || rel.endsWith "/.venv" then
-      h := gitHashStr h "VENV"
-      let venvDir ← match ← lstatType? p with
-        | some .dir =>
-          h := gitHashStr h "D"
-          pure p
-        | some .symlink =>
-          let target ← try IO.FS.realPath p catch _ => return none
-          h := gitHashStr (gitHashStr h "L") target.toString
-          pure target
-        | _ => return none
+      let some (venvDir, h1) ← resolveSharedRoot p (fnv1a64HashStr h "VENV") | return none
+      h := h1
       let cfg := venvDir / "pyvenv.cfg"
       if (← lstatType? cfg) == some .file then
-        match ← hashFileForBuildStamp cfg h budgetRef with
-        | some next => h := next
-        | none      => return none
-      else
-        h := gitHashStr h "NOCFG"
-      -- Include shallow bin/ and site-packages/ entry metadata so in-place installs invalidate stamps.
-      match ← hashDirEntriesMeta (venvDir / "bin") h entriesRef with
-      | some next => h := next
-      | none      => return none
-      let libDir := venvDir / "lib"
-      if (← lstatType? libDir) == some .dir then
-        let libEntries ← try libDir.readDir catch _ => return none
-        for le in libEntries.qsort (·.fileName < ·.fileName) do
-          if le.fileName.startsWith "python" || le.fileName.startsWith "pypy" then
-            h := gitHashStr h le.fileName
-            match ← hashDirEntriesMeta (le.path / "site-packages") h entriesRef with
-            | some next => h := next
-            | none      => return none
+        let some next ← hashFileForShare cfg h budgetRef | return none
+        h := next
+      let some next ← hashDirShallowMeta (venvDir / "bin") h entriesRef | return none
+      h := next
     else
-      -- Explicit `share_paths` entry: follow a top-level fallback symlink once so edits to the
-      -- live target invalidate the stamp, then walk boundedly (hashing inner file symlinks' targets).
       match ← lstatType? p with
       | some .symlink =>
         let target ← try IO.FS.realPath p catch _ => return none
-        h := gitHashStr (gitHashStr h "TL") target.toString
-        match ← hashTreeForBuildStamp 16 target h entriesRef budgetRef with
-        | some next => h := next
-        | none      => return none
+        let some next ← hashShareTree 8 target (fnv1a64HashStr (fnv1a64HashStr h "TL") target.toString) entriesRef budgetRef | return none
+        h := next
       | some .file | some .dir =>
-        match ← hashTreeForBuildStamp 16 p h entriesRef budgetRef with
-        | some next => h := next
-        | none      => return none
+        let some next ← hashShareTree 8 p h entriesRef budgetRef | return none
+        h := next
       | _ => return none
-  return some (gitU64ToHex16 h)
+  return some (u64ToHex16 h)
 
 def unlockDirOwnerRwx (d : System.FilePath) : IO Unit := do
   if (← lstatType? d) != some .dir then return
@@ -1309,21 +1488,15 @@ def lstatTypeChecked (p : System.FilePath) : IO (Except IO.Error (Option IO.FS.F
   | .error (.noFileOrDirectory ..) => return .ok none
   | .error err                     => return .error err
 
-/-- Remove previously materialized shared paths recorded in `metaPath` inside `slotDir` without
-    touching git-tracked files, following symlinks, or removing build caches.
-    Returns `(allClean, unsafeSymlink)`: fails closed on `git ls-files` errors/timeouts and
-    `EACCES` (never conflating `EACCES` with `ENOENT`), unlocks verified `0000`/`0555` parent dirs
-    inside `slotDir`, prunes empty parent dirs, and only removes `metaPath` when every non-tracked
-    shared path is confirmed absent (`ENOENT`). -/
-def cleanRecordedSharedPaths (wtDir : System.FilePath) (metaFile : String)
-    (slotDir : System.FilePath) : IO (Bool × Bool) := do
-  let metaPath := wtDir / metaFile
-  let paths ← readNulRecords metaPath
-  if paths.isEmpty then
-    if (← lstatType? metaPath) == some .file then
-      try IO.FS.removeFile metaPath catch _ => pure ()
-    return (true, false)
-  let slotReal ← try IO.FS.realPath slotDir catch _ => return (false, false)
+/-- Remove previously materialized shared paths inside `slotDir` without touching git-tracked
+    files, following symlinks, or removing build caches.
+    Returns `(allClean, unsafeSymlink, remaining)`: fails closed on `git ls-files` errors/timeouts
+    and `EACCES` (never conflating `EACCES` with `ENOENT`), unlocks verified `0000`/`0555` parent
+    dirs inside `slotDir`, and prunes empty parent dirs. -/
+def cleanRecordedSharedPaths (slotDir : System.FilePath) (paths : Array String) :
+    IO (Bool × Bool × Array String) := do
+  if paths.isEmpty then return (true, false, #[])
+  let slotReal ← try IO.FS.realPath slotDir catch _ => return (false, false, paths)
   let mut remaining : Array String := #[]
   let mut allOk := true
   let mut unsafeSymlink := false
@@ -1414,11 +1587,7 @@ def cleanRecordedSharedPaths (wtDir : System.FilePath) (metaFile : String)
       allOk := false
       unsafeSymlink := true
       remaining := remaining.push rel
-  if allOk then
-    try IO.FS.removeFile metaPath catch _ => pure ()
-  else
-    let _ ← writeNulRecords wtDir metaFile remaining
-  return (allOk, unsafeSymlink)
+  return (allOk, unsafeSymlink, remaining)
 
 def ensureWarmWorktreesDir (repoRoot : String) : IO (Except String System.FilePath) := do
   let melDir := System.FilePath.mk repoRoot / ".melpomene"
@@ -1572,87 +1741,118 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
               | none | some .dir => pure ()
               | some _ =>
                 return .error s!"refusing to use warm worktree slot '{slotDir}': not a real directory"
-              let sharedFile := s!".{slot}.shared"
-              let subFile := s!".{slot}.submodules"
-              let sharedMeta := wtDir / sharedFile
-              let subMeta := wtDir / subFile
+              let statePath := wtDir / warmSlotStateFile slot
+              match ← lstatType? statePath with
+              | none | some .file => pure ()
+              | some _ =>
+                return .error s!"refusing to use warm worktree state '{statePath}': not a real file"
               let repoCommon? := (← getRepoGitDirs).map Prod.fst
               let mut reused := false
               let mut prevSubStamps : Array (String × String) := #[]
+              let mut curState : WarmSlotState := {}
               let mut invalidateBuilds := false
               let valid? ← match repoCommon? with
                 | some gc => isValidWarmWorktree gc slotDir
                 | none    => pure none
+              let legacySfxs := [".shared", ".submodules", ".builds"]
               if let some (curHead, slotGitDir, isDetached) := valid? then
-                let (sharedCleanOk, unsafeSym) ← cleanRecordedSharedPaths wtDir sharedFile slotDir
-                if unsafeSym then
-                  return .error s!"refusing to reuse warm worktree '{slotDir}': failed to safely unlink shared symlink"
-                prevSubStamps ← readSubmoduleStamps subMeta
-                -- Invalidate submodule stamp before mutating the slot so SIGKILL never leaves stale stamps.
-                try IO.FS.removeFile subMeta catch _ => pure ()
-                if sharedCleanOk then
-                  let cleanedUntrackedRef ← IO.mkRef false
-                  let didCheckoutRef ← IO.mkRef false
-                  let runCleanCheckout (needCheckout : Bool) : IO Bool := do
-                    if needCheckout then
-                      didCheckoutRef.set true
-                      clearWarmBuildStampsFile wtDir slot
-                      -- Clear any previously populated top-level submodule that is no longer a 160000
-                      -- gitlink in `sha` so replacing a submodule with a file/dir does not evict
-                      -- build caches. Skip entries nested under another stamped submodule (those
-                      -- belong to the outer submodule's tree, not the superproject tree `sha`).
-                      if let some gc := repoCommon? then
-                        for (subRel, _) in prevSubStamps do
-                          if prevSubStamps.any (fun (p, _) => p != subRel && subRel.startsWith (p ++ "/")) then
-                            continue
-                          if (← lookupGitlinkSha gc sha subRel).isNone then
-                            if ← clearDirContentsSafe slotDir.toString subRel then
-                              let p := slotDir / subRel
-                              try IO.FS.removeDir p catch _ => pure ()
-                      let clPre ← runGit #["clean", "-ffd"] slotDir.toString 30000
-                      if !clPre.succeeded then return false
-                      let coRes ← runGit (wtFilterArgs ++ #["checkout", "--detach", "--force", sha])
-                                    slotDir.toString 60000 wtFilterEnv
-                      if !coRes.succeeded then return false
-                      let clPost ← runGit #["clean", "-ffd"] slotDir.toString 30000
-                      return clPost.succeeded
-                    else
-                      let clRes ← runGit #["clean", "-ffd"] slotDir.toString 30000
-                      if !clRes.succeeded then return false
-                      if !clRes.stdout.trimAscii.isEmpty then
-                        cleanedUntrackedRef.set true
-                      return true
-                  let stRes ← if curHead == sha && isDetached then
-                      runGit (wtFilterArgs ++ #["status", "--porcelain", "--untracked-files=no"])
-                        slotDir.toString 10000 wtFilterEnv
-                    else pure { status := .exited 1, timedOut := false, wallNs := 0,
-                                stdoutTruncated := false, stderrTruncated := false,
-                                stdoutBytes := ByteArray.empty, stderrBytes := ByteArray.empty }
-                  let needCheckout := !(curHead == sha && isDetached && stRes.succeeded && stRes.stdout.isEmpty)
-                  if ← runCleanCheckout needCheckout then
-                    reused := true
-                    if (← didCheckoutRef.get) || (← cleanedUntrackedRef.get) then
-                      invalidateBuilds := true
-                  else
-                    -- Recover from read-only build artifacts (`0555`) or stale SIGKILL `index.lock`
-                    -- without evicting incremental build caches (safe: `sharedCleanOk` verified no symlinks).
-                    clearStaleWorktreeLocks slotGitDir
-                    let _ ← chmodTreeNoFollow slotDir.toString
-                    if ← runCleanCheckout true then
+                let mut legacyExists := false
+                for sfx in legacySfxs do
+                  if (← lstatType? (wtDir / s!".{slot}{sfx}")).isSome then
+                    legacyExists := true
+                let prevState? ← if legacyExists then pure none else readWarmSlotState wtDir slot
+                if let some prevState := prevState? then
+                  let (sharedCleanOk, unsafeSym, remainingShared) ← cleanRecordedSharedPaths slotDir prevState.sharedPaths
+                  if unsafeSym then
+                    return .error s!"refusing to reuse warm worktree '{slotDir}': failed to safely unlink shared symlink"
+                  prevSubStamps := prevState.submodules
+                  -- Persist cleared submodule stamps & remaining shared paths before mutating the slot
+                  -- so SIGKILL never leaves stale stamps.
+                  let preMutState : WarmSlotState := { prevState with sharedPaths := remainingShared, submodules := #[] }
+                  curState := preMutState
+                  if let .error e := ← writeWarmSlotState wtDir slot preMutState then
+                    return .error e
+                  if sharedCleanOk then
+                    let cleanedUntrackedRef ← IO.mkRef false
+                    let didCheckoutRef ← IO.mkRef false
+                    let runCleanCheckout (needCheckout : Bool) : IO Bool := do
+                      if needCheckout then
+                        didCheckoutRef.set true
+                        if let .error _ := ← writeWarmSlotState wtDir slot { preMutState with epochKey := "", builds := #[] } then
+                          return false
+                        -- Clear any previously populated top-level submodule that is no longer a 160000
+                        -- gitlink in `sha` so replacing a submodule with a file/dir does not evict
+                        -- build caches. Skip entries nested under another stamped submodule (those
+                        -- belong to the outer submodule's tree, not the superproject tree `sha`).
+                        if let some gc := repoCommon? then
+                          for (subRel, _) in prevSubStamps do
+                            if prevSubStamps.any (fun (p, _) => p != subRel && subRel.startsWith (p ++ "/")) then
+                              continue
+                            if (← lookupGitlinkSha gc sha subRel).isNone then
+                              if ← clearDirContentsSafe slotDir.toString subRel then
+                                let p := slotDir / subRel
+                                try IO.FS.removeDir p catch _ => pure ()
+                        let clPre ← runGit #["clean", "-ffd"] slotDir.toString 30000
+                        if !clPre.succeeded then return false
+                        let coRes ← runGit (wtFilterArgs ++ #["checkout", "--detach", "--force", sha])
+                                      slotDir.toString 60000 wtFilterEnv
+                        if !coRes.succeeded then return false
+                        let clPost ← runGit #["clean", "-ffd"] slotDir.toString 30000
+                        return clPost.succeeded
+                      else
+                        let clRes ← runGit #["clean", "-ffd"] slotDir.toString 30000
+                        if !clRes.succeeded then return false
+                        if !clRes.stdout.trimAscii.isEmpty then
+                          cleanedUntrackedRef.set true
+                        return true
+                    let stRes ← if curHead == sha && isDetached then
+                        runGit (wtFilterArgs ++ #["status", "--porcelain", "--untracked-files=no"])
+                          slotDir.toString 10000 wtFilterEnv
+                      else pure { status := .exited 1, timedOut := false, wallNs := 0,
+                                  stdoutTruncated := false, stderrTruncated := false,
+                                  stdoutBytes := ByteArray.empty, stderrBytes := ByteArray.empty }
+                    let needCheckout := !(curHead == sha && isDetached && stRes.succeeded && stRes.stdout.isEmpty)
+                    if ← runCleanCheckout needCheckout then
                       reused := true
-                      invalidateBuilds := true
+                      if (← didCheckoutRef.get) || (← cleanedUntrackedRef.get) then
+                        invalidateBuilds := true
+                    else
+                      -- Recover from read-only build artifacts (`0555`) or stale SIGKILL `index.lock`
+                      -- without evicting incremental build caches (safe: `sharedCleanOk` verified no symlinks).
+                      clearStaleWorktreeLocks slotGitDir
+                      let _ ← chmodTreeNoFollow slotDir.toString
+                      if ← runCleanCheckout true then
+                        reused := true
+                        invalidateBuilds := true
               if !reused then
                 invalidateBuilds := true
                 prevSubStamps := #[]
-                clearWarmBuildStampsFile wtDir slot
+                curState := {}
                 if (← lstatType? slotDir) == some .dir then
                   let _ ← removeWorktreeForce repoRoot slotDir.toString (allowChmod := true)
                   if (← lstatType? slotDir) == some .dir then
                     if let .error e := ← removeRealDirSafe slotDir then
                       return .error s!"failed to clear stale warm worktree '{slotDir}': {e}"
                   let _ ← runGit #["worktree", "prune"] repoRoot 15000
-                try IO.FS.removeFile sharedMeta catch _ => pure ()
-                try IO.FS.removeFile subMeta catch _ => pure ()
+                for legacySfx in legacySfxs do
+                  let lName := s!".{slot}{legacySfx}"
+                  let lp := wtDir / lName
+                  match ← lstatType? lp with
+                  | none => pure ()
+                  | some .file =>
+                    try IO.FS.removeFile lp
+                    catch e => return .error s!"failed to remove legacy warm worktree metadata '{lp}': {e}"
+                  | some .symlink =>
+                    if !(← unlinkSymlinkSafeInDir wtDir.toString lName) then
+                      return .error s!"failed to remove legacy warm worktree symlink '{lp}'"
+                  | some .dir =>
+                    if let .error e := ← removeRealDirSafe lp then
+                      return .error s!"failed to remove legacy warm worktree metadata dir '{lp}': {e}"
+                  | some _ =>
+                    try IO.FS.removeFile lp
+                    catch e => return .error s!"failed to remove legacy warm worktree metadata '{lp}': {e}"
+                if let .error e := ← writeWarmSlotState wtDir slot {} then
+                  return .error e
                 let addRes ← runGit (wtFilterArgs ++ #["worktree", "add", "--detach", "--", slotDir.toString, sha])
                                repoRoot 60000 wtFilterEnv
                 if !addRes.succeeded then
@@ -1671,38 +1871,42 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                   if let .error e := ← populateSubmodulesRec 8 gitCommon gitDir repoRoot wtPath sha tmpIdxPath "" prevSubStamps (some newStampsRef) (some subMutatedRef) then
                     return .error e
                   curSubStamps ← newStampsRef.get
-                  if let .error e := ← writeSubmoduleStamps wtDir subFile curSubStamps then
-                    return .error e
-              else
-                try IO.FS.removeFile subMeta catch _ => pure ()
               if (← subMutatedRef.get) || curSubStamps != prevSubStamps then
                 invalidateBuilds := true
-              if invalidateBuilds then
-                clearWarmBuildStampsFile wtDir slot
+              curState := {
+                curState with
+                submodules := curSubStamps,
+                epochKey := if invalidateBuilds then "" else curState.epochKey,
+                builds := if invalidateBuilds then #[] else curState.builds
+              }
+              if let .error e := ← writeWarmSlotState wtDir slot curState then
+                return .error e
               -- Validate `relPrefix` containment BEFORE `shareIntoWorktree` so `share_paths`
               -- can never fabricate a missing subdirectory in `baseRef`/`candRef`.
               if !(← verifyContainedDir wtPath relPrefix) then
                 return .error s!"directory '{relPrefix}' does not exist (or escapes worktree via symlink) in {slot} ref '{refLabel}'"
-              let warmSharedRef ← IO.mkRef (#[] : Array String)
+              let stateRef ← IO.mkRef curState
               let preRecord (relTarget : String) : IO (Except String Unit) := do
-                let cur ← warmSharedRef.get
-                if cur.contains relTarget then return .ok ()
-                let next := cur.push relTarget
-                if let .error e := ← writeNulRecords wtDir sharedFile next then
+                let st ← stateRef.get
+                if st.sharedPaths.contains relTarget then return .ok ()
+                let nextSt := { st with sharedPaths := st.sharedPaths.push relTarget }
+                if let .error e := ← writeWarmSlotState wtDir slot nextSt then
                   return .error e
-                warmSharedRef.set next
+                stateRef.set nextSt
                 return .ok ()
               if let .error e := ← shareIntoWorktree wtPath (some preRecord) then
                 return .error e
+              let finalState ← stateRef.get
               let warmInfo? : Option WarmSlotBuildInfo ←
-                match ← fingerprintWarmSlotShares slotDir shareCaches (← warmSharedRef.get) with
+                match ← fingerprintWarmSlotShares slotDir shareCaches finalState.sharedPaths with
                 | some shareFp =>
                   pure (some {
                     wtDir := wtDir.toString, slotName := slot, sha,
                     shareFingerprint := shareFp, submoduleStamps := curSubStamps
                   })
                 | none =>
-                  clearWarmBuildStampsFile wtDir slot
+                  if let .error e := ← writeWarmSlotState wtDir slot { finalState with epochKey := "", builds := #[] } then
+                    return .error s!"failed to clear warm build state for slot '{slot}': {e}"
                   pure none
               return .ok (wtPath, warmInfo?, curSubStamps)
 
