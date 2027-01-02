@@ -28,17 +28,19 @@ public structure WarmSlotBuildInfo where
   deriving Repr, BEq, Inhabited
 
 public structure GitRefPair where
-  baseRef       : String
-  candRef       : String
-  baseSha?      : Option String
-  candSha?      : Option String
-  baseRoot      : String
-  candRoot      : String
-  baseCwd       : String
-  candCwd       : String
-  liveRoot      : String := ""
-  baseWarmSlot? : Option WarmSlotBuildInfo := none
-  candWarmSlot? : Option WarmSlotBuildInfo := none
+  baseRef             : String
+  candRef             : String
+  baseSha?            : Option String
+  candSha?            : Option String
+  baseRoot            : String
+  candRoot            : String
+  baseCwd             : String
+  candCwd             : String
+  liveRoot            : String := ""
+  baseWarmSlot?       : Option WarmSlotBuildInfo := none
+  candWarmSlot?       : Option WarmSlotBuildInfo := none
+  baseSubmoduleStamps : Array (String × String) := #[]
+  candSubmoduleStamps : Array (String × String) := #[]
   deriving Repr, BEq
 
 def formatRefLabel (ref : String) (sha? : Option String) : String :=
@@ -1539,7 +1541,7 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
             return .ok ()
 
           let prepareSlot (slot refLabel sha : String) (useWarm : Bool) :
-              IO (Except String (String × Option WarmSlotBuildInfo)) := do
+              IO (Except String (String × Option WarmSlotBuildInfo × Array (String × String))) := do
             if !useWarm then
               let wtPath := (tmpDir / slot).toString
               -- Register before `worktree add` so partial checkout/timeout failures still get removed and pruned.
@@ -1549,16 +1551,19 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
               if !addRes.succeeded then
                 needPruneRef.set true
                 return .error s!"failed to create git worktree for '{sha.take 7}': {addRes.errSummary}"
+              let mut curSubStamps : Array (String × String) := #[]
               if (← lstatType? (System.FilePath.mk wtPath / ".gitmodules")) == some .file then
                 if let some (gitCommon, gitDir) ← getRepoGitDirs then
+                  let newStampsRef ← IO.mkRef (#[] : Array (String × String))
                   let tmpIdxPath := (tmpDir / s!"sub_{slot}.index").toString
-                  if let .error e := ← populateSubmodulesRec 8 gitCommon gitDir repoRoot wtPath sha tmpIdxPath "" #[] none none then
+                  if let .error e := ← populateSubmodulesRec 8 gitCommon gitDir repoRoot wtPath sha tmpIdxPath "" #[] (some newStampsRef) none then
                     return .error e
+                  curSubStamps ← newStampsRef.get
               if !(← verifyContainedDir wtPath relPrefix) then
                 return .error s!"directory '{relPrefix}' does not exist (or escapes worktree via symlink) in {slot} ref '{refLabel}'"
               if let .error e := ← shareIntoWorktree wtPath none then
                 return .error e
-              return .ok (wtPath, none)
+              return .ok (wtPath, none, curSubStamps)
             else
               let some wtDir := warmDir? | return .error "internal error: missing warm worktrees directory"
               let slotDir := wtDir / slot
@@ -1699,16 +1704,16 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
                 | none =>
                   clearWarmBuildStampsFile wtDir slot
                   pure none
-              return .ok (wtPath, warmInfo?)
+              return .ok (wtPath, warmInfo?, curSubStamps)
 
-          let (baseRoot, baseWarmSlot?) ← match baseSha? with
-            | none => pure (repoRoot, none)
+          let (baseRoot, baseWarmSlot?, baseSubmoduleStamps) ← match baseSha? with
+            | none => pure (repoRoot, none, #[])
             | some sha =>
               match ← prepareSlot "base" baseRef sha baseWarm with
               | .ok wt   => pure wt
               | .error e => return .error e
-          let (candRoot, candWarmSlot?) ← match candSha? with
-            | none => pure (repoRoot, none)
+          let (candRoot, candWarmSlot?, candSubmoduleStamps) ← match candSha? with
+            | none => pure (repoRoot, none, #[])
             | some sha =>
               match ← prepareSlot "cand" candRef sha candWarm with
               | .ok wt   => pure wt
@@ -1719,7 +1724,10 @@ public def withGitRefPair (baseRef candRef : String) (dir : String := ".")
             return .error s!"directory '{relPrefix}' does not exist in baseline ref '{baseRef}'"
           if candSha?.isNone && !(← (System.FilePath.mk candCwd).isDir) then
             return .error s!"directory '{relPrefix}' does not exist in candidate ref '{candRef}'"
-          let res ← action { baseRef, candRef, baseSha?, candSha?, baseRoot, candRoot, baseCwd, candCwd, liveRoot := repoRoot, baseWarmSlot?, candWarmSlot? }
+          let res ← action {
+            baseRef, candRef, baseSha?, candSha?, baseRoot, candRoot, baseCwd, candCwd,
+            liveRoot := repoRoot, baseWarmSlot?, candWarmSlot?, baseSubmoduleStamps, candSubmoduleStamps
+          }
           actionResRef.set (some res)
           return res
         finally

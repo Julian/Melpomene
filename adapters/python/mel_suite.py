@@ -1494,7 +1494,11 @@ def _main() -> None:
     if not targets:
         raise SystemExit("usage: mel_suite.py <bench_file_or_dir>... [-- <script_args>...]")
     sys.argv = [sys.argv[0], *extra]
-    if os.environ.get("MEL_UV_NATIVE") != "1":
+    if getattr(sys.flags, "safe_path", False) or os.environ.get("PYTHONSAFEPATH"):
+        if not getattr(sys.flags, "safe_path", False):
+            cwd = str(Path.cwd())
+            sys.path[:] = [p for p in sys.path if p not in ("", cwd)]
+    else:
         cwd = str(Path.cwd())
         if cwd not in sys.path:
             sys.path.insert(0, cwd)

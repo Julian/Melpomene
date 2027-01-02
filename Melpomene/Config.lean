@@ -187,6 +187,7 @@ structure CellObjectives where
 structure BenchmarkSpec where
   id                  : String
   command             : String
+  default             : Bool := true
   scales              : List String := []
   runtimes            : List String := []
   matrix?             : Option MatrixSpec := none
@@ -312,6 +313,16 @@ def Config.effectiveSharePaths (cfg : Config) (extraLists : List (List String) :
       if !out.contains p then out := out.push p
   return out.toList
 
+/-- Benchmarks included by default in `--all` runs (entries with `default = true`). -/
+def Config.defaultBenchmarks (cfg : Config) : List BenchmarkSpec :=
+  cfg.benchmarks.filter (·.default)
+
+/-- Default single benchmark when neither `--bench` nor `--cmd` is specified: returns the first
+    benchmark with `default = true`, or `none` when no default benchmark exists (including when
+    all benchmarks are opt-in `default = false`). -/
+def Config.primaryBenchmark? (cfg : Config) : Option BenchmarkSpec :=
+  cfg.benchmarks.find? (·.default)
+
 def Config.effectiveMinStackBytes (cfg : Config) (bench? : Option BenchmarkSpec := none)
     (cliMb? : Option Nat := none) : Nat :=
   let mb? := cliMb? <|> bench?.bind (·.minStackMb) <|> cfg.minStackMb
@@ -407,6 +418,28 @@ public def Config.effectiveMatrixFor (cfg : Config) (b : BenchmarkSpec) : Option
         let rtOk := m.runtimes.isEmpty || containsPlaceholder b.command "runtime"
         let varsOk := m.varAxes.all fun (k, _) => containsPlaceholder b.command k
         if rtOk && varsOk then some m else none
+
+/-- True when `m` has at least one multi-valued axis (optionally ignoring `runtime` or `extras`
+    when replaced by CLI pair flags). -/
+public def MatrixSpec.hasMultiValuedAxis (m : MatrixSpec)
+    (ignoreRuntimes : Bool := false) (ignoreExtras : Bool := false) : Bool :=
+  (!ignoreRuntimes && m.runtimes.length > 1) ||
+  (!ignoreExtras && m.extras.length > 1) ||
+  m.args.length > 1 ||
+  m.varAxes.any (fun (_, vs) => vs.length > 1) ||
+  m.envAxes.any (fun (_, vs) => vs.length > 1)
+
+/-- True when benchmark `b` expands over a multi-cell matrix (either via its effective `MatrixSpec`
+    or multiple `runtimes`), accounting for axes replaced by CLI pair flags. Single-cell
+    benchmarks inheriting a 1-element top-level `[matrix]` return `false`. -/
+public def Config.hasMultiCellMatrix (cfg : Config) (b : BenchmarkSpec)
+    (ignoreRuntimes : Bool := false) (ignoreExtras : Bool := false) : Bool :=
+  match cfg.effectiveMatrixFor b with
+  | some m =>
+    m.hasMultiValuedAxis ignoreRuntimes ignoreExtras ||
+    (!ignoreRuntimes && m.runtimes.isEmpty && b.runtimes.length > 1)
+  | none =>
+    !ignoreRuntimes && b.runtimes.length > 1
 
 /-- Single-pass simultaneous substitution of `{name}` placeholders using `bindings` (last-wins).
     Never re-scans substituted values (preventing placeholder injection between `repo_root`,
@@ -740,7 +773,7 @@ def isEnvVarName (s : String) : Bool :=
     (c.isAlpha || c == '_') && rest.all (fun x => x.isAlphanum || x == '_')
 
 def reservedVarNames : List String :=
-  ["runtime", "runtimes", "input", "repo_root", "harness_root", "extras", "args", "env", "exclude"]
+  ["runtime", "runtime_exe", "runtimes", "input", "repo_root", "harness_root", "extras", "args", "env", "exclude"]
 
 def parseVarsTable (fileName : String) (v : Value) : Except String (List (String × String)) := do
   let kvs ← parseStringTable fileName "vars" v (allowEmptyVal := true) (isEnv := false)
@@ -1120,7 +1153,7 @@ def parseMatrixTable (fileName ctx : String) (v : Value)
     else
       if k == "runtimes" then
         throw s!"{fileName}: {ctx} uses 'runtime' (singular), not 'runtimes'"
-      if k == "repo_root" || k == "harness_root" then
+      if k == "repo_root" || k == "harness_root" || k == "runtime_exe" then
         throw s!"{fileName}: {ctx} cannot use reserved placeholder name '{k}' as a matrix axis"
       if varAxes.any (·.1 == k) then
         throw s!"{fileName}: {ctx} has duplicate axis '{k}'"
@@ -1629,7 +1662,7 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
         let some bt := asTable? v
           | return .error s!"{fileName}: each [[benchmarks]] entry must be a table"
         if let .error e := checkAllowedKeys fileName "[[benchmarks]]" bt
-            ["id", "command", "scales", "runtimes", "matrix", "jit", "suite", "seed_env", "timeout_seconds", "min_stack_mb", "blocks", "metric", "build_cmd", "build_timeout_seconds", "share_paths", "owned_prefixes", "rope_percent", "max_regression_percent", "layout_floor_percent", "max_memory_regression_pct", "memory_floor_mb", "env"] then
+            ["id", "command", "default", "scales", "runtimes", "matrix", "jit", "suite", "seed_env", "timeout_seconds", "min_stack_mb", "blocks", "metric", "build_cmd", "build_timeout_seconds", "share_paths", "owned_prefixes", "rope_percent", "max_regression_percent", "layout_floor_percent", "max_memory_regression_pct", "memory_floor_mb", "env"] then
           return .error e
         let some rawId := tblGet bt "id" >>= asStr?
           | return .error s!"{fileName}: [[benchmarks]] entry missing string 'id'"
@@ -1642,6 +1675,11 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
           | return .error s!"{fileName}: [[benchmarks]] entry '{id}' missing string 'command'"
         if cmd.trimAscii.isEmpty then
           return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'command' must be non-empty"
+        let bDefault ← match tblGet bt "default" with
+          | none                => pure true
+          | some (.boolean _ b) => pure b
+          | some _              =>
+            return .error s!"{fileName}: [[benchmarks]] entry '{id}' 'default' must be a boolean"
         let scales ← match tblGet bt "scales" with
           | none => pure ([] : List String)
           | some sv =>
@@ -1806,7 +1844,7 @@ public def parseTomlString (input : String) (fileName : String := "melpomene.tom
             | .ok xs   => pure xs
             | .error e => return .error e
         benches := benches.push {
-          id, command := cmd, scales, runtimes, matrix? := bMatrix?, jit, suite, seedEnv?,
+          id, command := cmd, default := bDefault, scales, runtimes, matrix? := bMatrix?, jit, suite, seedEnv?,
           timeoutSeconds, minStackMb := bMinStackMb, blocks := bBlocks, metric := bMetric,
           buildCmd? := bBuildCmd?, buildTimeoutSeconds := bBuildTimeoutSeconds,
           sharePaths := bSharePaths, ownedPrefixes? := bOwnedPrefixes?,

@@ -1,19 +1,28 @@
 # rpylean — RPython->C Lean 4 type checker with embedded JIT, large stack floor,
-# arena corpus matrices, and binary-vs-binary or git-ref A/B gating.
+# arena corpus matrices, and binary-vs-binary, flag/JIT, or git-ref A/B gating.
 #
 # Typical workflows:
-#   # Fast multi-cell probe on key corpora (1 rep, no live profiler overhead):
-#   mel probe --all -k "cslib,navier-stokes-euler" --reps 1 --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
-#   # Binary-vs-binary A/B across all corpora (no git worktree rebuild):
+#   # Profile selected corpora natively with samply (replaces `xray.py native`):
+#   mel diagnose --bench check_st -k "cslib,navier-stokes-euler"
+#   # Fast multi-cell probe on key corpora (1 rep, no warmup or live profiler overhead):
+#   mel probe --all -k "cslib,navier-stokes-euler" --reps 1 --no-warmup --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
+#   # Binary-vs-binary A/B across all default corpora (no git worktree rebuild):
 #   mel compare --all --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
-#   # Fast inner-loop compare on specific corpora with translated-test verification
-#   # (note: `just test-translated` verifies `./rpylean-c`):
+#   # Fast inner-loop compare on specific corpora with translated-test verification against --cand-runtime:
 #   mel compare --all -k "cslib,navier-stokes-euler" --verify --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
-#   # Git-ref comparison (rebuilds via build_cmd in detached worktrees):
+#   # JIT impact check (--jit off vs default JIT on the same binary, replaces `bench_ab.py --jit-ab`):
+#   mel compare --bench check_st --base-runtime rpylean_nojit --cand-runtime rpylean
+#   # Asymmetric flag/env A/B on the same binary (single matrix cell selected with -k):
+#   mel probe --bench check_st -k "cslib" --cand-env PYPY_GC_MAX_DELTA=64MB --reps 3
+#   # Opt-in heavy/specialized benchmarks (excluded from `--all` via `default = false`):
+#   mel compare --bench mathlib --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
+#   mel compare --bench limits_check --base-runtime ./rpylean-c-base --cand-runtime ./rpylean-c
+#   # Git-ref comparison (reuses warm worktree build stamps; pass --force-build to re-translate):
 #   mel compare --all --base main --cand WORKTREE
 
 build_cmd = "just translate --batch"
 build_timeout_seconds = 900
+warm_worktrees = true
 # Share .env into detached git worktrees so justfile's `set dotenv-required` succeeds.
 share_paths = [".env"]
 min_stack_mb = 64
@@ -31,8 +40,14 @@ owned_prefixes = [
 lka = "${LEAN_KERNEL_ARENA:-{repo_root}/../lean-kernel-arena}"
 lka_tests = "${LEAN_KERNEL_ARENA_TESTS:-{lka}/_build/tests}"
 
-[runtimes]
-rpylean = "./rpylean-c"
+[runtimes.rpylean]
+exe = "./rpylean-c"
+jit = true
+
+[runtimes.rpylean_nojit]
+exe = "./rpylean-c"
+args = ["--jit", "off"]
+jit = false
 
 [matrix]
 runtime = ["rpylean"]
@@ -43,15 +58,19 @@ RPYLEAN_STACK_GROWN = "1"
 
 [objectives]
 rope_percent = 0.5
+max_regression_percent = 1.0
 layout_floor_percent = 3.0
-max_memory_regression_pct = 20.0
+max_memory_regression_pct = 5.0
+memory_floor_mb = 16.0
 
 [[benchmarks]]
 id = "check_st"
 command = "{runtime} check -j 1 {lka_tests}/good/{input}.ndjson"
-jit = true
 metric = "instructions"
 blocks = 8
+rope_percent = 0.5
+max_regression_percent = 0.5
+memory_floor_mb = 16.0
 timeout_seconds = 300
 
 [benchmarks.matrix]
@@ -60,11 +79,13 @@ input = ["init", "std", "cedar", "cslib", "navier-stokes-euler"]
 [[benchmarks]]
 id = "check_parallel"
 command = "{runtime} check -j auto {lka_tests}/good/{input}.ndjson"
-jit = true
 # Forked `-j auto` workers are excluded from macOS task-scoped `instructions`, so parallel runs
 # use `wall` (or override with `--metric user` / `--metric minor-faults`).
 metric = "wall"
 blocks = 8
+rope_percent = 2.0
+max_regression_percent = 5.0
+memory_floor_mb = 32.0
 timeout_seconds = 300
 
 [benchmarks.matrix]
@@ -73,9 +94,60 @@ input = ["cslib", "navier-stokes-euler"]
 [[benchmarks]]
 id = "jit_perf"
 command = "{runtime} check -j 1 {lka_tests}/perf/{input}.ndjson"
-jit = true
 metric = "instructions"
 blocks = 8
+rope_percent = 0.5
+max_regression_percent = 1.0
+memory_floor_mb = 16.0
+timeout_seconds = 300
+
+[benchmarks.matrix]
+input = [
+  "gf3-matrix-product",
+  "grind-field-kernel-cancel",
+  "grind-ring-5",
+  "magma-list-deep-n21",
+  "magma-list-deep-n36",
+  "magma-string-n4",
+  "magma-string-pair-n9",
+  "unfold-before-literal-fallback",
+  "unit-like-eta-nested",
+]
+
+[[benchmarks]]
+id = "mathlib"
+default = false
+command = "{runtime} check -j auto {lka_tests}/good/mathlib.ndjson"
+metric = "wall"
+blocks = 8
+rope_percent = 2.0
+max_regression_percent = 5.0
+memory_floor_mb = 64.0
+timeout_seconds = 900
+
+[[benchmarks]]
+id = "limits_check"
+default = false
+command = "{runtime} check -j 1 --max-wall-time-per-decl 60s {lka_tests}/{input}.ndjson"
+metric = "instructions"
+blocks = 8
+rope_percent = 0.5
+max_regression_percent = 1.5
+memory_floor_mb = 16.0
+timeout_seconds = 300
+
+[benchmarks.matrix]
+input = ["good/init", "perf/magma-list-deep-n36"]
+
+[[benchmarks]]
+id = "jit_perf_cow"
+default = false
+command = "{runtime} check -j 4 {lka_tests}/perf/{input}.ndjson"
+metric = "wall"
+blocks = 8
+rope_percent = 2.0
+max_regression_percent = 5.0
+memory_floor_mb = 32.0
 timeout_seconds = 300
 
 [benchmarks.matrix]
@@ -92,7 +164,7 @@ input = [
 ]
 
 [[verify]]
-# Note: `just test-translated` runs against `./rpylean-c`.
 name = "test_translated"
 command = "just test-translated"
+env = { RPYLEAN_BIN = "{runtime_exe}" }
 timeout_seconds = 300

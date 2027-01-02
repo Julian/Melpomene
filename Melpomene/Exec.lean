@@ -11,7 +11,6 @@ Preserves Melpomene-specific policies:
 - `timeoutMs == 0` maps to `none` (infinite wait).
 - `preferPCores := true` (Apple Silicon P-core promotion / `taskpolicy -a --`).
 - `MEL_TIMING_FD` phase-timing pipe (`=3` when enabled, explicitly stripped when disabled or in workers).
-- `MEL_UV_NATIVE=1` unsets inherited `PYTHONPATH` unless `PYTHONPATH` is explicitly configured.
 - Invalid environment keys/values are silently filtered rather than failing spawn.
 - `unlinkSymlinkSafeInDir` unlocks read-only parent directories (`unlockParents := true`).
 -/
@@ -110,30 +109,18 @@ public def tryWithFileLock (lockPath : String) (k : IO α) : IO (Except String (
 public def acquireSharedFileLock (lockPath : String) : IO (Except String FileLockGuard) :=
   Process.Lock.acquireShared ⟨lockPath⟩
 
-def envHasNativeUv (validEnv : Array (String × String)) : Bool :=
-  let lastNat := validEnv.foldl (fun acc (k, v) => if k == "MEL_UV_NATIVE" then some v else acc) none
-  lastNat == some "1"
-
 /-- Build Melpomene's `Process.EnvPolicy`: filter invalid keys/values, apply `unsetEnv` before `env`,
-    unset inherited `PYTHONPATH` when `MEL_UV_NATIVE=1` without explicit `PYTHONPATH`, unset
-    `MEL_UV_NATIVE` unless explicitly set to `"1"`, and strip `MEL_TIMING_FD` whenever
-    `timingPipe = false`. -/
+    and strip `MEL_TIMING_FD` whenever `timingPipe = false`. -/
 public def buildMelEnvPolicy (env : Array (String × String)) (unsetEnv : Array String)
     (timingPipe : Bool) : Process.EnvPolicy := Id.run do
   let validEnv := env.filter fun (k, v) => Process.Env.isValidKey k && Process.Env.isValidValue v
   let validUnset := unsetEnv.filter Process.Env.isValidKey
-  let isNativeUv := envHasNativeUv validEnv
-  let hasPyPath := validEnv.any fun (k, _) => k == "PYTHONPATH"
-  let mut ovs : Array (String × Option String) := Array.emptyWithCapacity (validUnset.size + validEnv.size + 3)
+  let mut ovs : Array (String × Option String) := Array.emptyWithCapacity (validUnset.size + validEnv.size + 1)
   for k in validUnset do
     ovs := ovs.push (k, none)
-  if isNativeUv && !hasPyPath then
-    ovs := ovs.push ("PYTHONPATH", none)
   for (k, v) in validEnv do
-    if (timingPipe || k != "MEL_TIMING_FD") && (isNativeUv || k != "MEL_UV_NATIVE") then
+    if timingPipe || k != "MEL_TIMING_FD" then
       ovs := ovs.push (k, some v)
-  if !isNativeUv then
-    ovs := ovs.push ("MEL_UV_NATIVE", none)
   if !timingPipe then
     ovs := ovs.push ("MEL_TIMING_FD", none)
   return .inherit ovs

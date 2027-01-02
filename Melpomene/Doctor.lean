@@ -537,11 +537,13 @@ private def checkPythonAndUv (cfg? : Option Config) (workCwd : String)
     missing a JDK profiler or declaring native JNI/FFI `owned_prefixes` without `async-profiler`. -/
 def checkProjectManifest (cfg : Config) (jfrUsable asprofUsable : Bool) : Array DoctorCheck := Id.run do
   let nBenches := cfg.benchmarks.length
+  let nOptIn := cfg.benchmarks.countP (!·.default)
   let nSuites := cfg.benchmarks.countP (·.suite)
+  let optInNote := if nOptIn > 0 then s!", {nOptIn} opt-in" else ""
   let warmNote := if cfg.warmWorktrees then ", warm_worktrees=true" else ""
   let mut checks : Array DoctorCheck := #[{
     category := "project", name := "manifest", status := .ok,
-    detail := s!"{nBenches} {plural nBenches "benchmark" "benchmarks"} ({nSuites} {plural nSuites "suite" "suites"}{warmNote})"
+    detail := s!"{nBenches} {plural nBenches "benchmark" "benchmarks"} ({nSuites} {plural nSuites "suite" "suites"}{optInNote}{warmNote})"
   }]
   for b in cfg.benchmarks do
     if benchUsesJava cfg b then

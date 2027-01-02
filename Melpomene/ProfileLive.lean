@@ -393,7 +393,7 @@ private def melPyProfScript : String :=
   "_mode, _target, _args = sys.argv[1], sys.argv[2], sys.argv[3:]\n" ++
   "if sys.path and os.path.abspath(sys.path[0]) == os.path.dirname(_self):\n" ++
   "    sys.path.pop(0)\n" ++
-  "_allow_path0 = (not getattr(sys.flags, 'safe_path', False)) and (not sys.flags.isolated)\n" ++
+  "_allow_path0 = (not getattr(sys.flags, 'safe_path', False)) and (not sys.flags.isolated) and (not os.environ.get('PYTHONSAFEPATH'))\n" ++
   "atexit.register(_flush)\n" ++
   "signal.signal(signal.SIGPROF, _handler)\n" ++
   "signal.siginterrupt(signal.SIGPROF, False)\n" ++

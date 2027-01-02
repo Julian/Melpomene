@@ -63,13 +63,13 @@ private def testExec : IO Unit := do
      ruZero.peakMemBytes == 0 && ruZero.cycles.isNone && ruZero.pCoreCycles.isNone)
 
   -- Pure buildMelEnvPolicy unit check
-  let polOff := buildMelEnvPolicy #[("OK", "1"), ("BAD=KEY", "x"), ("MEL_UV_NATIVE", "1"), ("MEL_TIMING_FD", "9")] #["DROP", "BAD=UNSET"] false
-  let polOn := buildMelEnvPolicy #[("MEL_UV_NATIVE", "1"), ("PYTHONPATH", "/x"), ("MEL_TIMING_FD", "9")] #[] true
+  let polOff := buildMelEnvPolicy #[("OK", "1"), ("BAD=KEY", "x"), ("MEL_TIMING_FD", "9")] #["DROP", "BAD=UNSET"] false
+  let polOn := buildMelEnvPolicy #[("PYTHONPATH", "/x"), ("MEL_TIMING_FD", "9")] #[] true
   let polPlain := buildMelEnvPolicy #[("OK", "1")] #[] false
-  check "buildMelEnvPolicy filters invalid entries, unsets PYTHONPATH for MEL_UV_NATIVE=1, unsets MEL_UV_NATIVE otherwise, and handles MEL_TIMING_FD"
-    (polOff == .inherit #[("DROP", none), ("PYTHONPATH", none), ("OK", some "1"), ("MEL_UV_NATIVE", some "1"), ("MEL_TIMING_FD", none)] &&
-     polOn == .inherit #[("MEL_UV_NATIVE", some "1"), ("PYTHONPATH", some "/x"), ("MEL_TIMING_FD", some "9")] &&
-     polPlain == .inherit #[("OK", some "1"), ("MEL_UV_NATIVE", none), ("MEL_TIMING_FD", none)])
+  check "buildMelEnvPolicy filters invalid entries, applies unsetEnv first, and handles MEL_TIMING_FD"
+    (polOff == .inherit #[("DROP", none), ("OK", some "1"), ("MEL_TIMING_FD", none)] &&
+     polOn == .inherit #[("PYTHONPATH", some "/x"), ("MEL_TIMING_FD", some "9")] &&
+     polPlain == .inherit #[("OK", some "1"), ("MEL_TIMING_FD", none)])
 
   -- Token-safe splitArgv & {input} expansion
   let rawToks := splitArgv "./bin --lit '{input}' --ok"
@@ -901,18 +901,37 @@ private def testConfig : IO Unit := do
         if cfg.benchmarks.isEmpty then allExamplesOk := false
         if ef == "examples/rpylean.toml" then
           let mut totalCells : Nat := 0
+          let mut defaultCells : Nat := 0
           for b in cfg.benchmarks do
             match ← Melpomene.Runtime.expandBenchmarkCells cfg b none none "." true (deferUvProvision := true) with
             | .ok cs =>
               totalCells := totalCells + cs.size
+              if b.default then defaultCells := defaultCells + cs.size
               for c in cs do
                 if c.argv.any (fun t => t.contains "${" || t.contains "{lka" || t.contains "{input}" || t.contains "{runtime}" || t.contains "{repo_root}") then
                   allExamplesOk := false
             | .error _ => allExamplesOk := false
-          let checkStMet := (cfg.benchmarks.find? (·.id == "check_st")).bind (·.metric)
+          let checkSt? := cfg.benchmarks.find? (·.id == "check_st")
+          let mathlib? := cfg.benchmarks.find? (·.id == "mathlib")
+          let limits? := cfg.benchmarks.find? (·.id == "limits_check")
+          let cow? := cfg.benchmarks.find? (·.id == "jit_perf_cow")
+          let checkStMet := checkSt?.bind (·.metric)
           let jitPerfMet := (cfg.benchmarks.find? (·.id == "jit_perf")).bind (·.metric)
           let checkParMet := (cfg.benchmarks.find? (·.id == "check_parallel")).bind (·.metric)
-          if cfg.buildTimeoutSeconds != some 900 || cfg.minStackMb != some 64 || totalCells != 16 ||
+          let nojitOk := cfg.lookupCmdRuntime "rpylean_nojit" ==
+            some { exe := "./rpylean-c", args := ["--jit", "off"], jit := some false }
+          let verifyRtExeOk := cfg.verify.any fun v =>
+            v.env.any fun (k, val) => k == "RPYLEAN_BIN" && val == "{runtime_exe}"
+          let matCheckOk :=
+            (checkSt?.map (cfg.hasMultiCellMatrix ·) == some true) &&
+            (mathlib?.map (cfg.hasMultiCellMatrix ·) == some false)
+          if cfg.buildTimeoutSeconds != some 900 || cfg.minStackMb != some 64 ||
+             !cfg.warmWorktrees || totalCells != 28 || defaultCells != 16 ||
+             (cfg.defaultBenchmarks.map (·.id)) != ["check_st", "check_parallel", "jit_perf"] ||
+             (mathlib?.map (·.default) != some false) ||
+             (limits?.map (·.default) != some false) ||
+             (cow?.map (·.default) != some false) ||
+             !nojitOk || !verifyRtExeOk || !matCheckOk ||
              !cfg.vars.any (·.1 == "lka_tests") || cfg.env.any (·.1 == "LKA_TESTS") ||
              cfg.sharePaths != [".env"] ||
              !cfg.benchmarks.all (fun b => b.blocks == some 8) ||
@@ -5267,7 +5286,7 @@ private def testSuite : IO Unit := do
      | _, _ => false))
 
   -- expandVerifyGates expands `{runtime}` in `[[verify]].env` even when `command` does not contain `{runtime}`,
-  -- populates `runtimeExe?`, and `uvVenvHasNative` / `runVerifyGatesLocal` recognizes `.mel_uv_has_native` next to `runtimeExe?`
+  -- populates `runtimeExe?`, and `uvVenvHasInstalledProject` / `runVerifyGatesLocal` recognizes `.mel_uv_project_installed` next to `runtimeExe?`
   let vgEnvCfg : Config := {
     verify := [
       { name := some "env_gate", command := "/bin/echo ok", env := [("TARGET_RT", "{runtime}"), ("KEEP", "lit")] },
@@ -5310,68 +5329,101 @@ private def testSuite : IO Unit := do
        | _ => false
      | .error _ => false) &&
     !vgEnvNoRt.isOk && !vgEnvEmpty.isOk
-  let vgNativeMarkerOk ← IO.FS.withTempDir fun tmpDir => do
-    let natVenv := tmpDir / "uv_nat_venv"
-    let pureVenv := tmpDir / "uv_pure_venv"
-    IO.FS.createDirAll (natVenv / "bin")
-    IO.FS.createDirAll (pureVenv / "bin")
-    let natPy := (natVenv / "bin" / "python").toString
-    let purePy := (pureVenv / "bin" / "python").toString
-    IO.FS.writeFile ⟨natPy⟩ "#!/bin/sh\nexit 0\n"
-    IO.FS.writeFile ⟨purePy⟩ "#!/bin/sh\nexit 0\n"
-    IO.FS.writeFile (natVenv / ".mel_uv_has_native") "1\n"
-    let _ ← execTimed #["/bin/chmod", "+x", natPy, purePy] "" 5000
-    let hasNat ← uvVenvHasNative natPy
-    let hasPure ← uvVenvHasNative purePy
-    let natCfg : Config := {
+  let vgInstalledMarkerOk ← IO.FS.withTempDir fun tmpDir => do
+    let projVenv := tmpDir / "uv_proj_venv"
+    let depsVenv := tmpDir / "uv_deps_venv"
+    let noCfgVenv := tmpDir / "uv_nocfg_venv"
+    let symVenv := tmpDir / "uv_sym_venv"
+    IO.FS.createDirAll (projVenv / "bin")
+    IO.FS.createDirAll (projVenv / "notbin")
+    IO.FS.createDirAll (projVenv / "lib" / "python3.13" / "site-packages" / "mypkg")
+    IO.FS.createDirAll (depsVenv / "bin")
+    IO.FS.createDirAll (noCfgVenv / "bin")
+    IO.FS.createDirAll (symVenv / "bin")
+    let projPy := (projVenv / "bin" / "python").toString
+    let notBinPy := (projVenv / "notbin" / "python").toString
+    let depsPy := (depsVenv / "bin" / "python").toString
+    let noCfgPy := (noCfgVenv / "bin" / "python").toString
+    let symPy := (symVenv / "bin" / "python").toString
+    IO.FS.writeFile ⟨projPy⟩ "#!/bin/sh\nexit 0\n"
+    IO.FS.writeFile ⟨notBinPy⟩ "#!/bin/sh\nexit 0\n"
+    IO.FS.writeFile ⟨depsPy⟩ "#!/bin/sh\nexit 0\n"
+    IO.FS.writeFile ⟨noCfgPy⟩ "#!/bin/sh\nexit 0\n"
+    IO.FS.writeFile ⟨symPy⟩ "#!/bin/sh\nexit 0\n"
+    IO.FS.writeFile (projVenv / "pyvenv.cfg") "home = /usr/bin\n"
+    IO.FS.writeFile (depsVenv / "pyvenv.cfg") "home = /usr/bin\n"
+    IO.FS.writeFile (symVenv / "pyvenv.cfg") "home = /usr/bin\n"
+    IO.FS.writeFile (projVenv / ".mel_uv_project_installed") "1\nmypkg/\n"
+    IO.FS.writeFile (noCfgVenv / ".mel_uv_project_installed") "1\n"
+    let _ ← execTimed #["/bin/ln", "-s", (projVenv / ".mel_uv_project_installed").toString, (symVenv / ".mel_uv_project_installed").toString] "" 5000
+    let _ ← execTimed #["/bin/chmod", "+x", projPy, notBinPy, depsPy, noCfgPy, symPy] "" 5000
+    let hasProj ← uvVenvHasInstalledProject projPy
+    let hasDeps ← uvVenvHasInstalledProject depsPy
+    let negNotBin ← uvVenvHasInstalledProject notBinPy
+    let negNoCfg ← uvVenvHasInstalledProject noCfgPy
+    let negSym ← uvVenvHasInstalledProject symPy
+    let negRel ← uvVenvHasInstalledProject "bin/python"
+    -- Verify `uvVenvOwnershipInfo` + `makeOwnershipFn` + `normDiffFileRoots` on site-packages
+    let (uvSites, uvOwned) ← uvVenvOwnershipInfo #[projPy] (some projPy) #[]
+    let spDir := uvSites.headD ""
+    let defOwn := makeOwnershipFn [] [tmpDir.toString] uvSites uvOwned
+    let expOwn := makeOwnershipFn ["mypkg/"] [tmpDir.toString] uvSites uvOwned
+    let ownUnitOk :=
+      uvSites.length == 1 && uvOwned == ["mypkg/"] &&
+      defOwn "spin" (some s!"{spDir}/mypkg/mod.py") &&
+      !defOwn "dep_fn" (some s!"{spDir}/thirdparty/dep.py") &&
+      expOwn "spin" (some s!"{spDir}/mypkg/mod.py") &&
+      !expOwn "dep_fn" (some s!"{spDir}/thirdparty/dep.py") &&
+      normDiffFileRoots [tmpDir.toString, spDir] (some s!"{spDir}/mypkg/mod.py") == some "mypkg/mod.py"
+    let projCfg : Config := {
       repoRoot := tmpDir.toString
       verify := [{
-        name := some "check_native_env"
-        command := "/bin/sh -c 'test \"$MEL_UV_NATIVE\" = \"1\" && test \"$PYTHONSAFEPATH\" = \"1\" && test -z \"${PYTHONPATH:-}\"'"
+        name := some "check_installed_env"
+        command := "/bin/sh -c 'test \"$PYTHONSAFEPATH\" = \"1\" && test -z \"${PYTHONPATH+x}\"'"
         env := [("TARGET_RT", "{runtime}")]
       }]
     }
-    let natCells : Array CompareCell := #[{
-      benchId? := some "b", runtime? := some "uv_nat", runtimeExe? := some natPy,
-      uvSpec? := some { python := "3.13" }, argv := #[natPy], isJit := false
+    let projCells : Array CompareCell := #[{
+      benchId? := some "b", runtime? := some "uv_proj", runtimeExe? := some projPy,
+      uvSpec? := some { python := "3.13" }, argv := #[projPy], isJit := false
     }]
-    let natRunOk ← match ← expandVerifyGates natCfg natCells tmpDir.toString false with
+    let projRunOk ← match ← expandVerifyGates projCfg projCells tmpDir.toString false with
       | .error _ => pure false
       | .ok gs =>
         let gateExeOk := match gs.toList with
-          | [g] => g.runtimeExe? == some natPy && g.env == #[("TARGET_RT", natPy)]
+          | [g] => g.runtimeExe? == some projPy && g.env == #[("TARGET_RT", projPy)]
           | _   => false
-        let (outs, failed?) ← runVerifyGatesLocal natCfg gs tmpDir.toString tmpDir.toString #[("uv_nat", some { extras := [] })]
+        let (outs, failed?) ← runVerifyGatesLocal projCfg gs tmpDir.toString tmpDir.toString
         let outOk := match outs.toList with
           | [o] => o.passed
           | _   => false
         pure (gateExeOk && failed?.isNone && outOk)
-    let pureCfg : Config := {
+    let depsCfg : Config := {
       repoRoot := tmpDir.toString
       verify := [{
-        name := some "check_pure_env"
-        command := "/bin/sh -c 'test -z \"${MEL_UV_NATIVE:-}\"'"
+        name := some "check_deps_env"
+        command := "/bin/sh -c 'test -z \"${PYTHONSAFEPATH:-}\"'"
         env := [("TARGET_RT", "{runtime}")]
       }]
     }
-    let pureCells : Array CompareCell := #[{
-      benchId? := some "b", runtime? := some "uv_pure", runtimeExe? := some purePy,
-      uvSpec? := some { python := "3.13" }, argv := #[purePy], isJit := false
+    let depsCells : Array CompareCell := #[{
+      benchId? := some "b", runtime? := some "uv_deps", runtimeExe? := some depsPy,
+      uvSpec? := some { python := "3.13", noInstallProject := true }, argv := #[depsPy], isJit := false
     }]
-    let pureRunOk ← match ← expandVerifyGates pureCfg pureCells tmpDir.toString false with
+    let depsRunOk ← match ← expandVerifyGates depsCfg depsCells tmpDir.toString false with
       | .error _ => pure false
       | .ok gs =>
         let gateExeOk := match gs.toList with
-          | [g] => g.runtimeExe? == some purePy
+          | [g] => g.runtimeExe? == some depsPy
           | _   => false
-        let (outs, failed?) ← runVerifyGatesLocal pureCfg gs tmpDir.toString tmpDir.toString #[("uv_pure", some { extras := [] })]
+        let (outs, failed?) ← runVerifyGatesLocal depsCfg gs tmpDir.toString tmpDir.toString
         let outOk := match outs.toList with
           | [o] => o.passed
           | _   => false
         pure (gateExeOk && failed?.isNone && outOk)
-    return hasNat && !hasPure && natRunOk && pureRunOk
-  check "Runtime.expandVerifyGates expands {runtime} in [[verify]].env (populating runtimeExe?), recognizes .mel_uv_has_native next to runtimeExe?, and fails closed without active runtimes"
-    (vgEnvOk && vgNativeMarkerOk)
+    return hasProj && !hasDeps && !negNotBin && !negNoCfg && !negSym && !negRel && ownUnitOk && projRunOk && depsRunOk
+  check "Runtime.expandVerifyGates expands {runtime} in [[verify]].env (populating runtimeExe?), recognizes .mel_uv_project_installed next to runtimeExe?, and fails closed without active runtimes"
+    (vgEnvOk && vgInstalledMarkerOk)
 
   -- Runtime.warnIdenticalExecutables detects same path, symlink, same-venv alias, and >64 KiB byte-for-byte copy,
   -- while allowing distinct PEP 405 virtualenvs sharing a base executable, distinct >64 KiB files, and missing files
@@ -6782,6 +6834,368 @@ private def testStoreAndWorkflow : IO Unit := do
         cmpSavedExists && diagDeleted &&
         rcOneRt == 1 && rcRtConflict == 1 && rcBadPassStore == 1 && rcBadPassPlain == 1 && rcBadSmokeNonSuite == 1)
 
+private def testCliUvLiveRound2 (pyBin melBin : String)
+    (projDir uvRepo : System.FilePath) (uvCfgPath subCfgPath : String)
+    (lockRepo natRepo : System.FilePath) (uvLockGenOk : Bool) : IO Bool := do
+  -- (a) Live `diagnose --profiler python` (default & explicit `owned_prefixes`) +
+  --     `probe --profiler python --base v1 --cand WORKTREE` McKenney alignment across distinct venvs.
+  let uvProfOwnOk ←
+    if ← isExecutable melBin then
+      let hasSpinOwned (stdout : String) : Bool :=
+        match Lean.Json.parse stdout with
+        | .ok j =>
+          (j.getObjValAs? String "profiler").toOption == some "python" &&
+          match j.getObjVal? "owned_targets" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.any fun e =>
+              ((e.getObjValAs? String "symbol").toOption.getD "").contains "spin"
+          | _ => false
+        | .error _ => false
+      let rDiagDef ← execTimed #[melBin, "diagnose", "--config", uvCfgPath, "--bench", "prof_def",
+        "--runtime", "uv_rt", "--reps", "1", "--profiler", "python", "--json"] "" 60000
+      let rDiagExp ← execTimed #[melBin, "diagnose", "--config", uvCfgPath, "--bench", "prof_exp",
+        "--runtime", "uv_rt", "--reps", "1", "--profiler", "python", "--json"] "" 60000
+      let rProbe ← execTimed #[melBin, "probe", "--config", uvCfgPath, "--base", "v1", "--cand", "WORKTREE",
+        "--bench", "prof_def", "--reps", "1", "--profiler", "python", "--json"] "" 60000
+      let probeAlignedOk := rProbe.succeeded && match Lean.Json.parse rProbe.stdout with
+        | .ok j =>
+          (j.getObjValAs? String "profiler").toOption == some "python" &&
+          match j.getObjVal? "diffs" with
+          | .ok (Lean.Json.arr arr) =>
+            let spins := arr.filter fun e =>
+              ((e.getObjValAs? String "symbol").toOption.getD "").contains "spin"
+            !spins.isEmpty &&
+            spins.all (fun e => (e.getObjValAs? String "file").toOption == some "mypkg/__init__.py") &&
+            spins.any fun e =>
+              ((e.getObjValAs? Nat "cost_a_ns").toOption.getD 0) > 0 &&
+              ((e.getObjValAs? Nat "cost_b_ns").toOption.getD 0) > 0
+          | _ => false
+        | .error _ => false
+      let defOk := rDiagDef.succeeded && hasSpinOwned rDiagDef.stdout
+      let expOk := rDiagExp.succeeded && hasSpinOwned rDiagExp.stdout
+      if !defOk then IO.eprintln s!"  uvLive profDef fail: {rDiagDef.errSummary} out={rDiagDef.stdout.take 400}"
+      if !expOk then IO.eprintln s!"  uvLive profExp fail: {rDiagExp.errSummary} out={rDiagExp.stdout.take 400}"
+      if !probeAlignedOk then IO.eprintln s!"  uvLive profProbe fail: {rProbe.errSummary} out={rProbe.stdout.take 400}"
+      pure (defOk && expOk && probeAlignedOk)
+    else pure true
+  -- (b) Truly-unset `PYTHONPATH` (`"PYTHONPATH" not in os.environ`), embedded `sh -c '{runtime} ...'`
+  --     detection via `rtExe?`, and `[benchmarks.env] PYTHONSAFEPATH = ""` opt-out!
+  let uvEnvOverrideOk ←
+    if ← isExecutable melBin then
+      IO.FS.writeFile (natRepo / "sibling_helper.py") "SIB = 42\n"
+      let envOvCfg := (natRepo / "env_ov.toml").toString
+      IO.FS.writeFile ⟨envOvCfg⟩ (
+        "build_cmd = false\n" ++
+        "[uv]\npython_preference = \"only-system\"\noffline = true\n" ++
+        "[runtimes]\n" ++
+        s!"py = \"uv:{pyBin}\"\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"nat_unset\"\n" ++
+        "command = \"{runtime} -c \\\"import os, natpkg; assert os.environ.get('PYTHONSAFEPATH') == '1' and 'PYTHONPATH' not in os.environ and natpkg.NAT_VER == 'v3_native'\\\"\"\n" ++
+        "runtimes = [\"py\"]\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"nat_shwrap\"\n" ++
+        "command = \"/bin/sh -c '{runtime} -c \\\"import os, natpkg; assert os.environ.get(\\\\\\\"PYTHONSAFEPATH\\\\\\\") == \\\\\\\"1\\\\\\\" and \\\\\\\"PYTHONPATH\\\\\\\" not in os.environ\\\"'\"\n" ++
+        "runtimes = [\"py\"]\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"nat_optout\"\n" ++
+        "command = \"{runtime} -c \\\"import os, sibling_helper; assert os.environ.get('PYTHONSAFEPATH') == '' and 'PYTHONPATH' not in os.environ and sibling_helper.SIB == 42\\\"\"\n" ++
+        "runtimes = [\"py\"]\n" ++
+        "[benchmarks.env]\n" ++
+        "PYTHONSAFEPATH = \"\"\n")
+      let rUnset ← execTimed #[melBin, "diagnose", "--config", envOvCfg, "--bench", "nat_unset",
+        "--runtime", "py", "--reps", "1", "--profiler", "none", "--json"] "" 60000
+        #[("PYTHONPATH", natRepo.toString)]
+      let rWrap ← execTimed #[melBin, "diagnose", "--config", envOvCfg, "--bench", "nat_shwrap",
+        "--runtime", "py", "--reps", "1", "--profiler", "none", "--json"] "" 60000
+        #[("PYTHONPATH", natRepo.toString)]
+      let rOptOut ← execTimed #[melBin, "diagnose", "--config", envOvCfg, "--bench", "nat_optout",
+        "--runtime", "py", "--reps", "1", "--profiler", "none", "--json"] "" 60000
+        #[("PYTHONPATH", natRepo.toString)]
+      if !rUnset.succeeded then IO.eprintln s!"  uvLive nat_unset fail: {rUnset.errSummary}"
+      if !rWrap.succeeded then IO.eprintln s!"  uvLive nat_shwrap fail: {rWrap.errSummary}"
+      if !rOptOut.succeeded then IO.eprintln s!"  uvLive nat_optout fail: {rOptOut.errSummary}"
+      pure (rUnset.succeeded && rWrap.succeeded && rOptOut.succeeded)
+    else pure true
+  -- (c) Virtual `uv` project (`[tool.uv] package = false` + linter-only `setup.cfg`) MUST NOT
+  --     write `.mel_uv_project_installed` or set `PYTHONSAFEPATH=1`!
+  let uvVirtualOk ←
+    if ← isExecutable melBin then
+      let virtRepo := projDir / "uv_virt_repo"
+      IO.FS.createDirAll virtRepo
+      IO.FS.writeFile (virtRepo / "pyproject.toml") (
+        "[project]\nname = \"vapp\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n" ++
+        "[tool.uv]\npackage = false\n")
+      IO.FS.writeFile (virtRepo / "setup.cfg") "[flake8]\nmax-line-length = 100\n"
+      IO.FS.writeFile (virtRepo / "local_mod.py") "V = 77\n"
+      let _ ← execTimed #["uv", "lock", "--offline", "--python", pyBin, "--python-preference", "only-system"] virtRepo.toString 30000
+      let virtCfg := (virtRepo / "melpomene.toml").toString
+      IO.FS.writeFile ⟨virtCfg⟩ (
+        "build_cmd = false\n" ++
+        "[uv]\npython_preference = \"only-system\"\noffline = true\n" ++
+        "[runtimes]\n" ++
+        s!"py = \"uv:{pyBin}\"\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"vb\"\n" ++
+        "command = \"{runtime} -c \\\"import os, local_mod; assert 'PYTHONSAFEPATH' not in os.environ and local_mod.V == 77\\\"\"\n" ++
+        "runtimes = [\"py\"]\n")
+      let rVirt ← execTimed #[melBin, "diagnose", "--config", virtCfg, "--bench", "vb",
+        "--runtime", "py", "--reps", "1", "--profiler", "none", "--json"] "" 60000
+      let noFlag ← execTimed #[pyBin, "-c",
+        "import pathlib, sys\n" ++
+        "venvs = pathlib.Path(sys.argv[1]) / '.melpomene' / 'venvs'\n" ++
+        "flags = list(venvs.rglob('.mel_uv_project_installed'))\n" ++
+        "assert not flags, f'unexpected .mel_uv_project_installed on virtual project: {flags}'\n",
+        virtRepo.toString] "" 10000
+      if !rVirt.succeeded then IO.eprintln s!"  uvLive virt fail: {rVirt.errSummary}"
+      if !noFlag.succeeded then IO.eprintln s!"  uvLive virt noFlag fail: {noFlag.errSummary}"
+      pure (rVirt.succeeded && noFlag.succeeded)
+    else pure true
+  -- (d) `no_install_project = true` with `uv.lock` + `[tool.uv.sources]` does NOT pass root package
+  --     to `--reinstall-package` AND still rebuilds edited local source deps!
+  let uvNoInstallProjOk ←
+    if uvLockGenOk && (← isExecutable melBin) then
+      let noInstCfg := (lockRepo / "no_inst_proj.toml").toString
+      IO.FS.writeFile ⟨noInstCfg⟩ (
+        "build_cmd = false\n" ++
+        "[runtimes.deps_only]\n" ++
+        s!"python = \"{pyBin}\"\n" ++
+        "python_preference = \"only-system\"\n" ++
+        "offline = true\n" ++
+        "groups = [\"test\"]\n" ++
+        "no_install_project = true\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"nip1\"\n" ++
+        "command = \"{runtime} -c \\\"import grpdep; assert grpdep.GRP_VAL == 11\\\"\"\n" ++
+        "runtimes = [\"deps_only\"]\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"nip2\"\n" ++
+        "command = \"{runtime} -c \\\"import grpdep; assert grpdep.GRP_VAL == 22\\\"\"\n" ++
+        "runtimes = [\"deps_only\"]\n")
+      let rNip1 ← execTimed #[melBin, "diagnose", "--config", noInstCfg, "--bench", "nip1",
+        "--runtime", "deps_only", "--reps", "1", "--profiler", "none", "--json"] "" 60000
+      IO.FS.writeFile (lockRepo / "vendor" / "grpdep" / "grpdep" / "__init__.py") "GRP_VAL = 22\n"
+      let rNip2 ← execTimed #[melBin, "diagnose", "--config", noInstCfg, "--bench", "nip2",
+        "--runtime", "deps_only", "--reps", "1", "--profiler", "none", "--json"] "" 60000
+      IO.FS.writeFile (lockRepo / "vendor" / "grpdep" / "grpdep" / "__init__.py") "GRP_VAL = 11\n"
+      if !rNip1.succeeded then IO.eprintln s!"  uvLive nip1 fail: {rNip1.errSummary}"
+      if !rNip2.succeeded then IO.eprintln s!"  uvLive nip2 fail: {rNip2.errSummary}"
+      pure (rNip1.succeeded && rNip2.succeeded)
+    else pure true
+  -- (e) Poetry `[tool.poetry]`, `setup.cfg` `[metadata]`, and ancestor workspace `uv.lock`
+  --     transitive local package discovery!
+  let uvMetaDiscOk ← do
+    let poeDir := projDir / "poe_pkg"
+    let cfgDir := projDir / "setupcfg_pkg"
+    let wsRoot := projDir / "ws_root"
+    let wsMem := wsRoot / "packages" / "mem"
+    IO.FS.createDirAll poeDir
+    IO.FS.createDirAll cfgDir
+    IO.FS.createDirAll wsMem
+    IO.FS.writeFile (poeDir / "pyproject.toml") "[tool.poetry]\nname = \"poe-app\"\nversion = \"0.1.0\"\n"
+    IO.FS.writeFile (cfgDir / "setup.cfg") "[metadata]\nname = cfg-app\nversion = 0.1.0\n"
+    IO.FS.writeFile (wsRoot / "pyproject.toml") "[tool.uv.workspace]\nmembers = [\"packages/*\"]\n"
+    IO.FS.writeFile (wsRoot / "uv.lock") (
+      "version = 1\n" ++
+      "[[package]]\nname = \"mem-app\"\nversion = \"0.1.0\"\nsource = { editable = \"packages/mem\" }\n" ++
+      "[[package]]\nname = \"trans-dep\"\nversion = \"0.1.0\"\nsource = { directory = \"crates/trans-dep\" }\n" ++
+      "[[package]]\nname = \"pypi-dep\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n")
+    IO.FS.writeFile (wsMem / "pyproject.toml") "[project]\nname = \"mem-app\"\nversion = \"0.1.0\"\n"
+    let dPoe ← discoverLocalReinstallPackages poeDir.toString
+    let dCfg ← discoverLocalReinstallPackages cfgDir.toString
+    let dWs ← discoverLocalReinstallPackages wsMem.toString wsRoot.toString
+    pure (dPoe == ["poe-app"] && dCfg == ["cfg-app"] &&
+      dWs.contains "mem-app" && dWs.contains "trans-dep" && !dWs.contains "pypi-dep")
+  -- (f) Subdirectory `diagnose` finds root `pyproject.toml`, shares WORKTREE cache key with
+  --     `compare --cand WORKTREE`, deleted `.mel_uv_project_installed` invalidates cache,
+  --     and tracked `build/` file edits invalidate `projectSourceFingerprint`!
+  let uvSubAndHardeningOk ← do
+    let subAnchor := (uvRepo / "sub").toString
+    let _ ← cleanUvVenvCache subAnchor
+    let rcSubDiag ← Melpomene.Cli.runCli [
+      "diagnose", "--config", subCfgPath, "--bench", "sub_b", "--runtime", "uv_rt",
+      "--reps", "1", "--profiler", "none", "--json"
+    ]
+    let subCache1 ← listUvVenvCache subAnchor
+    let rcSubCmpWt ← Melpomene.Cli.runCli [
+      "compare", "--config", subCfgPath, "--base", "v1", "--cand", "WORKTREE",
+      "--bench", "sub_b", "--blocks", "4", "--min-win-blocks", "4", "--json"
+    ]
+    let subCache2 ← listUvVenvCache subAnchor
+    let subReuseOk := rcSubDiag == 0 && rcSubCmpWt == 0 &&
+      subCache1.toOption.map Array.size == some 1 &&
+      subCache2.toOption.map Array.size == some 2
+    -- Delete `.mel_uv_project_installed` from all cached venvs; next `diagnose` MUST rebuild and restore it!
+    let _ ← execTimed #[pyBin, "-c",
+      "import pathlib, sys\n" ++
+      "for f in (pathlib.Path(sys.argv[1]) / '.melpomene' / 'venvs').rglob('.mel_uv_project_installed'):\n" ++
+      "    f.unlink()\n", subAnchor] "" 10000
+    let rcAfterDelFlag ← Melpomene.Cli.runCli [
+      "diagnose", "--config", subCfgPath, "--bench", "sub_b", "--runtime", "uv_rt",
+      "--reps", "1", "--profiler", "none", "--json"
+    ]
+    let restoredFlag ← execTimed #[pyBin, "-c",
+      "import pathlib, sys\n" ++
+      "flags = list((pathlib.Path(sys.argv[1]) / '.melpomene' / 'venvs').rglob('.mel_uv_project_installed'))\n" ++
+      "assert len(flags) >= 1, 'expected .mel_uv_project_installed to be restored after cache miss'\n",
+      subAnchor] "" 10000
+    -- Tracked file under `build/` MUST invalidate `projectSourceFingerprint`!
+    IO.FS.createDirAll (natRepo / "build")
+    IO.FS.writeFile (natRepo / "build" / "gen.py") "GEN = 1\n"
+    let rAddBuild ← execTimed #["git", "add", "-f", "build/gen.py"] natRepo.toString 5000
+    let rCommitBuild ← execTimed #["git", "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "track build/gen.py"] natRepo.toString 5000
+    let fpBuild1 ← projectSourceFingerprint natRepo.toString
+    IO.FS.writeFile (natRepo / "build" / "gen.py") "GEN = 2\n"
+    let fpBuild2 ← projectSourceFingerprint natRepo.toString
+    let buildFpOk := rAddBuild.succeeded && rCommitBuild.succeeded && fpBuild1 != fpBuild2
+    if !subReuseOk then IO.eprintln s!"  uvLive subReuse fail: d={rcSubDiag} c={rcSubCmpWt} c1={subCache1.toOption.map Array.size} c2={subCache2.toOption.map Array.size}"
+    if rcAfterDelFlag != 0 || !restoredFlag.succeeded then IO.eprintln s!"  uvLive delFlag fail: rc={rcAfterDelFlag} {restoredFlag.errSummary}"
+    if !buildFpOk then IO.eprintln s!"  uvLive buildFp fail: add={rAddBuild.errSummary} commit={rCommitBuild.errSummary} fp1={fpBuild1} fp2={fpBuild2}"
+    pure (subReuseOk && rcAfterDelFlag == 0 && restoredFlag.succeeded && buildFpOk)
+  -- (g) Standalone subproject inside a repo with an unrelated root `uv.lock` MUST NOT adopt the
+  --     root `uv.lock` (must provision cleanly via `uv pip install .` instead of failing `uv sync --frozen`)!
+  let uvStandaloneSubOk ←
+    if uvLockGenOk && (← isExecutable melBin) then
+      let subStand := lockRepo / "standalone_sub"
+      IO.FS.createDirAll (subStand / "standpkg")
+      IO.FS.writeFile (subStand / "stand_backend.py") (
+        "import pathlib, zipfile\n" ++
+        "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n" ++
+        "    name = 'standpkg-0.1.0-py3-none-any.whl'\n" ++
+        "    with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, 'w') as zf:\n" ++
+        "        zf.writestr('standpkg/__init__.py', 'STAND_VAL = 91\\n')\n" ++
+        "        zf.writestr('standpkg-0.1.0.dist-info/METADATA', 'Metadata-Version: 2.1\\nName: standpkg\\nVersion: 0.1.0\\n')\n" ++
+        "        zf.writestr('standpkg-0.1.0.dist-info/WHEEL', 'Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')\n" ++
+        "        zf.writestr('standpkg-0.1.0.dist-info/RECORD', 'standpkg/__init__.py,,\\nstandpkg-0.1.0.dist-info/METADATA,,\\nstandpkg-0.1.0.dist-info/WHEEL,,\\nstandpkg-0.1.0.dist-info/RECORD,,\\n')\n" ++
+        "    return name\n")
+      IO.FS.writeFile (subStand / "pyproject.toml") (
+        "[build-system]\nrequires = []\nbuild-backend = \"stand_backend\"\nbackend-path = [\".\"]\n" ++
+        "[project]\nname = \"standpkg\"\nversion = \"0.1.0\"\n")
+      IO.FS.writeFile (subStand / "standpkg" / "__init__.py") "STAND_VAL = 91\n"
+      let standCfg := (subStand / "melpomene.toml").toString
+      IO.FS.writeFile ⟨standCfg⟩ (
+        "build_cmd = false\n" ++
+        "[uv]\npython_preference = \"only-system\"\noffline = true\n" ++
+        "[runtimes]\n" ++
+        s!"py = \"uv:{pyBin}\"\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"st\"\n" ++
+        "command = \"{runtime} -c \\\"import standpkg; assert standpkg.STAND_VAL == 91\\\"\"\n" ++
+        "runtimes = [\"py\"]\n")
+      let rStand ← execTimed #[melBin, "diagnose", "--config", standCfg, "--bench", "st",
+        "--runtime", "py", "--reps", "1", "--profiler", "none", "--json"] "" 60000
+      let discStand ← discoverLocalReinstallPackages subStand.toString lockRepo.toString
+      let standOk := rStand.succeeded && discStand == ["standpkg"]
+      if !standOk then IO.eprintln s!"  uvLive standaloneSub fail: {rStand.errSummary} disc={repr discStand}"
+      pure standOk
+    else pure true
+  -- (h) Virtual workspace (`[tool.uv] package = false` + local member `wslib` in `[tool.uv.sources]` + `uv.lock`)
+  --     keeps `PYTHONSAFEPATH` unset (sibling CWD import works) while `.mel_uv_local_owned` enables
+  --     default/explicit profiler ownership & `probe` McKenney diff alignment for `wslib`!
+  let uvVirtWsProfOk ←
+    if ← isExecutable melBin then
+      let vwsRepo := projDir / "uv_virt_ws_repo"
+      IO.FS.createDirAll (vwsRepo / "packages" / "wslib" / "wslib")
+      let runVwsGit (args : Array String) : IO Unit := do
+        let r ← execTimed (#["git", "-c", "core.hooksPath=/dev/null"] ++ args) vwsRepo.toString 10000
+        if !r.succeeded then throw <| IO.userError s!"vws git {args} failed: {r.errSummary}"
+      runVwsGit #["init", "-q", "--template="]
+      runVwsGit #["config", "user.email", "t@t"]
+      runVwsGit #["config", "user.name", "t"]
+      runVwsGit #["config", "commit.gpgsign", "false"]
+      runVwsGit #["config", "tag.gpgsign", "false"]
+      IO.FS.writeFile (vwsRepo / "packages" / "wslib" / "ws_backend.py") (
+        "import pathlib, zipfile\n" ++
+        "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n" ++
+        "    name = 'wslib-0.1.0-py3-none-any.whl'\n" ++
+        "    with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, 'w') as zf:\n" ++
+        "        zf.writestr('wslib/__init__.py', pathlib.Path('wslib/__init__.py').read_text())\n" ++
+        "        zf.writestr('wslib-0.1.0.dist-info/METADATA', 'Metadata-Version: 2.1\\nName: wslib\\nVersion: 0.1.0\\n')\n" ++
+        "        zf.writestr('wslib-0.1.0.dist-info/WHEEL', 'Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')\n" ++
+        "        zf.writestr('wslib-0.1.0.dist-info/RECORD', 'wslib/__init__.py,,\\nwslib-0.1.0.dist-info/METADATA,,\\nwslib-0.1.0.dist-info/WHEEL,,\\nwslib-0.1.0.dist-info/RECORD,,\\n')\n" ++
+        "    return name\n")
+      IO.FS.writeFile (vwsRepo / "packages" / "wslib" / "pyproject.toml") (
+        "[build-system]\nrequires = []\nbuild-backend = \"ws_backend\"\nbackend-path = [\".\"]\n" ++
+        "[project]\nname = \"wslib\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\n")
+      IO.FS.writeFile (vwsRepo / "packages" / "wslib" / "wslib" / "__init__.py") (
+        "V = 1\n" ++
+        "def ws_spin(n=1500000):\n" ++
+        "    acc = 0\n" ++
+        "    for i in range(n):\n" ++
+        "        acc += i * i\n" ++
+        "    return acc\n")
+      IO.FS.writeFile (vwsRepo / "pyproject.toml") (
+        "[project]\nname = \"vws-root\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"wslib\"]\n" ++
+        "[tool.uv]\npackage = false\n" ++
+        "[tool.uv.sources]\nwslib = { path = \"packages/wslib\" }\n")
+      IO.FS.writeFile (vwsRepo / "cwd_helper.py") "H = 55\n"
+      IO.FS.writeFile (vwsRepo / "bench_vws.py") (
+        "import cwd_helper, os, wslib\n" ++
+        "assert 'PYTHONSAFEPATH' not in os.environ and cwd_helper.H == 55\n" ++
+        "print(wslib.ws_spin())\n")
+      let vwsLock ← execTimed #["uv", "lock", "--offline", "--python", pyBin, "--python-preference", "only-system"] vwsRepo.toString 30000
+      let vwsCfg := (vwsRepo / "melpomene.toml").toString
+      IO.FS.writeFile ⟨vwsCfg⟩ (
+        "build_cmd = false\n" ++
+        "[uv]\npython_preference = \"only-system\"\noffline = true\n" ++
+        "[runtimes]\n" ++
+        s!"py = \"uv:{pyBin}\"\n" ++
+        "[[benchmarks]]\n" ++
+        "id = \"vws_b\"\n" ++
+        "command = \"{runtime} bench_vws.py\"\n" ++
+        "runtimes = [\"py\"]\n")
+      runVwsGit #["add", "-A"]
+      runVwsGit #["commit", "-q", "-m", "v1"]
+      runVwsGit #["tag", "v1"]
+      IO.FS.writeFile (vwsRepo / "packages" / "wslib" / "wslib" / "__init__.py") (
+        "V = 2\n" ++
+        "def ws_spin(n=1500000):\n" ++
+        "    acc = 0\n" ++
+        "    for i in range(n):\n" ++
+        "        acc += i * i\n" ++
+        "    return acc\n")
+      let rVwsDiag ← execTimed #[melBin, "diagnose", "--config", vwsCfg, "--bench", "vws_b",
+        "--runtime", "py", "--reps", "1", "--profiler", "python", "--json"] "" 60000
+      let rVwsProbe ← execTimed #[melBin, "probe", "--config", vwsCfg, "--base", "v1", "--cand", "WORKTREE",
+        "--bench", "vws_b", "--reps", "1", "--profiler", "python", "--json"] "" 60000
+      let diagOk := vwsLock.succeeded && rVwsDiag.succeeded && match Lean.Json.parse rVwsDiag.stdout with
+        | .ok j =>
+          (j.getObjValAs? String "profiler").toOption == some "python" &&
+          match j.getObjVal? "owned_targets" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.any fun e => ((e.getObjValAs? String "symbol").toOption.getD "").contains "ws_spin"
+          | _ => false
+        | .error _ => false
+      let probeOk := rVwsProbe.succeeded && match Lean.Json.parse rVwsProbe.stdout with
+        | .ok j =>
+          (j.getObjValAs? String "profiler").toOption == some "python" &&
+          match j.getObjVal? "diffs" with
+          | .ok (Lean.Json.arr arr) =>
+            let spins := arr.filter fun e => ((e.getObjValAs? String "symbol").toOption.getD "").contains "ws_spin"
+            !spins.isEmpty &&
+            spins.all (fun e => (e.getObjValAs? String "file").toOption == some "wslib/__init__.py") &&
+            spins.any fun e =>
+              ((e.getObjValAs? Nat "cost_a_ns").toOption.getD 0) > 0 &&
+              ((e.getObjValAs? Nat "cost_b_ns").toOption.getD 0) > 0
+          | _ => false
+        | .error _ => false
+      if !diagOk then IO.eprintln s!"  uvLive vwsDiag fail: lock={vwsLock.errSummary} {rVwsDiag.errSummary} out={rVwsDiag.stdout.take 400}"
+      if !probeOk then IO.eprintln s!"  uvLive vwsProbe fail: {rVwsProbe.errSummary} out={rVwsProbe.stdout.take 400}"
+      pure (diagOk && probeOk)
+    else pure true
+  if !uvProfOwnOk then IO.eprintln "  uvLive fail: uvProfOwnOk"
+  if !uvEnvOverrideOk then IO.eprintln "  uvLive fail: uvEnvOverrideOk"
+  if !uvVirtualOk then IO.eprintln "  uvLive fail: uvVirtualOk"
+  if !uvNoInstallProjOk then IO.eprintln "  uvLive fail: uvNoInstallProjOk"
+  if !uvMetaDiscOk then IO.eprintln "  uvLive fail: uvMetaDiscOk"
+  if !uvSubAndHardeningOk then IO.eprintln "  uvLive fail: uvSubAndHardeningOk"
+  if !uvStandaloneSubOk then IO.eprintln "  uvLive fail: uvStandaloneSubOk"
+  if !uvVirtWsProfOk then IO.eprintln "  uvLive fail: uvVirtWsProfOk"
+  return [
+    uvProfOwnOk, uvEnvOverrideOk, uvVirtualOk, uvNoInstallProjOk,
+    uvMetaDiscOk, uvSubAndHardeningOk, uvStandaloneSubOk, uvVirtWsProfOk
+  ].all id
+
 private def testCliUvLive : IO Unit := do
   IO.println "\n=== CLI uv & Orthogonal Extras Live Tests ==="
   let pyBin := (← findInPath "python3").getD "python3"
@@ -6807,17 +7221,31 @@ private def testCliUvLive : IO Unit := do
       "import pathlib, zipfile\n" ++
       "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n" ++
       "    whl = pathlib.Path(wheel_directory) / 'mypkg-0.1.0-py3-none-any.whl'\n" ++
+      "    rec = []\n" ++
       "    with zipfile.ZipFile(whl, 'w') as zf:\n" ++
-      "        zf.writestr('mypkg/__init__.py', (pathlib.Path('mypkg') / '__init__.py').read_text())\n" ++
+      "        for p in sorted(pathlib.Path('mypkg').glob('*.py')):\n" ++
+      "            arc = f'mypkg/{p.name}'\n" ++
+      "            zf.writestr(arc, p.read_text())\n" ++
+      "            rec.append(f'{arc},,')\n" ++
       "        zf.writestr('mypkg-0.1.0.dist-info/METADATA', 'Metadata-Version: 2.1\\nName: mypkg\\nVersion: 0.1.0\\n')\n" ++
       "        zf.writestr('mypkg-0.1.0.dist-info/WHEEL', 'Wheel-Version: 1.0\\nGenerator: local\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')\n" ++
-      "        zf.writestr('mypkg-0.1.0.dist-info/RECORD', 'mypkg/__init__.py,,\\nmypkg-0.1.0.dist-info/METADATA,,\\nmypkg-0.1.0.dist-info/WHEEL,,\\nmypkg-0.1.0.dist-info/RECORD,,\\n')\n" ++
+      "        rec += ['mypkg-0.1.0.dist-info/METADATA,,', 'mypkg-0.1.0.dist-info/WHEEL,,', 'mypkg-0.1.0.dist-info/RECORD,,']\n" ++
+      "        zf.writestr('mypkg-0.1.0.dist-info/RECORD', '\\n'.join(rec) + '\\n')\n" ++
       "    return whl.name\n")
     IO.FS.writeFile (uvRepo / "pyproject.toml") (
       "[build-system]\nrequires = []\nbuild-backend = \"build_backend\"\nbackend-path = [\".\"]\n" ++
       "[project]\nname = \"mypkg\"\nversion = \"0.1.0\"\n")
     IO.FS.writeFile (uvRepo / "uv.toml") "offline = true\n"
-    IO.FS.writeFile (uvRepo / "mypkg" / "__init__.py") "VAL = 1\n"
+    IO.FS.writeFile (uvRepo / "mypkg" / "__init__.py") (
+      "VAL = 1\n" ++
+      "def spin(n=1500000):\n" ++
+      "    acc = 0\n" ++
+      "    for i in range(n):\n" ++
+      "        acc += i * i\n" ++
+      "    return acc\n")
+    IO.FS.writeFile (uvRepo / "bench_prof_uv.py") (
+      "import mypkg\n" ++
+      "print(mypkg.spin())\n")
     IO.FS.writeFile (uvRepo / "bench_iso.py") (
       "import importlib.metadata, mypkg, os\n" ++
       "assert importlib.metadata.version('mypkg') == '0.1.0'\n" ++
@@ -6837,7 +7265,7 @@ private def testCliUvLive : IO Unit := do
       "print(sum(range(int(sys.argv[1]))))\n")
     IO.FS.writeFile (uvRepo / "sub" / "bench_sub.py") (
       "import importlib.metadata, mypkg\n" ++
-      "assert importlib.metadata.version('mypkg') == '0.1.0' and mypkg.VAL in (1, 3)\n" ++
+      "assert importlib.metadata.version('mypkg') == '0.1.0' and mypkg.VAL in (1, 2, 3)\n" ++
       "print('sub_ok')\n")
     let uvCfgPath := (uvRepo / "melpomene.toml").toString
     IO.FS.writeFile ⟨uvCfgPath⟩ (
@@ -6855,6 +7283,15 @@ private def testCliUvLive : IO Unit := do
       "id = \"sc\"\n" ++
       "command = \"{runtime} bench_scale_uv.py {input}\"\n" ++
       "scales = [\"100\", \"200\", \"400\"]\n" ++
+      "runtimes = [\"uv_rt\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"prof_def\"\n" ++
+      "command = \"{runtime} bench_prof_uv.py\"\n" ++
+      "runtimes = [\"uv_rt\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"prof_exp\"\n" ++
+      "command = \"{runtime} bench_prof_uv.py\"\n" ++
+      "owned_prefixes = [\"mypkg/\"]\n" ++
       "runtimes = [\"uv_rt\"]\n")
     let subCfgPath := (uvRepo / "sub" / "melpomene.toml").toString
     IO.FS.writeFile ⟨subCfgPath⟩ (
@@ -6871,11 +7308,23 @@ private def testCliUvLive : IO Unit := do
     runUvGit #["add", "-A"]
     runUvGit #["commit", "-q", "-m", "v1"]
     runUvGit #["tag", "v1"]
-    IO.FS.writeFile (uvRepo / "mypkg" / "__init__.py") "VAL = 3\n"
+    IO.FS.writeFile (uvRepo / "mypkg" / "__init__.py") (
+      "VAL = 3\n" ++
+      "def spin(n=1500000):\n" ++
+      "    acc = 0\n" ++
+      "    for i in range(n):\n" ++
+      "        acc += i * i\n" ++
+      "    return acc\n")
     runUvGit #["add", "mypkg/__init__.py"]
     runUvGit #["commit", "-q", "-m", "v2"]
     runUvGit #["tag", "v2"]
-    IO.FS.writeFile (uvRepo / "mypkg" / "__init__.py") "VAL = 2\n"
+    IO.FS.writeFile (uvRepo / "mypkg" / "__init__.py") (
+      "VAL = 2\n" ++
+      "def spin(n=1500000):\n" ++
+      "    acc = 0\n" ++
+      "    for i in range(n):\n" ++
+      "        acc += i * i\n" ++
+      "    return acc\n")
     IO.FS.writeFile (uvRepo / "mypkg" / "wt_only.py") "X = 99\n"
     let kA ← computeUvVenvKey { python := pyBin, extras := ["a,b"] } uvRepo.toString "uv 1"
     let kB ← computeUvVenvKey { python := pyBin, extras := ["a", "b"] } uvRepo.toString "uv 1"
@@ -6884,7 +7333,7 @@ private def testCliUvLive : IO Unit := do
     let kUv2 ← computeUvVenvKey { python := pyBin } uvRepo.toString "uv 1"
     IO.FS.writeFile (uvRepo / "uv.toml") "offline = true\n"
     let keySensOk := kA != kB && kUv1 != kUv2
-    -- 1) compare v1 vs WORKTREE: verifies non-editable install, strict isolation (wt_only doesn't leak into v1)
+    -- 1) compare v1 vs WORKTREE: verifies per-ref non-editable venvs & strict isolation (wt_only doesn't leak into v1)
     let rcUvCmp ← Melpomene.Cli.runCli [
       "compare", "--config", uvCfgPath, "--base", "v1", "--cand", "WORKTREE",
       "--bench", "iso", "--blocks", "4", "--min-win-blocks", "4", "--json"
@@ -6896,10 +7345,10 @@ private def testCliUvLive : IO Unit := do
       "inits = [p for p in venvs.rglob('mypkg/__init__.py')]\n" ++
       "dists = [p for p in venvs.rglob('mypkg-0.1.0.dist-info') if p.is_dir()]\n" ++
       "assert not pths, f'dangling pth found: {pths}'\n" ++
-      "assert not inits, f'copied project source found: {inits}'\n" ++
-      "assert len(dists) >= 1, 'dist-info missing!'\n" ++
+      "assert len(inits) == 2, f'expected 2 installed mypkg copies (v1 + WORKTREE), got {inits}'\n" ++
+      "assert len(dists) == 2, f'expected 2 dist-info dirs, got {dists}'\n" ++
       "print('audit_ok')\n", uvRepo.toString] "" 10000
-    -- 2) Post-worktree diagnose & diagnose --scale MUST still import mypkg cleanly via PYTHONPATH!
+    -- 2) Post-worktree diagnose & diagnose --scale reuse the cached WORKTREE venv cleanly!
     let rcUvDiag ← Melpomene.Cli.runCli [
       "diagnose", "--config", uvCfgPath, "--bench", "iso", "--runtime", "uv_rt",
       "--reps", "1", "--profiler", "none", "--json"
@@ -6907,7 +7356,7 @@ private def testCliUvLive : IO Unit := do
     let rcUvScale ← Melpomene.Cli.runCli [
       "diagnose", "--scale", "--config", uvCfgPath, "--bench", "sc", "--runtime", "uv_rt", "--json"
     ]
-    -- 3) mel store cache & mel store cache --clean (exit code + JSON schema)
+    -- 3) mel store cache & mel store cache --clean (exit code + JSON schema; 2 venvs: v1 + WORKTREE)
     let listBeforeClean ← listUvVenvCache uvRepo.toString
     let (rcCacheList, cacheListJsonOk) ←
       if ← isExecutable melBin then
@@ -6916,10 +7365,10 @@ private def testCliUvLive : IO Unit := do
           | .ok j =>
             (j.getObjValAs? String "command").toOption == some "store" &&
             (j.getObjValAs? String "action").toOption == some "cache_list" &&
-            (j.getObjValAs? Nat "count").toOption == some 1 &&
+            (j.getObjValAs? Nat "count").toOption == some 2 &&
             (j.getObjValAs? Nat "total_bytes").isOk &&
             match j.getObjVal? "venvs" with
-            | .ok (Lean.Json.arr arr) => arr.size == 1
+            | .ok (Lean.Json.arr arr) => arr.size == 2
             | _ => false
           | .error _ => false
         pure (if r.succeeded then (0 : UInt32) else 1, ok)
@@ -6932,14 +7381,14 @@ private def testCliUvLive : IO Unit := do
           | .ok j =>
             (j.getObjValAs? String "command").toOption == some "store" &&
             (j.getObjValAs? String "action").toOption == some "cache_clean" &&
-            (j.getObjValAs? Nat "removed").toOption == some 1 &&
+            (j.getObjValAs? Nat "removed").toOption == some 2 &&
             (j.getObjValAs? Nat "freed_bytes").isOk
           | .error _ => false
         pure (if r.succeeded then (0 : UInt32) else 1, ok)
       else
         pure (← Melpomene.Cli.runCli ["store", "cache", "--clean", "--config", uvCfgPath, "--json"], true)
     let listAfterClean ← listUvVenvCache uvRepo.toString
-    -- 4) Deferred provisioning: dirty WORKTREE uv.toml MUST NOT be provisioned during `--base v1 --cand v2`!
+    -- 4) Deferred provisioning: dirty WORKTREE uv.toml MUST NOT be provisioned during `--base v1 --cand v2` (2 venvs, not 3)!
     IO.FS.writeFile (uvRepo / "uv.toml") "offline = true\n# dirty_worktree_only\n"
     let rcUvV1V2 ← Melpomene.Cli.runCli [
       "compare", "--config", uvCfgPath, "--base", "v1", "--cand", "v2",
@@ -6979,7 +7428,7 @@ private def testCliUvLive : IO Unit := do
     let rcBracketFail ← Melpomene.Cli.runCli [
       "compare", "--config", matUvCfg, "--runtime", "py[]", "--blocks", "4", "--min-win-blocks", "4"
     ]
-    -- 7) Per-side PYTHONPATH isolation & key deduplication
+    -- 7) Per-side PYTHONSAFEPATH isolation & key deduplication
     let kDedup1 ← computeUvVenvKey { python := pyBin, extras := ["b", "a"] } uvRepo.toString "uv 1"
     let kDedup2 ← computeUvVenvKey { python := pyBin, extras := ["a", "b"] } uvRepo.toString "uv 1"
     let dedupKeyOk := kDedup1 == kDedup2
@@ -6988,11 +7437,14 @@ private def testCliUvLive : IO Unit := do
     IO.FS.writeFile ⟨isoCheckScript⟩ (
       "import os, pathlib, sys\n" ++
       "pp = os.environ.get('PYTHONPATH', '')\n" ++
+      "sp = os.environ.get('PYTHONSAFEPATH', '')\n" ++
       "has_dist = any((pathlib.Path(sys.prefix) / 'lib').rglob('mypkg-*.dist-info'))\n" ++
       "if not has_dist:\n" ++
-      "    assert not pp, f'bare_uv leaked PYTHONPATH={pp!r}'\n" ++
+      "    assert not pp and not sp, f'bare_uv leaked PYTHONPATH={pp!r} PYTHONSAFEPATH={sp!r}'\n" ++
       "else:\n" ++
-      "    assert pp, 'proj_uv missing PYTHONPATH'\n" ++
+      "    assert sp == '1' and not pp, f'proj_uv expected PYTHONSAFEPATH=1 and empty PYTHONPATH, got sp={sp!r} pp={pp!r}'\n" ++
+      "    import mypkg\n" ++
+      "    assert mypkg.VAL == 2\n" ++
       "print('side_ok')\n")
     IO.FS.writeFile ⟨isoPyPathCfg⟩ (
       "build_cmd = false\n" ++
@@ -7039,7 +7491,7 @@ private def testCliUvLive : IO Unit := do
       "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n" ++
       "    name = 'grpdep-0.1.0-py3-none-any.whl'\n" ++
       "    with zipfile.ZipFile(pathlib.Path(wheel_directory) / name, 'w') as zf:\n" ++
-      "        zf.writestr('grpdep/__init__.py', 'GRP_VAL = 11\\n')\n" ++
+      "        zf.writestr('grpdep/__init__.py', pathlib.Path('grpdep/__init__.py').read_text())\n" ++
       "        zf.writestr('grpdep-0.1.0.dist-info/METADATA', 'Metadata-Version: 2.1\\nName: grpdep\\nVersion: 0.1.0\\n')\n" ++
       "        zf.writestr('grpdep-0.1.0.dist-info/WHEEL', 'Wheel-Version: 1.0\\nGenerator: test\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n')\n" ++
       "        zf.writestr('grpdep-0.1.0.dist-info/RECORD', 'grpdep/__init__.py,,\\ngrpdep-0.1.0.dist-info/METADATA,,\\ngrpdep-0.1.0.dist-info/WHEEL,,\\ngrpdep-0.1.0.dist-info/RECORD,,\\n')\n" ++
@@ -7113,8 +7565,10 @@ private def testCliUvLive : IO Unit := do
         let binAudit ← execTimed #[pyBin, "-c",
           "import pathlib, sys\n" ++
           "venvs = pathlib.Path(sys.argv[1]) / '.melpomene' / 'venvs'\n" ++
+          "pths = list(venvs.rglob('*.pth'))\n" ++
           "bins = list(venvs.rglob('apppkg/bin/cli.py'))\n" ++
-          "assert not bins, f'apppkg/bin/cli.py was NOT stripped: {bins}'\n", lockRepo.toString] "" 10000
+          "assert not pths, f'unexpected .pth file: {pths}'\n" ++
+          "assert len(bins) >= 1, 'apppkg/bin/cli.py missing from installed site-packages!'\n", lockRepo.toString] "" 10000
         -- Asymmetric extras A/B on the SAME runtime: `--runtime py --cand-extra fmt --verify --json`
         let rAb ← execTimed #[melBin, "compare", "--config", lockCfg, "--bench", "lk_ab",
           "--runtime", "py", "--cand-extra", "fmt", "--verify",
@@ -7213,8 +7667,8 @@ private def testCliUvLive : IO Unit := do
     let extraFlagsRejected := rcBadCandNoRt == 1 && rcBadMixEx == 1 && rcBadConflictEx == 1 &&
       rcBadAllNoEx == 1 && rcBadSideGit == 1 && rcBadBracketRt == 1
     -- 9) Native extension isolation, `.melpomene/` fingerprint stability, `--reinstall-package`
-    --    wheel-cache bypass, root `{py_suite}` `sys.path` ordering, wrapped `argvHasNativeUv`,
-    --    and `MEL_UV_NATIVE=1` scrubbing on pure-Python runs!
+    --    wheel-cache bypass, root `{py_suite}` `sys.path` ordering, wrapped `argvHasInstalledUvProject`,
+    --    and hostile ambient `PYTHONPATH` clearing!
     let natRepo := projDir / "uv_native_repo"
     IO.FS.createDirAll (natRepo / "natpkg")
     IO.FS.createDirAll (natRepo / "benchmarks")
@@ -7294,9 +7748,9 @@ private def testCliUvLive : IO Unit := do
       "diagnose", "--config", natCfg, "--bench", "nat_wrap", "--runtime", "py",
       "--reps", "1", "--profiler", "none", "--json"
     ]
-    -- Subdirectory native package with untracked source file (`nativeSourceFingerprint` uses
-    -- `cwd := topRoot` + `--full-name`), single-compile first-time discovery (atomic rename avoids
-    -- double build), LRU eviction cap, and poisoned inherited `PYTHONPATH` scrubbing!
+    -- Subdirectory native package with untracked source file (`projectSourceFingerprint` uses
+    -- `cwd := topRoot` + `--full-name`), single-compile cold builds, LRU eviction cap,
+    -- and poisoned inherited `PYTHONPATH` clearing!
     let subNatDir := natRepo / "sub_nat"
     IO.FS.createDirAll (subNatDir / "subpkg")
     let subBuildCountFile := (projDir / "sub_builds.log").toString
@@ -7341,23 +7795,11 @@ private def testCliUvLive : IO Unit := do
       "--reps", "1", "--profiler", "none", "--json"
     ]
     let subBuilds1 ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.countP (!·.isEmpty)) catch _ => pure 0
-    -- Verify relocated venv `bin/activate` points to the relocated `natDir` (not the deleted `baseKey` dir)
-    let subActivateRewrittenOk ← do
-      match ← listUvVenvCache subNatDir.toString with
-      | .ok arr =>
-        if let some v := arr[0]? then
-          let actPath := System.FilePath.mk v.path / "bin" / "activate"
-          if ← actPath.pathExists then
-            let txt ← try IO.FS.readFile actPath catch _ => pure ""
-            pure (txt.contains v.name)
-          else pure true
-        else pure false
-      | .error _ => pure false
-    -- Seed 10 dummy old source-keyed venvs so the next build triggers LRU eviction down to `maxSourceKeyedUvVenvs`!
-    for i in 0...<10 do
+    -- Seed `maxCachedUvVenvs + 4` dummy old venvs so the next build triggers LRU eviction down to `maxCachedUvVenvs`!
+    for i in 0...<(maxCachedUvVenvs + 4) do
       let d := subNatDir / ".melpomene" / "venvs" / s!"py_old_{i}"
       IO.FS.createDirAll d
-      IO.FS.writeFile (d / ".mel_uv_source_keyed") "subpkg\n"
+      IO.FS.writeFile (d / ".mel_uv_ready") "old\n"
     IO.FS.writeFile (subNatDir / "subpkg" / "untracked_ver.txt") "u2\n"
     let rcSubNat2 ← Melpomene.Cli.runCli [
       "diagnose", "--config", subNatCfg, "--bench", "sn2", "--runtime", "py",
@@ -7365,9 +7807,9 @@ private def testCliUvLive : IO Unit := do
     ]
     let subVenvsAfterEvict ← listUvVenvCache subNatDir.toString
     let subEvictOk := match subVenvsAfterEvict with
-      | .ok arr => arr.size <= maxSourceKeyedUvVenvs
+      | .ok arr => arr.size <= maxCachedUvVenvs
       | .error _ => false
-    -- Cold rebuild after `mel store cache --clean` (deletes `.native` marker!) + source edit without touching
+    -- Cold rebuild after `mel store cache --clean` + source edit without touching
     -- `pyproject.toml`: MUST bypass `~/.cache/uv` (building fresh `u3`) AND compile only ONCE!
     let subBuildsBeforeClean ← try pure ((← IO.FS.readFile ⟨subBuildCountFile⟩).splitOn "\n" |>.countP (!·.isEmpty)) catch _ => pure 0
     let _ ← cleanUvVenvCache subNatDir.toString
@@ -7390,7 +7832,7 @@ private def testCliUvLive : IO Unit := do
       "remote-pkg = { index = \"pypi\" }\n")
     let discHyph ← discoverLocalReinstallPackages hyphDir.toString
     let discHyphOk := discHyph == ["my-app", "my-native-core", "zope.ext-lib"]
-    -- Dirty submodule file-byte edits MUST change `nativeSourceFingerprint` (not just filename-only git status)!
+    -- Dirty submodule file-byte edits MUST change `projectSourceFingerprint` (not just filename-only git status)!
     let submodFpOk ← do
       let parDir := projDir / "submod_parent"
       let childSrc := projDir / "submod_src"
@@ -7412,17 +7854,17 @@ private def testCliUvLive : IO Unit := do
       runG parDir #["submodule", "add", "-q", childSrc.toString, "sub"]
       runG parDir #["commit", "-q", "-m", "add sub"]
       -- Even with `.git/config` `submodule.sub.ignore = dirty`, tracked edits AND untracked files
-      -- inside the submodule MUST change `nativeSourceFingerprint`!
+      -- inside the submodule MUST change `projectSourceFingerprint`!
       runG parDir #["config", "submodule.sub.ignore", "dirty"]
-      let fpClean ← nativeSourceFingerprint parDir.toString
+      let fpClean ← projectSourceFingerprint parDir.toString
       IO.FS.writeFile (parDir / "sub" / "untracked.c") "int a = 1;\n"
-      let fpUntracked1 ← nativeSourceFingerprint parDir.toString
+      let fpUntracked1 ← projectSourceFingerprint parDir.toString
       IO.FS.writeFile (parDir / "sub" / "untracked.c") "int a = 2;\n"
-      let fpUntracked2 ← nativeSourceFingerprint parDir.toString
+      let fpUntracked2 ← projectSourceFingerprint parDir.toString
       IO.FS.writeFile (parDir / "sub" / "c.txt") "dirty_a\n"
-      let fpA ← nativeSourceFingerprint parDir.toString
+      let fpA ← projectSourceFingerprint parDir.toString
       IO.FS.writeFile (parDir / "sub" / "c.txt") "dirty_b\n"
-      let fpB ← nativeSourceFingerprint parDir.toString
+      let fpB ← projectSourceFingerprint parDir.toString
       pure (fpClean != fpUntracked1 && fpUntracked1 != fpUntracked2 && fpA != fpB)
     -- Local `--base-runtime/--cand-runtime` preserves benchmark `matrix.extras = [["fmt"]]` when no CLI extras passed,
     -- works cleanly and symmetrically for mixed non-UV + UV runtimes with `matrix.exclude`,
@@ -7562,26 +8004,18 @@ private def testCliUvLive : IO Unit := do
           | .error e => IO.eprintln s!"  uvLive mixedMat fail: {e}"; pure false
         | none => pure false
       | .error _ => pure false
-    let pureEnvScrubOk ←
-      if ← isExecutable melBin then
-        let r ← execTimed #[melBin, "diagnose", "--config", uvCfgPath, "--bench", "iso",
-          "--runtime", "uv_rt", "--reps", "1", "--profiler", "none", "--json"] "" 60000
-          #[("MEL_UV_NATIVE", "1")]
-        if !r.succeeded then IO.eprintln s!"  uvLive pureEnvScrub fail: {r.errSummary}"
-        pure r.succeeded
-      else pure true
     if !keySensOk then IO.eprintln "  uvLive fail: keySensOk"
     if !dedupKeyOk then IO.eprintln "  uvLive fail: dedupKeyOk"
     if rcUvCmp != 0 then IO.eprintln s!"  uvLive fail: rcUvCmp={rcUvCmp}"
     if !venvAudit.succeeded then IO.eprintln s!"  uvLive fail: venvAudit {venvAudit.errSummary}"
     if rcUvDiag != 0 then IO.eprintln s!"  uvLive fail: rcUvDiag={rcUvDiag}"
     if rcUvScale != 0 then IO.eprintln s!"  uvLive fail: rcUvScale={rcUvScale}"
-    if listBeforeClean.toOption.map Array.size != some 1 then IO.eprintln s!"  uvLive fail: listBeforeClean={listBeforeClean.toOption.map Array.size}"
+    if listBeforeClean.toOption.map Array.size != some 2 then IO.eprintln s!"  uvLive fail: listBeforeClean={listBeforeClean.toOption.map Array.size}"
     if rcCacheList != 0 || !cacheListJsonOk then IO.eprintln s!"  uvLive fail: rcCacheList={rcCacheList} jsonOk={cacheListJsonOk}"
     if rcCacheClean != 0 || !cacheCleanJsonOk then IO.eprintln s!"  uvLive fail: rcCacheClean={rcCacheClean} jsonOk={cacheCleanJsonOk}"
     if listAfterClean.toOption.map Array.size != some 0 then IO.eprintln s!"  uvLive fail: listAfterClean={listAfterClean.toOption.map Array.size}"
     if rcUvV1V2 != 0 then IO.eprintln s!"  uvLive fail: rcUvV1V2={rcUvV1V2}"
-    if listAfterV1V2.toOption.map Array.size != some 1 then IO.eprintln s!"  uvLive fail: listAfterV1V2={listAfterV1V2.toOption.map Array.size}"
+    if listAfterV1V2.toOption.map Array.size != some 2 then IO.eprintln s!"  uvLive fail: listAfterV1V2={listAfterV1V2.toOption.map Array.size}"
     if rcUvSub != 0 then IO.eprintln s!"  uvLive fail: rcUvSub={rcUvSub}"
     if rcUvMat != 0 then IO.eprintln s!"  uvLive fail: rcUvMat={rcUvMat}"
     if rcUvOrthogonalNoEx != 0 then IO.eprintln s!"  uvLive fail: rcUvOrthogonalNoEx={rcUvOrthogonalNoEx}"
@@ -7595,7 +8029,6 @@ private def testCliUvLive : IO Unit := do
     if rcNatWrap != 0 then IO.eprintln s!"  uvLive fail: rcNatWrap={rcNatWrap}"
     if rcSubNat1 != 0 || rcSubNat2 != 0 then IO.eprintln s!"  uvLive fail: subNat rc1={rcSubNat1} rc2={rcSubNat2}"
     if subBuilds1 != 1 then IO.eprintln s!"  uvLive fail: subBuilds1={subBuilds1} (expected 1; double-compile detected)"
-    if !subActivateRewrittenOk then IO.eprintln "  uvLive fail: subActivateRewrittenOk"
     if !subEvictOk then IO.eprintln s!"  uvLive fail: subEvictOk count={subVenvsAfterEvict.toOption.map Array.size}"
     if !subPostCleanFreshSingleBuild then IO.eprintln s!"  uvLive fail: subPostCleanFreshSingleBuild rc3={rcSubNat3} delta={subBuildsAfterClean - subBuildsBeforeClean}"
     if !discHyphOk then IO.eprintln s!"  uvLive fail: discHyphOk got={repr discHyph}"
@@ -7608,21 +8041,23 @@ private def testCliUvLive : IO Unit := do
     if !cleanBusyOk then IO.eprintln "  uvLive fail: cleanBusyOk"
     if rcInpMatPair != 0 then IO.eprintln s!"  uvLive fail: rcInpMatPair={rcInpMatPair}"
     if !mixedMatCellsOk then IO.eprintln "  uvLive fail: mixedMatCellsOk"
-    if !pureEnvScrubOk then IO.eprintln "  uvLive fail: pureEnvScrubOk"
-    let uvLiveOk := keySensOk && dedupKeyOk && rcUvCmp == 0 && venvAudit.succeeded &&
-      rcUvDiag == 0 && rcUvScale == 0 &&
-      (listBeforeClean.toOption.map Array.size == some 1) &&
-      rcCacheList == 0 && cacheListJsonOk && rcCacheClean == 0 && cacheCleanJsonOk &&
-      (listAfterClean.toOption.map Array.size == some 0) &&
-      rcUvV1V2 == 0 && (listAfterV1V2.toOption.map Array.size == some 1) &&
-      rcUvSub == 0 && rcUvMat == 0 && rcUvOrthogonalNoEx == 0 && rcBracketFail == 1 &&
-      rcIsoSide == 0 && lockSyncOk && extraFlagsRejected && rcNatIso == 5 &&
-      natNoChurnOk && rcNatRoot == 0 && rcNatWrap == 0 && rcSubNat1 == 0 && rcSubNat2 == 0 &&
-      subBuilds1 == 1 && subActivateRewrittenOk && subEvictOk && subPostCleanFreshSingleBuild && discHyphOk &&
-      submodFpOk && rcRtMatEx == 0 && mixPairSymOk && rcFv == 0 && fvVerifyRan &&
-      rcScaleSave == 0 && savedScaleInputOk &&
-      natPyPathUnsetOk && cleanBusyOk &&
-      rcInpMatPair == 0 && mixedMatCellsOk && pureEnvScrubOk
+    let uvRound2Ok ← testCliUvLiveRound2 pyBin melBin projDir uvRepo uvCfgPath subCfgPath lockRepo natRepo uvLockGen.succeeded
+    let uvLiveOk := [
+      keySensOk, dedupKeyOk, rcUvCmp == 0, venvAudit.succeeded,
+      rcUvDiag == 0, rcUvScale == 0,
+      listBeforeClean.toOption.map Array.size == some 2,
+      rcCacheList == 0, cacheListJsonOk, rcCacheClean == 0, cacheCleanJsonOk,
+      listAfterClean.toOption.map Array.size == some 0,
+      rcUvV1V2 == 0, listAfterV1V2.toOption.map Array.size == some 2,
+      rcUvSub == 0, rcUvMat == 0, rcUvOrthogonalNoEx == 0, rcBracketFail == 1,
+      rcIsoSide == 0, lockSyncOk, extraFlagsRejected, rcNatIso == 5,
+      natNoChurnOk, rcNatRoot == 0, rcNatWrap == 0, rcSubNat1 == 0, rcSubNat2 == 0,
+      subBuilds1 == 1, subEvictOk, subPostCleanFreshSingleBuild, discHyphOk,
+      submodFpOk, rcRtMatEx == 0, mixPairSymOk, rcFv == 0, fvVerifyRan,
+      rcScaleSave == 0, savedScaleInputOk,
+      natPyPathUnsetOk, cleanBusyOk,
+      rcInpMatPair == 0, mixedMatCellsOk, uvRound2Ok
+    ].all id
     check "CLI Section 3f: offline uv isolation, orthogonal --extra/--cand-extra/--no-extras, native reinstall/no-churn, and mel store cache GC" uvLiveOk
 
 /-- End-to-end CLI text & JSON output convention checks across compare, probe (live & offline
@@ -13608,10 +14043,523 @@ private def testBatch1 : IO Unit := do
     check "Review regressions: {harness_root} in structured runtime exe/verify, literal & deduped --cand-env, repeatable --cand-args, and git-ref --save/store diff"
       (hrLocalOk && saveDiffOk)
 
+private def testRpyleanPhase1 : IO Unit := do
+  IO.println "\n=== Testing Phase 1: default=false, matrix -k, multi-cell diagnose, probe --metric/--no-warmup, telemetry ==="
+
+  -- 1. Config `default = false`, `defaultBenchmarks`, `primaryBenchmark?`, Doctor opt-in audit, & `fmtPairUserSysLine?`
+  let cfgRes ← Melpomene.Config.parseTomlString (
+    "build_cmd = false\n" ++
+    "[[benchmarks]]\nid = \"opt_first\"\ndefault = false\ncommand = \"/bin/echo opt\"\n" ++
+    "[[benchmarks]]\nid = \"def_one\"\ncommand = \"/bin/echo one\"\n" ++
+    "[[benchmarks]]\nid = \"def_two\"\ndefault = true\ncommand = \"/bin/echo two\"\n"
+  ) "default_test.toml" 0 "unknown" none
+  let cfgDefaultOk := match cfgRes with
+    | .ok c =>
+      c.benchmarks.length == 3 &&
+      (c.defaultBenchmarks.map (·.id)) == ["def_one", "def_two"] &&
+      (c.primaryBenchmark?.map (·.id)) == some "def_one" &&
+      let docChecks := Melpomene.Doctor.checkProjectManifest c false false
+      docChecks.any fun chk => chk.name == "manifest" && chk.detail.contains "1 opt-in"
+    | .error _ => false
+  let cfgAllOptRes ← Melpomene.Config.parseTomlString (
+    "build_cmd = false\n" ++
+    "[[benchmarks]]\nid = \"only_opt\"\ndefault = false\ncommand = \"/bin/echo opt\"\n"
+  ) "all_opt.toml" 0 "unknown" none
+  let cfgAllOptOk := match cfgAllOptRes with
+    | .ok c =>
+      c.defaultBenchmarks.isEmpty &&
+      c.primaryBenchmark?.isNone
+    | .error _ => false
+  let cfgResVarRtExe ← Melpomene.Config.parseTomlString (
+    "build_cmd = false\n[vars]\nruntime_exe = \"x\"\n"
+  ) "res_var.toml" 0 "unknown" none
+  let cfgResMatRtExe ← Melpomene.Config.parseTomlString (
+    "build_cmd = false\n[[benchmarks]]\nid = \"b\"\ncommand = \"/bin/echo {runtime_exe}\"\n[benchmarks.matrix]\nruntime_exe = [\"a\", \"b\"]\n"
+  ) "res_mat.toml" 0 "unknown" none
+  let rtExeReservedOk := !cfgResVarRtExe.isOk && !cfgResMatRtExe.isOk
+  -- Unit check for `{runtime_exe}` in `[[verify]]` with a runtime declaring `args` & `env`
+  let rtExeVerifyCfg : Melpomene.Config.Config := {
+    verify := [
+      { name := some "env_exe", command := "/bin/echo ok", env := [("BIN", "{runtime_exe}")] },
+      { name := some "cmd_exe", command := "/bin/echo --bin={runtime_exe}" }
+    ]
+  }
+  let rtExeVerifyCells : Array Melpomene.Runtime.CompareCell := #[{
+    benchId? := some "b", runtime? := some "nojit", runtimeExe? := some "/bin/sh",
+    runtimeArgs := #["--jit", "off"], runtimeEnv := #[("RT_ONLY", "1")],
+    argv := #["/bin/sh", "--jit", "off"], isJit := false
+  }]
+  let vgRtExeRes ← Melpomene.Runtime.expandVerifyGates rtExeVerifyCfg rtExeVerifyCells
+  let vgRtFailRes ← Melpomene.Runtime.expandVerifyGates {
+    verify := [{ name := some "env_rt", command := "/bin/echo ok", env := [("BIN", "{runtime}")] }]
+  } rtExeVerifyCells
+  let vgRtExeOk :=
+    (match vgRtExeRes with
+     | .ok gs =>
+       match gs.toList with
+       | [g0, g1] =>
+         g0.name == "env_exe@nojit" && g0.runtimeExe? == some "/bin/sh" &&
+         g0.env == #[("BIN", "/bin/sh")] && !g0.env.any (·.1 == "RT_ONLY") &&
+         g1.name == "cmd_exe@nojit" && g1.argv == #["/bin/echo", "--bin=/bin/sh"]
+       | _ => false
+     | .error _ => false) &&
+    (match vgRtFailRes with
+     | .error e => e.contains "{runtime_exe}"
+     | .ok _    => false)
+  let cfgBadDefault ← Melpomene.Config.parseTomlString (
+    "build_cmd = false\n[[benchmarks]]\nid = \"bad\"\ndefault = \"no\"\ncommand = \"/bin/echo x\"\n"
+  ) "bad_def.toml" 0 "unknown" none
+  let badDefOk := match cfgBadDefault with
+    | .error e => e.contains "'default' must be a boolean"
+    | .ok _    => false
+  let usLineOk :=
+    (Melpomene.Format.fmtPairUserSysLine? (some 0) (some 0) (some 0) (some 0)).isNone &&
+    match Melpomene.Format.fmtPairUserSysLine? (some 100000000) (some 80000000) (some 10000000) (some 5000000) with
+    | some s => s.contains "user (-20.00%)" && s.contains "sys"
+    | none   => false
+  check "Config parses default = false (failing closed when all opt-in), reserves runtime_exe, Doctor surfaces opt-in count, expandVerifyGates supports {runtime_exe} with rtArgs, and fmtPairUserSysLine? formats cleanly"
+    (cfgDefaultOk && cfgAllOptOk && rtExeReservedOk && vgRtExeOk && badDefOk && usLineOk)
+
+  -- 2. End-to-end CLI tests across diagnose, probe, and compare
+  let melBin := ".lake/build/bin/mel"
+  if !(← System.FilePath.pathExists ⟨melBin⟩) then
+    IO.eprintln "  skipping Phase 1 CLI tests (.lake/build/bin/mel not found)"
+    return
+  let some pyBin ← findInEnvPath "python3" "" #[] extToolchainUnset | do
+    IO.eprintln "  skipping Phase 1 CLI tests (python3 not found)"
+    return
+  let pyAdapter ← IO.FS.realPath ⟨"adapters/python/mel_suite.py"⟩
+  IO.FS.withTempDir fun tmpDir => do
+    let dir ← IO.FS.realPath tmpDir
+    let repo := dir / "p1_repo"
+    IO.FS.createDirAll repo
+    let runGitP1 (args : Array String) : IO Unit := do
+      let r ← execClean (#["git"] ++ args) repo.toString 15000
+        #[("GIT_AUTHOR_NAME", "Mel"), ("GIT_AUTHOR_EMAIL", "mel@example.com"),
+          ("GIT_COMMITTER_NAME", "Mel"), ("GIT_COMMITTER_EMAIL", "mel@example.com")]
+      if !r.succeeded then
+        throw (IO.userError s!"git {args} failed: {r.errSummary}")
+    runGitP1 #["init", "-q"]
+    runGitP1 #["config", "commit.gpgsign", "false"]
+    runGitP1 #["config", "tag.gpgsign", "false"]
+    let workPy := (repo / "work.py").toString
+    let countLog := (dir / "runs.log").toString
+    IO.FS.writeFile ⟨workPy⟩ (
+      "import os, sys\n" ++
+      "tag = sys.argv[1]\n" ++
+      "logp = os.environ.get('RUN_LOG', '')\n" ++
+      "if logp:\n" ++
+      "    with open(logp, 'a') as f:\n" ++
+      "        f.write(tag + '|' + os.environ.get('SIDE', 'def') + '\\n')\n" ++
+      "n = 120000 if os.environ.get('SIDE') == 'base' else 80000\n" ++
+      "s = sum(i * i for i in range(n))\n" ++
+      "print(tag, s >= 0)\n")
+    let suitePy := (repo / "s.py").toString
+    IO.FS.writeFile ⟨suitePy⟩ (
+      "import os, sys\n" ++
+      "sys.path.insert(0, os.path.dirname('" ++ pyAdapter.toString ++ "'))\n" ++
+      "import mel_suite\n" ++
+      "s = mel_suite.Suite()\n" ++
+      "s.case('only_suite_case', lambda: 'ok', group='g', iters=4, warmup=1)\n" ++
+      "s.run_main()\n")
+    let cfgPath := (repo / "melpomene.toml").toString
+    IO.FS.writeFile ⟨cfgPath⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\n" ++
+      "rope_percent = 500\n" ++
+      "max_regression_percent = 500\n" ++
+      "blocks = 4\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"opt_first\"\n" ++
+      "default = false\n" ++
+      "command = \"" ++ pyBin ++ " " ++ workPy ++ " opt\"\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"mat_user\"\n" ++
+      "command = \"" ++ pyBin ++ " " ++ workPy ++ " {input}\"\n" ++
+      "metric = \"user\"\n" ++
+      "blocks = 4\n" ++
+      "[benchmarks.matrix]\n" ++
+      "input = [\"alpha\", \"beta\", \"gamma\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"mat_wall\"\n" ++
+      "command = \"" ++ pyBin ++ " " ++ workPy ++ " {input}\"\n" ++
+      "metric = \"wall\"\n" ++
+      "blocks = 4\n" ++
+      "[benchmarks.matrix]\n" ++
+      "input = [\"alpha\", \"beta\"]\n" ++
+      "[[benchmarks]]\n" ++
+      "id = \"opt_suite\"\n" ++
+      "default = false\n" ++
+      "suite = true\n" ++
+      "command = \"" ++ pyBin ++ " " ++ suitePy ++ "\"\n")
+    let allOptCfg := (repo / "all_opt.toml").toString
+    IO.FS.writeFile ⟨allOptCfg⟩ (
+      "build_cmd = false\n" ++
+      "[[benchmarks]]\nid = \"heavy\"\ndefault = false\ncommand = \"" ++ pyBin ++ " " ++ workPy ++ " heavy\"\n")
+    runGitP1 #["add", "."]
+    runGitP1 #["commit", "-q", "-m", "init"]
+
+    -- 2a. `default = false` excluded from `--all` & bare default across diagnose/probe/compare,
+    --     reachable via `--bench opt_first`, and all-opt-in `--all` fails closed
+    let rDiagAll ← execClean #[melBin, "diagnose", "--config", cfgPath, "--all", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let rDiagAllTxt ← execClean #[melBin, "diagnose", "--config", cfgPath, "--all", "-k", "alpha", "--reps", "1", "--profiler", "none"] "" 30000
+    let rDiagBare ← execClean #[melBin, "diagnose", "--config", cfgPath, "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let rDiagOpt ← execClean #[melBin, "diagnose", "--config", cfgPath, "--bench", "opt_first", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let rAllOptDiag ← execClean #[melBin, "diagnose", "--config", allOptCfg, "--all", "--reps", "1", "--profiler", "none"] "" 15000
+    let rAllOptPrb ← execClean #[melBin, "probe", "--config", allOptCfg, "--all", "--cand-env", "SIDE=cand", "--reps", "1"] "" 15000
+    let rAllOptCmp ← execClean #[melBin, "compare", "--config", allOptCfg, "--all", "--cand-env", "SIDE=cand"] "" 15000
+    let diagAllOk := rDiagAll.succeeded && match Lean.Json.parse rDiagAll.stdout with
+      | .ok j =>
+        (j.getObjValAs? String "command").toOption == some "diagnose" &&
+        (j.getObjValAs? Bool "suite").toOption == some true &&
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 5 &&
+          !arr.any (fun b => (b.getObjValAs? String "benchmark_id").toOption == some "opt_first")
+        | _ => false
+      | .error _ => false
+    let diagAllTxtOk := rDiagAllTxt.succeeded &&
+      rDiagAllTxt.stdout.contains "Summary (2 cells):" &&
+      rDiagAllTxt.stdout.contains "mat_user[input=alpha]" &&
+      rDiagAllTxt.stdout.contains "mat_wall[input=alpha]" &&
+      rDiagAllTxt.stdout.contains "User" &&
+      rDiagAllTxt.stdout.contains "MinFlt"
+    let diagBareOk := rDiagBare.succeeded && match Lean.Json.parse rDiagBare.stdout with
+      | .ok j =>
+        -- Bare `mel diagnose` skips `opt_first` (`default = false`) and runs `mat_user` (3 cells)
+        match j.getObjVal? "benchmarks" with
+        | .ok (Lean.Json.arr arr) =>
+          arr.size == 3 &&
+          arr.all (fun b => ((b.getObjValAs? String "benchmark_id").toOption.getD "").startsWith "mat_user[")
+        | _ => false
+      | .error _ => false
+    let diagOptOk := rDiagOpt.succeeded && match Lean.Json.parse rDiagOpt.stdout with
+      | .ok j => (j.getObjValAs? String "benchmark_id").toOption == some "opt_first"
+      | .error _ => false
+    let allOptErrOk :=
+      rAllOptDiag.exitCode == 1 && rAllOptDiag.stderr.contains "matched 0 default benchmarks" &&
+      rAllOptPrb.exitCode == 1 && rAllOptPrb.stderr.contains "matched 0 default benchmarks" &&
+      rAllOptCmp.exitCode == 1 && rAllOptCmp.stderr.contains "matched 0 default benchmarks"
+    if !(diagAllOk && diagAllTxtOk && diagBareOk && diagOptOk && allOptErrOk) then
+      IO.eprintln s!"  p1 default/diagAll fail: all={diagAllOk}({rDiagAll.exitCode}|{rDiagAll.stderr}) txt={diagAllTxtOk}({rDiagAllTxt.stdout}) bare={diagBareOk}({rDiagBare.stdout}) opt={diagOptOk} allOptErr={allOptErrOk}"
+    check "default = false excludes opt-in benchmarks from --all & bare default, multi-cell diagnose --all renders summary table, and --bench still selects opt-in entries"
+      (diagAllOk && diagAllTxtOk && diagBareOk && diagOptOk && allOptErrOk)
+
+    -- 2b. `-k` / `--filter` on non-suite matrix `--bench` across diagnose, probe, and compare (local A/B & git-ref)
+    let rDiagMat1 ← execClean #[melBin, "diagnose", "--config", cfgPath, "--bench", "mat_user", "-k", "beta", "--reps", "1", "--profiler", "none", "--save", "p1_beta", "--json"] "" 25000
+    let rDiagMat2 ← execClean #[melBin, "diagnose", "--config", cfgPath, "--bench", "mat_user", "-k", "alpha,gamma", "--reps", "1", "--profiler", "none", "--json"] "" 25000
+    let rDiagMatSaveErr ← execClean #[melBin, "diagnose", "--config", cfgPath, "--bench", "mat_user", "--reps", "1", "--profiler", "none", "--save", "p1_multi"] "" 15000
+    let rPrbMat1 ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "mat_user", "-k", "alpha", "--base-env", "SIDE=base", "--cand-env", "SIDE=cand", "--reps", "1", "--no-warmup", "--profiler", "none", "--json"] "" 25000
+    let rPrbMat2 ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "mat_user", "-k", "alpha,gamma", "--base-env", "SIDE=base", "--cand-env", "SIDE=cand", "--reps", "1", "--no-warmup", "--json"] "" 25000
+    let rCmpMatGit1 ← execClean #[melBin, "compare", "--config", cfgPath, "--bench", "mat_user", "-k", "beta", "--base", "HEAD", "--cand", "WORKTREE", "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 30000
+    let rCmpMatLoc2 ← execClean #[melBin, "compare", "--config", cfgPath, "--bench", "mat_user", "-k", "alpha,gamma", "--base-env", "SIDE=base", "--cand-env", "SIDE=cand", "--blocks", "4", "--min-win-blocks", "4"] "" 30000
+    let rFilt0 ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "mat_user", "-k", "no_such_cell", "--cand-env", "SIDE=cand", "--reps", "1"] "" 15000
+    let rFiltNonMat ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "opt_first", "-k", "opt", "--cand-env", "SIDE=cand", "--reps", "1"] "" 15000
+    let matFiltOk :=
+      (rDiagMat1.succeeded && match Lean.Json.parse rDiagMat1.stdout with
+        | .ok j => (j.getObjValAs? String "benchmark_id").toOption == some "mat_user[input=beta]" && !(j.getObjVal? "benchmarks").isOk
+        | .error _ => false) &&
+      (rDiagMat2.succeeded && match Lean.Json.parse rDiagMat2.stdout with
+        | .ok j => match j.getObjVal? "benchmarks" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.filterMap (fun b => (b.getObjValAs? String "benchmark_id").toOption) == #["mat_user[input=alpha]", "mat_user[input=gamma]"]
+          | _ => false
+        | .error _ => false) &&
+      (rDiagMatSaveErr.exitCode == 1 && rDiagMatSaveErr.stderr.contains "--save requires a single benchmark cell") &&
+      (rPrbMat1.succeeded && match Lean.Json.parse rPrbMat1.stdout with
+        | .ok j =>
+          (j.getObjValAs? String "benchmark_id").toOption == some "mat_user[input=alpha]" &&
+          (j.getObjValAs? String "metric").toOption == some "user" &&
+          (j.getObjValAs? Bool "warmup").toOption == some false &&
+          (j.getObjVal? "base_metric_median").isOk &&
+          (j.getObjVal? "cand_metric_median").isOk &&
+          !(j.getObjVal? "benchmarks").isOk
+        | .error _ => false) &&
+      (rPrbMat2.succeeded && match Lean.Json.parse rPrbMat2.stdout with
+        | .ok j => match j.getObjVal? "benchmarks" with
+          | .ok (Lean.Json.arr arr) => arr.size == 2
+          | _ => false
+        | .error _ => false) &&
+      (rCmpMatGit1.succeeded && match Lean.Json.parse rCmpMatGit1.stdout with
+        | .ok j => (j.getObjValAs? String "benchmark_id").toOption == some "mat_user[input=beta]" && !(j.getObjVal? "benchmarks").isOk
+        | .error _ => false) &&
+      (rCmpMatLoc2.succeeded &&
+        rCmpMatLoc2.stdout.contains "User/Sys (mean):" &&
+        rCmpMatLoc2.stdout.contains "Summary (2 cells):" &&
+        rCmpMatLoc2.stdout.contains "MinFlt Δ") &&
+      (rFilt0.exitCode == 1 && rFilt0.stderr.contains "matched 0 matrix cells") &&
+      (rFiltNonMat.exitCode == 1 && rFiltNonMat.stderr.contains "requires a suite or multi-cell matrix benchmark")
+    if !matFiltOk then
+      IO.eprintln s!"  p1 matFilt fail: d1={rDiagMat1.exitCode} d2={rDiagMat2.exitCode} dSave={rDiagMatSaveErr.exitCode} p1={rPrbMat1.exitCode}({rPrbMat1.stdout}|{rPrbMat1.stderr}) p2={rPrbMat2.exitCode} cGit1={rCmpMatGit1.exitCode} cLoc2={rCmpMatLoc2.exitCode}({rCmpMatLoc2.stdout}) f0={rFilt0.exitCode} fNm={rFiltNonMat.exitCode}"
+    check "Matrix -k filtering works on --bench across diagnose/probe/compare (1 cell -> single-cell + --save, >1 -> multi-cell) and fails closed on 0 matches or non-matrix benchmarks"
+      matFiltOk
+
+    -- 2c. `probe --no-warmup` skips warmup runs (2 total vs 4 total for --reps 1),
+    --     `probe --metric` overrides benchmark metric, and mixed-metric `probe --all` renders Metric/Wall Δ/User Δ/MinFlt Δ & per-group rollups
+    let countLogLines : IO Nat := do
+      if !(← System.FilePath.pathExists ⟨countLog⟩) then return 0
+      let txt ← IO.FS.readFile ⟨countLog⟩
+      return (txt.splitOn "\n").filter (!·.isEmpty) |>.length
+    let rWarm ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "opt_first",
+      "--base-env", "SIDE=base", "--cand-env", "SIDE=cand",
+      "--base-env", s!"RUN_LOG={countLog}", "--cand-env", s!"RUN_LOG={countLog}",
+      "--reps", "1", "--profiler", "none"] "" 25000
+    let warmCnt ← countLogLines
+    if ← System.FilePath.pathExists ⟨countLog⟩ then IO.FS.removeFile ⟨countLog⟩
+    let rNoWarm ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "opt_first",
+      "--base-env", "SIDE=base", "--cand-env", "SIDE=cand",
+      "--base-env", s!"RUN_LOG={countLog}", "--cand-env", s!"RUN_LOG={countLog}",
+      "--reps", "1", "--no-warmup", "--metric", "minor-faults", "--profiler", "none"] "" 25000
+    let noWarmCnt ← countLogLines
+    let rPrbAllMix ← execClean #[melBin, "probe", "--config", cfgPath, "--all",
+      "--base-env", "SIDE=base", "--cand-env", "SIDE=cand",
+      "--reps", "1", "--no-warmup"] "" 35000
+    let rPrbAllMixJson ← execClean #[melBin, "probe", "--config", cfgPath, "--all",
+      "--base-env", "SIDE=base", "--cand-env", "SIDE=cand",
+      "--reps", "1", "--no-warmup", "--json"] "" 35000
+    let probeMixOk :=
+      rWarm.succeeded && warmCnt == 4 &&
+      rNoWarm.succeeded && noWarmCnt == 2 &&
+      rNoWarm.stdout.contains ", no warmup" &&
+      rNoWarm.stdout.contains "Minor faults (median):" &&
+      rNoWarm.stdout.contains "User/Sys (median):" &&
+      rPrbAllMix.succeeded &&
+      rPrbAllMix.stdout.contains "Summary (5 cells):" &&
+      rPrbAllMix.stdout.contains "Metric" &&
+      rPrbAllMix.stdout.contains "Wall Δ" &&
+      rPrbAllMix.stdout.contains "User Δ" &&
+      rPrbAllMix.stdout.contains "MinFlt Δ" &&
+      rPrbAllMix.stdout.contains "By group:" &&
+      !rPrbAllMix.stdout.contains "Overall geomean" &&
+      (rPrbAllMixJson.succeeded && match Lean.Json.parse rPrbAllMixJson.stdout with
+        | .ok j =>
+          !(j.getObjVal? "overall_geo_mean_factor").isOk &&
+          match j.getObjVal? "groups" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 2 &&
+            arr.any (fun g => (g.getObjValAs? String "group").toOption == some "mat_user" && (g.getObjValAs? String "metric").toOption == some "user") &&
+            arr.any (fun g => (g.getObjValAs? String "group").toOption == some "mat_wall" && (g.getObjValAs? String "metric").toOption == some "wall")
+          | _ => false
+        | .error _ => false)
+    if !probeMixOk then
+      IO.eprintln s!"  p1 probeMix fail: warm=({rWarm.exitCode},{warmCnt}) noWarm=({rNoWarm.exitCode},{noWarmCnt}|{rNoWarm.stdout}) mixTxt={rPrbAllMix.exitCode}({rPrbAllMix.stdout}) mixJson={rPrbAllMixJson.exitCode}({rPrbAllMixJson.stdout})"
+    check "probe --no-warmup halves 1-rep executions, probe respects per-benchmark/CLI --metric, and mixed-metric probe --all renders Metric/Wall Δ/User Δ/MinFlt Δ & per-group rollups"
+      probeMixOk
+
+    -- 2d. Conflict guards for new flags fail closed
+    let c1 ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "opt_suite", "--cand-env", "SIDE=cand", "--no-warmup", "--reps", "1"] "" 15000
+    let c2 ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "opt_suite", "--cand-env", "SIDE=cand", "--metric", "user", "--reps", "1"] "" 15000
+    let c3 ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "opt_suite", "--list", "--no-warmup"] "" 15000
+    let c4 ← execClean #[melBin, "probe", "--config", cfgPath, "--bench", "opt_suite", "--list", "--metric", "user"] "" 15000
+    let c5 ← execClean #[melBin, "probe", "--profile-base", "a.folded", "--profile-cand", "b.folded", "--no-warmup"] "" 10000
+    let c6 ← execClean #[melBin, "probe", "--profile-base", "a.folded", "--profile-cand", "b.folded", "--metric", "user"] "" 10000
+    let c7 ← execClean #[melBin, "diagnose", "--config", cfgPath, "--all", "--scale"] "" 10000
+    let c8 ← execClean #[melBin, "diagnose", "--config", cfgPath, "--all", "--bench", "mat_user"] "" 10000
+    let c9 ← execClean #[melBin, "diagnose", "--config", cfgPath, "--all", "--save", "bad"] "" 10000
+    let guardsOk :=
+      c1.exitCode == 1 && c1.stderr.contains "non-suite" &&
+      c2.exitCode == 1 && c2.stderr.contains "non-suite" &&
+      c3.exitCode == 1 && c3.stderr.contains "--list" &&
+      c4.exitCode == 1 && c4.stderr.contains "--list" &&
+      c5.exitCode == 1 && c5.stderr.contains "--no-warmup" &&
+      c6.exitCode == 1 && c6.stderr.contains "--metric" &&
+      c7.exitCode == 1 && c7.stderr.contains "--scale" &&
+      c8.exitCode == 1 && c8.stderr.contains "--bench" &&
+      c9.exitCode == 1 && c9.stderr.contains "--save"
+    if !guardsOk then
+      IO.eprintln s!"  p1 guards fail: c1={c1.exitCode}({c1.stderr}) c2={c2.exitCode} c3={c3.exitCode} c4={c4.exitCode} c5={c5.exitCode} c6={c6.exitCode} c7={c7.exitCode} c8={c8.exitCode} c9={c9.exitCode}"
+    check "Phase 1 flag conflict guards (--no-warmup/--metric on suites/--list/--profile-base, diagnose --all conflicts) fail closed"
+      guardsOk
+
+    -- 2e. `diagnose --all --build` deduplication (custom + inherited + duplicate + build_cmd=false)
+    --     and fail-fast validation before `--build` on `--list`, `--smoke`, and `--profile-cases`
+    let buildLog := (dir / "build.log").toString
+    let buildPy := (repo / "build_step.py").toString
+    IO.FS.writeFile ⟨buildPy⟩ (
+      "import sys\n" ++
+      "with open('" ++ buildLog ++ "', 'a') as f:\n" ++
+      "    f.write(sys.argv[1] + '\\n')\n")
+    let buildCfg := (repo / "build_dedup.toml").toString
+    IO.FS.writeFile ⟨buildCfg⟩ (
+      "build_cmd = \"" ++ pyBin ++ " " ++ buildPy ++ " top\"\n" ++
+      "[[benchmarks]]\nid = \"b_custom\"\nbuild_cmd = \"" ++ pyBin ++ " " ++ buildPy ++ " custom\"\ncommand = \"" ++ pyBin ++ " " ++ workPy ++ " b1\"\n" ++
+      "[[benchmarks]]\nid = \"b_inh1\"\ncommand = \"" ++ pyBin ++ " " ++ workPy ++ " b2\"\n" ++
+      "[[benchmarks]]\nid = \"b_inh2\"\nbuild_timeout_seconds = 600\nmin_stack_mb = 32\ncommand = \"" ++ pyBin ++ " " ++ workPy ++ " b3\"\n" ++
+      "[[benchmarks]]\nid = \"b_nobuild\"\nbuild_cmd = false\ncommand = \"" ++ pyBin ++ " " ++ workPy ++ " b4\"\n" ++
+      "[[benchmarks]]\nid = \"b_custom_dup\"\nbuild_cmd = \"" ++ pyBin ++ " " ++ buildPy ++ " custom\"\ncommand = \"" ++ pyBin ++ " " ++ workPy ++ " b5\"\n")
+    let readBuildLog : IO (List String) := do
+      if !(← System.FilePath.pathExists ⟨buildLog⟩) then return []
+      let txt ← IO.FS.readFile ⟨buildLog⟩
+      return (txt.splitOn "\n").filter (!·.isEmpty)
+    let rBuildListErr ← execClean #[melBin, "diagnose", "--config", buildCfg, "--all", "--build", "--list"] "" 15000
+    let rBuildSmokeErr ← execClean #[melBin, "diagnose", "--config", buildCfg, "--bench", "b_custom", "--build", "--smoke"] "" 15000
+    let rBuildProfCasesErr ← execClean #[melBin, "diagnose", "--config", buildCfg, "--bench", "b_custom", "--build", "--profile-cases", "1", "--profiler", "python"] "" 15000
+    let buildLogAfterFailFast ← readBuildLog
+    let rBuildAll ← execClean #[melBin, "diagnose", "--config", buildCfg, "--all", "--build", "--reps", "1", "--profiler", "none"] "" 35000
+    let buildLogAfterAll ← readBuildLog
+    let rBuildFalseErr ← execClean #[melBin, "diagnose", "--config", buildCfg, "--bench", "b_nobuild", "--build", "--reps", "1", "--profiler", "none"] "" 15000
+    let diagBuildOk :=
+      rBuildListErr.exitCode == 1 && rBuildListErr.stderr.contains "--list requires a suite" &&
+      rBuildSmokeErr.exitCode == 1 && rBuildSmokeErr.stderr.contains "--smoke requires a suite" &&
+      rBuildProfCasesErr.exitCode == 1 && rBuildProfCasesErr.stderr.contains "--profile-cases requires a suite" &&
+      buildLogAfterFailFast.isEmpty &&
+      rBuildAll.succeeded &&
+      buildLogAfterAll == ["custom", "top"] &&
+      rBuildFalseErr.exitCode == 1 && rBuildFalseErr.stderr.contains "no build_cmd"
+    if !diagBuildOk then
+      IO.eprintln s!"  p1 diagBuild fail: list={rBuildListErr.exitCode} smoke={rBuildSmokeErr.exitCode} pc={rBuildProfCasesErr.exitCode} preLog={buildLogAfterFailFast} all={rBuildAll.exitCode}({rBuildAll.stderr}) postLog={buildLogAfterAll} noBuild={rBuildFalseErr.exitCode}"
+    check "diagnose --all --build deduplicates custom/inherited/build_cmd=false builds and validates --list/--smoke/--profile-cases before building"
+      diagBuildOk
+
+    -- 2f. Default suite present under `--all -k` (diagnose, local probe, git-ref probe),
+    --     `probe --metric`/`--no-warmup` in `--cmd-base`/`--cmd-cand` & git-ref modes,
+    --     `--no-warmup` parity mismatch + `READY` steady-state (`Time` summary header)
+    let readyPy := (repo / "ready_work.py").toString
+    IO.FS.writeFile ⟨readyPy⟩ (
+      "import os, sys\n" ++
+      "fd = int(os.environ.get('MEL_TIMING_FD', '-1'))\n" ++
+      "if fd >= 0: os.write(fd, b'READY\\n')\n" ++
+      "s = sum(i * i for i in range(60000))\n" ++
+      "if fd >= 0: os.write(fd, b'DONE\\n')\n" ++
+      "print(sys.argv[1], s >= 0)\n")
+    let mixedSuiteCfg := (repo / "mixed_suite.toml").toString
+    IO.FS.writeFile ⟨mixedSuiteCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\nblocks = 4\n" ++
+      "[[benchmarks]]\nid = \"def_suite\"\nsuite = true\ncommand = \"" ++ pyBin ++ " " ++ suitePy ++ "\"\n" ++
+      "[[benchmarks]]\nid = \"plain_m\"\nmetric = \"user\"\ncommand = \"" ++ pyBin ++ " " ++ workPy ++ " {input}\"\n" ++
+      "[benchmarks.matrix]\ninput = [\"alpha\", \"beta\"]\n" ++
+      "[[benchmarks]]\nid = \"ready_m\"\ncommand = \"" ++ pyBin ++ " " ++ readyPy ++ " {input}\"\n" ++
+      "[benchmarks.matrix]\ninput = [\"r1\", \"r2\"]\n" ++
+      "[[benchmarks]]\nid = \"suite_mat\"\ndefault = false\nsuite = true\ncommand = \"" ++ pyBin ++ " " ++ suitePy ++ "\"\n" ++
+      "[benchmarks.matrix]\nenv = { TAG = [\"t1\", \"t2\"] }\n")
+    let mismatchCfg := (repo / "mismatch.toml").toString
+    IO.FS.writeFile ⟨mismatchCfg⟩ (
+      "build_cmd = false\n" ++
+      "[[benchmarks]]\nid = \"def_suite\"\nsuite = true\ncommand = \"" ++ pyBin ++ " " ++ suitePy ++ "\"\n" ++
+      "[[benchmarks]]\nid = \"bad_plain\"\nmetric = \"user\"\ncommand = \"" ++ pyBin ++ " -c 'import os; print(os.environ.get(\\\"SIDE\\\", \\\"x\\\"))'\"\n")
+    let relTool := (repo / "bin_tool.sh").toString
+    IO.FS.writeFile ⟨relTool⟩ (
+      "#!/bin/sh\n" ++
+      "if [ \"$1\" = \"--flag\" ]; then shift; fi\n" ++
+      "exec \"" ++ pyBin ++ "\" \"" ++ workPy ++ "\" \"$@\"\n")
+    let _ ← execTimed #["/bin/chmod", "+x", relTool] "" 5000
+    let verifyAbsCfg := (repo / "verify_abs.toml").toString
+    IO.FS.writeFile ⟨verifyAbsCfg⟩ (
+      "build_cmd = false\n" ++
+      "[objectives]\nrope_percent = 500\nmax_regression_percent = 500\nblocks = 4\n" ++
+      "[runtimes.rt_rel_args]\nexe = \"./bin_tool.sh\"\nargs = [\"--flag\"]\njit = false\n" ++
+      "[matrix]\nruntime = [\"rt_rel_args\"]\n" ++
+      "[[benchmarks]]\nid = \"mat_rt\"\nmetric = \"user\"\nblocks = 4\ncommand = \"{runtime} {input}\"\n" ++
+      "[benchmarks.matrix]\ninput = [\"alpha\", \"beta\"]\n" ++
+      "[[benchmarks]]\nid = \"single_mat\"\ncommand = \"{runtime} single\"\n" ++
+      "[[verify]]\nname = \"check_abs_bin\"\ncommand = \"/bin/sh -c 'case \\\"$RPYLEAN_BIN\\\" in /*) test -x \\\"$RPYLEAN_BIN\\\" ;; *) exit 1 ;; esac'\"\n" ++
+      "env = { RPYLEAN_BIN = \"{runtime_exe}\" }\n")
+    let foldedProf := (dir / "sample.folded").toString
+    IO.FS.writeFile ⟨foldedProf⟩ "main;foo 50\nmain;bar 50\n"
+    runGitP1 #["add", "."]
+    runGitP1 #["commit", "-q", "-m", "add phase1 regression fixtures"]
+
+    let rMixDiagAll ← execClean #[melBin, "diagnose", "--config", mixedSuiteCfg, "--all", "-k", "alpha", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let rMixPrbLoc ← execClean #[melBin, "probe", "--config", mixedSuiteCfg, "--all", "-k", "alpha", "--base-env", "SIDE=base", "--cand-env", "SIDE=cand", "--reps", "1", "--no-warmup", "--metric", "user", "--json"] "" 30000
+    let rMixPrbGit ← execClean #[melBin, "probe", "--config", mixedSuiteCfg, "--all", "-k", "alpha", "--base", "HEAD", "--cand", "WORKTREE", "--reps", "1", "--no-warmup", "--metric", "minor-faults", "--json"] "" 35000
+    let rCmdPrb ← execClean #[melBin, "probe", "--cmd-base", s!"{pyBin} {workPy} a", "--cmd-cand", s!"{pyBin} {workPy} a", "--reps", "1", "--no-warmup", "--metric", "user", "--profiler", "none", "--json"] "" 25000
+    let rParityNoWarm ← execClean #[melBin, "probe", "--cmd-base", s!"{pyBin} -c 'print(1)'", "--cmd-cand", s!"{pyBin} -c 'print(2)'", "--reps", "1", "--no-warmup", "--profiler", "none"] "" 20000
+    let rReadyPrb ← execClean #[melBin, "probe", "--cmd-base", s!"{pyBin} {readyPy} x", "--cmd-cand", s!"{pyBin} {readyPy} x", "--reps", "1", "--no-warmup", "--profiler", "none", "--json"] "" 25000
+    let rReadyDiag ← execClean #[melBin, "diagnose", "--config", mixedSuiteCfg, "--bench", "ready_m", "--reps", "1", "--profiler", "none"] "" 30000
+    let rSuiteMatDiag ← execClean #[melBin, "diagnose", "--config", mixedSuiteCfg, "--bench", "suite_mat", "-k", "only_suite_case", "--reps", "1", "--profiler", "none", "--json"] "" 30000
+    let rMixSuiteParity ← execClean #[melBin, "probe", "--config", mismatchCfg, "--all", "--base-env", "SIDE=base", "--cand-env", "SIDE=cand", "--reps", "1"] "" 30000
+    let mixedAndNoWarmOk :=
+      rMixDiagAll.succeeded &&
+      (rMixPrbLoc.succeeded && match Lean.Json.parse rMixPrbLoc.stdout with
+        | .ok j => match j.getObjVal? "benchmarks" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 1 && (arr[0]?.bind fun b => (b.getObjValAs? String "metric").toOption) == some "user"
+          | _ => false
+        | .error _ => false) &&
+      (rMixPrbGit.succeeded && match Lean.Json.parse rMixPrbGit.stdout with
+        | .ok j => match j.getObjVal? "benchmarks" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 1 && (arr[0]?.bind fun b => (b.getObjValAs? String "metric").toOption) == some "minor-faults"
+          | _ => false
+        | .error _ => false) &&
+      (rCmdPrb.succeeded && match Lean.Json.parse rCmdPrb.stdout with
+        | .ok j =>
+          (j.getObjValAs? String "metric").toOption == some "user" &&
+          (j.getObjValAs? Bool "warmup").toOption == some false
+        | .error _ => false) &&
+      (rParityNoWarm.exitCode == 5) &&
+      (rReadyPrb.succeeded && match Lean.Json.parse rReadyPrb.stdout with
+        | .ok j =>
+          (j.getObjValAs? String "timing_mode").toOption == some "steady_state" &&
+          (j.getObjValAs? Bool "warmup").toOption == some false
+        | .error _ => false) &&
+      (rReadyDiag.succeeded && rReadyDiag.stdout.contains "Summary (2 cells):" &&
+       rReadyDiag.stdout.contains "Time" && !rReadyDiag.stdout.contains "Cell             Wall") &&
+      (rSuiteMatDiag.succeeded && match Lean.Json.parse rSuiteMatDiag.stdout with
+        | .ok j => match j.getObjVal? "benchmarks" with
+          | .ok (Lean.Json.arr arr) => arr.size == 2
+          | _ => false
+        | .error _ => false) &&
+      (rMixSuiteParity.exitCode == 5 &&
+       rMixSuiteParity.stdout.contains "Summary (2 cells):" &&
+       rMixSuiteParity.stdout.contains "PARITY_MISMATCH")
+    if !mixedAndNoWarmOk then
+      IO.eprintln s!"  p1 mixed/noWarm fail: dAll={rMixDiagAll.exitCode}({rMixDiagAll.stderr}) pLoc={rMixPrbLoc.exitCode}({rMixPrbLoc.stderr}) pGit={rMixPrbGit.exitCode}({rMixPrbGit.stderr}) cmd={rCmdPrb.exitCode} par={rParityNoWarm.exitCode} rdyP={rReadyPrb.exitCode} rdyD={rReadyDiag.exitCode}({rReadyDiag.stdout}) sMat={rSuiteMatDiag.exitCode}({rSuiteMatDiag.stderr}) mixPar={rMixSuiteParity.exitCode}({rMixSuiteParity.stdout}|{rMixSuiteParity.stderr})"
+    check "Default suite narrowing under --all -k, probe --metric/--no-warmup in cmd/git/READY/PARITY_MISMATCH modes, diagnose suite-matrix -k, and steady-state Time summary header all work"
+      mixedAndNoWarmOk
+
+    -- 2g. Local A/B `-k "@<rt>"` matching, single-cell `[matrix]` rejecting `-k`,
+    --     `diagnose --bench <matrix> --profile` `-k` & hint (no `--extra`),
+    --     git-ref `[[verify]]` `{runtime_exe}` absolute path resolution with `rtArgs`,
+    --     and all-opt-in bare default failing closed across diagnose/scale/probe/compare
+    let rSymRtFilt ← execClean #[melBin, "probe", "--config", verifyAbsCfg, "--bench", "mat_rt", "--runtime", "rt_rel_args", "--cand-env", "SIDE=cand", "-k", "alpha+@rt_rel_args", "--reps", "1", "--no-warmup", "--profiler", "none", "--json"] "" 25000
+    let rSingleMatDiag ← execClean #[melBin, "diagnose", "--config", verifyAbsCfg, "--bench", "single_mat", "-k", "single_mat", "--reps", "1", "--profiler", "none"] "" 15000
+    let rSingleMatPrb ← execClean #[melBin, "probe", "--config", verifyAbsCfg, "--bench", "single_mat", "--cand-env", "SIDE=cand", "-k", "single_mat", "--reps", "1"] "" 15000
+    let rProfMat1 ← execClean #[melBin, "diagnose", "--config", verifyAbsCfg, "--bench", "mat_rt", "-k", "beta", "--profile", foldedProf, "--reps", "1", "--json"] "" 25000
+    let rProfMat2Err ← execClean #[melBin, "diagnose", "--config", verifyAbsCfg, "--bench", "mat_rt", "-k", "alpha,beta", "--profile", foldedProf, "--reps", "1"] "" 15000
+    let rProfMatNote ← execClean #[melBin, "diagnose", "--config", verifyAbsCfg, "--bench", "mat_rt", "--profile", foldedProf, "--reps", "1"] "" 25000
+    let rGitVerifyAbs ← execClean #[melBin, "compare", "--config", verifyAbsCfg, "--bench", "mat_rt", "-k", "alpha", "--runtime", "rt_rel_args", "--base", "HEAD", "--cand", "WORKTREE", "--blocks", "4", "--min-win-blocks", "4", "--json"] "" 35000
+    let rAllOptBareDiag ← execClean #[melBin, "diagnose", "--config", allOptCfg, "--reps", "1", "--profiler", "none"] "" 15000
+    let rAllOptBareScale ← execClean #[melBin, "diagnose", "--config", allOptCfg, "--scale", "--scales", "1,2,3"] "" 15000
+    let rAllOptBarePrb ← execClean #[melBin, "probe", "--config", allOptCfg, "--cand-env", "SIDE=cand", "--reps", "1"] "" 15000
+    let rAllOptBareCmp ← execClean #[melBin, "compare", "--config", allOptCfg, "--base", "HEAD", "--cand", "WORKTREE"] "" 15000
+    let rAllOptOfflineProf ← execClean #[melBin, "diagnose", "--config", allOptCfg, "--profile", foldedProf] "" 15000
+    let reviewRegsOk :=
+      (rSymRtFilt.succeeded && match Lean.Json.parse rSymRtFilt.stdout with
+        | .ok j => (j.getObjValAs? String "benchmark_id").toOption == some "mat_rt[input=alpha]"
+        | .error _ => false) &&
+      (rSingleMatDiag.exitCode == 1 && rSingleMatDiag.stderr.contains "requires a suite or multi-cell matrix benchmark") &&
+      (rSingleMatPrb.exitCode == 1 && rSingleMatPrb.stderr.contains "requires a suite or multi-cell matrix benchmark") &&
+      (rProfMat1.succeeded && match Lean.Json.parse rProfMat1.stdout with
+        | .ok j => (j.getObjValAs? String "benchmark_id").toOption == some "mat_rt[input=beta]"
+        | .error _ => false) &&
+      (rProfMat2Err.exitCode == 1 && rProfMat2Err.stderr.contains "--profile requires a single benchmark cell") &&
+      (rProfMatNote.succeeded && rProfMatNote.stderr.contains "using first cell" && !rProfMatNote.stderr.contains "--extra") &&
+      (rGitVerifyAbs.succeeded && match Lean.Json.parse rGitVerifyAbs.stdout with
+        | .ok j => match j.getObjVal? "verify" with
+          | .ok (Lean.Json.arr arr) =>
+            arr.size == 1 && (arr[0]?.bind fun v => (v.getObjValAs? Bool "passed").toOption) == some true
+          | _ => false
+        | .error _ => false) &&
+      (rAllOptBareDiag.exitCode == 1 && rAllOptBareDiag.stderr.contains "no default benchmark") &&
+      (rAllOptBareScale.exitCode == 1 && rAllOptBareScale.stderr.contains "no default benchmark") &&
+      (rAllOptBarePrb.exitCode == 1 && rAllOptBarePrb.stderr.contains "no default benchmark") &&
+      (rAllOptBareCmp.exitCode == 1 && rAllOptBareCmp.stderr.contains "no default benchmark") &&
+      rAllOptOfflineProf.succeeded
+    if !reviewRegsOk then
+      IO.eprintln s!"  p1 reviewRegs fail: symRt={rSymRtFilt.exitCode}({rSymRtFilt.stderr}) smD={rSingleMatDiag.exitCode} smP={rSingleMatPrb.exitCode} pm1={rProfMat1.exitCode}({rProfMat1.stderr}) pm2={rProfMat2Err.exitCode} pmN={rProfMatNote.exitCode}({rProfMatNote.stderr}) gitV={rGitVerifyAbs.exitCode}({rGitVerifyAbs.stdout}|{rGitVerifyAbs.stderr}) bare=({rAllOptBareDiag.exitCode},{rAllOptBareScale.exitCode},{rAllOptBarePrb.exitCode},{rAllOptBareCmp.exitCode},{rAllOptOfflineProf.exitCode})"
+    check "Local A/B -k @runtime matching, single-cell [matrix] -k rejection, --profile matrix -k & hint, git-ref {runtime_exe} abs-path verify with rtArgs, and all-opt-in bare fail-closed all work"
+      reviewRegsOk
+
 def main (args : List String) : IO Unit := do
   if args == ["batch1"] then
     testBatch1
     IO.println "\nBATCH 1 TESTS PASSED!"
+    return
+  if args == ["phase1"] then
+    testRpyleanPhase1
+    IO.println "\nPHASE 1 TESTS PASSED!"
     return
   testExec
   testConfig
@@ -13630,4 +14578,5 @@ def main (args : List String) : IO Unit := do
   testPolyglotAndWarmWorktrees
   testDoctorAndDeepProfiling
   testBatch1
+  testRpyleanPhase1
   IO.println "\nALL TESTS PASSED!"

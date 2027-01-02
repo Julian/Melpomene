@@ -340,7 +340,8 @@ structure CompiledOwnershipPat where
     `"!./*"`) are rejected so exclusions cannot silently discard all symbols (while `"*"` is
     permitted as an explicit positive include). Relative file patterns match files inside any
     `projectRoots` even when profiles emit absolute or `/private/var`-aliased source paths. -/
-public def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String := []) :
+public def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List String := [])
+    (uvSitePackagesRoots : List String := []) (uvInstalledOwnedPrefixes : List String := []) :
     String → Option String → Bool :=
   let isDegeneratePrefix (p : String) : Bool :=
     p.isEmpty || p == "/" || p == "." || p == "./"
@@ -361,9 +362,26 @@ public def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List St
         else some rest
     else none
   let includes := cleaned.filter fun p => !p.startsWith "!" && !isDegeneratePrefix p
-  if includes.isEmpty && excludes.isEmpty then defaultSymbolIsOwned
+  let uvSitePrefixes : List String := uvSitePackagesRoots.filterMap fun r =>
+    let clean := (normMacAliasPath r).dropEndWhile (· == '/')
+    if clean.isEmpty then none else some (clean.copy ++ "/")
+  let cleanUvOwned := uvInstalledOwnedPrefixes.filter fun p => !p.isEmpty && !isDegeneratePrefix p
+  let defaultOwnedWithUv (sym : String) (fileOpt : Option String) : Bool :=
+    if !uvSitePrefixes.isEmpty && !cleanUvOwned.isEmpty then
+      match fileOpt.map normMacAliasPath with
+      | some f =>
+        match uvSitePrefixes.findSome? (fun rp => if f.startsWith rp then some (f.drop rp.length).copy else none) with
+        | some uvRel =>
+          cleanUvOwned.any fun pfx =>
+            if pfx.endsWith "/" then uvRel.startsWith pfx else uvRel == pfx
+        | none => defaultSymbolIsOwned sym fileOpt
+      | none => defaultSymbolIsOwned sym fileOpt
+    else
+      defaultSymbolIsOwned sym fileOpt
+  if includes.isEmpty && excludes.isEmpty then defaultOwnedWithUv
   else
-    let rootPrefixes : List String := projectRoots.filterMap fun r =>
+    let allRoots := projectRoots ++ uvSitePackagesRoots
+    let rootPrefixes : List String := allRoots.filterMap fun r =>
       let clean := (normMacAliasPath r).dropEndWhile (· == '/')
       if clean.isEmpty then none else some (clean.copy ++ "/")
     let compilePat (p : String) : CompiledOwnershipPat :=
@@ -411,7 +429,7 @@ public def makeOwnershipFn (ownedPrefixes : List String) (projectRoots : List St
           (cp.allowNormRel && (normRelFile?.map (·.startsWith cp.rel) |>.getD false)) ||
           (cp.allowRelFiles && relFiles.any (·.startsWith cp.rel))
       let incOk :=
-        if compiledIncludes.isEmpty then defaultSymbolIsOwned sym fileOpt
+        if compiledIncludes.isEmpty then defaultOwnedWithUv sym fileOpt
         else compiledIncludes.any matchesPat
       incOk && !compiledExcludes.any matchesPat
 
@@ -586,15 +604,22 @@ structure McKenneyEntry where
 def normDiffFileRoots (roots : List String) (file? : Option String) : Option String :=
   file?.bind fun f =>
     let nf := normMacAliasPath f
-    let res := match roots.findSome? fun r =>
+    -- Pick the longest matching root prefix so nested roots (e.g. `.melpomene/venvs/<k>/.../site-packages`
+    -- inside `repoRoot`) win over their enclosing repository root.
+    let best? : Option (Nat × String) := roots.foldl (fun acc r =>
       let clean := r.dropEndWhile (· == '/')
-      if clean.isEmpty then none
+      if clean.isEmpty then acc
       else
         let pfx := normMacAliasPath (clean.copy ++ "/")
-        if nf.startsWith pfx then some (nf.drop pfx.length).copy else none
-    with
-    | some rel => rel
-    | none     => nf
+        if nf.startsWith pfx then
+          let pLen := pfx.length
+          match acc with
+          | some (bestLen, _) => if pLen > bestLen then some (pLen, (nf.drop pLen).copy) else acc
+          | none              => some (pLen, (nf.drop pLen).copy)
+        else acc) none
+    let res := match best? with
+      | some (_, rel) => rel
+      | none          => nf
     if res.isEmpty then none else some res
 
 /-- Diff owned symbol attributions between two profiles keyed by `(isExternal, symbolName, normalizedFile)`
@@ -661,10 +686,11 @@ structure EmergentHotspot where
 
 end
 
-def buildOwnedEmergentMap (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String) :
+def buildOwnedEmergentMap (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String)
+    (extraRoots : List String := []) :
     Std.HashMap (String × Option String) (Nat × Option Nat) := Id.run do
   let mut m : Std.HashMap (String × Option String) (Nat × Option Nat) := {}
-  let roots := root?.toList
+  let roots := root?.toList ++ extraRoots
   -- `a.ownedCosts` is sorted descending by cost, so the first non-none line seen per bucket
   -- belongs to the hottest symbol in that `(symbol, normalizedFile)` bucket.
   for (sid, c) in a.ownedCosts do
@@ -678,10 +704,11 @@ def buildOwnedEmergentMap (ir : ProfileIR) (a : OwnedAttribution) (root? : Optio
     | none                 => m := m.insert key (c, l?)
   return m
 
-def buildExtEmergentMap (ir : ProfileIR) (root? : Option String) :
+def buildExtEmergentMap (ir : ProfileIR) (root? : Option String)
+    (extraRoots : List String := []) :
     Std.HashMap (String × Option String) (Nat × Option Nat) := Id.run do
   let mut raw : Std.HashMap (String × Option String) (Nat × Nat × Option Nat) := {}
-  let roots := root?.toList
+  let roots := root?.toList ++ extraRoots
   for i in 0...<ir.cctNodes.size do
     let nd := ir.cctNodes[i]!
     if nd.selfNs == 0 then continue
@@ -759,8 +786,8 @@ public section
 /-- Summarize the top `limit` owned `(symbol, normalizedFile, cost, shareBps)` buckets in `ir`
     using precomputed attribution `a`, merging duplicate normalized-file buckets. -/
 def topOwnedSummary (ir : ProfileIR) (a : OwnedAttribution) (root? : Option String := none)
-    (limit : Nat := 5) : Array (String × Option String × Nat × Nat) := Id.run do
-  let m := buildOwnedEmergentMap ir a root?
+    (limit : Nat := 5) (extraRoots : List String := []) : Array (String × Option String × Nat × Nat) := Id.run do
+  let m := buildOwnedEmergentMap ir a root? extraRoots
   let mut rows : Array (String × Option String × Nat × Nat) := Array.emptyWithCapacity m.size
   for ((sym, f?), (cost, _)) in m do
     rows := rows.push (sym, f?, cost, divRoundBps cost a.totalCost)
@@ -775,20 +802,21 @@ def topOwnedSummary (ir : ProfileIR) (a : OwnedAttribution) (root? : Option Stri
 def computeEmergentHotspotsPair (irMin irMax : ProfileIR)
     (aMin aMax : OwnedAttribution)
     (minShareBps : Nat := 500) (minDeltaBps : Nat := 500)
-    (rootMin? : Option String := none) (rootMax? : Option String := none) :
+    (rootMin? : Option String := none) (rootMax? : Option String := none)
+    (extraRootsMin : List String := []) (extraRootsMax : List String := []) :
     Array EmergentHotspot × Array EmergentHotspot :=
   if aMin.totalCost == 0 || aMax.totalCost == 0 then
     (#[], #[])
   else
     let hotPaths := computeHotCallPaths irMax
-    let rootsMax := rootMax?.toList
-    let ownedMapMin := buildOwnedEmergentMap irMin aMin rootMin?
-    let ownedMapMax := buildOwnedEmergentMap irMax aMax rootMax?
+    let rootsMax := rootMax?.toList ++ extraRootsMax
+    let ownedMapMin := buildOwnedEmergentMap irMin aMin rootMin? extraRootsMin
+    let ownedMapMax := buildOwnedEmergentMap irMax aMax rootMax? extraRootsMax
     let ownedPaths := indexTopHotPaths irMax hotPaths rootsMax (·.ownerSid)
     let owned := classifyEmergentHotspots aMin.totalCost aMax.totalCost
       ownedMapMin ownedMapMax ownedPaths minShareBps minDeltaBps
-    let extMapMin := buildExtEmergentMap irMin rootMin?
-    let extMapMax := buildExtEmergentMap irMax rootMax?
+    let extMapMin := buildExtEmergentMap irMin rootMin? extraRootsMin
+    let extMapMax := buildExtEmergentMap irMax rootMax? extraRootsMax
     let extPaths := indexTopHotPaths irMax hotPaths rootsMax fun hp =>
       if hp.ownerSid.isNone && !hp.frames.isEmpty then some hp.frames[hp.frames.size - 1]! else none
     let ext := classifyEmergentHotspots aMin.totalCost aMax.totalCost
