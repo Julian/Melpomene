@@ -82,7 +82,7 @@ def isNativeOwnedPattern (pat : String) : Bool :=
       p.endsWith ".rs" || p.endsWith ".c" || p.endsWith ".cc" || p.endsWith ".cpp" ||
       p.endsWith ".cxx" || p.endsWith ".h" || p.endsWith ".hpp" || p.endsWith ".m" ||
       p.endsWith ".mm" || p.endsWith ".S" || p.endsWith ".zig" ||
-      p.contains "crates/" || p.contains "core-ffi/" || p.contains "ffi/" ||
+      p.contains "crates/" || p.contains "ffi/" ||
       p.contains "jni/" || p.contains "native/" || p.contains "csrc/" ||
       p.contains "cpp/" || p.contains "rust/"
 

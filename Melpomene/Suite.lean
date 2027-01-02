@@ -13,7 +13,7 @@ open Lean Melpomene.Exec Melpomene.Format
 /-- Parse `pattern` into lowercase `(includeAndClauses, excludeTerms)`.
     Commas separate OR clauses, `+` within a positive clause requires ALL subterms (AND),
     and a leading `!` excludes any target containing that substring.
-    Examples: `"fhir"`, `"is_valid,contains"`, `"is_valid+openapi,!zuora"`, `"!sourcemeta"`. -/
+    Examples: `"parse"`, `"validate,format"`, `"validate+strict,!legacy"`, `"!slow"`. -/
 public def parseFilterClauses (pattern : String) : List (List String) × List String :=
   let parts := (pattern.splitOn ",").filterMap fun s =>
     let t := s.trimAscii

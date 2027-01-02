@@ -328,7 +328,7 @@ structure CompiledOwnershipPat where
   allowRelFiles : Bool
 
 /-- Build a symbol/file ownership predicate supporting optional `!` exclusion patterns and `*`
-    globs (e.g. `["jsonschema/", "!jsonschema/benchmarks/"]` or `["pypy_g_*", "!*GC_*"]`).
+    globs (e.g. `["mypkg/", "!mypkg/benchmarks/"]` or `["pypy_g_*", "!*GC_*"]`).
     Patterns without `*` use backwards-compatible prefix matching (plus Rust `<crate::Type>::method`
     receivers and `<ExternalType as crate::Trait>::method` trait impls via `symMatchesOwnedPrefix`);
     patterns containing `*` use full-string `*`-glob matching (`globMatch`) across symbol names

@@ -814,7 +814,7 @@ def readDistMetadataName? (di : System.FilePath) : IO (Option String) := do
   return none
 
 /-- Inspect `*.dist-info` in `vDir`'s `site-packages` (pure Lean) to collect top-level relative
-    owned prefixes (e.g. `"jsonschema/"`, `"mymod.py"`) for distributions installed from
+    owned prefixes (e.g. `"mypkg/"`, `"mymod.py"`) for distributions installed from
     `projCwd` / `repoRoot`. Written into `.mel_uv_project_installed` so default profiler ownership
     owns installed project code inside `site-packages/` while keeping third-party deps external. -/
 def extractInstalledLocalOwnedPrefixes (vDir : System.FilePath) (projCwd repoRoot : String)
@@ -1754,7 +1754,7 @@ def isKnownPythonTool (argv : Array String) : Bool :=
   | none => false
   | some exe =>
     let base := ((System.FilePath.mk exe).fileName.getD exe).toLower
-    base == "pytest" || base == "pyright" || base == "mypy" || base == "virtue" ||
+    base == "pytest" || base == "pyright" || base == "mypy" ||
     base == "tox" || base == "nox" || base == "ruff" || base == "flake8" ||
     base == "coverage" || base == "trial" || base == "hypothesis"
 
@@ -1902,8 +1902,7 @@ def warmBuildAmbientEnvKeys : Array String := #[
   "CMAKE_BUILD_TYPE", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "PKG_CONFIG_PATH",
   "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME",
   "LEAN_PATH", "ELAN_TOOLCHAIN",
-  "PYTHONPATH", "VIRTUAL_ENV", "PYPY_USESSION_DIR",
-  "SQLX_OFFLINE"
+  "PYTHONPATH", "VIRTUAL_ENV"
 ]
 
 /-- Canonicalize an environment array by keeping the last value per key and sorting by key,

@@ -663,8 +663,8 @@ public def formatCellLabel (benchId? runtime? : Option String)
   | none, none      => none
 
 /-- Derive the benchmark group name from a cell label by stripping trailing `@runtime` and
-    trailing `[axis=...]` suffixes (e.g. `check_st[input=cslib]@rpylean` -> `check_st`,
-    `validate[extras=format]@cpython` -> `validate`, `pkg@v2@rpylean` -> `pkg@v2`,
+    trailing `[axis=...]` suffixes (e.g. `check[input=large]@myrt` -> `check`,
+    `validate[extras=format]@cpython` -> `validate`, `pkg@v2@myrt` -> `pkg@v2`,
     `import@pypy` -> `import`). -/
 public def deriveBenchGroup (cellLabel : String) : String := Id.run do
   let chars := cellLabel.toList.toArray

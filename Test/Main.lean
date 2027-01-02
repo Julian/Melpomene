@@ -787,7 +787,7 @@ private def testConfig : IO Unit := do
     runtimeLooksLikeJit " pypy3.12 " && runtimeLooksLikeJit "/opt/bin/pypy3" &&
     runtimeLooksLikeJit "graalpy" && runtimeLooksLikeJit "node" && runtimeLooksLikeJit "nodejs" &&
     runtimeLooksLikeJit "node20" && runtimeLooksLikeJit "java" && runtimeLooksLikeJit "java21" &&
-    runtimeLooksLikeJit "luajit" && runtimeLooksLikeJit "julia-1.11" && runtimeLooksLikeJit "rpylean" &&
+    runtimeLooksLikeJit "luajit" && runtimeLooksLikeJit "julia-1.11" && !runtimeLooksLikeJit "rpylean" &&
     !runtimeLooksLikeJit "javac" && !runtimeLooksLikeJit "python3" && !runtimeLooksLikeJit ".venv/bin/python" &&
     !runtimeLooksLikeJit "cpython3.15" && !runtimeLooksLikeJit "./bench")
 

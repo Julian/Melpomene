@@ -29,7 +29,7 @@ structure UvRuntimeSpec where
 
 /-- Declarative non-`uv` command runtime specification (`[runtimes.<name>]` with `exe` and
     optional `args`, `env`, and `jit`), allowing reusable flag/env configurations such as
-    `./rpylean-c --jit off` or `java -XX:+UseZGC`. -/
+    `./my-vm --jit off` or `java -XX:+UseZGC`. -/
 structure CommandRuntimeSpec where
   exe  : String
   args : List String := []
@@ -228,7 +228,7 @@ structure VerifySpec where
   deriving Repr, BEq
 
 /-- True when a runtime name/path refers to a JIT runtime (e.g. `pypy3`, `graalpy`, `node`,
-    `java`, `luajit`, `julia`, `rpylean`), requiring a higher minimum block count (`≥ 32`)
+    `java`, `luajit`, `julia`), requiring a higher minimum block count (`≥ 32`)
     to stabilize across-invocation JIT variance. -/
 def runtimeLooksLikeJit (rt : String) : Bool :=
   let trimmed := rt.trimAscii.copy
@@ -241,8 +241,7 @@ def runtimeLooksLikeJit (rt : String) : Bool :=
       | none   => false)
   base.startsWith "pypy" || base.startsWith "graalpy" || base.startsWith "jython" ||
   base == "nodejs" || hasVerOrExact "node" || base == "bun" || base == "deno" ||
-  hasVerOrExact "java" || hasVerOrExact "luajit" || hasVerOrExact "julia" ||
-  base.startsWith "rpylean"
+  hasVerOrExact "java" || hasVerOrExact "luajit" || hasVerOrExact "julia"
 
 structure Config where
   language            : String := "unknown"

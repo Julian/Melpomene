@@ -3460,7 +3460,7 @@ theorem symMatchesPrefix_rust_slice_impl (pfx rest : String)
                hDrop1, hNoMut, hNoAmp, hNoConst, hNoPtrMut, hStartsBrk, hDropBrk, Bool.false_eq_true]
     exact string_startsWith_drop_prefix pfx rest
 
-/-- Angle-bracketed external types (e.g. `<alloc::vec::Vec<roche_core::Foo>>::retain`) never
+/-- Angle-bracketed external types (e.g. `<alloc::vec::Vec<my_crate::Foo>>::retain`) never
     match `pfx` when the outer self-type `body` starts neither with `'&'`, `'*'`, `'['`, nor `pfx`. -/
 theorem symMatchesPrefix_rust_external_angle_false (pfx body : String)
     (hCol : pfx.contains "::" = true)
@@ -3505,24 +3505,24 @@ theorem symMatchesPrefix_rust_external_angle_false (pfx body : String)
              hStartsLt, Bool.not_true, Bool.and_self, hDrop1,
              hNoMut, hNoAmp, hNoConst, hNoPtrMut, hNoBrk, hNoPfx]
 
-/-- Generic type arguments inside an external container (`<alloc::vec::Vec<roche_core::...>>`)
-    never match `"roche_core::"`. -/
+/-- Generic type arguments inside an external container (`<alloc::vec::Vec<my_crate::...>>`)
+    never match `"my_crate::"`. -/
 theorem symMatchesPrefix_rust_external_vec_false (rest : String) :
-    symMatchesPrefix "roche_core::" ("<alloc::vec::Vec<" ++ rest) = false := by
+    symMatchesPrefix "my_crate::" ("<alloc::vec::Vec<" ++ rest) = false := by
   have hSplit : "<alloc::vec::Vec<" ++ rest = "<" ++ ("alloc::vec::Vec<" ++ rest) := by
     apply String.toList_inj.mp
     simp [String.toList_append]
   rw [hSplit]
   apply symMatchesPrefix_rust_external_angle_false
-  · exact String.contains_string_iff.mpr ⟨"roche_core".toList, [], by decide⟩
-  · exact string_startsWith_false_of_head_ne (c1 := '<') (c2 := 'r') rfl rfl (by decide)
+  · exact String.contains_string_iff.mpr ⟨"my_crate".toList, [], by decide⟩
+  · exact string_startsWith_false_of_head_ne (c1 := '<') (c2 := 'm') rfl rfl (by decide)
   · exact string_startsWith_false_of_head_ne (c1 := '&') (c2 := 'a') rfl
       (by simp [String.toList_append]) (by decide)
   · exact string_startsWith_false_of_head_ne (c1 := '*') (c2 := 'a') rfl
       (by simp [String.toList_append]) (by decide)
   · exact string_startsWith_false_of_head_ne (c1 := '[') (c2 := 'a') rfl
       (by simp [String.toList_append]) (by decide)
-  · exact string_startsWith_false_of_head_ne (c1 := 'r') (c2 := 'a') rfl
+  · exact string_startsWith_false_of_head_ne (c1 := 'm') (c2 := 'a') rfl
       (by simp [String.toList_append]) (by decide)
 
 /-- `symMatchesOwnedPrefix` is a backwards-compatible superset of `String.startsWith`. -/
@@ -3540,12 +3540,12 @@ theorem symMatchesOwnedPrefix_of_symMatchesPrefix (pfx sym : String)
 
 /-- Depth-1 Rust trait impls on external types (`<alloc::vec::Vec<u8> as crate::Trait>::...`)
     match `"crate::"` under `symMatchesOwnedPrefix`, while nested depth-2 `" as "` clauses inside
-    generic arguments (`<foo::Bar<baz::A as roche_core::T>>::...`) do NOT match. -/
+    generic arguments (`<foo::Bar<baz::A as my_crate::T>>::...`) do NOT match. -/
 theorem symMatchesOwnedPrefix_trait_impl (pfx rest : String)
     (hCol : pfx.contains "::" = true)
     (hLt : pfx.startsWith "<" = false) :
     symMatchesOwnedPrefix pfx ("<alloc::vec::Vec<u8> as " ++ pfx ++ rest) = true ∧
-    symMatchesOwnedPrefix "roche_core::" ("<foo::Bar<baz::A as roche_core::T>>::" ++ rest) = false := by
+    symMatchesOwnedPrefix "my_crate::" ("<foo::Bar<baz::A as my_crate::T>>::" ++ rest) = false := by
   constructor
   · unfold symMatchesOwnedPrefix
     by_cases hP : symMatchesPrefix pfx ("<alloc::vec::Vec<u8> as " ++ pfx ++ rest) = true
@@ -3557,23 +3557,23 @@ theorem symMatchesOwnedPrefix_trait_impl (pfx rest : String)
         rw [← String.toList_append, String.ofList_toList]
       simp only [hP, ↓reduceIte, hCol, hLt, Bool.not_false, Bool.and_self, hTrait]
       exact string_startsWith_drop_prefix pfx rest
-  · have hPfxFalse : symMatchesPrefix "roche_core::" ("<foo::Bar<baz::A as roche_core::T>>::" ++ rest) = false := by
-      have hSplit : "<foo::Bar<baz::A as roche_core::T>>::" ++ rest =
-          "<" ++ ("foo::Bar<baz::A as roche_core::T>>::" ++ rest) := by
+  · have hPfxFalse : symMatchesPrefix "my_crate::" ("<foo::Bar<baz::A as my_crate::T>>::" ++ rest) = false := by
+      have hSplit : "<foo::Bar<baz::A as my_crate::T>>::" ++ rest =
+          "<" ++ ("foo::Bar<baz::A as my_crate::T>>::" ++ rest) := by
         apply String.toList_inj.mp; simp [String.toList_append]
       rw [hSplit]
       apply symMatchesPrefix_rust_external_angle_false
-      · exact String.contains_string_iff.mpr ⟨"roche_core".toList, [], by decide⟩
-      · exact string_startsWith_false_of_head_ne (c1 := '<') (c2 := 'r') rfl rfl (by decide)
+      · exact String.contains_string_iff.mpr ⟨"my_crate".toList, [], by decide⟩
+      · exact string_startsWith_false_of_head_ne (c1 := '<') (c2 := 'm') rfl rfl (by decide)
       · exact string_startsWith_false_of_head_ne (c1 := '&') (c2 := 'f') rfl
           (by simp [String.toList_append]) (by decide)
       · exact string_startsWith_false_of_head_ne (c1 := '*') (c2 := 'f') rfl
           (by simp [String.toList_append]) (by decide)
       · exact string_startsWith_false_of_head_ne (c1 := '[') (c2 := 'f') rfl
           (by simp [String.toList_append]) (by decide)
-      · exact string_startsWith_false_of_head_ne (c1 := 'r') (c2 := 'f') rfl
+      · exact string_startsWith_false_of_head_ne (c1 := 'm') (c2 := 'f') rfl
           (by simp [String.toList_append]) (by decide)
-    have hNoTrait : rustTopLevelTraitAfterAs? ("<foo::Bar<baz::A as roche_core::T>>::" ++ rest) = none := by
+    have hNoTrait : rustTopLevelTraitAfterAs? ("<foo::Bar<baz::A as my_crate::T>>::" ++ rest) = none := by
       unfold rustTopLevelTraitAfterAs?
       rw [String.toList_append]
       rfl
