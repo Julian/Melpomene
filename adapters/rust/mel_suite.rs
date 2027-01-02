@@ -1031,6 +1031,10 @@ fn parse_init_ctx(line: &str) -> InitCtx {
 }
 
 fn format_init_reply(suite: &Suite) -> Result<String, String> {
+    format_init_reply_with_caps(suite, supports_timing_fd())
+}
+
+fn format_init_reply_with_caps(suite: &Suite, advertise_timing_fd: bool) -> Result<String, String> {
     let mut buf = format!("{{\"protocol\":{PROTOCOL_VERSION},\"cases\":[");
     for (idx, entry) in suite.cases.iter().enumerate() {
         if idx > 0 {
@@ -1048,8 +1052,9 @@ fn format_init_reply(suite: &Suite) -> Result<String, String> {
         buf.push('}');
     }
     buf.push(']');
-    #[cfg(unix)]
-    buf.push_str(",\"capabilities\":[\"timing_fd\"]");
+    if advertise_timing_fd {
+        buf.push_str(",\"capabilities\":[\"timing_fd\"]");
+    }
     if !suite.runtime.is_empty() {
         append_runtime_opts_json(&mut buf, suite.runtime);
     }
@@ -1350,8 +1355,45 @@ impl Drop for TimingWindowGuard {
     }
 }
 
+#[cfg(unix)]
+const TIMING_FD_DIRS: &[&str] = &["/dev/fd", "/proc/self/fd"];
+
+#[cfg(unix)]
+fn has_timing_fd_dir(candidates: &[&str]) -> bool {
+    candidates.iter().any(|dir| std::path::Path::new(dir).is_dir())
+}
+
+#[cfg(unix)]
+fn supports_timing_fd() -> bool {
+    has_timing_fd_dir(TIMING_FD_DIRS)
+}
+
+#[cfg(not(unix))]
+const fn supports_timing_fd() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn parse_timing_fd_str(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u32>().ok().filter(|&v| v >= 3)
+}
+
+#[cfg(unix)]
+fn open_timing_fd_file(fd_num: u32) -> Option<std::fs::File> {
+    for dir in TIMING_FD_DIRS {
+        let path = format!("{dir}/{fd_num}");
+        if let Ok(file) = std::fs::OpenOptions::new().append(true).open(path) {
+            return Some(file);
+        }
+    }
+    None
+}
+
 struct TimingFd {
-    fd: Option<u32>,
     #[cfg(unix)]
     file: Option<std::fs::File>,
     active_depth: usize,
@@ -1360,7 +1402,6 @@ struct TimingFd {
 impl TimingFd {
     const fn disabled() -> Self {
         Self {
-            fd: None,
             #[cfg(unix)]
             file: None,
             active_depth: 0,
@@ -1368,26 +1409,25 @@ impl TimingFd {
     }
 
     #[cfg(unix)]
+    fn from_raw_fd_num(fd_num: u32) -> Self {
+        if fd_num < 3 {
+            return Self::disabled();
+        }
+        open_timing_fd_file(fd_num).map_or_else(Self::disabled, |opened| Self {
+            file: Some(opened),
+            active_depth: 0,
+        })
+    }
+
+    #[cfg(unix)]
     fn from_env() -> Self {
-        let fd = std::env::var("MEL_TIMING_FD")
+        let Some(fd_num) = std::env::var("MEL_TIMING_FD")
             .ok()
-            .and_then(|raw| raw.trim().parse::<u32>().ok())
-            .filter(|&v| v >= 3);
-        let Some(fd_num) = fd else {
+            .and_then(|raw| parse_timing_fd_str(&raw))
+        else {
             return Self::disabled();
         };
-        let path = format!("/dev/fd/{fd_num}");
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(path)
-            .map_or_else(
-                |_| Self::disabled(),
-                |opened| Self {
-                    fd: Some(fd_num),
-                    file: Some(opened),
-                    active_depth: 0,
-                },
-            )
+        Self::from_raw_fd_num(fd_num)
     }
 
     #[cfg(not(unix))]
@@ -1395,24 +1435,30 @@ impl TimingFd {
         Self::disabled()
     }
 
+    #[cfg(unix)]
     const fn is_enabled(&self) -> bool {
-        self.fd.is_some()
+        self.file.is_some()
+    }
+
+    #[cfg(not(unix))]
+    #[allow(clippy::unused_self)]
+    const fn is_enabled(&self) -> bool {
+        false
     }
 
     #[allow(dead_code)]
     fn begin_window(&mut self) -> bool {
-        let Some(fd) = self.fd else {
+        if !self.is_enabled() {
             return false;
-        };
+        }
         if self.active_depth > 0 {
             self.active_depth += 1;
             return true;
         }
-        if self.write_signal(fd, b"READY\n") {
+        if self.write_signal(b"READY\n") {
             self.active_depth = 1;
             true
         } else {
-            self.fd = None;
             false
         }
     }
@@ -1422,12 +1468,8 @@ impl TimingFd {
             return;
         }
         self.active_depth -= 1;
-        if self.active_depth == 0 {
-            if let Some(fd) = self.fd {
-                if !self.write_signal(fd, b"DONE\n") {
-                    self.fd = None;
-                }
-            }
+        if self.active_depth == 0 && self.is_enabled() {
+            let _ = self.write_signal(b"DONE\n");
         }
     }
 
@@ -1436,7 +1478,6 @@ impl TimingFd {
             self.active_depth = 1;
             self.end_window();
         }
-        self.fd = None;
         #[cfg(unix)]
         {
             self.file = None;
@@ -1444,15 +1485,7 @@ impl TimingFd {
     }
 
     #[cfg(unix)]
-    fn write_signal(&mut self, fd: u32, payload: &[u8]) -> bool {
-        if self.file.is_none() {
-            let path = format!("/dev/fd/{fd}");
-            let Ok(opened) = std::fs::OpenOptions::new().append(true).open(path) else {
-                self.fd = None;
-                return false;
-            };
-            self.file = Some(opened);
-        }
+    fn write_signal(&mut self, payload: &[u8]) -> bool {
         let Some(file) = self.file.as_mut() else {
             return false;
         };
@@ -1460,14 +1493,13 @@ impl TimingFd {
             true
         } else {
             self.file = None;
-            self.fd = None;
             false
         }
     }
 
     #[cfg(not(unix))]
     #[allow(clippy::unused_self)]
-    const fn write_signal(&mut self, _fd: u32, _payload: &[u8]) -> bool {
+    const fn write_signal(&mut self, _payload: &[u8]) -> bool {
         false
     }
 }
@@ -2835,5 +2867,117 @@ mod tests {
         // 83% untimed with 60 us total iter stays per-iter bracketed; sub-50 us total iter coalesces.
         assert!(should_bracket_per_iter(500, 10_000, 50_000));
         assert!(!should_bracket_per_iter(500, 10_000, 10_000));
+    }
+
+    #[test]
+    fn timing_fd_capability_reflects_platform_fd_dir_support() {
+        let mut suite = Suite::new();
+        suite.case_meta("alpha", CaseOpts::default());
+
+        let with_cap = format_init_reply_with_caps(&suite, true).expect("init reply with cap");
+        assert!(validate_json_object(with_cap.trim()));
+        assert!(with_cap.contains("\"capabilities\":[\"timing_fd\"]"));
+
+        let without_cap =
+            format_init_reply_with_caps(&suite, false).expect("init reply without cap");
+        assert!(validate_json_object(without_cap.trim()));
+        assert!(!without_cap.contains("\"capabilities\""));
+        assert!(!without_cap.contains("timing_fd"));
+
+        let default_reply = format_init_reply(&suite).expect("default init reply");
+        assert_eq!(
+            default_reply.contains("\"capabilities\":[\"timing_fd\"]"),
+            supports_timing_fd()
+        );
+
+        #[cfg(unix)]
+        {
+            assert!(!has_timing_fd_dir(&[]));
+            assert!(!has_timing_fd_dir(&["/nonexistent/mel_timing_fd_dir_12345"]));
+            let tmp = std::env::temp_dir();
+            let tmp_str = tmp.to_str().expect("utf-8 temp_dir");
+            assert!(has_timing_fd_dir(&[
+                "/nonexistent/mel_timing_fd_dir_12345",
+                tmp_str,
+            ]));
+            let expected_live = std::path::Path::new("/dev/fd").is_dir()
+                || std::path::Path::new("/proc/self/fd").is_dir();
+            assert_eq!(supports_timing_fd(), expected_live);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timing_fd_parsing_opening_and_window_lifecycle() {
+        use std::os::fd::AsRawFd;
+
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        for bad in ["", "   ", "0", "1", "2", "-1", "+3", "+42", "abc", "3x", "999999999999"] {
+            assert_eq!(parse_timing_fd_str(bad), None, "expected None for {bad:?}");
+        }
+        assert_eq!(parse_timing_fd_str("3"), Some(3));
+        assert_eq!(parse_timing_fd_str("  17 \n"), Some(17));
+
+        assert!(open_timing_fd_file(u32::MAX).is_none());
+        assert!(!TimingFd::from_raw_fd_num(0).is_enabled());
+        assert!(!TimingFd::from_raw_fd_num(2).is_enabled());
+        assert!(!TimingFd::from_raw_fd_num(u32::MAX).is_enabled());
+
+        if !supports_timing_fd() {
+            return;
+        }
+
+        let unique = format!(
+            "mel_suite_timing_fd_{}_{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let path = std::env::temp_dir().join(unique);
+        let _guard = TempFileGuard(path.clone());
+        let backing = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .expect("create temp timing_fd file");
+        let raw_fd = u32::try_from(backing.as_raw_fd()).expect("non-negative raw fd");
+        assert!(raw_fd >= 3, "expected temp file fd >= 3, got {raw_fd}");
+
+        // Repeatable + nested windows, then explicit close() on an active window.
+        let mut tfd = TimingFd::from_raw_fd_num(raw_fd);
+        assert!(tfd.is_enabled());
+        assert!(tfd.begin_window());
+        assert!(tfd.begin_window());
+        tfd.end_window();
+        tfd.end_window();
+        assert!(tfd.begin_window());
+        tfd.end_window();
+        assert!(tfd.begin_window());
+        tfd.close();
+        assert!(!tfd.is_enabled());
+        assert!(!tfd.begin_window());
+
+        // Drop closes an active window cleanly too.
+        {
+            let mut drop_tfd = TimingFd::from_raw_fd_num(raw_fd);
+            assert!(drop_tfd.is_enabled());
+            assert!(drop_tfd.begin_window());
+            assert!(drop_tfd.begin_window());
+        }
+
+        drop(backing);
+        let contents = std::fs::read_to_string(&path).expect("read temp timing_fd file");
+        assert_eq!(
+            contents,
+            "READY\nDONE\nREADY\nDONE\nREADY\nDONE\nREADY\nDONE\n"
+        );
     }
 }

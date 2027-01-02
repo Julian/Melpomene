@@ -668,51 +668,173 @@ def _validate_opt_nonneg_int(name: str, val: Any) -> int | None:
     return int(val)
 
 
+_HAS_FUNC_ANNOTATE = "__annotate__" in types.FunctionType.__dict__
+
+
+def _is_snapshottable(obj: Any) -> bool:
+    return (
+        isinstance(obj, (types.FunctionType, types.MethodType))
+        or type(obj) is functools.partial
+    )
+
+
 def _snapshot_callable(
     fn: Callable[..., Any],
     _memo: dict[int, Any] | None = None,
+    _cell_memo: dict[int, types.CellType] | None = None,
 ) -> Callable[..., Any]:
-    """Snapshot closure cells at registration time so loop-defined lambdas/defs keep their values."""
+    """Snapshot currently bound closure cells at registration time.
+
+    This lets loop-defined lambdas/defs capture their registration-time bindings
+    (including self-/mutually recursive closures, bound methods, default-argument
+    closures, and exact ``functools.partial`` wrappers) while:
+    - preserving full function metadata (``__qualname__``, ``__doc__``, ``__module__``,
+      ``__annotations__`` / ``__annotate__``, ``__kwdefaults__``, ``__type_params__``,
+      and ``__dict__``, snapshotting ``__wrapped__`` when present);
+    - preserving ``functools.partial`` subclasses untouched rather than downgrading
+      them to plain ``functools.partial``;
+    - sharing cloned cells across closures within the same registration graph so
+      companion callbacks (e.g. ``setup``/``work`` in ``case_timed``, or ``work`` +
+      callable ``expect``/``parity``/``diagnostics`` in ``case``) still observe each
+      other's ``nonlocal`` updates;
+    - preserving currently unbound closure cells live so late-initialized nonlocals or
+      helpers defined after registration still bind once assigned (and never-bound
+      cells raise ``NameError`` when called instead of failing at registration).
+
+    Note: snapshotting copies cell *bindings* (not deep-copying mutable values). A
+    ``nonlocal`` variable that is already bound at registration time and later rebound
+    externally outside the registered callable graph observes its registration-time
+    binding; use an unbound late-init variable, a mutable container, or ``case_timed``
+    / ``run_with`` for post-registration state updates.
+    """
     if _memo is None:
         _memo = {}
+    if _cell_memo is None:
+        _cell_memo = {}
     fid = id(fn)
     if fid in _memo:
         return _memo[fid]
-    if isinstance(fn, functools.partial):
-        nf = _snapshot_callable(fn.func, _memo)
-        na = tuple(
-            _snapshot_callable(a, _memo) if isinstance(a, (types.FunctionType, functools.partial)) else a
-            for a in fn.args
-        )
-        nkw = {
-            k: (_snapshot_callable(v, _memo) if isinstance(v, (types.FunctionType, functools.partial)) else v)
-            for k, v in (fn.keywords or {}).items()
-        }
-        res = functools.partial(nf, *na, **nkw)
+    if isinstance(fn, types.MethodType):
+        nf = _snapshot_callable(fn.__func__, _memo, _cell_memo)
+        if fid in _memo:
+            return _memo[fid]
+        if nf is fn.__func__:
+            _memo[fid] = fn
+            return fn
+        res = types.MethodType(nf, fn.__self__)
         _memo[fid] = res
         return res
-    if not isinstance(fn, types.FunctionType) or not fn.__closure__:
+    if type(fn) is functools.partial:
+        nf = _snapshot_callable(fn.func, _memo, _cell_memo)
+        na = tuple(
+            _snapshot_callable(a, _memo, _cell_memo) if _is_snapshottable(a) else a
+            for a in fn.args
+        )
+        orig_kw = fn.keywords or {}
+        nkw = {
+            k: (_snapshot_callable(v, _memo, _cell_memo) if _is_snapshottable(v) else v)
+            for k, v in orig_kw.items()
+        }
+        if fid in _memo:
+            return _memo[fid]
+        if (
+            nf is fn.func
+            and all(a is b for a, b in zip(na, fn.args))
+            and all(nkw[k] is orig_kw[k] for k in orig_kw)
+        ):
+            _memo[fid] = fn
+            return fn
+        res = functools.partial(nf, *na, **nkw)
+        if fn.__dict__:
+            res.__dict__.update(fn.__dict__)
+        _memo[fid] = res
+        return res
+    if not isinstance(fn, types.FunctionType):
         return fn
-    # Two-phase snapshot preserves mutual recursion between loop-local closures.
-    cells: list[types.CellType] = []
-    for c in fn.__closure__:
-        try:
-            cells.append(types.CellType(c.cell_contents))
-        except ValueError:
-            cells.append(c)
-    cloned = types.FunctionType(
-        fn.__code__, fn.__globals__, fn.__name__, fn.__defaults__, tuple(cells)
+    has_closure = bool(fn.__closure__)
+    has_snap_defaults = bool(fn.__defaults__) and any(_is_snapshottable(d) for d in fn.__defaults__)
+    has_snap_kwdefaults = bool(fn.__kwdefaults__) and any(
+        _is_snapshottable(v) for v in fn.__kwdefaults__.values()
     )
-    cloned.__kwdefaults__ = fn.__kwdefaults__
-    cloned.__annotations__ = fn.__annotations__
+    if not has_closure and not has_snap_defaults and not has_snap_kwdefaults:
+        return fn
+    # Two-phase snapshot preserves mutual recursion, self-recursion, and shared nonlocal cells.
+    cells: list[types.CellType] = []
+    new_cells: list[types.CellType] = []
+    if fn.__closure__:
+        for c in fn.__closure__:
+            cid = id(c)
+            if cid in _cell_memo:
+                cells.append(_cell_memo[cid])
+                continue
+            try:
+                val = c.cell_contents
+            except ValueError:
+                # Keep unbound cells live so late-initialized nonlocals still bind.
+                _cell_memo[cid] = c
+                cells.append(c)
+            else:
+                cloned_cell = types.CellType(val)
+                _cell_memo[cid] = cloned_cell
+                cells.append(cloned_cell)
+                new_cells.append(cloned_cell)
+    cloned = types.FunctionType(
+        fn.__code__,
+        fn.__globals__,
+        fn.__name__,
+        fn.__defaults__,
+        tuple(cells) if cells else None,
+    )
     _memo[fid] = cloned
-    for c in cells:
-        try:
-            v = c.cell_contents
-        except ValueError:
-            continue
-        if isinstance(v, (types.FunctionType, functools.partial)):
-            c.cell_contents = _snapshot_callable(v, _memo)
+    new_defaults = (
+        tuple(
+            _snapshot_callable(d, _memo, _cell_memo) if _is_snapshottable(d) else d
+            for d in fn.__defaults__
+        )
+        if fn.__defaults__ is not None
+        else None
+    )
+    new_kwdefaults = (
+        {
+            k: (_snapshot_callable(v, _memo, _cell_memo) if _is_snapshottable(v) else v)
+            for k, v in fn.__kwdefaults__.items()
+        }
+        if fn.__kwdefaults__ is not None
+        else None
+    )
+    if not has_closure:
+        defaults_same = fn.__defaults__ is None or (
+            new_defaults is not None
+            and all(a is b for a, b in zip(new_defaults, fn.__defaults__))
+        )
+        kwdefaults_same = fn.__kwdefaults__ is None or (
+            new_kwdefaults is not None
+            and all(new_kwdefaults[k] is fn.__kwdefaults__[k] for k in fn.__kwdefaults__)
+        )
+        if defaults_same and kwdefaults_same:
+            _memo[fid] = fn
+            return fn
+    cloned.__defaults__ = new_defaults
+    cloned.__kwdefaults__ = new_kwdefaults
+    cloned.__qualname__ = fn.__qualname__
+    cloned.__doc__ = fn.__doc__
+    cloned.__module__ = fn.__module__
+    if hasattr(fn, "__type_params__"):
+        cloned.__type_params__ = fn.__type_params__
+    if fn.__dict__:
+        cloned.__dict__.update(fn.__dict__)
+        if "__wrapped__" in cloned.__dict__ and _is_snapshottable(cloned.__dict__["__wrapped__"]):
+            cloned.__dict__["__wrapped__"] = _snapshot_callable(
+                cloned.__dict__["__wrapped__"], _memo, _cell_memo
+            )
+    if _HAS_FUNC_ANNOTATE and (annotate := fn.__annotate__) is not None:
+        cloned.__annotate__ = _snapshot_callable(annotate, _memo, _cell_memo)
+    else:
+        cloned.__annotations__ = fn.__annotations__.copy()
+    for c in new_cells:
+        v = c.cell_contents
+        if _is_snapshottable(v):
+            c.cell_contents = _snapshot_callable(v, _memo, _cell_memo)
     return cloned
 
 
@@ -1056,13 +1178,33 @@ class Suite:
             extra_info=extra_info,
             diagnostics=diagnostics,
         )
-        snap_fn = _snapshot_callable(fn)
-        run_fn = functools.partial(snap_fn, *args, **kwargs) if (args or kwargs) else snap_fn
+        memo: dict[int, Any] = {}
+        cell_memo: dict[int, types.CellType] = {}
+        snap_fn = _snapshot_callable(fn, memo, cell_memo)
+        if args or kwargs:
+            snap_args = tuple(
+                _snapshot_callable(a, memo, cell_memo) if _is_snapshottable(a) else a
+                for a in args
+            )
+            snap_kwargs = {
+                k: (_snapshot_callable(v, memo, cell_memo) if _is_snapshottable(v) else v)
+                for k, v in kwargs.items()
+            }
+            run_fn: Callable[..., Any] = functools.partial(snap_fn, *snap_args, **snap_kwargs)
+        else:
+            run_fn = snap_fn
+        snap_expect = _snapshot_callable(expect, memo, cell_memo) if callable(expect) else expect
+        snap_parity = _snapshot_callable(parity, memo, cell_memo) if callable(parity) else parity
+        snap_diag = (
+            _snapshot_callable(diagnostics, memo, cell_memo)
+            if callable(diagnostics)
+            else diagnostics
+        )
         spec = _CaseSpec(
-            expect=expect,
-            parity=parity,
+            expect=snap_expect,
+            parity=snap_parity,
             extra_info=extra_info,
-            diagnostics=diagnostics,
+            diagnostics=snap_diag,
         )
         self._cases.append(_CaseEntry(meta, run_fn, spec, True))
 
@@ -1100,8 +1242,15 @@ class Suite:
             extra_info=extra_info,
             diagnostics=diagnostics,
         )
-        snap_fn = _snapshot_callable(fn)
-        spec = _CaseSpec(extra_info=extra_info, diagnostics=diagnostics, is_timed=True)
+        memo: dict[int, Any] = {}
+        cell_memo: dict[int, types.CellType] = {}
+        snap_fn = _snapshot_callable(fn, memo, cell_memo)
+        snap_diag = (
+            _snapshot_callable(diagnostics, memo, cell_memo)
+            if callable(diagnostics)
+            else diagnostics
+        )
+        spec = _CaseSpec(extra_info=extra_info, diagnostics=snap_diag, is_timed=True)
         self._cases.append(_CaseEntry(meta, snap_fn, spec, True))
 
     def run_io(self, in_stream: TextIO, out_stream: TextIO) -> None:
@@ -1381,38 +1530,161 @@ def _drive_worker_io(
 class _HarnessFallbackFinder(importlib.abc.MetaPathFinder):
     """Allow harness-only helper modules under external `{harness_root}` targets without shadowing CWD packages."""
 
+    _PROJECT_ROOT_MARKERS = (".git", "pyproject.toml", "setup.py", "setup.cfg")
+    _SKIP_SCAN_DIRS = frozenset({"__pycache__", "node_modules", "target"})
+    _MAX_SCAN_DEPTH = 8
+    _MAX_SCAN_ENTRIES = 2048
+
     def __init__(self, target_dir: Path | str) -> None:
         self._target_dir = Path(target_dir).resolve()
-        cur = self._target_dir
-        parts: list[str] = []
-        while (cur / "__init__.py").is_file():
-            if cur == cur.parent:
-                break
-            parts.append(cur.name)
-            cur = cur.parent
-        if parts:
-            self._candidates: tuple[tuple[Path, str], ...] = (
-                (cur, ".".join(reversed(parts))),
-            )
+        self._has_py_cache: dict[Path, bool] = {}
+        parent = self._target_dir.parent
+        cands: list[tuple[Path, str]] = []
+        if (self._target_dir / "__init__.py").is_file():
+            cur = self._target_dir
+            parts: list[str] = []
+            while (cur / "__init__.py").is_file():
+                if cur == cur.parent or not self._is_valid_pkg_name(cur.name):
+                    break
+                parts.append(cur.name)
+                cur = cur.parent
+            if parts:
+                cands.append((cur, ".".join(reversed(parts))))
+        elif (parent / "__init__.py").is_file() and self._is_valid_pkg_name(self._target_dir.name):
+            # Target directory lacks __init__.py inside a regular parent package:
+            # scope prefix to `<parent_pkg>.<target_dir>` so sibling modules in `parent` are never exposed.
+            cur = parent
+            parts = [self._target_dir.name]
+            while (cur / "__init__.py").is_file():
+                if cur == cur.parent or not self._is_valid_pkg_name(cur.name):
+                    break
+                parts.append(cur.name)
+                cur = cur.parent
+            cands.append((cur, ".".join(reversed(parts))))
+            if len(parts) > 1 and self._target_dir != parent:
+                cands.append((parent, self._target_dir.name))
         else:
-            parent = self._target_dir.parent
-            self._candidates = (
-                (parent.parent, parent.name),
-                (parent, self._target_dir.name),
-            )
+            if self._target_dir != parent and self._is_valid_pkg_name(self._target_dir.name):
+                if (
+                    parent != parent.parent
+                    and self._is_valid_pkg_name(parent.name)
+                    and not self._is_project_root(parent)
+                ):
+                    if self._is_project_root(parent.parent) and self._has_direct_py_file(parent):
+                        # Top-level PEP 420 harness namespace package directly inside a project root
+                        # (e.g. `<repo>/ns_benches/sub` importing `ns_benches.common` alongside `sub/`).
+                        cands.append((parent.parent, parent.name))
+                    else:
+                        # Strictly scope to `<parent>.<target_dir>` so `/tmp`, `$HOME`, or unrelated
+                        # sibling directories under `parent` are never exposed.
+                        cands.append((parent.parent, f"{parent.name}.{self._target_dir.name}"))
+                cands.append((parent, self._target_dir.name))
+        self._candidates: tuple[tuple[Path, str], ...] = tuple(cands)
+
+    def __enter__(self) -> Self:
+        if self not in sys.meta_path:
+            sys.meta_path.append(self)
+        return self
+
+    def __exit__(self, *_exc: object) -> Literal[False]:
+        with suppress(ValueError):
+            sys.meta_path.remove(self)
+        return False
 
     @staticmethod
-    def _spec_at(root: Path, fullname: str) -> importlib.machinery.ModuleSpec | None:
-        pkg_dir = root.joinpath(*fullname.split("."))
+    def _is_valid_pkg_name(name: str) -> bool:
+        return name.isidentifier() and name != "__pycache__"
+
+    @classmethod
+    def _is_project_root(cls, directory: Path) -> bool:
+        return any((directory / marker).exists() for marker in cls._PROJECT_ROOT_MARKERS)
+
+    @staticmethod
+    def _has_direct_py_file(directory: Path) -> bool:
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        name = entry.name
+                        if name.endswith(".py") and name[:-3].isidentifier() and entry.is_file():
+                            return True
+                    except OSError:
+                        continue
+        except OSError:
+            return False
+        return False
+
+    def _has_python_modules(self, directory: Path) -> bool:
+        """Return True iff `directory` contains a `.py` module or a valid Python subpackage."""
+        if (cached := self._has_py_cache.get(directory)) is not None:
+            return cached
+        result = self._scan_python_modules(directory)
+        self._has_py_cache[directory] = result
+        return result
+
+    def _scan_python_modules(self, directory: Path) -> bool:
+        try:
+            if (
+                directory.is_symlink()
+                or not directory.is_dir()
+                or not self._is_valid_pkg_name(directory.name)
+                or directory.name in self._SKIP_SCAN_DIRS
+            ):
+                return False
+        except OSError:
+            return False
+        stack: list[tuple[Path, int]] = [(directory, 0)]
+        scanned = 0
+        while stack:
+            cur, depth = stack.pop()
+            try:
+                if (cur / "pyvenv.cfg").exists() or (cur / ".git").exists():
+                    continue
+            except OSError:
+                continue
+            try:
+                with os.scandir(cur) as entries:
+                    for entry in entries:
+                        scanned += 1
+                        if scanned > self._MAX_SCAN_ENTRIES:
+                            return False
+                        try:
+                            name = entry.name
+                            if name.endswith(".py"):
+                                if name[:-3].isidentifier() and entry.is_file():
+                                    return True
+                            elif (
+                                depth < self._MAX_SCAN_DEPTH
+                                and self._is_valid_pkg_name(name)
+                                and name not in self._SKIP_SCAN_DIRS
+                                and entry.is_dir(follow_symlinks=False)
+                            ):
+                                stack.append((Path(entry.path), depth + 1))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return False
+
+    def _spec_at(self, root: Path, fullname: str) -> importlib.machinery.ModuleSpec | None:
+        parts = fullname.split(".")
+        if not parts or not all(self._is_valid_pkg_name(part) for part in parts):
+            return None
+        pkg_dir = root
+        for part in parts[:-1]:
+            pkg_dir = pkg_dir / part
+            if pkg_dir.is_symlink():
+                return None
+        pkg_dir = pkg_dir / parts[-1]
         pkg_init = pkg_dir / "__init__.py"
-        if pkg_init.is_file():
+        if not pkg_dir.is_symlink() and pkg_init.is_file():
             return importlib.util.spec_from_file_location(
                 fullname, pkg_init, submodule_search_locations=[str(pkg_dir)]
             )
         mod_py = pkg_dir.parent / f"{pkg_dir.name}.py"
         if mod_py.is_file():
             return importlib.util.spec_from_file_location(fullname, mod_py)
-        if pkg_dir.is_dir():
+        if self._has_python_modules(pkg_dir):
             spec = importlib.machinery.ModuleSpec(fullname, None, is_package=True)
             spec.submodule_search_locations = [str(pkg_dir)]
             return spec
@@ -1424,16 +1696,51 @@ class _HarnessFallbackFinder(importlib.abc.MetaPathFinder):
         path: Sequence[str] | None,
         target: types.ModuleType | None = None,
     ) -> importlib.machinery.ModuleSpec | None:
-        for root, prefix in self._candidates:
-            if prefix and (fullname == prefix or fullname.startswith(f"{prefix}.")):
-                if (spec := self._spec_at(root, fullname)) is not None:
-                    return spec
-        # Fallback for flat sibling helper modules inside target_dir (after CWD/PathFinder).
+        if not fullname:
+            return None
         if "." not in fullname:
+            if not self._is_valid_pkg_name(fullname):
+                return None
+            for root, prefix in self._candidates:
+                if fullname == prefix:
+                    if (spec := self._spec_at(root, fullname)) is not None:
+                        return spec
+            # Fallback for flat sibling helper modules/packages inside target_dir (after CWD/PathFinder).
             sib_py = self._target_dir / f"{fullname}.py"
             if sib_py.is_file():
                 return importlib.util.spec_from_file_location(fullname, sib_py)
+            sib_pkg = self._target_dir / fullname
+            sib_init = sib_pkg / "__init__.py"
+            if not sib_pkg.is_symlink() and sib_init.is_file():
+                return importlib.util.spec_from_file_location(
+                    fullname, sib_init, submodule_search_locations=[str(sib_pkg)]
+                )
+            return None
+        for root, prefix in self._candidates:
+            if fullname == prefix or fullname.startswith(f"{prefix}."):
+                if (spec := self._spec_at(root, fullname)) is not None:
+                    return spec
         return None
+
+
+@contextmanager
+def _installed_harness_finders(files: Sequence[Path]) -> Iterator[list[_HarnessFallbackFinder]]:
+    """Install fallback finders AFTER default PathFinder and always remove them on exit."""
+    finders: list[_HarnessFallbackFinder] = []
+    seen_dirs: set[Path] = set()
+    for fpath in files:
+        parent_dir = fpath.parent.resolve()
+        if parent_dir not in seen_dirs:
+            seen_dirs.add(parent_dir)
+            finders.append(_HarnessFallbackFinder(parent_dir))
+    for finder in finders:
+        sys.meta_path.append(finder)
+    try:
+        yield finders
+    finally:
+        for finder in reversed(finders):
+            with suppress(ValueError):
+                sys.meta_path.remove(finder)
 
 
 def _discover_files(targets: Sequence[str]) -> list[Path]:
@@ -1503,13 +1810,6 @@ def _main() -> None:
         if cwd not in sys.path:
             sys.path.insert(0, cwd)
     files = _discover_files(targets)
-    # Register fallback finders AFTER default PathFinder so CWD / worktree packages always win.
-    seen_dirs: set[Path] = set()
-    for fpath in files:
-        parent_dir = fpath.parent.resolve()
-        if parent_dir not in seen_dirs:
-            seen_dirs.add(parent_dir)
-            sys.meta_path.append(_HarnessFallbackFinder(parent_dir))
 
     def _discover_and_register(init_ctx: InitCtx, suite: Suite) -> None:
         for idx, fpath in enumerate(files):
@@ -1534,7 +1834,8 @@ def _main() -> None:
                         finally:
                             suite._group = prev
 
-    run_with(_discover_and_register, args=extra)
+    with _installed_harness_finders(files):
+        run_with(_discover_and_register, args=extra)
 
 
 if __name__ == "__main__":

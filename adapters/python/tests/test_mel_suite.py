@@ -2,6 +2,8 @@
 
 import functools
 import hashlib
+import importlib
+import inspect
 import io
 import json
 import os
@@ -133,6 +135,349 @@ class PythonAdapterUnitTests(unittest.TestCase):
         s.case_timed(name="kw_timed", fn=lambda _ctx: mel_suite.TimedOut(1))
         self.assertEqual(s._cases[-1][0]["id"], "kw_timed")
 
+    def test_snapshot_callable_preserves_metadata_and_partial_attrs(self):
+        def make_closure(offset: int):
+            def inner(a: int, *, scale: int = 2) -> int:
+                """Original docstring."""
+                return (a + offset) * scale
+
+            inner.__doc__ = "Overridden docstring."
+            inner.__qualname__ = "custom.qual.inner"
+            inner.__module__ = "custom.module.name"
+            inner.custom_tag = "meta-ok"
+            return inner
+
+        fn = make_closure(5)
+        snapped = mel_suite._snapshot_callable(fn)
+        self.assertIsNot(snapped, fn)
+        self.assertEqual(snapped(3), 16)
+        self.assertEqual(snapped(3, scale=4), 32)
+        self.assertEqual(snapped.__doc__, "Overridden docstring.")
+        self.assertEqual(snapped.__qualname__, "custom.qual.inner")
+        self.assertEqual(snapped.__module__, "custom.module.name")
+        self.assertEqual(snapped.__kwdefaults__, {"scale": 2})
+        self.assertEqual(snapped.__annotations__, {"a": int, "scale": int, "return": int})
+        self.assertEqual(snapped.custom_tag, "meta-ok")
+        self.assertFalse(hasattr(snapped, "__wrapped__"))
+        self.assertEqual(inspect.signature(snapped), inspect.signature(fn))
+
+        # Mutating original __kwdefaults__ or __dict__ must not mutate the snapshot.
+        fn.__kwdefaults__["scale"] = 99
+        fn.custom_tag = "mutated"
+        self.assertEqual(snapped.__kwdefaults__, {"scale": 2})
+        self.assertEqual(snapped.custom_tag, "meta-ok")
+
+        # Explicit __annotations__ assignment is preserved (even when __annotate__ is None on 3.14+).
+        def make_manual_ann(x: int):
+            def inner(v):
+                return v + x
+
+            inner.__annotations__ = {"v": str, "return": str}
+            return inner
+
+        manual_fn = make_manual_ann(1)
+        manual_snap = mel_suite._snapshot_callable(manual_fn)
+        self.assertEqual(manual_snap.__annotations__, {"v": str, "return": str})
+
+        # Deferred/unresolved annotations (PEP 649 on Python 3.14+) must stay lazy and snapshot loop type vars.
+        if sys.version_info >= (3, 14):
+            ns_fwd: dict[str, object] = {}
+            exec(
+                "def make_forward_ann(x: int):\n"
+                "    def inner(v: UnresolvedType) -> UnresolvedRet:\n"
+                "        return v + x\n"
+                "    return inner\n",
+                ns_fwd,
+            )
+            fwd_fn = ns_fwd["make_forward_ann"](3)
+            fwd_snap = mel_suite._snapshot_callable(fwd_fn)
+            self.assertEqual(fwd_snap(4), 7)
+            with self.assertRaises(NameError):
+                _ = fwd_snap.__annotations__
+
+            ns_loop: dict[str, object] = {}
+            exec(
+                "def make_loop_ann(snapshot):\n"
+                "    out = []\n"
+                "    for T in (int, str):\n"
+                "        tag = T.__name__\n"
+                "        def inner(a: T) -> T:\n"
+                "            return tag\n"
+                "        out.append(snapshot(inner))\n"
+                "    return out\n",
+                ns_loop,
+            )
+            loop_snaps = ns_loop["make_loop_ann"](mel_suite._snapshot_callable)
+            self.assertEqual([f(0) for f in loop_snaps], ["int", "str"])
+            self.assertEqual(
+                [f.__annotations__ for f in loop_snaps],
+                [{"a": int, "return": int}, {"a": str, "return": str}],
+            )
+
+        # Decorated closures preserve __wrapped__ and signature, and snapshot loop-bound __wrapped__.
+        def orig_target(a: int, b: int = 1) -> int:
+            """Wrapped target doc."""
+            return a + b
+
+        def make_wrapped(factor: int):
+            @functools.wraps(orig_target)
+            def wrapper(*args, **kwargs):
+                return orig_target(*args, **kwargs) * factor
+
+            return wrapper
+
+        wrapped_fn = make_wrapped(3)
+        wrapped_snap = mel_suite._snapshot_callable(wrapped_fn)
+        self.assertIs(wrapped_snap.__wrapped__, orig_target)
+        self.assertEqual(wrapped_snap.__doc__, "Wrapped target doc.")
+        self.assertEqual(inspect.signature(wrapped_snap), inspect.signature(orig_target))
+        self.assertEqual(wrapped_snap(2, 4), 18)
+
+        wrapped_loop = []
+        for i in range(3):
+            def orig_loop():
+                return i
+
+            @functools.wraps(orig_loop)
+            def wrap_loop():
+                return orig_loop() + 10
+
+            wrapped_loop.append(mel_suite._snapshot_callable(wrap_loop))
+        self.assertEqual([w() for w in wrapped_loop], [10, 11, 12])
+        self.assertEqual([inspect.unwrap(w)() for w in wrapped_loop], [0, 1, 2])
+
+        # functools.partial wrapping a closure preserves custom attributes and snapshots inner closure.
+        partials = []
+        for k in range(2):
+            p = functools.partial(lambda mult: (k + 1) * mult, 5)
+            p.note = f"p-{k}"
+            partials.append(mel_suite._snapshot_callable(p))
+        self.assertEqual([p() for p in partials], [5, 10])
+        self.assertEqual([p.note for p in partials], ["p-0", "p-1"])
+
+        # functools.partial subclasses wrapping a closure must not be downgraded to plain functools.partial.
+        class CustomPartial(functools.partial):
+            custom_marker = True
+
+        offset = 1
+        cp = CustomPartial(lambda x: x + offset, 9)
+        self.assertIsNotNone(cp.func.__closure__)
+        cp_snap = mel_suite._snapshot_callable(cp)
+        self.assertIs(cp_snap, cp)
+        self.assertIsInstance(cp_snap, CustomPartial)
+        self.assertTrue(cp_snap.custom_marker)
+        self.assertEqual(cp_snap(), 10)
+
+        # Self-referential functools.partial (via closure) does not allocate a duplicate partial.
+        def make_self_partial():
+            def step(k):
+                return 0 if k <= 0 else p(k - 1) + 1
+
+            p = functools.partial(step)
+            return p
+
+        sp = make_self_partial()
+        sp_snap = mel_suite._snapshot_callable(sp)
+        self.assertIsNot(sp_snap, sp)
+        self.assertEqual(sp_snap(4), 4)
+        self.assertIs(sp_snap.func.__closure__[0].cell_contents, sp_snap)
+
+        # Direct and lambda-wrapped self-recursive closures in Suite.case snapshot cleanly.
+        s_self = mel_suite.Suite()
+        for mult in (1, 2):
+            def fact(k):
+                return mult if k <= 1 else k * fact(k - 1)
+
+            s_self.case(f"fact[{mult}]", lambda: fact(4))
+            s_self.case(f"fact_direct[{mult}]", fact, 4)
+        self.assertEqual([run_fn() for (_, run_fn, _, _) in s_self._cases], [24, 24, 48, 48])
+
+        # Bound methods closing over loop variables are snapshotted; plain bound methods stay untouched.
+        s_meth = mel_suite.Suite()
+        for i in range(3):
+            class _LoopBox:
+                def run(self):
+                    return i
+
+            s_meth.case(f"meth[{i}]", _LoopBox().run)
+        self.assertEqual([run_fn() for (_, run_fn, _, _) in s_meth._cases], [0, 1, 2])
+
+        class _PlainBox:
+            def run(self):
+                return 99
+
+        plain_m = _PlainBox().run
+        self.assertIs(mel_suite._snapshot_callable(plain_m), plain_m)
+
+        # Closures stored in __defaults__ and __kwdefaults__ are snapshotted; non-closure defaults stay untouched.
+        def_snaps = []
+        kwdef_snaps = []
+        for i in range(3):
+            def f_def(cb=lambda: i):
+                """default closure doc"""
+                return cb()
+
+            def f_kwdef(*, cb=lambda: i):
+                return cb()
+
+            def_snaps.append(mel_suite._snapshot_callable(f_def))
+            kwdef_snaps.append(mel_suite._snapshot_callable(f_kwdef))
+        self.assertEqual([f() for f in def_snaps], [0, 1, 2])
+        self.assertEqual([f() for f in kwdef_snaps], [0, 1, 2])
+        self.assertEqual(def_snaps[0].__doc__, "default closure doc")
+
+        def plain_with_global_default(cb=orig_target):
+            return cb(1, 2)
+
+        self.assertIs(
+            mel_suite._snapshot_callable(plain_with_global_default),
+            plain_with_global_default,
+        )
+
+    def test_snapshot_callable_unbound_late_init_and_shared_nonlocals(self):
+        # 1. Never-bound closure cell does not crash at snapshot time and raises NameError when called.
+        def make_never_bound():
+            def bench():
+                return missing_var
+
+            if False:
+                missing_var = 0
+            return bench
+
+        never_snap = mel_suite._snapshot_callable(make_never_bound())
+        self.assertIsNotNone(never_snap.__closure__)
+        self.assertEqual(len(never_snap.__closure__), 1)
+        with self.assertRaises(NameError):
+            never_snap()
+
+        # 2. Late-initialized nonlocal variable and helper defined AFTER registration still resolve.
+        s_late = mel_suite.Suite()
+
+        def register_late(b: mel_suite.Suite) -> None:
+            def bench_val():
+                return late_value
+
+            b.case("late_val", bench_val)
+            b.case("late_helper", lambda: late_helper())
+            late_value = 99
+
+            def late_helper():
+                return late_value + 1
+
+        register_late(s_late)
+        self.assertEqual([run_fn() for (_, run_fn, _, _) in s_late._cases], [99, 100])
+
+        # 3. Unbound nonlocal initialized externally by a companion init() after registration.
+        def make_unbound_init_pair():
+            def init():
+                nonlocal x
+                x = 7
+
+            def bench():
+                return x
+
+            if False:
+                x = 0
+            return init, bench
+
+        init_unbound, bench_unbound = make_unbound_init_pair()
+        snapped_unbound = mel_suite._snapshot_callable(bench_unbound)
+        init_unbound()
+        self.assertEqual(snapped_unbound(), 7)
+
+        # 4. Bound nonlocal shared across companion closures inside the same registration graph
+        #    (e.g. setup/work in case_timed, or combined closure) shares one cloned cell per case.
+        s_shared = mel_suite.Suite()
+        for tag in ("a", "b"):
+            state = None
+
+            def setup_iter(_i):
+                nonlocal state
+                state = f"ready:{tag}"
+
+            def work_iter(_):
+                return mel_suite.RunOut(parity=state)
+
+            s_shared.case_timed(
+                f"shared[{tag}]",
+                lambda ctx: ctx.measure_each(setup_iter, work_iter),
+            )
+
+        replies, err = _run_io_lines(
+            [
+                {"cmd": "init", "protocol": 1, "mode": "bench", "filter": None, "jit": False, "seed": 1},
+                {"cmd": "run", "idx": 0, "iters": 2, "phase": "measure"},
+                {"cmd": "run", "idx": 1, "iters": 2, "phase": "measure"},
+                {"cmd": "quit"},
+            ],
+            s_shared.run_io,
+        )
+        self.assertIsNone(err)
+        self.assertEqual(replies[1]["parity"], "ready:a")
+        self.assertEqual(replies[2]["parity"], "ready:b")
+
+        # 5. Loop-var snapshotting and shared nonlocal cells work across work + expect/parity/diagnostics.
+        s_cb = mel_suite.Suite()
+        for i in range(3):
+            calls = 0
+
+            def run_step():
+                nonlocal calls
+                calls += 1
+                return i * 10 + calls
+
+            s_cb.case(
+                f"cb[{i}]",
+                run_step,
+                expect=lambda r: r == i * 10 + 2,
+                parity=lambda r: f"i={i}:r={r}",
+                diagnostics=lambda: {"i": i, "calls": calls},
+            )
+            s_cb.case(f"arg_cb[{i}]", lambda f: f(), lambda: i)
+
+        cb_replies, cb_err = _run_io_lines(
+            [
+                {"cmd": "init", "protocol": 1, "mode": "bench", "filter": None, "jit": False, "seed": 1},
+                {"cmd": "run", "idx": 0, "iters": 2, "phase": "measure"},
+                {"cmd": "run", "idx": 2, "iters": 2, "phase": "measure"},
+                {"cmd": "run", "idx": 4, "iters": 2, "phase": "measure"},
+                {"cmd": "run", "idx": 1, "iters": 1, "phase": "measure"},
+                {"cmd": "run", "idx": 3, "iters": 1, "phase": "measure"},
+                {"cmd": "run", "idx": 5, "iters": 1, "phase": "measure"},
+                {"cmd": "quit"},
+            ],
+            s_cb.run_io,
+        )
+        self.assertIsNone(cb_err)
+        self.assertEqual(cb_replies[1]["parity"], "i=0:r=2")
+        self.assertEqual(cb_replies[1]["diagnostics"], {"i": 0, "calls": 2})
+        self.assertEqual(cb_replies[2]["parity"], "i=1:r=12")
+        self.assertEqual(cb_replies[2]["diagnostics"], {"i": 1, "calls": 2})
+        self.assertEqual(cb_replies[3]["parity"], "i=2:r=22")
+        self.assertEqual(cb_replies[3]["diagnostics"], {"i": 2, "calls": 2})
+        self.assertEqual([cb_replies[4]["parity"], cb_replies[5]["parity"], cb_replies[6]["parity"]], [0, 1, 2])
+
+        # 6. Already-bound nonlocal rebound externally observes registration-time value,
+        #    while mutating a shared container referenced by the cell is observed.
+        def make_bound_init_pair():
+            x = None
+            box = [None]
+
+            def init():
+                nonlocal x
+                x = 1
+                box[0] = 2
+
+            def bench():
+                return (x, box[0])
+
+            return init, bench
+
+        init_bound, bench_bound = make_bound_init_pair()
+        snapped_bound = mel_suite._snapshot_callable(bench_bound)
+        init_bound()
+        self.assertEqual(snapped_bound(), (None, 2))
+
     def test_str_enums_and_slotted_dataclasses(self):
         self.assertEqual(f"{mel_suite.Phase.MEASURE}", "measure")
         self.assertEqual(mel_suite.Phase.from_wire("warm"), mel_suite.Phase.WARM)
@@ -197,6 +542,255 @@ class PythonAdapterUnitTests(unittest.TestCase):
             flat_spec = ns_finder.find_spec("helper", None)
             self.assertIsNotNone(flat_spec)
             self.assertEqual(Path(flat_spec.origin).resolve(), (ns_dir / "helper.py").resolve())
+
+            # Negative checks: empty dirs, non-Python data dirs, __pycache__, sibling dirs outside target_dir,
+            # skipped build/venv dirs, and invalid names must NEVER synthesize bogus namespace packages.
+            (ns_dir / "empty_dir").mkdir()
+            (ns_dir / "fixtures" / "nested").mkdir(parents=True)
+            (ns_dir / "fixtures" / "sample.json").write_text("{}", encoding="utf-8")
+            (ns_dir / "fixtures" / "nested" / "notes.txt").write_text("hi", encoding="utf-8")
+            (ns_dir / "__pycache__").mkdir()
+            (ns_dir / "__pycache__" / "helper.cpython-315.pyc").write_bytes(b"pyc")
+            (ns_dir / "node_modules" / "pkg").mkdir(parents=True)
+            (ns_dir / "node_modules" / "pkg" / "tool.py").write_text("X = 1\n", encoding="utf-8")
+            (ns_dir / "venv_dir" / "lib").mkdir(parents=True)
+            (ns_dir / "venv_dir" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+            (ns_dir / "venv_dir" / "lib" / "site.py").write_text("X = 1\n", encoding="utf-8")
+            (root / "outer" / "docs").mkdir()
+            (root / "outer" / "docs" / "readme.md").write_text("# doc\n", encoding="utf-8")
+            (root / "outer" / "sibling_secret").mkdir()
+            (root / "outer" / "sibling_secret" / "mod.py").write_text("SECRET = 1\n", encoding="utf-8")
+
+            for bad_name in (
+                "",
+                "nonexistent_mod",
+                "nonexistent.sub",
+                "empty_dir",
+                "fixtures",
+                "benches_dir.empty_dir",
+                "benches_dir.fixtures",
+                "benches_dir.fixtures.nested",
+                "benches_dir.__pycache__",
+                "benches_dir.node_modules",
+                "benches_dir.venv_dir",
+                "outer",
+                "outer.docs",
+                "outer.sibling_secret",
+                "outer.sibling_secret.mod",
+                "benches_dir..helper",
+                "benches_dir/helper",
+                ".hidden",
+            ):
+                self.assertIsNone(
+                    ns_finder.find_spec(bad_name, None),
+                    f"expected None for {bad_name!r}",
+                )
+
+            # Cyclic symlinks (ELOOP) alongside a real .py file must not abort scanning,
+            # while directory symlinks pointing outside target_dir must never be followed.
+            with_loop = ns_dir / "with_loop"
+            with_loop.mkdir()
+            os.symlink(with_loop / "loop_file.py", with_loop / "loop_file.py")
+            os.symlink(with_loop / "loop_dir", with_loop / "loop_dir")
+            (with_loop / "real.py").write_text("OK = 1\n", encoding="utf-8")
+            self.assertIsNotNone(ns_finder.find_spec("benches_dir.with_loop", None))
+
+            outside_dir = root / "outside_escape"
+            outside_dir.mkdir()
+            (outside_dir / "__init__.py").write_text("", encoding="utf-8")
+            (outside_dir / "escaped.py").write_text("BAD = 1\n", encoding="utf-8")
+            os.symlink(outside_dir, ns_dir / "sym_escape")
+            self.assertIsNone(ns_finder.find_spec("sym_escape", None))
+            self.assertIsNone(ns_finder.find_spec("benches_dir.sym_escape", None))
+            self.assertIsNone(ns_finder.find_spec("benches_dir.sym_escape.escaped", None))
+            nested_sym = ns_dir / "nested_sym_holder"
+            nested_sym.mkdir()
+            os.symlink(outside_dir, nested_sym / "link")
+            self.assertIsNone(ns_finder.find_spec("benches_dir.nested_sym_holder", None))
+
+            # Depth bound (> 8) and entry count bound (> 2048) fail closed and cache results.
+            deep = ns_dir / "too_deep"
+            cur_deep = deep
+            for lvl in range(9):
+                cur_deep = cur_deep / f"d{lvl}"
+            cur_deep.mkdir(parents=True)
+            (cur_deep / "leaf.py").write_text("X = 1\n", encoding="utf-8")
+            self.assertIsNone(ns_finder.find_spec("benches_dir.too_deep", None))
+            self.assertIn(deep.resolve(), ns_finder._has_py_cache)
+            self.assertIs(ns_finder._has_py_cache[deep.resolve()], False)
+
+            many = ns_dir / "too_many"
+            many.mkdir()
+            for idx in range(12):
+                (many / f"f{idx}.txt").write_text("", encoding="utf-8")
+            (many / "late.py").write_text("X = 1\n", encoding="utf-8")
+            bounded_finder = mel_suite._HarnessFallbackFinder(ns_dir)
+            with patch.object(bounded_finder, "_MAX_SCAN_ENTRIES", 5):
+                self.assertFalse(bounded_finder._has_python_modules(many))
+            self.assertIn(many, bounded_finder._has_py_cache)
+
+            # Empty target dir itself must not synthesize a namespace package.
+            bare_empty = root / "bare_empty"
+            bare_empty.mkdir()
+            empty_finder = mel_suite._HarnessFallbackFinder(bare_empty)
+            self.assertIsNone(empty_finder.find_spec("bare_empty", None))
+
+            # Project root parent (.git / pyproject.toml) must never be exposed as a namespace package.
+            proj = root / "my_project"
+            (proj / "benches").mkdir(parents=True)
+            (proj / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+            (proj / "other_pkg").mkdir()
+            (proj / "other_pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (proj / "other_pkg" / "secret.py").write_text("S = 1\n", encoding="utf-8")
+            (proj / "benches" / "bench_helper.py").write_text("H = 9\n", encoding="utf-8")
+            (proj / "benches" / "subpkg").mkdir()
+            (proj / "benches" / "subpkg" / "__init__.py").write_text("V = 4\n", encoding="utf-8")
+
+            proj_finder = mel_suite._HarnessFallbackFinder(proj / "benches")
+            self.assertIsNone(proj_finder.find_spec("my_project", None))
+            self.assertIsNone(proj_finder.find_spec("my_project.other_pkg.secret", None))
+            self.assertIsNone(proj_finder.find_spec("other_pkg", None))
+            self.assertIsNotNone(proj_finder.find_spec("benches.bench_helper", None))
+            self.assertIsNotNone(proj_finder.find_spec("bench_helper", None))
+            self.assertIsNotNone(proj_finder.find_spec("subpkg", None))
+
+            # Top-level PEP 420 harness namespace package directly inside a project root with a direct .py helper
+            # (e.g. `<repo>/ns_benches/sub` importing `ns_benches.common`) resolves cleanly,
+            # while `src/` layouts without direct `.py` files do not expose `src` or sibling packages.
+            ns_proj = root / "ns_repo"
+            (ns_proj / ".git").mkdir(parents=True)
+            (ns_proj / "ns_benches" / "sub").mkdir(parents=True)
+            (ns_proj / "ns_benches" / "common.py").write_text("V = 37\n", encoding="utf-8")
+            (ns_proj / "ns_benches" / "sub" / "bench_ns.py").write_text("", encoding="utf-8")
+            ns_proj_finder = mel_suite._HarnessFallbackFinder(ns_proj / "ns_benches" / "sub")
+            self.assertIsNotNone(ns_proj_finder.find_spec("ns_benches", None))
+            self.assertIsNotNone(ns_proj_finder.find_spec("ns_benches.common", None))
+
+            (ns_proj / "src" / "benches").mkdir(parents=True)
+            (ns_proj / "src" / "app").mkdir(parents=True)
+            (ns_proj / "src" / "app" / "mod.py").write_text("A = 1\n", encoding="utf-8")
+            (ns_proj / "src" / "benches" / "b.py").write_text("", encoding="utf-8")
+            src_finder = mel_suite._HarnessFallbackFinder(ns_proj / "src" / "benches")
+            self.assertIsNone(src_finder.find_spec("src", None))
+            self.assertIsNone(src_finder.find_spec("src.app.mod", None))
+            self.assertIsNotNone(src_finder.find_spec("src.benches.b", None))
+
+            # Target dir without __init__.py inside a regular parent package must not expose parent siblings.
+            reg_parent = root / "regpkg"
+            (reg_parent / "benches_no_init").mkdir(parents=True)
+            (reg_parent / "__init__.py").write_text("", encoding="utf-8")
+            (reg_parent / "core.py").write_text("C = 1\n", encoding="utf-8")
+            (reg_parent / "benches_no_init" / "tool.py").write_text("T = 2\n", encoding="utf-8")
+            reg_finder = mel_suite._HarnessFallbackFinder(reg_parent / "benches_no_init")
+            self.assertIsNone(reg_finder.find_spec("regpkg.core", None))
+            self.assertIsNone(reg_finder.find_spec("regpkg", None))
+            self.assertIsNotNone(reg_finder.find_spec("regpkg.benches_no_init.tool", None))
+            self.assertIsNotNone(reg_finder.find_spec("tool", None))
+
+    def test_harness_fallback_finder_live_import_no_shadow_and_teardown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cwd_dir = root / "cwd_pkg_root"
+            harness_dir = root / "ext_harness" / "benches"
+            cwd_pkg_benches = cwd_dir / "mel_test_pkg" / "benches"
+            cand_pkg_benches = root / "cand_wt" / "mel_test_pkg" / "benches"
+            for d in (cwd_dir, harness_dir, cwd_pkg_benches, cand_pkg_benches):
+                d.mkdir(parents=True)
+            (root / "ext_harness" / "pyproject.toml").write_text("", encoding="utf-8")
+            (harness_dir / "mel_test_only_helper.py").write_text("VAL = 42\n", encoding="utf-8")
+            (harness_dir / "mel_test_shadowed.py").write_text("SRC = 'harness'\n", encoding="utf-8")
+            (harness_dir / "ns_sub").mkdir()
+            (harness_dir / "ns_sub" / "leaf.py").write_text("LEAF = 88\n", encoding="utf-8")
+            (harness_dir / "data_only").mkdir()
+            (harness_dir / "data_only" / "blob.json").write_text("{}", encoding="utf-8")
+            (cwd_dir / "mel_test_shadowed.py").write_text("SRC = 'cwd'\n", encoding="utf-8")
+            bench_file = harness_dir / "bench_one.py"
+            bench_file.write_text("", encoding="utf-8")
+
+            # Also verify live namespace subpackage import (`benches_dir.ns_sub.leaf`).
+            ns_live_dir = root / "ns_outer" / "benches_dir"
+            (ns_live_dir / "ns_sub").mkdir(parents=True)
+            (ns_live_dir / "ns_sub" / "leaf.py").write_text("Z = 123\n", encoding="utf-8")
+            ns_bench_file = ns_live_dir / "bench_ns.py"
+            ns_bench_file.write_text("", encoding="utf-8")
+
+            # Simulate --harness-from cand on a regular package where CWD owns mel_test_pkg.benches,
+            # while cand adds a real helper module AND a non-Python data_only directory.
+            (cwd_dir / "mel_test_pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (cwd_pkg_benches / "__init__.py").write_text("", encoding="utf-8")
+            (root / "cand_wt" / "mel_test_pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (cand_pkg_benches / "__init__.py").write_text("", encoding="utf-8")
+            (cand_pkg_benches / "cand_helper.py").write_text("ANS = 77\n", encoding="utf-8")
+            (cand_pkg_benches / "data_only").mkdir()
+            (cand_pkg_benches / "data_only" / "blob.json").write_text("{}", encoding="utf-8")
+            pkg_bench_file = cand_pkg_benches / "bench_two.py"
+            pkg_bench_file.write_text("", encoding="utf-8")
+
+            mod_names = (
+                "mel_test_only_helper",
+                "mel_test_shadowed",
+                "mel_test_pkg",
+                "mel_test_pkg.benches",
+                "mel_test_pkg.benches.cand_helper",
+                "mel_test_pkg.benches.data_only",
+                "benches_dir",
+                "benches_dir.ns_sub",
+                "benches_dir.ns_sub.leaf",
+                "ext_harness",
+                "data_only",
+                "mel_test_missing_xyz",
+            )
+            orig_meta_len = len(sys.meta_path)
+            sys.path.insert(0, str(cwd_dir))
+            try:
+                with mel_suite._installed_harness_finders(
+                    [bench_file, bench_file, pkg_bench_file, ns_bench_file]
+                ) as finders:
+                    self.assertEqual(len(finders), 3)
+                    for finder in finders:
+                        self.assertIn(finder, sys.meta_path)
+                    # Installed AFTER PathFinder so CWD/project modules always win.
+                    self.assertEqual(sys.meta_path[-3:], finders)
+
+                    helper_mod = importlib.import_module("mel_test_only_helper")
+                    self.assertEqual(helper_mod.VAL, 42)
+
+                    shadowed_mod = importlib.import_module("mel_test_shadowed")
+                    self.assertEqual(shadowed_mod.SRC, "cwd")
+
+                    cand_helper = importlib.import_module("mel_test_pkg.benches.cand_helper")
+                    self.assertEqual(cand_helper.ANS, 77)
+
+                    ns_leaf = importlib.import_module("benches_dir.ns_sub.leaf")
+                    self.assertEqual(ns_leaf.Z, 123)
+
+                    # Unrelated modules, project roots, and non-Python dirs fail cleanly with ModuleNotFoundError.
+                    with self.assertRaises(ModuleNotFoundError):
+                        importlib.import_module("mel_test_missing_xyz")
+                    with self.assertRaises(ModuleNotFoundError):
+                        importlib.import_module("data_only")
+                    with self.assertRaises(ModuleNotFoundError):
+                        importlib.import_module("ext_harness")
+                    with self.assertRaises(ModuleNotFoundError):
+                        importlib.import_module("mel_test_pkg.benches.data_only")
+
+                # Finders are torn down cleanly on normal exit.
+                self.assertEqual(len(sys.meta_path), orig_meta_len)
+                for finder in finders:
+                    self.assertNotIn(finder, sys.meta_path)
+
+                # Finder is also torn down cleanly when an exception escapes.
+                finder_exc = mel_suite._HarnessFallbackFinder(harness_dir)
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    with finder_exc:
+                        self.assertIn(finder_exc, sys.meta_path)
+                        raise RuntimeError("boom")
+                self.assertNotIn(finder_exc, sys.meta_path)
+                self.assertEqual(len(sys.meta_path), orig_meta_len)
+            finally:
+                sys.path.remove(str(cwd_dir))
+                for name in mod_names:
+                    sys.modules.pop(name, None)
 
     def test_fd_redirect_restores_fd1_and_preserves_error_when_flush_raises(self):
         orig_fd1 = os.dup(1)
